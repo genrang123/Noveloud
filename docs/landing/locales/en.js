@@ -14,7 +14,21 @@ window.landingMessages.en = {
     "Turn EPUB and PDF books into multi-voice audiobooks. Translate the text, cast each role and export MP3 files on your Windows PC.",
   start: "Create an audiobook",
   see: "See Studio",
-  sample: "Audio sample · English",
+  sample: "English sample · Two AI voices",
+  demo: {
+    cover: ["The Coastal", "Lighthouse"],
+    audio: "landing/the-letter.mp3",
+    duration: 12,
+    levels: [
+      17, 22, 13, 20, 16, 20, 7, 16, 11, 19, 5, 9, 24, 18, 17, 7, 5, 17, 15, 3,
+      19, 20, 16, 9, 8, 18, 22, 10, 21, 13, 10, 18, 15, 7,
+    ],
+    views: {
+      reading: "studio-reading-en",
+      translation: "studio-translation-en",
+      voices: "studio-voices-en",
+    },
+  },
   chapter: "The Letter in the Bottle",
   play: "Play the English reading sample",
   pause: "Pause the English reading sample",
@@ -25,7 +39,7 @@ window.landingMessages.en = {
   synthesis: "Voice synthesis",
   local: "Locally on Windows",
   output: "Output",
-  mp3: "MP3 by chapter or volume",
+  mp3: "MP3 by chapter or volume, or M4B",
   inside: "Inside Studio",
   overview:
     "Review each sentence as you turn your manuscript into audio, before exporting the whole book.",
@@ -43,9 +57,9 @@ window.landingMessages.en = {
   readingAlt:
     "Studio with the chapter list, waveform player and MP3 download button",
   translationAlt:
-    "The Vietnamese original of The Letter in the Bottle alongside its English translation",
+    "The English original of The Letter in the Bottle alongside its French translation",
   voicesAlt:
-    "OmniVoice voice form with Vietnamese, English and French selected",
+    "OmniVoice settings for the English and French voices in The Coastal Lighthouse",
   setupStart: "Make your first",
   setupEnd: "audiobook.",
   guide: "Windows installation guide",

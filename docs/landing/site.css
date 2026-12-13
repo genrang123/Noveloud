@@ -351,6 +351,15 @@ h2 em {
   line-height: 1.02;
   letter-spacing: -0.04em;
 }
+html[lang="en"] .book-face {
+  container-type: inline-size;
+}
+.book-title:lang(en) {
+  font-size: 15cqi;
+  line-height: 1.08;
+  padding-left: 3%;
+  white-space: nowrap;
+}
 .book-title i {
   font-weight: 500;
 }

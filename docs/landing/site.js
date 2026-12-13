@@ -37,19 +37,37 @@ for (const el of localizedLabels)
 window.landingMessages = { vi: vietnamese };
 let messages = vietnamese;
 let activeView = "reading";
-const views = {
-  reading: "studio-doc-va-nghe",
-  translation: "doi-chieu-ban-dich",
-  voices: "giong-omnivoice",
+const cover = document.querySelector(".book-title");
+const audio = document.querySelector("#sample-audio");
+const defaultDemo = {
+  cover: [
+    cover.firstElementChild.textContent,
+    cover.lastElementChild.textContent,
+  ],
+  audio: audio.getAttribute("src"),
+  duration: 13,
+  levels: [
+    15, 20, 17, 19, 21, 16, 23, 12, 13, 21, 4, 3, 19, 18, 17, 12, 18, 24, 15,
+    20, 15, 15, 17, 10, 3, 10, 20, 12, 18, 17, 19, 14, 17, 9,
+  ],
+  views: {
+    reading: "studio-doc-va-nghe",
+    translation: "doi-chieu-ban-dich",
+    voices: "giong-omnivoice",
+  },
 };
+let demo = defaultDemo;
 const choices = document.querySelectorAll(".choice");
 const image = document.querySelector("#screen-img");
+function updateScreenshot() {
+  image.src = `images/${demo.views[activeView]}.webp`;
+  image.alt = messages[`${activeView}Alt`];
+  document.querySelector("#screen-link").href = image.src;
+}
 for (const button of choices) {
   button.addEventListener("click", () => {
     activeView = button.dataset.view;
-    image.src = `images/${views[activeView]}.webp`;
-    image.alt = messages[`${activeView}Alt`];
-    document.querySelector("#screen-link").href = image.src;
+    updateScreenshot();
     for (const item of choices) {
       item.classList.toggle("chosen", item === button);
       item.setAttribute("aria-current", String(item === button));
@@ -57,23 +75,36 @@ for (const button of choices) {
     }
   });
 }
-const audio = document.querySelector("#sample-audio");
 const play = document.querySelector("#play");
 const wave = document.querySelector(".wave");
-// RMS levels from 34 equal intervals of the bundled chapter excerpt.
-for (const height of [
-  15, 20, 17, 19, 21, 16, 23, 12, 13, 21, 4, 3, 19, 18, 17, 12, 18, 24, 15, 20,
-  15, 15, 17, 10, 3, 10, 20, 12, 18, 17, 19, 14, 17, 9,
-]) {
-  const bar = document.createElement("i");
-  bar.style.height = `${height}px`;
-  wave.append(bar);
+function updateDemo() {
+  demo = messages.demo ?? defaultDemo;
+  cover.lang = messages.demo ? document.documentElement.lang : "vi";
+  cover.firstElementChild.textContent = demo.cover[0];
+  cover.lastElementChild.textContent = demo.cover[1];
+  updateScreenshot();
+  if (audio.getAttribute("src") !== demo.audio) {
+    audio.pause();
+    audio.src = demo.audio;
+    audio.load();
+    document.querySelector("#player-status").textContent = "";
+  }
+  // Each bar represents the RMS level of one interval in this recording.
+  wave.replaceChildren(
+    ...demo.levels.map((height) => {
+      const bar = document.createElement("i");
+      bar.style.height = `${height}px`;
+      return bar;
+    }),
+  );
 }
 function updateAudio() {
   const playing = !audio.paused && !audio.ended;
   play.setAttribute("aria-pressed", String(playing));
   play.setAttribute("aria-label", playing ? messages.pause : messages.play);
-  const duration = Number.isFinite(audio.duration) ? audio.duration : 13;
+  const duration = Number.isFinite(audio.duration)
+    ? audio.duration
+    : demo.duration;
   const timestamp = (seconds) =>
     `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
   document.querySelector("#time").textContent =
@@ -90,10 +121,12 @@ play.addEventListener("click", async () => {
     audio.pause();
     return;
   }
+  const requestedDemo = demo;
   try {
     await audio.play();
     document.querySelector("#player-status").textContent = "";
-  } catch {
+  } catch (error) {
+    if (demo !== requestedDemo || error.name === "AbortError") return;
     document.querySelector("#player-status").classList.remove("sr");
     document.querySelector("#player-status").textContent = messages.audioError;
   }
@@ -131,13 +164,18 @@ async function setLanguage(code, remember = false) {
     for (const el of localizedText) el.textContent = messages[el.dataset.i18n];
     for (const el of localizedLabels)
       el.setAttribute("aria-label", messages[el.dataset.label]);
-    image.alt = messages[activeView + "Alt"];
+    updateDemo();
     const status = document.querySelector("#player-status");
     if (status.textContent) status.textContent = messages.audioError;
     picker.setAttribute("label", messages.language);
     updateAudio();
     picker.value = code;
     if (remember) {
+      const url = new URL(location.href);
+      if (url.searchParams.has("lang")) {
+        url.searchParams.set("lang", code);
+        history.replaceState(null, "", url);
+      }
       try {
         localStorage.setItem(storageKey, code);
       } catch {
@@ -162,4 +200,6 @@ try {
 } catch {
   /* Keep the default language. */
 }
-setLanguage(Object.hasOwn(languageNames, saved) ? saved : "vi");
+const requested = new URLSearchParams(location.search).get("lang");
+const initial = Object.hasOwn(languageNames, requested) ? requested : saved;
+setLanguage(Object.hasOwn(languageNames, initial) ? initial : "vi");

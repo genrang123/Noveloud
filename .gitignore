@@ -23,4 +23,6 @@ __pycache__/
 *.jsonl
 *.epub
 *.mp3
+!docs/landing/la-thu-trong-chai.mp3
+!docs/landing/the-letter.mp3
 *.wav

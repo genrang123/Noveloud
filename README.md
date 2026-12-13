@@ -5,7 +5,8 @@
   <h1>StoryAudiobook</h1>
   <p>Turn EPUB books and text-based PDFs into multi-voice audiobooks on Windows.<br>Choose an edition, cast the characters, review the narration, and export chapter MP3s or a single M4B audiobook with a table of contents.</p>
   <p><strong><a href="#installation">Install and launch Studio</a></strong></p>
-  <p><a href="docs/landing/la-thu-trong-chai.mp3">Listen to a 13-second sample</a> · <a href="docs/HUONG_DAN_NANG_CAO.md">Advanced guide (Vietnamese)</a> · <a href="https://github.com/genrang123/StoryAudiobook/issues/new">Report a bug or request a feature</a></p>
+  <img src="docs/images/storyaudiobook-en.gif" width="960" alt="StoryAudiobook demo showing chapter selection, character voices, translation review, and MP3 and M4B export.">
+  <p><a href="docs/landing/the-letter.mp3">Listen to the 12-second English sample</a> · <a href="docs/HUONG_DAN_NANG_CAO.md">Advanced guide (Vietnamese)</a> · <a href="https://github.com/genrang123/StoryAudiobook/issues/new">Report a bug or request a feature</a></p>
 </div>
 
 <details>
@@ -29,9 +30,9 @@
 
 StoryAudiobook identifies the narrator and speakers in a manuscript so you can give each role its own voice. You can produce several editions from the same source, such as a Japanese reading of the original and a French translation. Studio synthesizes the speech and merges the audio on your PC.
 
-![Studio showing the three chapters of The Coastal Lighthouse on the left, the narration in the center, and the merged MP3 download on the right.](docs/images/studio-doc-va-nghe.webp)
+![Studio showing the three chapters of The Coastal Lighthouse on the left, the narration in the center, and the merged MP3 download on the right.](docs/images/studio-reading-en.webp)
 
-The screenshot shows *Trạm đèn ven biển* (*The Coastal Lighthouse*) after all three chapters have been merged into one volume. The sample above is an English reading from its first chapter, *The Letter in the Bottle*. After downloading the repository, open `docs/index.html` in a browser to explore the product and play the sample offline.
+The demo and audio sample feature *The Letter in the Bottle*, the first chapter of *The Coastal Lighthouse*. Two AI voices read the narration and the letter. To hear the sample offline, open `docs/index.html` in a browser and select English.
 
 **Output languages.** A new audiobook defaults to the book’s language. The 14 supported audio languages are Vietnamese, US English, Mandarin Chinese (Simplified Chinese text), Japanese, Korean, French, German, Spanish, Italian, Portuguese, Russian, Hindi, Thai, and Indonesian. You confirm the source language separately for each volume. Studio’s interface is available in Vietnamese and English. The product introduction page supports all 14 languages.
 

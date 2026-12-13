@@ -1,0 +1,79 @@
+[
+  {
+    "text": "Linh mở lá thư trong chai.\nChỉ có một dòng chữ.",
+    "startMs": 367,
+    "endMs": 3200,
+    "timestampMs": null,
+    "confidence": null
+  },
+  {
+    "text": "“Đêm nay, hãy thắp lại ngọn đèn.”",
+    "startMs": 3400,
+    "endMs": 5700,
+    "timestampMs": null,
+    "confidence": null
+  },
+  {
+    "text": "Với StoryAudiobook, bạn có thể",
+    "startMs": 6600,
+    "endMs": 8600,
+    "timestampMs": null,
+    "confidence": null
+  },
+  {
+    "text": "biến một cuốn sách thành truyện kể nhiều giọng.",
+    "startMs": 8600,
+    "endMs": 11067,
+    "timestampMs": null,
+    "confidence": null
+  },
+  {
+    "text": "Mở sách trên máy tính,\nrồi chọn những chương bạn muốn nghe.",
+    "startMs": 11533,
+    "endMs": 14733,
+    "timestampMs": null,
+    "confidence": null
+  },
+  {
+    "text": "Bạn chọn giọng người kể chuyện.\nMỗi nhân vật cũng có giọng riêng.",
+    "startMs": 15467,
+    "endMs": 18867,
+    "timestampMs": null,
+    "confidence": null
+  },
+  {
+    "text": "Bạn có thể nghe nguyên tác,",
+    "startMs": 19733,
+    "endMs": 21467,
+    "timestampMs": null,
+    "confidence": null
+  },
+  {
+    "text": "hoặc dịch sang một trong mười bốn\nngôn ngữ được hỗ trợ.",
+    "startMs": 21467,
+    "endMs": 24133,
+    "timestampMs": null,
+    "confidence": null
+  },
+  {
+    "text": "Đối chiếu hai bản, sửa lời thoại,\nrồi nghe thử từng câu.",
+    "startMs": 24600,
+    "endMs": 27933,
+    "timestampMs": null,
+    "confidence": null
+  },
+  {
+    "text": "Tải về từng chương,\nhoặc cả cuốn sách có sẵn mục lục.",
+    "startMs": 28667,
+    "endMs": 31867,
+    "timestampMs": null,
+    "confidence": null
+  },
+  {
+    "text": "Bạn muốn nghe cuốn sách nào đầu tiên?",
+    "startMs": 33533,
+    "endMs": 35967,
+    "timestampMs": null,
+    "confidence": null
+  }
+]
