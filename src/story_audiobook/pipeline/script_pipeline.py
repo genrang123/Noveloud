@@ -18,11 +18,18 @@ from ..projects.editions import (
 )
 from ..chat.chat_client import (
     ChatClient, ChatError, ChatSchemaError, MAX_SCHEMA_ATTEMPTS, _schema_mismatch,
-    complete_unit, is_clean_cancel, is_retryable_output,
+    complete_unit, is_clean_cancel, is_retryable_output, normalize_translation_envelope,
 )
 from ..chat.diagnostics import record_failure
 from ..json_types import is_dict, is_list
-from .sentences import numbered_sentences
+from .rerun_progress import RerunProgress
+from .segment_boundaries import (
+    BoundaryChoice, CHOICE_INSTRUCTION, CHOICE_SCHEMA, COVERAGE_INSTRUCTION, repair_boundaries,
+)
+from .sentences import SourceSentence as _SourceSentence, numbered_sentences
+from .translation_batches import (
+    BATCH_INSTRUCTION, batch_payload, check_alignment, plan_batches, reference_context,
+)
 from .script_wire import ScriptValidationError as _InvalidScript, ScriptWire, script_schema
 from .script_repair import (PATCH_SCHEMA, SYNTAX_SCHEMA, apply_patches, repair_fields,
                             repair_payload, syntax_result)
@@ -405,6 +412,24 @@ def _digest(*values: object) -> str:
                                      separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
+def _chat_inputs(chat: ChatClient) -> tuple[object, ...]:
+    config = chat.config
+    return config.base_url, config.model, config.mode, config.streaming, config.reasoning_effort
+
+
+def _published_chapter_fingerprint(
+    project: Project, chapter: Chapter, version: str, inputs: object, *, translation: bool,
+) -> str:
+    spans = project.db.execute('SELECT * FROM spans WHERE chapter=? ORDER BY start,id', (chapter.id,)).fetchall()
+    texts = project.db.execute('''SELECT t.* FROM translations t JOIN spans s ON s.id=t.span
+        WHERE s.chapter=? AND t.language=? AND (? OR t.edited IS NOT NULL)
+        ORDER BY s.start,s.id''', (chapter.id, version, translation)).fetchall()
+    receipts = project.db.execute('''SELECT unit,fingerprint,result FROM script_chunks
+        WHERE chapter=? AND version=? AND (unit>=0)=? AND state='done' ORDER BY unit''',
+        (chapter.id, version, translation)).fetchall()
+    return _digest(chapter.title, chapter.text, version, inputs, spans, texts, receipts)
+
+
 def _warning(project: Project, chapter: int, start: int, end: int, code: str, message: str) -> None:
     project.db.execute('''INSERT INTO script_warnings(chapter,start,end,code,message) VALUES (?,?,?,?,?)
         ON CONFLICT(chapter,start,end,code) DO UPDATE SET message=excluded.message''',
@@ -453,17 +478,12 @@ def _anchor(sentences: list[_SourceSentence], row: _JsonObject, field: str = 'qu
     return sentence['start'] + pos, sentence['start'] + pos + len(quote)
 
 
-class _SourceSentence(TypedDict):
-    id: int
-    text: str
-    start: int
-    end: int
-
 class _Chunk(TypedDict):
     start: int
     end: int
     sentences: list[_SourceSentence]
     protected_boundaries: list[int]
+    protected_ranges: list[tuple[int, int]]
 
 
 def _plan(text: str, protected: list[tuple[int, int]]) -> list[_Chunk]:
@@ -476,7 +496,7 @@ def _plan(text: str, protected: list[tuple[int, int]]) -> list[_Chunk]:
     selected = sorted(cuts)
     sentences: list[_SourceSentence] = [{'id': index, 'text': text[lo:hi], 'start': lo, 'end': hi}
                                         for index, (lo, hi) in enumerate(zip(selected, selected[1:]), 1)]
-    return [{'start': 0, 'end': len(text), 'sentences': sentences,
+    return [{'start': 0, 'end': len(text), 'sentences': sentences, 'protected_ranges': protected,
              'protected_boundaries': [row['id'] for row in sentences
                  if row['id'] > 1 and row['start'] in protected_cuts]}] if sentences else []
 
@@ -535,6 +555,9 @@ def _script_result(project: Project, raw: _JsonValue, chunk: _Chunk, chapter_tex
                          and previous['gender'] != row['gender']):
             raise _InvalidScript('TEMP không được đổi danh tính hoặc giới tính giữa các khối.', 'temp_identity')
         temps[temp] = row
+    if metadata:
+        result['segments'] = repair_boundaries(
+            result['segments'], chapter_text, chunk['sentences'], chunk['protected_ranges'])
     expected = 1
     for seg_index, row in enumerate(result['segments']):
         first, last = row['first'], row['last']
@@ -592,6 +615,15 @@ def _script_result(project: Project, raw: _JsonValue, chunk: _Chunk, chapter_tex
 
 
 def _translated_result(raw: Any, metadata: _JsonObject) -> _JsonObject:
+    # Recheck saved candidates through the same normalization as fresh provider replies.
+    raw = normalize_translation_envelope(raw)
+    # Some providers use the source key for an otherwise complete translation.
+    # Reject ambiguous objects, unknown metadata and missing/blank values as before.
+    if is_dict(raw) and is_list(raw.get('translations')):
+        raw = {**raw, 'translations': [
+            {'id': row['id'], 'text_vi': row['text']} if is_dict(row) and set(row) == {'id', 'text'} else row
+            for row in raw['translations']
+        ]}
     if issue := _schema_mismatch(raw, _TRANSLATION_SCHEMA):
         raise ChatSchemaError(issue)
     rows = raw['translations']
@@ -600,8 +632,9 @@ def _translated_result(raw: Any, metadata: _JsonObject) -> _JsonObject:
     by_sentence = ids != list(range(1, len(segments) + 1))
     if by_sentence and ids != list(range(1, segments[-1]['last'] + 1)):
         raise _InvalidScript('Bản dịch phải phủ đúng ID phân đoạn hoặc toàn bộ ID câu nguồn, theo thứ tự, không thiếu hoặc lặp.', 'translation')
-    if any(not row['text_vi'].strip() for row in rows):
-        raise _InvalidScript('Bản dịch không được để trống.', 'translation')
+    for row in rows:
+        if not row['text_vi'].strip():
+            raise _InvalidScript(f"Bản dịch không được để trống. ID {row['id']}.", 'translation')
     if by_sentence:
         texts = [row['text_vi'] for row in rows]
         rows = [{'text_vi': ''.join(
@@ -1026,7 +1059,8 @@ def _request(project: Project, chapter: Chapter, chat: ChatClient, kind: str, ve
              field_repair: bool = True,
              ignore_existing_candidate: bool = False,
              preserve_done_on_error: bool = False,
-             instruction_addendum: str = '') -> _JsonObject | None:
+             instruction_addendum: str = '', batch_index: int | None = None,
+             batch_count: int | None = None, checkpoint: RerunProgress | None = None) -> _JsonObject | None:
     from .backend import UncertainError
 
     repair_fingerprint = _digest(repair_fingerprint, payload, schema, instruction) if repair_fingerprint is not None else None
@@ -1055,25 +1089,32 @@ def _request(project: Project, chapter: Chapter, chat: ChatClient, kind: str, ve
         or (prior_chunk is not None and prior_chunk[2] == 'done')
     )
 
-    def _restore_prior_done() -> None:
-        if not has_prior_done:
+    prior_uncertain = ((prior_work is not None and prior_work[1] == 'uncertain')
+                       or (prior_chunk is not None and prior_chunk[2] == 'uncertain'))
+
+    def _restore_prior_done(*, resolved: bool = False) -> None:
+        if not has_prior_done and checkpoint is None:
             return
         with project.script_transaction():
-            if prior_work is not None:
+            saved_prior = (checkpoint.load(f'{kind}:prior', unit, '')
+                           if checkpoint is not None and resolved and prior_uncertain else None)
+            work = saved_prior['work'] if saved_prior is not None else prior_work
+            chunk = saved_prior['chunk'] if saved_prior is not None else prior_chunk
+            if work is not None and (not resolved or work[1] != 'uncertain'):
                 project.db.execute(
                     'INSERT OR REPLACE INTO work VALUES (?,?,?,?,?,?)',
-                    (chapter.id, kind, version, unit, prior_work[0], prior_work[1]),
+                    (chapter.id, kind, version, unit, work[0], work[1]),
                 )
             else:
                 project.db.execute(
                     'DELETE FROM work WHERE chapter=? AND kind=? AND version=? AND unit=?',
                     (chapter.id, kind, version, unit),
                 )
-            if prior_chunk is not None:
+            if chunk is not None and (not resolved or chunk[2] != 'uncertain'):
                 project.db.execute(
                     '''INSERT OR REPLACE INTO script_chunks
                        (chapter,version,unit,end_offset,fingerprint,state,result) VALUES (?,?,?,?,?,?,?)''',
-                    (chapter.id, version, receipt_unit, prior_chunk[0], prior_chunk[1], prior_chunk[2], prior_chunk[3]),
+                    (chapter.id, version, receipt_unit, *chunk),
                 )
             else:
                 project.db.execute(
@@ -1081,20 +1122,57 @@ def _request(project: Project, chapter: Chapter, chat: ChatClient, kind: str, ve
                     (chapter.id, version, receipt_unit),
                 )
 
+    checkpoint_fp = ''
+    if checkpoint is not None:
+        # The optional prior-chapter sample varies with worker scheduling. Batch continuity is
+        # captured independently by preceding_translations in the request and its fingerprint.
+        stable_payload = {key: value for key, value in payload.items() if key != 'previous_translation_sample'}
+        checkpoint_fp = _digest(fingerprint, _chat_inputs(chat), stable_payload, schema, instruction)
+        cached = checkpoint.load(kind, unit, checkpoint_fp)
+        if cached is not None:
+            if prior_uncertain:
+                _restore_prior_done(resolved=True)
+            return cached
+
+    def accept(result: _JsonObject) -> _JsonObject:
+        if checkpoint is not None:
+            with project.script_transaction():
+                checkpoint.save(kind, unit, checkpoint_fp, result)
+                _restore_prior_done(resolved=True)
+        return result
+
     saved = (
         None
         if ignore_existing_candidate
-        else project.db.execute('''SELECT result,fingerprint FROM script_chunks WHERE chapter=? AND version=?
+        else project.db.execute('''SELECT result,fingerprint,state FROM script_chunks WHERE chapter=? AND version=?
             AND unit=?''', (chapter.id, version, receipt_unit)).fetchone()
     )
     envelope: _JsonObject = json.loads(saved[0]) if saved and saved[0] else {}
     if saved and saved[1] != fingerprint and (repair_fingerprint is None or envelope.get('_repair_fingerprint') != repair_fingerprint):
         envelope = {}
+    if checkpoint is not None:
+        envelope = checkpoint.load(f'{kind}:draft', unit, checkpoint_fp) or {}
     candidate = envelope.get('_repair_candidate')
+    # Recheck saved responses first (a newer parser can sometimes recover them).
+    # Only a subsequent Continue may replace a definitively rejected translation.
+    retry_rejected = kind == 'script_translation' and is_dict(candidate) and (
+        bool(saved and saved[2] == 'failed') or bool(envelope.get('_rejected'))
+    )
+
+    def _reject_translation(candidate: _JsonValue) -> None:
+        if checkpoint is not None and kind == 'script_translation' and is_dict(candidate):
+            with project.script_transaction():
+                checkpoint.save(f'{kind}:draft', unit, checkpoint_fp, {
+                    '_repair_candidate': candidate, '_rejected': True,
+                })
+
     if require_candidate and candidate is None:
         raise ValueError('Kết quả đã nhận không khớp ngữ cảnh hiện tại; giữ nguyên, không tự gửi lại chương.')
     attempt = envelope.get('_repair_attempt', 0)
     listener_pair_repair = envelope.get('_listener_pair_repair', False)
+    # Clarify fresh analysis only. Keep prior paid drafts and checkpoint fingerprints reusable.
+    if kind == 'script' and receipt_unit <= -2:
+        instruction += COVERAGE_INSTRUCTION
     current_payload, current_schema, current = payload, schema, instruction
     operation = 'generate'
     fields: _JsonObject = {}
@@ -1102,6 +1180,7 @@ def _request(project: Project, chapter: Chapter, chat: ChatClient, kind: str, ve
         if pause():
             _restore_prior_done()
             return None
+        boundary: BoundaryChoice | None = None
         if candidate is not None:
             if isinstance(candidate, str):
                 try:
@@ -1112,10 +1191,12 @@ def _request(project: Project, chapter: Chapter, chat: ChatClient, kind: str, ve
                 checked = monotonic()
                 result = parse(candidate) if not isinstance(candidate, str) else None
                 if result is not None:
+                    result = accept(result)
                     progress(f'{chapter.title} · kiểm tra {(monotonic() - checked) * 1000:.0f} ms')
                     return result
             except (ChatError, ValueError) as problem:
-                fields = repair_fields(candidate, schema, payload, real_ids, problem) if field_repair else {}
+                boundary = problem if isinstance(problem, BoundaryChoice) else None
+                fields = repair_fields(candidate, schema, payload, real_ids, problem) if field_repair and not boundary else {}
                 # Old exhausted receipts could not repair both fields of a wrong-type listener.
                 if (attempt >= MAX_SCHEMA_ATTEMPTS and not listener_pair_repair
                         and getattr(problem, 'code', None) == 'identity'
@@ -1123,11 +1204,18 @@ def _request(project: Project, chapter: Chapter, chat: ChatClient, kind: str, ve
                                 path.removesuffix('addressee_kind') + 'addressee_id' in fields for path in fields)):
                     attempt = 0
                     listener_pair_repair = True
+                if retry_rejected and not fields:
+                    retry_rejected = False
+                    candidate = None
+                    attempt = 0
+                    continue
                 if attempt >= MAX_SCHEMA_ATTEMPTS:
+                    _reject_translation(candidate)
                     _restore_prior_done()
                     raise
-                if not fields:
-                    if has_prior_done:
+                if not fields and boundary is None:
+                    _reject_translation(candidate)
+                    if has_prior_done or checkpoint is not None:
                         _restore_prior_done()
                     else:
                         with project.script_transaction():
@@ -1135,11 +1223,15 @@ def _request(project: Project, chapter: Chapter, chat: ChatClient, kind: str, ve
                                                ('failed', chapter.id, kind, version, unit))
                             project.db.execute('UPDATE script_chunks SET state=? WHERE chapter=? AND version=? AND unit=?',
                                                ('failed', chapter.id, version, receipt_unit))
-                    progress(f'{chapter.title} · Không thể sửa an toàn; giữ kết quả đã nhận, không gửi lại chương.')
+                    if kind != 'script_translation':
+                        progress(f'{chapter.title} · Không thể sửa an toàn; giữ kết quả đã nhận, không gửi lại chương.')
                     raise
-                current_payload = repair_payload(candidate, fields, payload, problem)
-                current_schema = PATCH_SCHEMA
-                current = 'Repair only allowed_fields. Return patches with exact paths and corrected scalar values. For delete_only fields return path and delete:true without value. For TEMP description copy an exact phrase from its unchanged sample_context describing the SAME individual; never switch identity or add attributes. Never change text_vi or invent identities. Use supplied registry/system codes and source evidence only.'
+                if boundary is not None:
+                    current_payload, current_schema, current = boundary.payload, CHOICE_SCHEMA, CHOICE_INSTRUCTION
+                else:
+                    current_payload = repair_payload(candidate, fields, payload, problem)
+                    current_schema = PATCH_SCHEMA
+                    current = 'Repair only allowed_fields. Return patches with exact paths and corrected scalar values. For delete_only fields return path and delete:true without value. For TEMP description copy an exact phrase from its unchanged sample_context describing the SAME individual; never switch identity or add attributes. Never change text_vi or invent identities. Use supplied registry/system codes and source evidence only.'
                 operation = 'field_repair'
             if isinstance(candidate, str):
                 current_payload = {'received_output': candidate}
@@ -1154,6 +1246,9 @@ def _request(project: Project, chapter: Chapter, chat: ChatClient, kind: str, ve
             raise ValueError('Cần cấp quyền gửi nội dung đến đúng địa chỉ máy chủ trước.')
         attempt += 1
         with project.script_transaction():
+            if checkpoint is not None and not prior_uncertain:
+                # Recover the published receipt after a confirmed retry of an interrupted request.
+                checkpoint.save(f'{kind}:prior', unit, '', {'work': prior_work, 'chunk': prior_chunk})
             project.db.execute('INSERT OR REPLACE INTO work VALUES (?,?,?,?,?,?)',
                                (chapter.id, kind, version, unit, fingerprint, 'uncertain'))
             project.db.execute('''INSERT OR REPLACE INTO script_chunks
@@ -1167,8 +1262,12 @@ def _request(project: Project, chapter: Chapter, chat: ChatClient, kind: str, ve
         raw = None
         try:
             raw, response = complete_unit(chat, current, current_payload, current_schema, kind=kind,
-                                          chapter=chapter.id, unit=unit, operation=operation)
-            if operation == 'field_repair':
+                                          chapter=chapter.id, unit=unit, operation=operation,
+                                          batch_index=batch_index, batch_count=batch_count)
+            if boundary is not None:
+                assert is_dict(candidate)
+                raw = boundary.apply(candidate, raw)
+            elif operation == 'field_repair':
                 raw = apply_patches(candidate, raw, fields)
             elif operation == 'json_repair':
                 assert isinstance(candidate, str)
@@ -1176,11 +1275,9 @@ def _request(project: Project, chapter: Chapter, chat: ChatClient, kind: str, ve
             candidate = raw
             checked = monotonic()
             result = parse(raw)
-            progress(f'{chapter.title} · kiểm tra {(monotonic() - checked) * 1000:.0f} ms')
-            return result
         except (ChatError, ValueError) as exc:
             if is_clean_cancel(exc):
-                if has_prior_done:
+                if has_prior_done or checkpoint is not None:
                     _restore_prior_done()
                 else:
                     with project.script_transaction():
@@ -1225,7 +1322,8 @@ def _request(project: Project, chapter: Chapter, chat: ChatClient, kind: str, ve
             if uncertain:
                 raise UncertainError(f'{exc}\nKhông rõ máy chủ đã xử lý. Xác nhận trước khi gửi lại.') from exc
             if not retryable or exhausted:
-                if has_prior_done:
+                _reject_translation(candidate)
+                if has_prior_done or checkpoint is not None:
                     _restore_prior_done()
                 else:
                     with project.script_transaction():
@@ -1239,13 +1337,23 @@ def _request(project: Project, chapter: Chapter, chat: ChatClient, kind: str, ve
                     raise ValueError('Kết quả bị cắt do giới hạn đầu ra. Tăng giới hạn token trước khi chủ động chạy lại; chương chưa được gửi lại.') from exc
                 raise
             with project.script_transaction():
-                project.db.execute('''UPDATE work SET state='pending'
-                    WHERE chapter=? AND kind=? AND version=? AND unit=?''',
-                                   (chapter.id, kind, version, unit))
-                project.db.execute('''UPDATE script_chunks SET state='pending'
-                    WHERE chapter=? AND version=? AND unit=?''',
-                                   (chapter.id, version, receipt_unit))
+                if checkpoint is not None:
+                    checkpoint.save(f'{kind}:draft', unit, checkpoint_fp, {
+                        '_repair_candidate': candidate, '_repair_attempt': attempt, '_listener_pair_repair': True,
+                    })
+                    _restore_prior_done()
+                else:
+                    project.db.execute('''UPDATE work SET state='pending'
+                        WHERE chapter=? AND kind=? AND version=? AND unit=?''',
+                                       (chapter.id, kind, version, unit))
+                    project.db.execute('''UPDATE script_chunks SET state='pending'
+                        WHERE chapter=? AND version=? AND unit=?''',
+                                       (chapter.id, version, receipt_unit))
             progress(f'{chapter.title} · {kind} · thử lại {attempt}/{MAX_SCHEMA_ATTEMPTS - 1}')
+        else:
+            result = accept(result)
+            progress(f'{chapter.title} · kiểm tra {(monotonic() - checked) * 1000:.0f} ms')
+            return result
 
 
 def _receipt(project: Project, chapter: int, version: str, unit: int, fingerprint: str) -> _JsonObject | None:
@@ -1533,6 +1641,7 @@ def analyze_chapter(
     progress: Callable[[str], None] = lambda _: None,
     force: bool = False,
     staged: bool = False,
+    production_id: str | None = None,
     context: _JsonObject | None = None,
 ) -> bool:
     """Phase 1 (Analyze): segment chapter, resolve speakers/POV/facts/reconciliation. Never calls translation or voice."""
@@ -1541,6 +1650,8 @@ def analyze_chapter(
     if staged:
         force = True
     version = language_code(version)
+    checkpoint = (RerunProgress(project, production_id, chapter.id, version)
+                  if staged and production_id is not None else None)
     if pause():
         return False
     uncertain = project.source_analysis_uncertain(chapter.id)
@@ -1622,6 +1733,12 @@ def analyze_chapter(
         glossary, facts, preferences, protected, style_guide,
     )
     config = seed[0]
+    inputs = (_chat_inputs(chat), _chapter_source_language(project, chapter), background, chapter_pov,
+              glossary, facts, preferences, _METADATA_INSTRUCTION, _METADATA_SCHEMA, _RECONCILE_INSTRUCTION)
+    if (checkpoint is not None and not uncertain and checkpoint.load(
+        'analyze', 0, _published_chapter_fingerprint(project, chapter, version, inputs, translation=False),
+    ) is not None):
+        return True
     reusable = not force and all(state == 'done' for _, v, state in existing_work if v == version)
     cached_meta = reusable and all(
         _receipt(project, chapter.id, version, -2 - chunk['start'], mfp) is not None
@@ -1647,7 +1764,7 @@ def analyze_chapter(
                WHERE chapter=? AND kind IN ('script','reconcile','analyze','scene')''',
             (chapter.id,),
         ).fetchall()
-        if staged
+        if staged and checkpoint is None
         else []
     )
     prior_staged_chunks = (
@@ -1656,12 +1773,12 @@ def analyze_chapter(
                WHERE chapter=? AND version=? AND unit<0''',
             (chapter.id, version),
         ).fetchall()
-        if staged
+        if staged and checkpoint is None
         else []
     )
 
     def _restore_staged_analyze(*, keep_uncertain: bool = False) -> None:
-        if not staged:
+        if not staged or checkpoint is not None:
             return
         with project.script_transaction():
             if keep_uncertain:
@@ -1862,6 +1979,7 @@ def analyze_chapter(
                         real_ids=set(wire.allowed), receipt_unit=metadata_unit,
                         ignore_existing_candidate=staged,
                         preserve_done_on_error=staged,
+                        checkpoint=checkpoint,
                     )
                     if metadata is None:
                         _restore_staged_analyze()
@@ -1945,6 +2063,7 @@ def analyze_chapter(
                 ignore_existing_candidate=staged,
                 preserve_done_on_error=staged,
                 instruction_addendum=_RECONCILE_MERGE_INSTRUCTION,
+                checkpoint=checkpoint,
             )
             if reconciled is None:
                 _restore_staged_analyze()
@@ -2017,6 +2136,11 @@ def analyze_chapter(
             (chapter.id, version),
         ).fetchall():
             if unit not in active_units:
+                if unit >= 0 and project.db.execute(
+                    "SELECT 1 FROM work WHERE chapter=? AND version=? AND kind='script_translation' AND unit=?",
+                    (chapter.id, version, unit),
+                ).fetchone():
+                    continue
                 if staged and unit >= 0:
                     continue
                 project.db.execute(
@@ -2102,6 +2226,10 @@ def analyze_chapter(
                 project.invalidate_audio(chapter.id)
         _mark_analyze_done(project, chapter.id)
         refresh_volume_summary(project, chapter.volume_id)
+        if checkpoint is not None:
+            checkpoint.finish('analyze', _published_chapter_fingerprint(
+                project, chapter, version, inputs, translation=False,
+            ), 'script', 'reconcile')
     if staged:
         progress(f'{chapter.title} · lưu phân tích {(monotonic() - persistence_started) * 1000:.0f} ms')
     return True
@@ -2202,6 +2330,75 @@ def _spans_to_chunk_metadata(
     return sentences, metadata
 
 
+def _translate_batches(
+    project: Project, chapter: Chapter, chat: ChatClient, version: str,
+    spans: Sequence[Span], metadata: _JsonObject, payload: _JsonObject,
+    batches: list[tuple[int, int]], edited: dict[int, str],
+    pause: Callable[[], bool], progress: Callable[[str], None], *, force: bool, staged: bool,
+    checkpoint: RerunProgress | None = None,
+) -> _JsonObject | None:
+    """Checkpoint validated groups, then assemble one normal chapter receipt for publication."""
+    instruction = _translation_instruction(version) + BATCH_INSTRUCTION
+    base = {**payload, **reference_context(project, chapter, spans)}
+    # Parallel and serial runners can supply different previous-chapter samples. Bind
+    # checkpoints to the source and translation dependencies, not scheduling order.
+    fingerprint = _digest(
+        chapter.text, metadata, instruction, chat.config.base_url, chat.config.model, version,
+        base.get('source_language'), base.get('style_guide'), base['glossary'], base['address_preferences'],
+        base['manual_context'], base['volume_context'], base['chapter_context'],
+    )
+    accepted: list[str] = []
+    for number, (lo, hi) in enumerate(batches, 1):
+        if pause():
+            return None
+        group = spans[lo:hi]
+        unit, end = group[0].start, group[-1].end
+        request = batch_payload(base, spans, lo, hi, accepted)
+        batch_fp = _digest(fingerprint, unit, end, request['preceding_translations'])
+        label = f'{chapter.title} · Dịch nhóm {number}/{len(batches)} (đoạn {lo + 1}–{hi})'
+        saved = None if force else _receipt(project, chapter.id, version, unit, batch_fp)
+        texts = saved.get('batch_texts') if saved else None
+        if (is_list(texts) and len(texts) == len(group)
+                and all(isinstance(t, str) and t.strip() for t in texts)):
+            progress(f'{label} · dùng bản đã lưu')
+        else:
+            progress(label)
+
+            def parse_group(value: Any, rows: list[_JsonObject] = request['segments'],
+                            source: Sequence[Span] = group) -> _JsonObject:
+                result = _translated_result(value, {'segments': rows})
+                translated = [row['text_vi'] for row in result['segments']]
+                check_alignment(source, translated)
+                return {'batch_texts': translated}
+
+            try:
+                parsed = _request(
+                    project, chapter, chat, 'script_translation', version, unit, end, batch_fp,
+                    request, _TRANSLATION_SCHEMA, instruction, parse_group, pause, progress,
+                    field_repair=False, ignore_existing_candidate=force,
+                    preserve_done_on_error=staged, batch_index=number, batch_count=len(batches),
+                    checkpoint=checkpoint,
+                )
+            except (_InvalidScript, ChatSchemaError) as exc:
+                reason = 'Sai cấu trúc JSON hoặc thiếu trường dịch.' if isinstance(exc, ChatSchemaError) else str(exc)
+                next_step = 'Bản trước vẫn được giữ.' if staged else 'Bấm Tiếp tục để thử lại nhóm này.'
+                message = f'{label} · {reason} {next_step}'
+                progress(message)
+                raise ValueError(message) from exc
+            if parsed is None:
+                return None
+            texts = parsed['batch_texts']
+            if checkpoint is None:
+                with project.script_transaction():
+                    _save_receipt(project, chapter.id, 'script_translation', version, unit, end, batch_fp, parsed)
+        accepted.extend(edited[span.id] if span.id in edited else text
+                        for span, text in zip(group, texts, strict=True))
+    if pause():
+        return None
+    return {**metadata, 'segments': [dict(row, text_vi=text)
+            for row, text in zip(metadata['segments'], accepted, strict=True)]}
+
+
 def translate_chapter(
     project: Project,
     chapter: Chapter,
@@ -2213,6 +2410,7 @@ def translate_chapter(
     progress: Callable[[str], None] = lambda _: None,
     force: bool = False,
     staged: bool = False,
+    production_id: str | None = None,
     context: _JsonObject | None = None,
 ) -> bool:
     """Phase 2 (Translate): translate persisted Phase-1 spans without replacing span IDs or bounds."""
@@ -2221,6 +2419,8 @@ def translate_chapter(
     if staged:
         force = True
     version = language_code(version)
+    checkpoint = (RerunProgress(project, production_id, chapter.id, version)
+                  if staged and production_id is not None else None)
     if pause():
         return False
 
@@ -2314,6 +2514,12 @@ def translate_chapter(
         project, chapter, version, chat, chunks, background, chapter_pov,
         glossary, facts, preferences, protected, style_guide,
     )
+    inputs = (_chat_inputs(chat), _chapter_source_language(project, chapter), background, chapter_pov,
+              glossary, facts, preferences, style_guide, _translation_instruction(version), BATCH_INSTRUCTION)
+    if (checkpoint is not None and not uncertain and checkpoint.load(
+        'translate', 0, _published_chapter_fingerprint(project, chapter, version, inputs, translation=True),
+    ) is not None):
+        return True
     all_receipts_current = has_trans_receipts and all(
         _receipt(project, chapter.id, version, chunk['start'], cfp) is not None
         for chunk, cfp in zip(chunks, combined_fingerprints)
@@ -2345,7 +2551,7 @@ def translate_chapter(
                AND (version=? OR version='')''',
             (chapter.id, version),
         ).fetchall()
-        if staged
+        if staged and checkpoint is None
         else []
     )
     prior_staged_chunks = (
@@ -2354,12 +2560,12 @@ def translate_chapter(
                WHERE chapter=? AND version=? AND unit>=0''',
             (chapter.id, version),
         ).fetchall()
-        if staged
+        if staged and checkpoint is None
         else []
     )
 
     def _restore_staged_translate(*, keep_uncertain: bool = False) -> None:
-        if not staged:
+        if not staged or checkpoint is not None:
             return
         with project.script_transaction():
             if keep_uncertain:
@@ -2414,6 +2620,23 @@ def translate_chapter(
                 'INSERT OR REPLACE INTO chapter_runs VALUES (?,?,?,?)',
                 (chapter.id, 'translate', version, 'pending'),
             )
+
+    def publish(chunk: _Chunk, fingerprint: str, result: _JsonObject, generated: dict[int, str]) -> None:
+        # Replace group checkpoints in the same transaction as the complete chunk.
+        if generated:
+            project.save_generated(chapter.id, version, generated)
+        bounds = (chapter.id, version, chunk['start'], chunk['end'])
+        project.db.execute(
+            '''DELETE FROM script_chunks WHERE chapter=? AND version=? AND unit>? AND unit<?
+               AND EXISTS (SELECT 1 FROM work w WHERE w.chapter=script_chunks.chapter
+                   AND w.version=script_chunks.version AND w.unit=script_chunks.unit
+                   AND w.kind='script_translation')''', bounds,
+        )
+        project.db.execute(
+            "DELETE FROM work WHERE chapter=? AND version=? AND unit>? AND unit<? AND kind='script_translation'",
+            bounds,
+        )
+        _save_receipt(project, chapter.id, 'script_translation', version, chunk['start'], chunk['end'], fingerprint, result)
 
     staged_translations: list[tuple[_Chunk, str, _JsonObject, dict[int, str]]] = []
     try:
@@ -2511,21 +2734,31 @@ def translate_chapter(
                     seed[1:], chapter.text, chunk['start'], chunk['end'], chunk['protected_boundaries']
                 )
                 trans_instruction = _translation_instruction(version)
-                progress(f'{chapter.title} · Dịch {index}/{len(chunks)}')
+                batches = plan_batches(chunk_spans)
+                if len(batches) > 1:
+                    parsed = _translate_batches(
+                        project, chapter, chat, version, chunk_spans, chunk_metadata, translation_payload,
+                        batches, edited_map, pause, progress, force=force, staged=staged, checkpoint=checkpoint,
+                    )
+                else:
+                    progress(f'{chapter.title} · Dịch {index}/{len(chunks)}')
 
-                def parse_translation(value: Any, meta: _JsonObject = chunk_metadata) -> _JsonObject:
-                    return _translated_result(value, meta)
+                    def parse_translation(value: Any, meta: _JsonObject = chunk_metadata) -> _JsonObject:
+                        result = _translated_result(value, meta)
+                        check_alignment(chunk_spans, [row['text_vi'] for row in result['segments']])
+                        return result
 
-                parsed = _request(
-                    project, chapter, chat, 'script_translation', version, chunk['start'], chunk['end'],
-                    _digest(combined_fp, chunk_metadata, trans_instruction),
-                    translation_payload, _TRANSLATION_SCHEMA, trans_instruction,
-                    parse_translation, pause, progress,
-                    repair_fingerprint=_digest(repair_seed, chunk_metadata, trans_instruction),
-                    field_repair=False,
-                    ignore_existing_candidate=staged,
-                    preserve_done_on_error=staged,
-                )
+                    parsed = _request(
+                        project, chapter, chat, 'script_translation', version, chunk['start'], chunk['end'],
+                        _digest(combined_fp, chunk_metadata, trans_instruction),
+                        translation_payload, _TRANSLATION_SCHEMA, trans_instruction,
+                        parse_translation, pause, progress,
+                        repair_fingerprint=_digest(repair_seed, chunk_metadata, trans_instruction),
+                        field_repair=False,
+                        ignore_existing_candidate=staged,
+                        preserve_done_on_error=staged,
+                        checkpoint=checkpoint,
+                    )
                 if parsed is None:
                     _restore_staged_translate()
                     return False
@@ -2551,13 +2784,7 @@ def translate_chapter(
             else:
                 persistence_started = monotonic()
                 with project.script_transaction():
-                    if generated:
-                        project.save_generated(chapter.id, version, generated)
-                    _save_receipt(project, chapter.id, 'script_translation', version, chunk['start'], chunk['end'], combined_fp, parsed)
-                    project.db.execute(
-                        "UPDATE work SET state='done' WHERE chapter=? AND kind='script_translation' AND version=? AND unit=?",
-                        (chapter.id, version, chunk['start']),
-                    )
+                    publish(chunk, combined_fp, parsed, generated)
                 progress(f'{chapter.title} · lưu bản dịch {(monotonic() - persistence_started) * 1000:.0f} ms')
                 if pause():
                     return False
@@ -2576,13 +2803,7 @@ def translate_chapter(
     with project.script_transaction():
         if staged:
             for chunk, combined_fp, parsed, generated in staged_translations:
-                if generated:
-                    project.save_generated(chapter.id, version, generated)
-                _save_receipt(project, chapter.id, 'script_translation', version, chunk['start'], chunk['end'], combined_fp, parsed)
-                project.db.execute(
-                    "UPDATE work SET state='done' WHERE chapter=? AND kind='script_translation' AND version=? AND unit=?",
-                    (chapter.id, version, chunk['start']),
-                )
+                publish(chunk, combined_fp, parsed, generated)
         project.db.execute(
             '''UPDATE work SET state='done' WHERE chapter=? AND state='uncertain'
                AND kind IN ('translate','address') AND (version=? OR version='')''',
@@ -2590,6 +2811,10 @@ def translate_chapter(
         )
         validate_chapter(project, chapter.id, version)
         _mark_translate_done(project, chapter.id, version)
+        if checkpoint is not None:
+            checkpoint.finish('translate', _published_chapter_fingerprint(
+                project, chapter, version, inputs, translation=True,
+            ), 'script_translation')
     if staged:
         progress(f'{chapter.title} · lưu bản dịch {(monotonic() - persistence_started) * 1000:.0f} ms')
     return True

@@ -11,12 +11,14 @@ import {
   ProjectDeleteDialog,
   ProjectRenameDialog,
 } from "../features/studio/components/ProjectDialogs.jsx";
+import { ProjectImportDialog } from "../features/studio/components/ProjectImportDialog.jsx";
 import {
   ConsentDialog,
   SingleVoiceDialog,
   UncertainRetryDialog,
   VoiceAssignmentDialog,
 } from "../features/studio/components/WorkflowDialogs.jsx";
+import { M4bExportDialog } from "../features/studio/components/M4bExportDialog.jsx";
 import { OmniAddVoiceDialog, OmniDeleteVoiceDialog } from "../features/voices/components/OmniVoiceDialogs.jsx";
 import { useSettingsPresentation } from "../features/settings/presentation/hooks.js";
 import { useInertSync, useWorkspaceSlice } from "../features/studio/presentation/index.js";
@@ -70,7 +72,9 @@ export function StudioShell() {
       <ProjectRenameDialog />
       <ProjectDeleteDialog />
       <CreateProjectDialog />
+      <ProjectImportDialog />
       <VoiceAssignmentDialog />
+      <M4bExportDialog />
       <ConsentDialog />
       <UncertainRetryDialog />
 

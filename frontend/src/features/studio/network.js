@@ -460,7 +460,7 @@ export function createNetworkModule(ctx) {
       runNumber: effectiveRun,
       volumeId: effectiveVol === undefined ? null : effectiveVol,
       jobId,
-      mode: mode === "single" ? "single" : "continue",
+      mode: mode === "single" || mode === "from_phase" || mode === "rerun_all" ? mode : "continue",
       phase: phase || null,
     });
     return key;

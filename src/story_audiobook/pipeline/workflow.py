@@ -30,6 +30,7 @@ from ..speech.local_tts import (
     save_cached_voices,
 )
 from .backend import Runner, UncertainError
+from .rerun_progress import RerunProgress
 from .script_pipeline import (
     DialogueNarratorSpeakerError,
     audit_saved_scripts,
@@ -459,6 +460,7 @@ def analyze_book(
     chapter_id: int | None = None,
     restart: bool = False,
     rerun: bool = False,
+    production_id: str | None = None,
     repair_speakers: bool = False,
 ) -> None:
     """Phase 1: Prescan eligible volumes and analyze chapters without translating or casting voices."""
@@ -611,6 +613,7 @@ def analyze_book(
             force=restart or rerun,
             staged=staged_rerun,
             force_prescan=staged_rerun and chapter_id is None,
+            production_id=production_id if staged_rerun else None,
         )
         if pause():
             raise PausedError('Đã tạm dừng quá trình phân tích.')
@@ -638,6 +641,7 @@ def translate_book(
     chapter_id: int | None = None,
     restart: bool = False,
     rerun: bool = False,
+    production_id: str | None = None,
 ) -> None:
     """Phase 2: Translate persisted Phase-1 spans while preserving span IDs, bounds, and valid translations."""
     version = language_code(version)
@@ -737,6 +741,7 @@ def translate_book(
                 version=version,
                 force=restart or rerun,
                 staged=staged_rerun,
+                production_id=production_id if staged_rerun else None,
             )
 
     for chapter in chosen:
@@ -764,6 +769,7 @@ def assign_book_voices(
     chapter_id: int | None = None,
     voice_cache_path: Path | None = None,
     rerun: bool = False,
+    production_id: str | None = None,
 ) -> list[Voice]:
     """Phase 3: Validate or assign real catalog voices for required roles in scope."""
     version = 'original' if version == 'original' else language_code(version)
@@ -887,6 +893,8 @@ def assign_book_voices(
         progress=progress,
         volume_id=volume_id,
         rerun=rerun,
+        checkpoint=(RerunProgress(project, production_id, chosen[0].id, version)
+                    if rerun and production_id and chosen else None),
     )
     if pause():
         raise PausedError('Đã tạm dừng phân vai giọng đọc.')
@@ -919,6 +927,7 @@ def synthesize_chapters(
     chapter_id: int | None = None,
     restart: bool = False,
     rerun: bool = False,
+    production_id: str | None = None,
     on_chapter_done: Callable[[int], None] | None = None,
 ) -> list[int]:
     """Phase 4: Synthesize per-chapter MP3s + timing cues + waveform peaks locally (0 AI, 0 secrets)."""
@@ -1002,6 +1011,7 @@ def synthesize_chapters(
                 pause,
                 progress=inner,
                 force=force_audio,
+                production_id=production_id if rerun and not restart else None,
                 emotion_voices=emotions,
                 voice_revisions=revisions,
             )

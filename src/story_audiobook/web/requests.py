@@ -15,6 +15,12 @@ from starlette.requests import ClientDisconnect
 
 from ..json_types import is_dict
 from .i18n import t
+from .m4b_export import (
+    MAX_M4B_MULTIPART_BYTES,
+    M4bExportError,
+    M4bExportPayload,
+    parse_m4b_export_multipart,
+)
 from .omni_upload import (
     MAX_MULTIPART_REQUEST_BYTES,
     OmniCreatePayload,
@@ -39,6 +45,7 @@ __all__ = [
     "parse_path_digits_or_404",
     "query_dict",
     "read_json_body",
+    "read_m4b_export_payload",
     "read_omni_voice_patch",
     "read_omni_voice_upload",
     "read_uploaded_file",
@@ -371,38 +378,56 @@ async def read_uploaded_file(request: Request, service: WebService) -> tuple[str
     return safe_filename, temp_path, title
 
 
-async def _read_omni_multipart_raw(request: Request) -> tuple[str, bytes]:
+async def _read_multipart_raw(
+    request: Request,
+    *,
+    max_bytes: int,
+    invalid_ct_message: str,
+    allow_chunked: bool = False,
+) -> tuple[str, bytes]:
     content_type = request.headers.get("content-type", "")
     if (
         "\r" in content_type
         or "\n" in content_type
         or not content_type.strip().lower().startswith("multipart/form-data")
     ):
-        raise WebServiceError(
-            t("Yêu cầu tải giọng OmniVoice phải dùng định dạng multipart/form-data."),
-            status=400,
-            code="invalid_multipart",
-        )
-    length = _parse_content_length_header(
-        request.headers.get("content-length"),
-        MAX_MULTIPART_REQUEST_BYTES,
+        raise WebServiceError(invalid_ct_message, status=400, code="invalid_multipart")
+    raw_len = request.headers.get("content-length")
+    expected_length: int | None = None
+    if raw_len is not None or not allow_chunked:
+        length = _parse_content_length_header(raw_len, max_bytes)
+        if length == 0:
+            raise WebServiceError(
+                t("Dữ liệu multipart không hợp lệ."),
+                status=400,
+                code="invalid_multipart",
+            )
+        expected_length = length
+    else:
+        transfer_encoding = (request.headers.get("transfer-encoding") or "").strip().lower()
+        if "chunked" not in transfer_encoding:
+            _parse_content_length_header(None, max_bytes)
+
+    raw_body = await _read_bounded_body(
+        request,
+        max_bytes=max_bytes,
+        expected_length=expected_length,
     )
-    if length == 0:
+    if not raw_body:
         raise WebServiceError(
             t("Dữ liệu multipart không hợp lệ."),
             status=400,
             code="invalid_multipart",
         )
-    raw_body = await _read_bounded_body(
-        request,
-        max_bytes=MAX_MULTIPART_REQUEST_BYTES,
-        expected_length=length,
-    )
     return content_type, raw_body
 
 
 async def read_omni_voice_upload(request: Request) -> OmniCreatePayload:
-    content_type, raw_body = await _read_omni_multipart_raw(request)
+    content_type, raw_body = await _read_multipart_raw(
+        request,
+        max_bytes=MAX_MULTIPART_REQUEST_BYTES,
+        invalid_ct_message=t("Yêu cầu tải giọng OmniVoice phải dùng định dạng multipart/form-data."),
+    )
     try:
         return await anyio.to_thread.run_sync(parse_omni_create_multipart, content_type, raw_body)
     except OmniUploadError as exc:
@@ -415,10 +440,32 @@ async def read_omni_voice_upload(request: Request) -> OmniCreatePayload:
 
 
 async def read_omni_voice_patch(request: Request) -> OmniPatchPayload:
-    content_type, raw_body = await _read_omni_multipart_raw(request)
+    content_type, raw_body = await _read_multipart_raw(
+        request,
+        max_bytes=MAX_MULTIPART_REQUEST_BYTES,
+        invalid_ct_message=t("Yêu cầu tải giọng OmniVoice phải dùng định dạng multipart/form-data."),
+    )
     try:
         return await anyio.to_thread.run_sync(parse_omni_patch_multipart, content_type, raw_body)
     except OmniUploadError as exc:
+        raise WebServiceError(
+            exc.message,
+            status=exc.status,
+            code=exc.code,
+            details=exc.details,
+        ) from exc
+
+
+async def read_m4b_export_payload(request: Request) -> M4bExportPayload:
+    content_type, raw_body = await _read_multipart_raw(
+        request,
+        max_bytes=MAX_M4B_MULTIPART_BYTES,
+        invalid_ct_message=t("Yêu cầu xuất M4B phải dùng định dạng multipart/form-data."),
+        allow_chunked=True,
+    )
+    try:
+        return await anyio.to_thread.run_sync(parse_m4b_export_multipart, content_type, raw_body)
+    except M4bExportError as exc:
         raise WebServiceError(
             exc.message,
             status=exc.status,

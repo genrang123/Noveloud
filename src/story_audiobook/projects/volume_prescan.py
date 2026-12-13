@@ -726,7 +726,8 @@ def _save_povs(project: Project, result: _JsonObject, chapters: list[_SourceChap
 
 def _merge(project: Project, raw: Any, volume: int, run: int, chapters: list[_SourceChapter],
            fingerprint: str, cache: _JsonObject, *, pov_resolved: bool = False,
-           pov_evidence: Sequence[_JsonObject] = ()) -> None:
+           pov_evidence: Sequence[_JsonObject] = (),
+           on_published: Callable[[str, _JsonObject], None] | None = None) -> None:
     with volume_state.capture(project, volume):
         project.db.execute('SAVEPOINT prescan_merge')
         try:
@@ -762,6 +763,8 @@ def _merge(project: Project, raw: Any, volume: int, run: int, chapters: list[_So
                 for patch in result['_pov_resolution_evidence']:
                     patch['pov_character_id'] = mapping.get(patch['pov_character_id'], patch['pov_character_id'])
             _state(project, volume, run, chapters[0]['id'], fingerprint, 'done', result)
+            if on_published is not None:
+                on_published(fingerprint, result)
             project.db.execute('RELEASE prescan_merge')
         except BaseException:
             project.db.execute('ROLLBACK TO prescan_merge')
@@ -792,7 +795,8 @@ def prescan_volume(project: Project, volume_id: int, chat: ChatClient, *,
                    retry_uncertain: bool | set[tuple[int, str, str, int]] = False,
                    pause: Callable[[], bool] = lambda: False,
                    progress: Callable[[str], None] = lambda _: None,
-                   force: bool = False) -> bool:
+                   force: bool = False,
+                   on_published: Callable[[str, _JsonObject], None] | None = None) -> bool:
     from ..pipeline.backend import UncertainError
 
     if pause():
@@ -912,7 +916,8 @@ def prescan_volume(project: Project, volume_id: int, chat: ChatClient, *,
         if unresolved and not pov_resolved and attempt < MAX_SCHEMA_ATTEMPTS:
             return 'pov', _pov_repairs(current_draft, chapters, registry)
         _merge(project, current_draft, volume_id, run, chapters, fingerprint, cache,
-               pov_resolved=pov_resolved or unresolved, pov_evidence=pov_evidence)
+               pov_resolved=pov_resolved or unresolved, pov_evidence=pov_evidence,
+               on_published=on_published)
         return None
 
     step: tuple[str, _JsonObject] | None = ('scan', {'volume_id': volume_id, 'chapters': chapters,
@@ -953,7 +958,9 @@ def prescan_volume(project: Project, volume_id: int, chat: ChatClient, *,
         raw = None
         try:
             raw, response = complete_unit(chat, instruction + guidance, payload, schema,
-                                          kind='prescan', chapter=anchor, unit=0)
+                                          kind='prescan', chapter=anchor, unit=0,
+                                          operation={'scan': 'generate', 'evidence': 'evidence_repair',
+                                                     'pov': 'pov_repair'}[mode])
             if mode == 'evidence':
                 assert draft is not None
                 raw = _patch_evidence(raw, draft, payload, chapters)

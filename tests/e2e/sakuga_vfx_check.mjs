@@ -303,11 +303,16 @@ async function runSakugaCheck({ reducedMotion }) {
         }
       })()`);
 
-      // 3) Upload real EPUB via #import-file-input.
+      // 3) Upload real EPUB via #import-file-input and confirm import dialog.
       await session.setFileInput("#import-file-input", [epubPath]);
+      await session.waitFor(
+        `Boolean(document.getElementById('project-import-dialog')?.open) && !document.getElementById('project-import-submit-btn')?.disabled`,
+        { timeoutMs: 10000, label: "import preview dialog opens and readies submit" },
+      );
+      await session.evalJs(`document.getElementById('project-import-submit-btn').click()`);
       const importWaitExpr = reducedMotion
-        ? `document.querySelectorAll('#project-list button').length >= 2 && document.getElementById('toast-banner').open && document.getElementById('toast-banner').getAttribute('tone') === 'success'`
-        : `document.querySelectorAll('#project-list button').length >= 2 && document.getElementById('toast-banner').open && document.getElementById('toast-banner').getAttribute('tone') === 'success' && window.__vfxPixelProbe.done`;
+        ? `!document.getElementById('project-import-dialog').open && document.querySelectorAll('#project-list button').length >= 2 && document.getElementById('toast-banner').open && document.getElementById('toast-banner').getAttribute('tone') === 'success'`
+        : `!document.getElementById('project-import-dialog').open && document.querySelectorAll('#project-list button').length >= 2 && document.getElementById('toast-banner').open && document.getElementById('toast-banner').getAttribute('tone') === 'success' && window.__vfxPixelProbe.done`;
       await session.waitFor(importWaitExpr, { timeoutMs: 10000, label: "EPUB import toast and rAF pixel probe" });
       await session.evalJs(`window.__importProbeArmed = false`);
       if (reducedMotion) await sleep(80);

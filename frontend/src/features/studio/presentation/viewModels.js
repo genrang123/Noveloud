@@ -1,5 +1,5 @@
+import { visiblePhaseOrder } from "../constants.js";
 import {
-  DEFAULT_EDITION_LANGUAGE_OPTIONS,
   DEFAULT_PHASE_PANELS,
   DEFAULT_PHASE_TABS,
   DEFAULT_WORKSPACE_SNAPSHOT,
@@ -10,7 +10,9 @@ import {
   SOURCE_PRESET_CODES as DEFAULT_SOURCE_PRESET_CODES,
   formatEditionLanguageLabel,
   formatSourceLanguageLabel,
+  normalizePrimaryLanguage,
 } from "../../../i18n/languages.js";
+import { configuredAudioLanguages } from "../audioVersions.js";
 
 const EMPTY_ARRAY = Object.freeze([]);
 const EMPTY_DATASET = Object.freeze({});
@@ -574,6 +576,8 @@ export function deriveEditionBarViewModel(
     editionBusy = false,
     busyUpload = false,
     editionSourceEditorOpen = false,
+    editionAddOpen = false,
+    editionAddLanguage = "",
     prevSourceBar = DEFAULT_WORKSPACE_SNAPSHOT.edition.sourceBar,
     draftSelectValue,
     draftCustomValue,
@@ -645,13 +649,41 @@ export function deriveEditionBarViewModel(
   if (!seen.has(activeLang)) {
     entries.unshift(Object.freeze({ value: activeLang, label: activeLangLabel }));
   }
-  const languageOptions =
-    entries.length > 0 ? Object.freeze(entries) : DEFAULT_EDITION_LANGUAGE_OPTIONS;
-
+  const { rawSrc, lowerSrc, isUnknownSrc, mixedSource, confirmed } = classifyEditionSource(edition);
+  const sourceLanguage = confirmed && !mixedSource ? normalizePrimaryLanguage(rawSrc) : "";
   const originalMode =
     typeof isOriginalReadingEdition === "function"
       ? Boolean(isOriginalReadingEdition(edition))
-      : false;
+      : edition.mode === "original" || Boolean(sourceLanguage && activeLang === sourceLanguage);
+  const versionLabel = (code, label) => {
+    const original = code === activeLang ? originalMode : Boolean(sourceLanguage && code === sourceLanguage);
+    return original
+      ? t("{language} · Nguyên tác", { language: label })
+      : t("{language} · Bản dịch", { language: label });
+  };
+  const configured = configuredAudioLanguages(edition);
+  const configuredSet = new Set(configured);
+  const languageOptions = Object.freeze(configured.map((code) => {
+    const languageLabel = resolveEditionLabel(code, code === activeLang ? activeLangLabel : "");
+    return Object.freeze({ value: code, languageLabel, label: versionLabel(code, languageLabel) });
+  }));
+  const addOptions = Object.freeze(entries.map((entry) => Object.freeze({
+    ...entry,
+    label: configuredSet.has(entry.value)
+      ? t("{language} · Đã có", { language: entry.label })
+      : versionLabel(entry.value, entry.label),
+  })));
+  const addValue = addOptions.some((entry) => entry.value === editionAddLanguage)
+    ? editionAddLanguage
+    : (addOptions.find((entry) => !configuredSet.has(entry.value)) || addOptions[0])?.value || "";
+  const addLanguage = Object.freeze({
+    hidden: !editionAddOpen,
+    disabled: controlsDisabled,
+    options: addOptions,
+    value: addValue,
+    submitDisabled: Boolean(controlsDisabled || !addValue),
+    submitText: configuredSet.has(addValue) ? t("Mở bản đã có") : t("Thêm bản âm thanh"),
+  });
   const modeBadge = Object.freeze({
     hidden: false,
     text: originalMode
@@ -670,7 +702,6 @@ export function deriveEditionBarViewModel(
     text: t("Cần tạo lại"),
   });
 
-  const { rawSrc, lowerSrc, isUnknownSrc, mixedSource, confirmed } = classifyEditionSource(edition);
   const controlsVisible = !confirmed || Boolean(editionSourceEditorOpen);
 
   const serverSelectVal = isUnknownSrc
@@ -752,6 +783,7 @@ export function deriveEditionBarViewModel(
     languageOptions,
     languageValue: activeLang,
     languageDisabled: controlsDisabled,
+    addLanguage,
     modeBadge,
     rebuildPill,
     sourceBar,
@@ -771,8 +803,9 @@ export function derivePhaseTabsViewModel(
       .map((p) => [p.id, p]),
   );
 
+  const order = visiblePhaseOrder(detail);
   const tabs = Object.freeze(
-    PHASE_ORDER.map((pid, idx) => {
+    order.map((pid, index) => {
       const phase = byId.get(pid) || null;
       const visualStatus =
         typeof classifyPhaseVisualStatus === "function"
@@ -782,9 +815,11 @@ export function derivePhaseTabsViewModel(
         typeof describePhaseBadge === "function"
           ? describePhaseBadge(phase, visualStatus)
           : "";
-      const fallbackTab = DEFAULT_PHASE_TABS[idx];
+      const fallbackTab = DEFAULT_PHASE_TABS.find((tab) => tab.value === pid);
       const shortLabel = shortLabels[pid] || (fallbackTab ? fallbackTab.label : pid);
-      const fullLabel = panelLabels[pid] || (phase && phase.label) || shortLabel;
+      const fullLabel = order.length === PHASE_ORDER.length
+        ? panelLabels[pid] || phase?.label || shortLabel
+        : `${uiNumber(index + 1)}. ${shortLabel}`;
       const ariaLabel = t("{label} — {badge}", { label: shortLabel, badge });
       const title = phase
         ? t("{label} — {badge} ({done}/{total})", {
@@ -806,7 +841,7 @@ export function derivePhaseTabsViewModel(
   );
 
   return Object.freeze({
-    stripLabel: t("Tiến trình 5 bước"),
+    stripLabel: tabs.length === 4 ? t("Tiến trình 4 bước") : t("Tiến trình 5 bước"),
     tabs,
   });
 }
@@ -822,6 +857,8 @@ export function derivePhasePanelsViewModel(
     describePhaseDetailText,
     resolvePhaseRerunAction,
     onRerunPhase,
+    resolvePhaseFromHereAction,
+    onRerunFromPhase,
   } = {},
   helpers = {},
 ) {
@@ -831,7 +868,8 @@ export function derivePhasePanelsViewModel(
   const { labels } = resolveHelpers(helpers);
   const shortLabels = (labels && labels.PHASE_SHORT_LABELS) || {};
   const panelLabels = (labels && labels.PHASE_PANEL_LABELS) || {};
-  const activeId = PHASE_ORDER.includes(selectedPhaseId) ? selectedPhaseId : PHASE_ORDER[0];
+  const order = visiblePhaseOrder(detail);
+  const activeId = order.includes(selectedPhaseId) ? selectedPhaseId : order[0];
   const phase = detail.phases.find((p) => p && p.id === activeId) || null;
   const scopeKey = typeof buildPhaseScopeKey === "function" ? buildPhaseScopeKey(detail) : "";
 
@@ -866,12 +904,17 @@ export function derivePhasePanelsViewModel(
       typeof describePhaseDetailText === "function"
         ? describePhaseDetailText(phase, detail)
         : "";
-    const headingText =
-      panelLabels[pid] || (phase && phase.label) || shortLabels[pid] || pid;
+    const headingText = order.length === PHASE_ORDER.length
+      ? panelLabels[pid] || phase?.label || shortLabels[pid] || pid
+      : `${order.indexOf(pid) + 1}. ${shortLabels[pid] || pid}`;
     const headingId = `phase-panel-heading-${pid}`;
     const rerunAction =
       typeof resolvePhaseRerunAction === "function"
         ? resolvePhaseRerunAction(phase, detail, pid, headingText)
+        : null;
+    const fromPhaseAction =
+      typeof resolvePhaseFromHereAction === "function"
+        ? resolvePhaseFromHereAction(phase, detail, pid, headingText)
         : null;
 
     panels[pid] = Object.freeze({
@@ -892,6 +935,11 @@ export function derivePhasePanelsViewModel(
           typeof onRerunPhase === "function"
             ? (event) => onRerunPhase(pid, scopeKey, event)
             : undefined,
+        fromPhaseAction: fromPhaseAction ? Object.freeze({ ...fromPhaseAction }) : null,
+        onRerunFromPhase:
+          typeof onRerunFromPhase === "function"
+            ? (event) => onRerunFromPhase(pid, scopeKey, event)
+            : undefined,
       }),
     });
   }
@@ -899,14 +947,14 @@ export function derivePhasePanelsViewModel(
   return Object.freeze(panels);
 }
 
-export function derivePhaseProgressLabels(phaseId, helpers = {}) {
+export function derivePhaseProgressLabels(phaseId, helpers = {}, detail = null) {
   const { t, labels } = resolveHelpers(helpers);
   const progressLabels = (labels && labels.PHASE_PROGRESS_LABELS) || {};
   const shortLabels = (labels && labels.PHASE_SHORT_LABELS) || {};
   const safeId = PHASE_ORDER.includes(phaseId) ? phaseId : PHASE_ORDER[0];
   return Object.freeze({
     progressLabel:
-      progressLabels[safeId] ||
+      (visiblePhaseOrder(detail).length === 5 && progressLabels[safeId]) ||
       t("Tiến độ bước {label}", { label: shortLabels[safeId] || safeId }),
     progressDoneLabel: t("Hoàn tất ✓"),
   });
@@ -957,7 +1005,7 @@ export function deriveAudioFolderViewModel(
 }
 
 export function deriveMergedActionsViewModel(
-  { detail = null, mergedDesc = null } = {},
+  { detail = null, mergedDesc = null, m4bBusy = false } = {},
   helpers = {},
 ) {
   const { t } = resolveHelpers(helpers);
@@ -971,6 +1019,12 @@ export function deriveMergedActionsViewModel(
       downloadAriaLabel: undefined,
       downloadTitle: undefined,
       downloadDataset: EMPTY_DATASET,
+      m4bHidden: true,
+      m4bDisabled: false,
+      m4bText: t("Xuất M4B"),
+      m4bAriaLabel: undefined,
+      m4bTitle: undefined,
+      m4bDataset: EMPTY_DATASET,
       playHidden: true,
       playText: t("Nghe tệp MP3 gộp"),
       playDataset: EMPTY_DATASET,
@@ -1003,6 +1057,23 @@ export function deriveMergedActionsViewModel(
       : t("Tải tệp MP3 gộp ({scope})", { scope: mergedDesc.scopeLabel })
     : undefined;
 
+  const m4bText = showMergedDownload
+    ? langLabel
+      ? t("Xuất M4B · {language} ({scope})", {
+          language: langLabel,
+          scope: mergedDesc.scopeLabel,
+        })
+      : t("Xuất M4B ({scope})", { scope: mergedDesc.scopeLabel })
+    : t("Xuất M4B");
+  const m4bAria = showMergedDownload
+    ? langLabel
+      ? t("Xuất sách nói M4B · {language} ({scope})", {
+          language: langLabel,
+          scope: mergedDesc.scopeLabel,
+        })
+      : t("Xuất sách nói M4B ({scope})", { scope: mergedDesc.scopeLabel })
+    : undefined;
+
   const playText = showMergedListen
     ? langLabel
       ? t("Nghe MP3 gộp · {language} ({scope})", {
@@ -1012,6 +1083,14 @@ export function deriveMergedActionsViewModel(
       : t("Nghe MP3 gộp ({scope})", { scope: mergedDesc.scopeLabel })
     : t("Nghe tệp MP3 gộp");
 
+  const mergedDataset = showMergedDownload
+    ? Object.freeze({
+        mergedScope: mergedDesc.scope,
+        audioRevision: mergedDesc.audioRevision,
+        editionLanguage: mergedDesc.editionLanguage || "",
+      })
+    : EMPTY_DATASET;
+
   return Object.freeze({
     containerHidden: !(showMergedDownload || showMergedListen),
     downloadHidden: !showMergedDownload,
@@ -1020,13 +1099,13 @@ export function deriveMergedActionsViewModel(
     downloadText,
     downloadAriaLabel: downloadAria,
     downloadTitle: downloadAria,
-    downloadDataset: showMergedDownload
-      ? Object.freeze({
-          mergedScope: mergedDesc.scope,
-          audioRevision: mergedDesc.audioRevision,
-          editionLanguage: mergedDesc.editionLanguage || "",
-        })
-      : EMPTY_DATASET,
+    downloadDataset: mergedDataset,
+    m4bHidden: !showMergedDownload,
+    m4bDisabled: Boolean(m4bBusy),
+    m4bText,
+    m4bAriaLabel: m4bAria,
+    m4bTitle: m4bAria,
+    m4bDataset: mergedDataset,
     playHidden: !showMergedListen,
     playText,
     playDataset: showMergedListen
@@ -1154,10 +1233,10 @@ export function deriveJobStatusViewModel(
         ? formatPausingStatusMessage(detail)
         : t("Đang chờ hoàn tất điểm an toàn để tạm dừng…")
       : job.message || t("Đang chạy nền…");
-  } else if (job.status === "error" && job.error) {
+  } else if (job.status === "error" && (job.error || job.request_issues?.length)) {
     show = true;
     tone = "is-error";
-    text = job.error;
+    text = job.error || t("Yêu cầu AI thất bại");
   } else if (job.status === "uncertain") {
     show = true;
     tone = "is-warning";
@@ -1273,6 +1352,7 @@ export function deriveJobStatusViewModel(
       hidden: false,
       className: "job-status-box" + (tone ? ` ${tone}` : ""),
       text,
+      issues: !jobActive && Array.isArray(job.request_issues) ? job.request_issues : EMPTY_ARRAY,
       actionsHidden: statusActions.length === 0,
       actions: statusActions.length > 0 ? Object.freeze(statusActions) : EMPTY_ARRAY,
       logsHidden: logItems.length === 0,

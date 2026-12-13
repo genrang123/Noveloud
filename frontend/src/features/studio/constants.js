@@ -1,10 +1,39 @@
-export const PHASE_ORDER = [
+export const PHASE_ORDER = Object.freeze([
   "analyze",
   "translate",
   "assign_voices",
   "synthesize_audio",
   "merge_export",
-];
+]);
+
+const ORIGINAL_PHASE_ORDER = Object.freeze(PHASE_ORDER.filter((id) => id !== "translate"));
+export const FROM_PHASE_ELIGIBLE_IDS = Object.freeze([
+  "translate",
+  "assign_voices",
+  "synthesize_audio",
+]);
+
+export function visiblePhaseOrder(detail) {
+  const original = detail?.edition?.mode === "original" || detail?.phases?.some(
+    (phase) => phase?.id === "translate" && phase.skipped,
+  );
+  return original ? ORIGINAL_PHASE_ORDER : PHASE_ORDER;
+}
+
+export function isReadOnlyDetail(detail) {
+  return Boolean(
+    detail &&
+    (detail.read_only ||
+      detail.readonly ||
+      detail.is_read_only ||
+      (detail.edition && (detail.edition.read_only || detail.edition.readonly))),
+  );
+}
+
+export function isSourceUnconfirmedDetail(detail) {
+  const edition = detail && detail.edition && typeof detail.edition === "object" ? detail.edition : null;
+  return Boolean(edition && (edition.source_confirmed === false || edition.source_confirmation_required === true));
+}
 
 export const DEFAULT_DATA_NOTICE =
   "Văn bản các chương đã chọn sẽ được gửi tới máy chủ AI ở các bước có dùng AI (1. Phân tích, 2. Dịch, và tuỳ chọn 3. Gán giọng bằng AI). Các bước 4. Tạo audio và 5. Ghép audio chạy hoàn toàn cục bộ trên máy.";

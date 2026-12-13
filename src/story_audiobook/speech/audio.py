@@ -33,6 +33,7 @@ __all__ = [
     "clip_key",
     "decode_waveform_peaks",
     "encode_chapter",
+    "ffprobe_for_ffmpeg",
     "merge_chapters",
     "wav_has_audible_signal",
 ]
@@ -462,7 +463,7 @@ def _downsample_peak_blocks(blocks: bytearray, max_bins: int) -> bytes:
     return bytes(out)
 
 
-def _ffprobe_for_ffmpeg(ffmpeg: str) -> str:
+def ffprobe_for_ffmpeg(ffmpeg: str) -> str:
     ff_path = Path(ffmpeg)
     if ff_path.parent != Path("."):
         sibling = ff_path.with_name(f"ffprobe{ff_path.suffix}")
@@ -475,7 +476,7 @@ def _ffprobe_for_ffmpeg(ffmpeg: str) -> str:
 
 def _probe_audio_duration(target: Path, *, ffmpeg: str, timeout: float) -> float | None:
     probe_timeout = min(_DURATION_PROBE_MAX_TIMEOUT, max(0.2, timeout))
-    ffprobe = _ffprobe_for_ffmpeg(ffmpeg)
+    ffprobe = ffprobe_for_ffmpeg(ffmpeg)
     try:
         res = subprocess.run(
             [

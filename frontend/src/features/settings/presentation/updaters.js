@@ -76,6 +76,22 @@ export function routeInlineFeedbackToModel(
     model.patchSection("omniDeleteVoiceDialog", { error: descriptor });
     return true;
   }
+  if (targetEl === (els && els.m4bExportFeedback) || id === "m4b-export-feedback") {
+    model.patchSection("m4bExportDialog", { error: descriptor });
+    return true;
+  }
+  if (targetEl === (els && els.projectImportPreviewError) || id === "project-import-preview-error") {
+    model.patchSection("projectImportDialog", { previewError: descriptor });
+    return true;
+  }
+  if (targetEl === (els && els.projectImportSourceError) || id === "project-import-source-error") {
+    model.patchSection("projectImportDialog", { sourceError: descriptor });
+    return true;
+  }
+  if (targetEl === (els && els.projectImportSubmitError) || id === "project-import-submit-error") {
+    model.patchSection("projectImportDialog", { submitError: descriptor });
+    return true;
+  }
   return false;
 }
 
@@ -223,4 +239,16 @@ export function patchOmniDeleteVoiceDialogModel(sessionOrModel, partialOrUpdater
   const model = resolveModel(sessionOrModel);
   if (!model) return;
   model.patchSection("omniDeleteVoiceDialog", partialOrUpdater);
+}
+
+export function patchM4bExportDialogModel(sessionOrModel, partialOrUpdater) {
+  const model = resolveModel(sessionOrModel);
+  if (!model) return;
+  model.patchSection("m4bExportDialog", partialOrUpdater);
+}
+
+export function patchProjectImportDialogModel(sessionOrModel, partialOrUpdater) {
+  const model = resolveModel(sessionOrModel);
+  if (!model) return;
+  model.patchSection("projectImportDialog", partialOrUpdater);
 }

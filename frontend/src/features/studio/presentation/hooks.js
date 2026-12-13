@@ -133,10 +133,13 @@ export function useSakugaTabsSync(
   } = {},
 ) {
   const lastTokenRef = useRef(-1);
+  const lastElementRef = useRef(null);
 
   useIsomorphicLayoutEffect(() => {
     const el = ref && ref.current;
     if (!el || !visible) return;
+    const replaced = lastElementRef.current !== el;
+    lastElementRef.current = el;
 
     if (typeof el.getAttribute === "function" && el.getAttribute("label") !== stripLabel) {
       el.setAttribute("label", stripLabel);
@@ -193,7 +196,7 @@ export function useSakugaTabsSync(
     const tokenAdvanced = lastTokenRef.current !== selectionSyncToken;
     lastTokenRef.current = selectionSyncToken;
 
-    if (tokenAdvanced && el.selected !== safeIdx) {
+    if ((replaced || tokenAdvanced) && el.selected !== safeIdx) {
       el.selected = safeIdx;
     } else if (labelChanged && typeof el.go === "function") {
       const curIdx = el.selected;

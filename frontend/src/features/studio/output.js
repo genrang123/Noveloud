@@ -1,4 +1,8 @@
-import { PHASE_ORDER } from "./constants.js";
+import {
+  isReadOnlyDetail,
+  isSourceUnconfirmedDetail,
+  visiblePhaseOrder,
+} from "./constants.js";
 import { voiceSupportsLanguage } from "../../i18n/languages.js";
 import {
   deriveAudioFolderViewModel,
@@ -58,7 +62,7 @@ export function createOutputModule(ctx) {
         kind: "none",
         label: core.t("Bắt đầu"),
         desc: autoOn
-          ? core.t("Chọn hoặc tạo dự án để tự động chạy 5 bước.")
+          ? core.t("Chọn hoặc tạo dự án để sản xuất sách nói.")
           : core.t("Chọn hoặc tạo dự án để chạy từng bước một."),
         disabled: true,
         pauseMode: false,
@@ -120,14 +124,15 @@ export function createOutputModule(ctx) {
       };
     }
 
-    const phases = Array.isArray(detail.phases) ? detail.phases : [];
+    const order = visiblePhaseOrder(detail);
+    const phases = (Array.isArray(detail.phases) ? detail.phases : []).filter((phase) => order.includes(phase?.id));
     if (!detail.supports_pipeline || phases.length === 0) {
       const firstPhase = phases[0] || null;
       const firstBlocker = firstPhase && Array.isArray(firstPhase.blockers) ? firstPhase.blockers[0] : null;
       return {
         kind: "unsupported",
         label: core.t("Bắt đầu"),
-        desc: (firstBlocker && firstBlocker.message) || core.t("Dự án chưa hỗ trợ chạy quy trình 5 bước trên Studio web."),
+        desc: (firstBlocker && firstBlocker.message) || core.t("Dự án chưa hỗ trợ tạo sách nói trong Studio."),
         disabled: true,
         pauseMode: false,
         targetPhase: firstPhase,
@@ -137,12 +142,121 @@ export function createOutputModule(ctx) {
       };
     }
 
+    const completedText = order.length === 4 ? core.t("Đã hoàn tất bản audio nguyên tác.") : core.t("Đã hoàn tất cả 5 bước trong phạm vi hiện tại.");
+    if (isReadOnlyDetail(detail)) {
+      return {
+        kind: "blocked",
+        label: core.t("Chế độ chỉ đọc"),
+        desc: core.t("Dự án hoặc phiên bản này đang ở chế độ chỉ đọc."),
+        disabled: true,
+        pauseMode: false,
+        targetPhase: null,
+        advanceTabToPhaseId: null,
+        blocker: { code: "read_only", message: core.t("Dự án hoặc phiên bản này đang ở chế độ chỉ đọc.") },
+        mode: autoOn ? "continue" : "single",
+      };
+    }
+
+    const pendingRerun =
+      detail.pending_rerun &&
+      typeof detail.pending_rerun === "object" &&
+      typeof detail.pending_rerun.production_id === "string" &&
+      detail.pending_rerun.production_id.trim()
+        ? detail.pending_rerun
+        : null;
+    if (pendingRerun) {
+      const productionId = pendingRerun.production_id.trim();
+      const interruptedPhaseId = typeof pendingRerun.phase === "string" ? pendingRerun.phase.trim() : "";
+      const interruptedPhase =
+        phases.find((p) => p && p.id === interruptedPhaseId) ||
+        (Array.isArray(detail.phases) ? detail.phases.find((p) => p && p.id === interruptedPhaseId) : null) ||
+        null;
+      const interruptedBlocker =
+        interruptedPhase && Array.isArray(interruptedPhase.blockers) && interruptedPhase.blockers[0]
+          ? interruptedPhase.blockers[0]
+          : null;
+      const interruptedShort = interruptedPhaseId
+        ? (ctx.labels.PHASE_SHORT_LABELS[interruptedPhaseId] || (interruptedPhase && interruptedPhase.label) || interruptedPhaseId)
+        : "";
+      const interruptedIdx = interruptedPhaseId && order.includes(interruptedPhaseId) ? order.indexOf(interruptedPhaseId) + 1 : 0;
+      const interruptedTag = interruptedShort
+        ? (interruptedIdx > 0
+          ? core.t("bước {index}. {label}", { index: interruptedIdx, label: interruptedShort })
+          : interruptedShort)
+        : "";
+
+      if (
+        interruptedBlocker &&
+        interruptedBlocker.code === "dialogue_narrator_speaker" &&
+        interruptedBlocker.chapter_id &&
+        interruptedPhaseId !== "analyze" &&
+        pendingRerun.mode !== "rerun_all"
+      ) {
+        return {
+          kind: "repair",
+          label: core.t("Sửa người nói"),
+          desc: interruptedBlocker.message || core.t("Cần sửa người nói trước khi tiếp tục {step}.", { step: interruptedTag || interruptedPhaseId }),
+          disabled: inert,
+          pauseMode: false,
+          targetPhase: interruptedPhase,
+          advanceTabToPhaseId: null,
+          blocker: interruptedBlocker,
+          mode: "single",
+        };
+      }
+
+      if (interruptedBlocker && interruptedBlocker.settings_tab) {
+        return {
+          kind: "settings",
+          label: interruptedBlocker.label || core.t("Mở Cài đặt"),
+          desc: interruptedBlocker.message || core.t("Thiếu cấu hình để chạy {step}.", { step: interruptedTag || interruptedPhaseId }),
+          disabled: Boolean(state.busyUpload),
+          pauseMode: false,
+          targetPhase: interruptedPhase,
+          advanceTabToPhaseId: null,
+          blocker: interruptedBlocker,
+          mode: "continue",
+        };
+      }
+
+      const isUncertainResume = Boolean(
+        (interruptedPhase && interruptedPhase.state === "uncertain") ||
+        (jobInScope && job.status === "uncertain") ||
+        job.status === "uncertain",
+      );
+      let resumeDesc;
+      if (pendingRerun.mode === "single" && interruptedTag) {
+        resumeDesc = core.t("Tiếp tục chạy lại riêng {step}.", { step: interruptedTag });
+      } else if (pendingRerun.mode === "from_phase" && interruptedTag) {
+        resumeDesc = core.t("Tiếp tục chạy lại từ {step} tới bước ghép.", { step: interruptedTag });
+      } else if (pendingRerun.mode === "rerun_all" && interruptedTag) {
+        resumeDesc = core.t("Tiếp tục chạy lại toàn bộ từ {step} đến khi ghép MP3.", { step: interruptedTag });
+      } else {
+        resumeDesc = core.t("Tiếp tục lần chạy lại đang tạm dừng.");
+      }
+
+      return {
+        kind: isUncertainResume ? "retry" : "run",
+        label: core.t("Tiếp tục"),
+        desc: resumeDesc,
+        disabled: inert,
+        pauseMode: false,
+        targetPhase: interruptedPhase,
+        advanceTabToPhaseId: null,
+        blocker: isUncertainResume ? interruptedBlocker : null,
+        mode: "continue",
+        resumeProductionId: productionId,
+        pendingRerunMode: pendingRerun.mode || "",
+        pendingRerunPhase: interruptedPhaseId || null,
+      };
+    }
+
     const allDone = phases.every((p) => p && p.state === "done");
     if (allDone) {
       return {
         kind: "completed",
         label: core.t("Đã hoàn tất"),
-        desc: core.t("Đã hoàn tất cả 5 bước trong phạm vi hiện tại."),
+        desc: completedText,
         disabled: true,
         pauseMode: false,
         targetPhase: null,
@@ -165,14 +279,14 @@ export function createOutputModule(ctx) {
     let selectedDoneIndex = null;
 
     if (!autoOn) {
-      const selectedId = PHASE_ORDER.includes(state.selectedPhaseId)
+      const selectedId = order.includes(state.selectedPhaseId)
         ? state.selectedPhaseId
-        : (nextPhase ? nextPhase.id : PHASE_ORDER[0]);
+        : (nextPhase ? nextPhase.id : order[0]);
       const selectedPhase = phases.find((p) => p && p.id === selectedId) || nextPhase;
       if (selectedPhase && selectedPhase.state === "done") {
         targetPhase = nextPhase;
         advanceTabToPhaseId = nextPhase ? nextPhase.id : null;
-        selectedDoneIndex = selectedPhase.index;
+        selectedDoneIndex = order.indexOf(selectedPhase.id) + 1;
       } else {
         targetPhase = selectedPhase;
       }
@@ -182,7 +296,7 @@ export function createOutputModule(ctx) {
       return {
         kind: "completed",
         label: core.t("Đã hoàn tất"),
-        desc: core.t("Đã hoàn tất cả 5 bước trong phạm vi hiện tại."),
+        desc: completedText,
         disabled: true,
         pauseMode: false,
         targetPhase: null,
@@ -194,7 +308,7 @@ export function createOutputModule(ctx) {
 
     const firstBlocker = Array.isArray(targetPhase.blockers) && targetPhase.blockers[0] ? targetPhase.blockers[0] : null;
     const shortLabel = ctx.labels.PHASE_SHORT_LABELS[targetPhase.id] || targetPhase.label || targetPhase.id;
-    const stepTag = core.t("bước {index}. {label}", { index: targetPhase.index, label: shortLabel });
+    const stepTag = core.t("bước {index}. {label}", { index: order.indexOf(targetPhase.id) + 1, label: shortLabel });
 
     if (firstBlocker && firstBlocker.code === "dialogue_narrator_speaker" && firstBlocker.chapter_id) {
       return {
@@ -278,8 +392,8 @@ export function createOutputModule(ctx) {
           ? core.t("Đã bật chế độ tự động · Chạy tiếp từ {step} tới bước 5 (có thể dùng AI)", { step: stepTag })
           : core.t("Đã bật chế độ tự động · Chạy tiếp từ {step} tới bước 5 (cục bộ, 0 phí AI)", { step: stepTag }))
         : (remainingAi
-          ? core.t("Đã bật chế độ tự động · Tự động chạy 5 bước từ {step} tới Ghép MP3 (có thể dùng AI)", { step: stepTag })
-          : core.t("Đã bật chế độ tự động · Tự động chạy 5 bước từ {step} tới Ghép MP3 (cục bộ, 0 phí AI)", { step: stepTag }));
+          ? core.t("Tự động chạy từ {step} đến khi ghép MP3 (có thể dùng AI).", { step: stepTag })
+          : core.t("Tự động chạy từ {step} đến khi ghép MP3 trên máy.", { step: stepTag }));
       return {
         kind: "run",
         label: defaultActionLabel,
@@ -448,8 +562,128 @@ export function createOutputModule(ctx) {
     return !jobStatus.hidden;
   }
 
+  function resolveRerunAllAction(detail) {
+    const label = core.t("Chạy lại toàn bộ");
+    if (!detail || !Array.isArray(detail.phases) || detail.phases.length === 0) {
+      return Object.freeze({
+        visible: false,
+        disabled: true,
+        label,
+        ariaLabel: label,
+        title: undefined,
+      });
+    }
+    const hasStartedWork = Boolean(
+      detail.pending_rerun ||
+      detail.phases.some(
+        (p) =>
+          p &&
+          (p.state === "done" ||
+            (p.state === "partial" && Number(p.done_units || 0) > 0) ||
+            p.state === "uncertain"),
+      ),
+    );
+    if (!hasStartedWork) {
+      return Object.freeze({
+        visible: false,
+        disabled: true,
+        label,
+        ariaLabel: label,
+        title: undefined,
+      });
+    }
+
+    const inert = Boolean(
+      state.scopeTransitioning ||
+      state.busyUpload ||
+      state.deleteBusy ||
+      state.primaryRequestBusy ||
+      state.phaseRerunRequestBusy ||
+      state.chapterInclusionBusy ||
+      state.editionBusy,
+    );
+    const jobActive = Boolean(detail.job && detail.job.active);
+    const supportsPipeline = Boolean(detail.supports_pipeline);
+    const readOnly = isReadOnlyDetail(detail);
+    const sourceUnconfirmed = isSourceUnconfirmedDetail(detail);
+    const analyzePhase = detail.phases.find((p) => p && p.id === "analyze") || null;
+    const hasIncludedChapters = detail.stats
+      ? Number(detail.stats.included_chapters) > 0
+      : (Number(analyzePhase && analyzePhase.total_units) || 0) > 0;
+    const analyzeBlocked = Boolean(
+      !analyzePhase ||
+      analyzePhase.state === "running" ||
+      analyzePhase.state === "uncertain" ||
+      analyzePhase.state === "blocked" ||
+      (Array.isArray(analyzePhase.blockers) && analyzePhase.blockers.length > 0),
+    );
+    const disabled = Boolean(
+      inert ||
+      !supportsPipeline ||
+      readOnly ||
+      sourceUnconfirmed ||
+      jobActive ||
+      !hasIncludedChapters ||
+      analyzeBlocked,
+    );
+
+    const scopeText = core.describeScope(detail, detail.selected_volume_id);
+    const ed = actions.getDetailEdition(detail);
+    const edLang = ed ? actions.getEditionLanguage(detail) : "";
+    const langLabel = edLang ? actions.getEditionLanguageLabel(edLang, ed.language_label || "") : "";
+    const ariaLabel = langLabel
+      ? core.t("Chạy lại toàn bộ · {language} ({scope})", { language: langLabel, scope: scopeText })
+      : core.t("Chạy lại toàn bộ ({scope})", { scope: scopeText });
+    const title = readOnly
+      ? core.t("Chạy lại toàn bộ từ bước phân tích (chế độ chỉ đọc)")
+      : (langLabel
+        ? core.t("Chạy lại toàn bộ từ bước 1 (Phân tích) tới bước ghép cho {language} · {scope}.", {
+            language: langLabel,
+            scope: scopeText,
+          })
+        : core.t("Chạy lại toàn bộ từ bước 1 (Phân tích) tới bước ghép cho {scope}.", {
+            scope: scopeText,
+          }));
+
+    return Object.freeze({
+      visible: true,
+      disabled,
+      label,
+      ariaLabel,
+      title,
+    });
+  }
+
+  function handleRerunAllClick(event) {
+    const btn = event && event.currentTarget ? event.currentTarget : null;
+    if ((btn && btn.disabled) || state.phaseRerunRequestBusy) return;
+    if (
+      state.scopeTransitioning ||
+      state.busyUpload ||
+      state.deleteBusy ||
+      state.primaryRequestBusy ||
+      state.chapterInclusionBusy ||
+      state.editionBusy
+    ) {
+      return;
+    }
+    const live = state.projectDetail;
+    if (!live) return;
+    if (state.selectedProjectId && state.selectedProjectId !== live.id) return;
+    if (state.selectedVolumeId !== undefined && state.selectedVolumeId !== live.selected_volume_id) return;
+    const action = resolveRerunAllAction(live);
+    if (!action.visible || action.disabled) return;
+    actions.openRerunConfirmDialog({
+      kind: "rerun_all",
+      detail: live,
+      phase: null,
+      opener: btn,
+    });
+  }
+
   function renderOutputPane(detail) {
     const action = resolvePrimaryOutputAction(detail);
+    const rerunAll = resolveRerunAllAction(detail);
     const desiredAuto = core.isPhaseAutoEnabled();
 
     const applyOutputSlices = () => {
@@ -464,6 +698,7 @@ export function createOutputModule(ctx) {
             disabled: Boolean(action.disabled),
             pauseMode: Boolean(action.pauseMode),
           }),
+          rerunAll,
         }));
       }
       renderAudioFolderButton(detail);
@@ -500,7 +735,7 @@ export function createOutputModule(ctx) {
       const nextBlockerInfo = inspectNextPhaseBlocker(detail);
       const mergedDesc = resolveMergedAudioDescriptor(detail);
       const merged = deriveMergedActionsViewModel(
-        { detail, mergedDesc },
+        { detail, mergedDesc, m4bBusy: Boolean(state.m4bExportBusy || state.busyUpload) },
         core,
       );
       if (workspacePresentation) {
@@ -932,6 +1167,8 @@ export function createOutputModule(ctx) {
     phaseMayIncurAiCost,
     findNextIncompletePhase,
     resolvePrimaryOutputAction,
+    resolveRerunAllAction,
+    handleRerunAllClick,
     resolveMergedAudioDescriptor,
     renderPreviousExportBox,
     renderAudioFolderButton,

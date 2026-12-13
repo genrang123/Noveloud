@@ -1,5 +1,6 @@
 import React from "react";
 import { SettingsReadinessList, SettingsUsageRows } from "./SettingsOverview.jsx";
+import { SettingsUsageHistory } from "./SettingsUsageHistory.jsx";
 import { useSettingsPresentation, useSettingsSession } from "../presentation/index.js";
 import { useI18n } from "../../../i18n/index.jsx";
 
@@ -65,6 +66,8 @@ export function SettingsOverviewPanel() {
           </table>
         </div>
       </div>
+
+      <SettingsUsageHistory />
     </section>
   );
 }

@@ -104,6 +104,7 @@ class _MultilingualFixtureState:
             "fr": build_silent_mp3_bytes(46),
         }
         self.active_language = "en"
+        self.audio_languages = ["en"]
         self.source_language = ""
         self.source_confirmed = False
         self.tts_overrides: dict[str, str] = {lang: "" for lang in _CANONICAL_EDITION_LANGUAGES}
@@ -165,6 +166,7 @@ class _MultilingualFixtureState:
             "source_confirmed": self.source_confirmed,
             "mode": mode,
             "available_languages": list(_CANONICAL_EDITION_LANGUAGES),
+            "audio_languages": list(self.audio_languages),
             "tts_engine": eff_engine,
             "tts_engine_override": override,
             "tts_engine_choices": tts_engine_choices,
@@ -667,6 +669,8 @@ def _make_handler(fixture: _MultilingualFixtureState) -> type[BaseHTTPRequestHan
                         )
                         return
                     fixture.active_language = next_lang
+                    if next_lang not in fixture.audio_languages:
+                        fixture.audio_languages.append(next_lang)
                 if body.get("source_language"):
                     fixture.source_language = str(body["source_language"]).strip()
                     fixture.source_confirmed = True

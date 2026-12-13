@@ -641,7 +641,8 @@ def test_import_epub_and_pdf_limits_cleanup_and_no_secret_or_path_leak(
         assert st_ok == 201
         epub_proj = json.loads(raw_epub_resp.decode("utf-8"))
         assert len(epub_proj["phases"]) == 5
-        assert epub_proj["target_language"] == "vi"
+        assert epub_proj["target_language"] == "en"
+        assert epub_proj["edition"]["mode"] == "original"
         assert epub_proj["source_language"] == "en"
         assert len(epub_proj["chapters"]) == 2
         assert calls == []
@@ -779,6 +780,7 @@ def test_consent_pipeline_run_pause_resume_uncertain_and_audio_streaming(tmp_pat
                 "Origin": server.url,
                 "Content-Type": "application/octet-stream",
                 "X-File-Name": quote("Pipeline Book.epub"),
+                "X-Audio-Language": "vi",
             },
         )
         assert st_imp == 201
@@ -2328,7 +2330,9 @@ byId("project-list").children[0].children[0].click();
 await flush();
 assert.strictEqual(phaseStripEl.selected, 1, "Next incomplete phase (translate) selected on new scope");
 const translateBtns = findButtons(byId("phase-panel-translate"));
-assert.strictEqual(translateBtns.length, 1, "Phase panel must expose sole rerun button");
+assert.strictEqual(translateBtns.length, 2, "Translation must offer single-step and through-merge reruns");
+assert.strictEqual(translateBtns[1].dataset.actionKind, "rerun-from-phase");
+assert.strictEqual(translateBtns[1].disabled, true, "A pending step cannot start a rerun");
 assert.strictEqual(translateBtns[0].dataset.actionKind, "rerun");
 assert.strictEqual(translateBtns[0].disabled, true, "Pending phase rerun button must be disabled");
 // Switch to completed analyze tab -> sole rerun button is enabled and POSTs mode=single, phase=analyze, rerun=true
@@ -4681,7 +4685,7 @@ def test_append_volume_persists_scope_and_reopen_defaults_concrete_without_write
     try:
         v1 = _epub(1, 3)
         v2 = _epub(2, 2)
-        created = svc.create_project_from_upload(v1.name, v1, title="Per Volume Scope")
+        created = svc.create_project_from_upload(v1.name, v1, title="Per Volume Scope", audio_language="vi")
         pid = str(created["id"])
         assert created["selected_volume_id"] is None
         assert len(created["chapters"]) == 3

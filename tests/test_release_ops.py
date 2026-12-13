@@ -449,6 +449,9 @@ def test_wheel_metadata_pypdf_floor_entrypoints_notices_and_assets(
 
         assert "[console_scripts]" in entry_points_text
         assert "story-audiobook = story_audiobook.app:main" in entry_points_text
+        assert "story-audiobook-mcp = story_audiobook.mcp_server:main" in entry_points_text
+        assert "story_audiobook/mcp_server.py" in names
+        assert "mcp" in msg.get_all("Provides-Extra", []) and "mcp" not in reqs_by_name
         assert "[gui_scripts]" not in entry_points_text
 
         license_files = msg.get_all("License-File", [])

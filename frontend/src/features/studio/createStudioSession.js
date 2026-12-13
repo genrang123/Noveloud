@@ -21,6 +21,8 @@ import { createDrawersModule } from "./drawers.js";
 import { createProjectsModule } from "./projects.js";
 import { createPhasesModule } from "./phases.js";
 import { createOutputModule } from "./output.js";
+import { createM4bExportModule } from "./m4bExport.js";
+import { createProjectImportModule } from "./projectImport.js";
 import { createWorkspaceLoaderModule } from "./workspaceLoader.js";
 import { createRunsModule } from "./runs.js";
 import { createTtsInstallModule } from "../settings/ttsInstall.js";
@@ -171,6 +173,8 @@ export function createStudioSession(services = {}) {
   const projects = createProjectsModule(ctx);
   const phases = createPhasesModule(ctx);
   const output = createOutputModule(ctx);
+  const m4bExport = createM4bExportModule(ctx);
+  const projectImport = createProjectImportModule(ctx);
   const workspaceLoader = createWorkspaceLoaderModule(ctx);
   const runs = createRunsModule(ctx);
   const ttsInstall = createTtsInstallModule(ctx);
@@ -211,6 +215,8 @@ export function createStudioSession(services = {}) {
     projects,
     phases,
     output,
+    m4bExport,
+    projectImport,
     workspaceLoader,
     runs,
     ttsInstall,
@@ -288,7 +294,15 @@ export function createStudioSession(services = {}) {
         },
         onRunContinue: () => runs.handlePrimaryAction(),
         onRepairSpeakers: (projectId, chapterId) => runs.runSpeakerRepair(projectId, chapterId),
-        onOpenCreate: () => core.openModalWithReturnFocus(els.createDialog, { opener: els.createProjectBtn }),
+        onOpenCreate: () => {
+          const doc = core.getDoc();
+          const active = doc && doc.activeElement;
+          const emptyBox = doc && typeof doc.getElementById === "function" ? doc.getElementById("reader-empty") : null;
+          const opener = (active && emptyBox && typeof emptyBox.contains === "function" && emptyBox.contains(active))
+            ? active
+            : els.createProjectBtn;
+          core.openModalWithReturnFocus(els.createDialog, { opener });
+        },
         onSentenceMutated: editions.handleSentenceMutated,
         showToast: core.showToast,
       });
@@ -419,6 +433,30 @@ export function createStudioSession(services = {}) {
     state.settingsLoadSeq += 1;
     state.editionReqSeq += 1;
     state.chapterInclusionReqSeq += 1;
+    state.m4bExportSeq += 1;
+    state.m4bExportBusy = false;
+    state.pendingM4bExport = null;
+    state.importPreviewSeq += 1;
+    state.importSubmitSeq += 1;
+    if (state.importPreviewAbort) {
+      try {
+        state.importPreviewAbort.abort();
+      } catch (_err) {
+        // Ignore abort errors on teardown.
+      }
+      state.importPreviewAbort = null;
+    }
+    if (state.importSubmitAbort) {
+      try {
+        state.importSubmitAbort.abort();
+      } catch (_err) {
+        // Ignore abort errors on teardown.
+      }
+      state.importSubmitAbort = null;
+    }
+    state.importPreviewBusy = false;
+    state.importSubmitBusy = false;
+    state.pendingImport = null;
     state.ttsInstallMutationEpoch += 1;
     for (const eng of TTS_INSTALL_ENGINES) {
       state.ttsInstallSeq[eng] = (Number(state.ttsInstallSeq[eng]) || 0) + 1;

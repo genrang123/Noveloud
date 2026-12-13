@@ -30,6 +30,8 @@ export function WorkspacePhasePanel({
   detailText = "",
   rerunAction = null,
   onRerun,
+  fromPhaseAction = null,
+  onRerunFromPhase,
 }) {
   const detailClass =
     "phase-panel-detail" +
@@ -54,7 +56,7 @@ export function WorkspacePhasePanel({
       </div>
 
       <div className="phase-panel-actions">
-        <sakuga-action variant="icon" size="sm">
+        <sakuga-action variant="ghost" size="xs">
           <button
             type="button"
             className="phase-panel-btn phase-panel-rerun-btn"
@@ -66,8 +68,25 @@ export function WorkspacePhasePanel({
             onClick={onRerun}
           >
             <PhaseRerunIcon />
+            {rerunAction?.text}
           </button>
         </sakuga-action>
+        {fromPhaseAction ? (
+          <sakuga-action variant="ghost" size="xs" className="phase-panel-from-phase-action">
+            <button
+              type="button"
+              className="phase-panel-btn phase-panel-from-phase-btn"
+              data-action-kind="rerun-from-phase"
+              data-phase={phaseId}
+              disabled={Boolean(fromPhaseAction.disabled)}
+              aria-label={fromPhaseAction.ariaLabel}
+              title={fromPhaseAction.title}
+              onClick={onRerunFromPhase}
+            >
+              {fromPhaseAction.text}
+            </button>
+          </sakuga-action>
+        ) : null}
       </div>
     </>
   );

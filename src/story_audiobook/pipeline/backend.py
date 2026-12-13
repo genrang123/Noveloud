@@ -44,6 +44,7 @@ from ..speech.local_tts import (
     TtsConfig, TtsSession, Voice, fast_voice_catalog, model_identity, save_cached_voices,
 )
 from ..speech.reading import has_paragraph_break, pause_target, reading_breaks
+from .rerun_progress import RerunProgress, rerun_prescan
 from .script_pipeline import (
     DialogueNarratorSpeakerError,
     analyze_chapter,
@@ -425,6 +426,7 @@ class Runner:
                        language: str, voices: set[str], pause: Callable[[], bool], *,
                        progress: Callable[[str], None] | None = None,
                        force: bool = False,
+                       production_id: str | None = None,
                        emotion_voices: dict[tuple[str, str], str] | None = None,
                        voice_revisions: dict[str, str] | None = None) -> bool:
         is_omnivoice = identity.startswith('omnivoice:')
@@ -449,6 +451,14 @@ class Runner:
         if recipe is None:
             return False
         fingerprint = recipe.fingerprint
+        checkpoint = (RerunProgress(self.project, production_id, chapter.id, version)
+                      if force and production_id is not None else None)
+        if (checkpoint is not None and checkpoint.load('audio', 0, fingerprint) is not None
+                and self.project.chapter_audio_file_matches(
+                    chapter.id, version, expected_fingerprint=fingerprint,
+                    require_current=True, strict_fingerprint=True,
+                )):
+            return not pause()
         recipes = recipe.recipes
         pauses = recipe.pauses
         output = self.project.audio_path(chapter.id, version)
@@ -585,24 +595,27 @@ class Runner:
                         )
                 except OSError:
                     chapter_published_changed = True
-            self.project.save_chapter_audio_index(
-                chapter.id,
-                version,
-                audio_fingerprint=fingerprint,
-                file_size=file_size,
-                file_mtime_ns=file_mtime_ns,
-                sample_rate=encoded_audio.sample_rate,
-                frame_count=encoded_audio.frame_count,
-                peaks=encoded_audio.peaks,
-                cues=[
-                    (cue.ordinal, cue.span_id, cue.start_frame, cue.end_frame)
-                    for cue in encoded_audio.cues
-                ],
-                file_sha256=encoded_audio.file_sha256,
-                receipt_stale=chapter_published_changed,
-            )
-            if chapter_published_changed:
+            with self.project.script_transaction():
+                self.project.save_chapter_audio_index(
+                    chapter.id,
+                    version,
+                    audio_fingerprint=fingerprint,
+                    file_size=file_size,
+                    file_mtime_ns=file_mtime_ns,
+                    sample_rate=encoded_audio.sample_rate,
+                    frame_count=encoded_audio.frame_count,
+                    peaks=encoded_audio.peaks,
+                    cues=[
+                        (cue.ordinal, cue.span_id, cue.start_frame, cue.end_frame)
+                        for cue in encoded_audio.cues
+                    ],
+                    file_sha256=encoded_audio.file_sha256,
+                    receipt_stale=chapter_published_changed,
+                )
                 self.project.invalidate_audio_exports(chapter.id, version)
+                if checkpoint is not None and not chapter_published_changed:
+                    checkpoint.finish('audio', fingerprint)
+            if chapter_published_changed:
                 raise RuntimeError(
                     f'Tệp MP3 chương {output.name} đã bị thay đổi bên ngoài sau khi xuất; '
                     'không ghi nhận bản trên đĩa là hiện hành.'
@@ -617,8 +630,10 @@ class Runner:
             with self.project.script_transaction():
                 self.project.db.execute('INSERT OR REPLACE INTO audio VALUES (?,?,?,1)',
                                         (chapter.id, version, fingerprint))
-        if re_encoded:
-            self.project.invalidate_audio_exports(chapter.id, version)
+                if re_encoded:
+                    self.project.invalidate_audio_exports(chapter.id, version)
+                if checkpoint is not None:
+                    checkpoint.finish('audio', fingerprint)
         cache = self.project.output_root / 'clips'
         if cache.resolve().parent != self.project.output_root:
             raise ValueError('Thư mục WAV trỏ ra ngoài dự án.')
@@ -777,6 +792,7 @@ class Runner:
         force: bool = False,
         staged: bool = False,
         force_prescan: bool = False,
+        production_id: str | None = None,
     ) -> None:
         """Phase 1 runner: prescan eligible volumes and analyze selected chapters (0 translation/voice calls)."""
         from ..projects import volume_prescan
@@ -798,18 +814,22 @@ class Runner:
                     lambda c: analyze_chapter(
                         self.project, c, chat, version=target,
                         retry_uncertain=retry_uncertain, pause=pause, progress=progress,
-                        force=force, staged=staged,
+                        force=force, staged=staged, production_id=production_id,
                     ),
                     preserve_done_on_abort=staged,
                 )
                 if pause() or any(self.project.status(c.id, 'analyze', '') != 'done' for c in jobs):
                     return
                 continue
-            if not volume_prescan.prescan_volume(
-                self.project, volume_id, chat,
-                retry_uncertain=retry_uncertain, pause=pause, progress=progress,
-                force=force_prescan,
-            ) or pause():
+            if force_prescan and production_id is not None:
+                scanned = rerun_prescan(self.project, volume_id, chat, production_id, retry_uncertain, pause, progress)
+            else:
+                scanned = volume_prescan.prescan_volume(
+                    self.project, volume_id, chat,
+                    retry_uncertain=retry_uncertain, pause=pause, progress=progress,
+                    force=force_prescan,
+                )
+            if not scanned or pause():
                 return
             concurrency = self._chapter_concurrency()
             context = self._build_volume_context(volume_id, target)
@@ -817,7 +837,7 @@ class Runner:
                 jobs, chat, target, concurrency, context,
                 retry_uncertain, pause, progress,
                 phase='analyze', run_kind='analyze', run_version='',
-                force=force, staged=staged,
+                force=force, staged=staged, production_id=production_id,
             ):
                 return
 
@@ -832,6 +852,7 @@ class Runner:
         version: str | None = None,
         force: bool = False,
         staged: bool = False,
+        production_id: str | None = None,
     ) -> None:
         """Phase 2 runner: translate persisted Phase-1 spans (0 analyze/prescan/reconcile/voice calls)."""
         selected = sorted((c for c in chapters if c.included and c.text.strip()), key=lambda c: (c.volume_id, c.id))
@@ -856,7 +877,7 @@ class Runner:
                     lambda c: translate_chapter(
                         self.project, c, None, version=target,
                         retry_uncertain=retry_uncertain, pause=pause, progress=progress,
-                        force=force, staged=staged,
+                        force=force, staged=staged, production_id=production_id,
                     ),
                     preserve_done_on_abort=staged,
                 )
@@ -870,7 +891,7 @@ class Runner:
                     lambda c: translate_chapter(
                         self.project, c, chat, version=target,
                         retry_uncertain=retry_uncertain, pause=pause, progress=progress,
-                        force=force, staged=staged,
+                        force=force, staged=staged, production_id=production_id,
                     ),
                     preserve_done_on_abort=staged,
                 )
@@ -882,7 +903,7 @@ class Runner:
                 jobs, chat, target, concurrency, context,
                 retry_uncertain, pause, progress,
                 phase='translate', run_kind='translate', run_version=target,
-                force=force, staged=staged,
+                force=force, staged=staged, production_id=production_id,
             ):
                 return
 
@@ -902,6 +923,7 @@ class Runner:
         run_version: str = '',
         force: bool = False,
         staged: bool = False,
+        production_id: str | None = None,
     ) -> bool:
         stopped = Event()
 
@@ -932,13 +954,13 @@ class Runner:
                             done = translate_chapter(
                                 worker, chapter, chat, version=version, context=context,
                                 retry_uncertain=retry_uncertain, pause=pause, progress=progress,
-                                force=force, staged=staged,
+                                force=force, staged=staged, production_id=production_id,
                             )
                         else:
                             done = analyze_chapter(
                                 worker, chapter, chat, version=version, context=context,
                                 retry_uncertain=retry_uncertain, pause=pause, progress=progress,
-                                force=force, staged=staged,
+                                force=force, staged=staged, production_id=production_id,
                             )
                     except UncertainError:
                         stopped.set()

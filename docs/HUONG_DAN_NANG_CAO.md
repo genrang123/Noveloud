@@ -97,7 +97,7 @@ Kiểm tra sau nâng cấp:
 2. **Thư viện mặc định và fallback cấu hình desktop:** Khi chạy bản web với thư viện mặc định (`Documents\StoryAudiobook` qua Windows Known Folder), ứng dụng tự đọc fallback cấu hình desktop cũ qua Windows Registry (`winreg`) nếu chưa có `<library_dir>/web-settings.json`, đồng thời đọc lại khóa API từ **Windows Credential Manager** theo URL đã chuẩn hoá.
 3. **Thư viện tùy chỉnh (`--library`) cô lập cấu hình:** Khi bạn truyền `--library "<đường dẫn>"`, bản web dùng tệp `<library_dir>/web-settings.json` riêng của thư viện đó, không lấy fallback từ cấu hình desktop mặc định.
 4. **Dự án từng lưu ngoài thư viện mặc định (`projects/recent` cũ):** Bản web **không tự động nhập hoặc mở** các dự án nằm trong danh sách `projects/recent` cũ trỏ ra ngoài thư viện. Nếu trước đây bạn lưu dự án ở thư mục khác, hãy truyền `--library "<thư-mục-cha-của-dự-án>"` khi khởi chạy (nếu thư mục cha chỉ chứa các thư mục dự án phù hợp) hoặc sao chép thư mục dự án vào trong `Documents\StoryAudiobook`.
-5. **Quy trình thống nhất và không cấp quyền AI ngầm:** Bản web Studio đã thống nhất toàn bộ công việc vào **quy trình 5 bước** (không còn chuyển đổi chế độ Nhanh / Chuyên nghiệp). Khi mở lại dự án cũ — kể cả dự án từng tạo ở chế độ Chuyên nghiệp hay Nhanh trước đây — toàn bộ tiến độ, bản dịch, danh bạ nhân vật, phân vai và tệp MP3 đã lưu trong SQLite đều được giữ nguyên. Bản web không tự động chạy tiếp khi mở dự án, không tự cấp quyền gửi AI (nếu máy chủ AI thay đổi hoặc chưa cấp quyền cho dự án đó, ứng dụng sẽ hỏi xác nhận rõ ràng), và không tự động gửi lại các yêu cầu AI đang ở trạng thái chưa rõ kết quả (luôn yêu cầu xác nhận bằng mã dùng 1 lần `retry_token`).
+5. **Quy trình thống nhất và không cấp quyền AI ngầm:** Bản web Studio đã thống nhất toàn bộ công việc vào **quy trình theo ngôn ngữ bản audio** (không còn chuyển đổi chế độ Nhanh / Chuyên nghiệp). Khi mở lại dự án cũ — kể cả dự án từng tạo ở chế độ Chuyên nghiệp hay Nhanh trước đây — toàn bộ tiến độ, bản dịch, danh bạ nhân vật, phân vai và tệp MP3 đã lưu trong SQLite đều được giữ nguyên. Bản web không tự động chạy tiếp khi mở dự án, không tự cấp quyền gửi AI (nếu máy chủ AI thay đổi hoặc chưa cấp quyền cho dự án đó, ứng dụng sẽ hỏi xác nhận rõ ràng), và không tự động gửi lại các yêu cầu AI đang ở trạng thái chưa rõ kết quả (luôn yêu cầu xác nhận bằng mã dùng 1 lần `retry_token`).
 
 ## Quản lý thư viện, nhiều tập và phiên bản
 
@@ -119,7 +119,9 @@ Trong dự án đang mở trên web, bạn có thể dùng nút **Thêm tập…
 Mỗi dự án hỗ trợ nhiều phiên bản độc lập (lưu danh mục tại `.project-runs/catalog.sqlite3`). Mỗi phiên bản chứa đủ mọi tập EPUB/PDF và kết quả xử lý riêng, không phải lịch sử riêng của từng tập; lịch sử từng tập từ dự án cũ không tự ghép thành phiên bản dự án phỏng đoán:
 
 - Tạo phiên bản mới giữ nguyên tệp nguồn, bản nguồn đã sửa, cấu hình và quyền gửi máy chủ, nhưng tạo trạng thái sạch cho mọi tập (không lấy lại phân tích, bản dịch, danh bạ, giọng hay trạng thái duyệt từ phiên bản cũ) và không gọi API hay tự chạy.
-- Chạy lại từ đầu một tập chỉ xóa kết quả của riêng tập đó (gồm bản dịch, phân vai sửa tay, MP3, trạng thái duyệt và các mục danh bạ phát sinh từ tập đó) rồi chạy lại từ phase 1, giữ nguyên nguồn, các tập khác và các phiên bản khác. Với dữ liệu cũ chưa lưu nguồn gốc thay đổi danh bạ theo từng tập, ứng dụng chỉ dọn những nhân vật có bằng chứng trong tập đó và giữ lại hồ sơ không rõ nguồn gốc để tránh xóa nhầm.
+- **Chạy lại toàn bộ** bắt đầu từ Phân tích và chạy đến Ghép audio trong phạm vi đang chọn. Nếu chọn Tập 2 thì chỉ các chương đang bật của Tập 2 được xử lý. Chọn toàn truyện nếu muốn chạy tất cả các tập. Bản đọc nguyên tác bỏ qua dịch. Phân tích nhân vật được dùng chung nên kết quả mới có thể ảnh hưởng đến các bản ngôn ngữ khác.
+- **Chỉ chạy lại bước này** dừng sau bước đang chọn. Ở các bước giữa, **Chạy lại từ bước này** chạy tiếp đến khi ghép xong MP3. Ví dụ, chọn từ Dịch để dịch lại, gán giọng, tạo audio và ghép MP3 mà không phân tích lại. Nếu chỉ chạy lại Dịch thì quy trình dừng sau khi dịch. Các bước sau có thể cần cập nhật nếu nội dung thay đổi.
+- Chạy lại có thể phát sinh phí AI và thay thế kết quả đã tạo. Studio tuân theo các quy tắc hiện có về giọng khóa, đồng bộ giọng giữa các tập và giữ bản dịch sửa tay. Muốn lưu độc lập toàn bộ kết quả trước khi làm lại, hãy tạo phiên bản dự án mới.
 - Phiên bản gốc bảo toàn CSDL, nguồn và tệp xuất cũ; mỗi dự án luôn giữ ít nhất một phiên bản chính.
 
 - Trên giao diện web hiện tại, nếu dự án đã có nhiều phiên bản trong `.project-runs/catalog.sqlite3`, bộ chọn phiên bản trong cột chương cho phép **chuyển đổi qua lại giữa các phiên bản có sẵn** và bảo vệ chống ghi nhầm khi mở nhiều tab (409 nếu tab đang hiển thị phiên bản cũ).
@@ -132,7 +134,7 @@ Mỗi dự án hỗ trợ nhiều phiên bản độc lập (lưu danh mục t�
 
 Khi mở dự án tạo bằng phiên bản cũ hơn, lõi SQLite tự nâng cấu trúc dữ liệu và giữ các chương hiện có ở tập 1. Nên sao lưu cả thư mục dự án trước khi nâng cấp.
 
-## Giao diện web Studio 4 cột nền sáng, quy trình 5 bước và đầu ra audio
+## Giao diện web Studio 4 cột nền sáng và đầu ra audio
 
 Giao diện web dùng ngôn ngữ **Studio 4 cột nền sáng** (`#1E193B` thanh dự án bên trái, `#FFFFFF` ba cột nội dung với đường kẻ mảnh `#ECEEF0`, nút chính `#5D36FE`, badge `Active` `#E9F7F2` / `#406756`, bộ 9 component Sakuga dùng chung tuân thủ nghiêm CSP `style-src 'self'`, chi tiết tại [DESIGN.md](../DESIGN.md)).
 
@@ -143,17 +145,21 @@ Giao diện web dùng ngôn ngữ **Studio 4 cột nền sáng** (`#1E193B` than
 - **Cột 1 — Thanh dự án (`#1E193B`):** Biểu tượng Story Audiobook, nút **`+ Tạo`** (`#5D36FE`) mở hộp thoại nhập EPUB/PDF cục bộ, danh sách tile dự án đang mở/đã lưu và nút bánh răng **Cài đặt** ở chân cột.
 - **Cột 2 — Tập & Danh sách chương (`Tập`):** Bộ chọn tập (`<sakuga-select>`), nút **`+`** để thêm tập EPUB/PDF mới vào dự án hiện tại, và danh sách chương hiển thị thời lượng và số từ. Bấm tên chương để hiện **Bỏ qua chương**. Chương đã bỏ qua vẫn nằm trong danh sách và có nút **Đưa vào lại**. Lựa chọn áp dụng cho tập và phiên bản đang mở, giữ lại văn bản, bản sửa và MP3 có sẵn.
 - **Cột 3 — Khung đọc & Biên tập câu thoại, Thanh bản ngôn ngữ & Trình phát sóng âm:**
-  - Phần đầu hiển thị tên dự án, tập/chương, nút **Bỏ qua chương / Đưa vào lại**, thanh **Bản ngôn ngữ** (chọn một trong **14 bản ngôn ngữ đích**: `vi`, `en`, `zh`, `ja`, `ko`, `fr`, `de`, `es`, `it`, `pt`, `ru`, `hi`, `th`, `id` với 0 lượt AI khi duyệt; xác nhận **ngôn ngữ gốc của tập** tách biệt — tự đọc từ metadata `<dc:language>` của từng tập EPUB, hoặc chọn/nhập tay mã BCP47 bất kỳ như `ja`, `fr`, `th`, `ar`, `pt-BR`, `en-GB`, `zh-Hant` cho PDF hoặc EPUB chưa rõ ngôn ngữ gốc), thanh **5 bước Studio** (`1. Phân tích`, `2. Dịch`, `3. Gán giọng`, `4. Tạo audio`, `5. Ghép audio`) và các điều khiển của bước đang chọn.
+  - Phần đầu hiển thị tên dự án, tập/chương, nút **Bỏ qua chương / Đưa vào lại**, thanh **Bản âm thanh** (mở bản đã lưu hoặc thêm một trong **14 ngôn ngữ audio**: `vi`, `en`, `zh`, `ja`, `ko`, `fr`, `de`, `es`, `it`, `pt`, `ru`, `hi`, `th`, `id` với 0 lượt AI khi duyệt; xác nhận **ngôn ngữ gốc của tập** tách biệt — tự đọc từ metadata `<dc:language>` của từng tập EPUB, hoặc chọn/nhập tay mã BCP47 bất kỳ như `ja`, `fr`, `th`, `ar`, `pt-BR`, `en-GB`, `zh-Hant` cho PDF hoặc EPUB chưa rõ ngôn ngữ gốc), thanh **các bước Studio** (ẩn bước dịch cho nguyên tác) (`1. Phân tích`, `2. Dịch`, `3. Gán giọng`, `4. Tạo audio`, `5. Ghép audio`) và các điều khiển của bước đang chọn.
   - Khung cuộn giữa hiển thị thẻ câu thoại đã dịch hoàn tất (hoặc bản gốc đã phân tích ở chế độ **Đọc nguyên tác** giữ nguyên chính tả/chữ viết gốc) với phân trang cửa sổ mượt (`<= 150` thẻ gắn DOM cùng lúc) cho chương dài. Ở từng câu (trong cả khung đọc và bước **2. Dịch** đối chiếu song song), bạn có thể bấm **Sửa câu**, nghe thử đúng câu đã sửa (**Nghe câu đã sửa** / **Nghe thử câu**), và khi nguyên tác thay đổi sau lần sửa tay sẽ thấy nhãn **Cần xem lại** để chọn **Giữ bản sửa** hoặc **Nhận bản dịch mới**. Bước **3. Gán giọng** hiển thị danh sách nhân vật kèm nghe thử giọng cục bộ và tùy chọn **Dùng một giọng cho cả cuốn** (có nghe thử đoạn thoại và hộp xác nhận trước khi ghi đè các vai đã gán).
   - Trình phát sóng âm cố định đáy gồm sóng âm `<canvas>` + thanh tua bàn phím/chuột, nút **`↺15 / ▶⏸ / ↻15`**, đồng hồ `tabular-nums`, popover âm lượng `<sakuga-slider>`, bộ chọn **`Tốc độ phát`** (`x0.75..x2.0`), **`Tự cuộn`** (`Bật`/`Tắt`), phát từng đoạn thoại và nút tải MP3 gắn rõ từng bản ngôn ngữ (từng chương, tệp gộp hoặc **Bản xuất trước**).
 - **Cột 4 — Xuất đầu ra & Danh sách giọng (`Giọng đọc`):** Nút chính **Bắt đầu** hoặc **Tiếp tục** (chạy một bản ngôn ngữ mỗi lượt), công tắc **Tự động**, nút **Mở thư mục MP3 cục bộ**, nút **Tạm dừng** khi đang chạy, nút **Nghe MP3 gộp** và **Tải MP3 gộp** gắn rõ ngôn ngữ khi bản gộp đã sẵn sàng, khung **Bản xuất trước** cùng nhãn **Cần tạo lại** khi nội dung hoặc giọng thay đổi sau lần xuất trước, hộp tiến độ chỉ hiện khi đang chạy hoặc có cảnh báo, và mục **`Giọng đọc`** hiển thị avatar SVG cục bộ cùng nút **`Gán giọng` / `Đổi giọng`**.
 
-### Quy trình 5 bước thống nhất & Sản xuất đa ngôn ngữ nguồn → đích
+### Tạo bản audio nguyên tác và bản dịch của cùng một sách
+
+Khi tạo dự án, chọn EPUB hoặc PDF rồi xác nhận **Ngôn ngữ sách** và **Ngôn ngữ bản âm thanh**. Lựa chọn **Giống ngôn ngữ sách** cập nhật theo ngôn ngữ nguồn. Bấm **Tạo bản âm thanh** để mở sách trong Studio. Nếu chọn riêng một ngôn ngữ audio, Studio giữ lựa chọn đó khi bạn sửa ngôn ngữ sách. Bản nguyên tác hiển thị bốn bước — phân tích, gán giọng, tạo audio và ghép. Bản dịch có thêm bước dịch.
+
+Trong Studio, chọn **Thêm ngôn ngữ** để tạo bản audio khác từ cùng một sách. Mở lại bản đã lưu bằng bộ chọn bản audio. Mỗi ngôn ngữ có giọng, tiến độ và tệp xuất riêng.
 
 1. **Phân biệt ngôn ngữ gốc của tập và 14 bản đích:**
    - **Ngôn ngữ gốc của tập (đầu vào):** Tự động nhận từ metadata EPUB từng tập hoặc xác nhận thủ công khi nhập PDF / EPUB thiếu thẻ ngôn ngữ. Hỗ trợ mọi mã BCP47 hợp lệ (kể cả ngôn ngữ không nằm trong 14 bản đầu ra như `ar`).
-   - **14 bản ngôn ngữ đích (đầu ra):** `vi` (mặc định), `en`, `zh`, `ja`, `ko`, `fr`, `de`, `es`, `it`, `pt`, `ru`, `hi`, `th`, `id`. Studio hỗ trợ **dịch trực tiếp giữa các cặp ngôn ngữ không qua tiếng Anh trung gian** — ví dụ nguyên tác tiếng Nhật → tiếng Pháp (`ja → fr`), tiếng Pháp → tiếng Hàn (`fr → ko`), tiếng Thái (xác nhận tay) → tiếng Indonesia (`th → id`). Khi ngôn ngữ gốc của tập trùng bản đích, Studio tự chuyển sang chế độ **Đọc nguyên tác** và bỏ qua bước 2.
-2. **Các bước chạy từ dịch tới tải MP3:**
+   - **14 ngôn ngữ audio (đầu ra):** `vi`, `en`, `zh`, `ja`, `ko`, `fr`, `de`, `es`, `it`, `pt`, `ru`, `hi`, `th`, `id`. Studio hỗ trợ **dịch trực tiếp giữa các cặp ngôn ngữ không qua tiếng Anh trung gian** — ví dụ nguyên tác tiếng Nhật → tiếng Pháp (`ja → fr`), tiếng Pháp → tiếng Hàn (`fr → ko`), tiếng Thái (xác nhận tay) → tiếng Indonesia (`th → id`). Khi ngôn ngữ gốc của tập trùng bản đích, Studio tự chuyển sang chế độ **Đọc nguyên tác** và bỏ qua bước 2.
+2. **Các bước của bản dịch từ phân tích đến tải MP3:**
    1. **Bước 1 (`1. Phân tích`):** Nhận diện danh bạ nhân vật, ngôi kể, phân đoạn và người nói (hỗ trợ nút **Sửa người nói chương này** khi phát hiện đoạn thoại bị gắn `SYS_NARRATOR` mà vẫn bảo toàn bản dịch hiện có). Kết quả phân tích được tái sử dụng cho mọi bản ngôn ngữ khác của cùng tập mà không cần gọi AI phân tích lại.
    2. **Bước 2 (`2. Dịch`):** Dịch kịch bản trực tiếp từ ngôn ngữ gốc của tập sang bản ngôn ngữ đích đang chọn (ví dụ `vi`, `ja`, `fr`, `ko`, `id`…) trên các phân đoạn đã lưu và cho phép xem đối chiếu song song, sửa từng câu và nghe thử đúng câu đã sửa. Trước lần gửi AI đầu tiên của máy chủ/bản ngôn ngữ, Studio luôn mở hộp thoại xác nhận quyền gửi ghi rõ bản ngôn ngữ đích, chế độ, địa chỉ máy chủ và mô hình (không gọi mô hình bên ngoài).
    3. **Bước 3 (`3. Gán giọng`):** Chọn bộ đọc cục bộ tương thích trong **Cài đặt → Giọng đọc & FFmpeg** hoặc chọn riêng **Bộ đọc bản này** trong khu vực **Giọng đọc** (ví dụ **eSpeak NG 1.52.0** cho cả 11 bản mới và `en`/`zh`, hoặc **OmniVoice** khi đã có giọng mẫu gắn đúng ngôn ngữ đích). Gán giọng hợp lệ từ danh mục cục bộ theo chiến lược **AI đề xuất** hoặc **Gán cục bộ (0 phí AI)**, đồng thời hỗ trợ nghe thử giọng, **Dùng một giọng cho cả cuốn** (có xác nhận ghi đè) và **`Gán giọng` / `Đổi giọng`** thủ công. Studio **không bao giờ tự thay bằng giọng của ngôn ngữ khác**.
@@ -173,6 +179,12 @@ Khi phân tích nguyên văn hoặc dịch, AI có thể gợi ý nghỉ ngắn 
 Với dự án cũ, hãy mở bằng phiên bản mới rồi chạy lại bước phân tích hoặc dịch để lấy gợi ý ngắt nghỉ trước khi tạo lại audio. Đoạn dịch đã sửa tay không bị ghi đè; nếu bạn đổi nội dung một đoạn, gợi ý cũ của đoạn đó bị bỏ về mức mặc định. Các clip WAV trùng văn bản, giọng, mô hình và ngôn ngữ được tái sử dụng; đổi riêng mức nghỉ không phải đọc lại.
 
 Khi tạo audio trên **bản web** (`keep_chapter_files=True`), ứng dụng giữ **cả tệp MP3 từng chương lẫn tệp MP3 gộp** cho phạm vi vừa chạy (`audio/vi/tap-0001.mp3` khi chạy theo tập hoặc `audio/vi/toan-bo.mp3` khi chạy cả bộ), giúp bạn nghe/tải từng chương riêng hoặc nghe liền mạch toàn tập, đồng thời dọn các clip WAV tạm sau khi xuất MP3 chương. Riêng các dự án cũ đã hoàn tất bằng bản desktop cũ trước đây có thể chỉ còn tệp MP3 gộp (hiển thị nhãn **Chỉ có trong tệp gộp** và vẫn nghe/tải bản gộp trực tiếp). Nếu tạm dừng hoặc gặp lỗi giữa chừng, ứng dụng giữ phần đã tạo để chạy tiếp và không xóa tệp MP3 cuối cũ. Khi bạn đổi giọng hoặc sửa chữ ở một chương, chỉ chương chịu ảnh hưởng bị đánh dấu cần tạo lại MP3; MP3 cũ vẫn nghe được cho đến khi bản mới tạo xong.
+
+### Xuất M4B có mục lục chương và ảnh bìa
+
+Chọn ấn bản và tập muốn giao, rồi kiểm tra nút tải MP3 gộp ở cột kết quả. Khi có bản gộp hiện hành, bấm **Xuất M4B**. Studio tự điền tên sách và dùng ảnh JPEG hoặc PNG được đánh dấu là bìa trong EPUB của tập đã chọn. Khi xuất toàn bộ truyện, Studio lấy thông tin từ tập đầu tiên. Nếu nguồn thiếu tiêu đề, Studio điền tên dự án. Nếu thiếu bìa phù hợp, tệp M4B vẫn xuất được và không có bìa nhúng. Bạn có thể sửa tên, chọn ảnh khác (JPEG hoặc PNG tối đa 5 MiB), hoặc thêm tác giả và người đọc. Sau khi xuất xong, mở tệp `.m4b` bằng trình nghe audiobook và chọn một chương từ mục lục.
+
+Bước này mã hóa lại bản MP3 đã ghép thành AAC ngay trên máy, dùng FFmpeg và FFprobe. Với thư viện cũ chỉ còn tệp gộp, nếu Studio báo thiếu mốc chương, hãy tạo lại audio từng chương và ghép lại đúng tập hoặc toàn bộ truyện trước khi xuất M4B.
 
 ## Nhân vật, danh tính và xưng hô theo người nghe
 
@@ -283,19 +295,33 @@ Các thông số kết nối AI được quản lý trực tiếp trong thẻ **
 | Đổi mô hình hoặc máy chủ | Đổi mô hình, máy chủ, định dạng JSON hay streaming không làm mất bản pre-scan còn hợp lệ của phiên bản đang mở (kể cả bản lưu từ phiên bản trước). Chạy tiếp dùng cấu hình mới cho phần còn dở; chỉ cần quét lại khi đổi nguồn, tạo phiên bản mới hoặc chạy lại cả bước/tập. Máy chủ mới vẫn cần cấp quyền gửi. |
 | Tương thích 9router | Gửi cấu trúc JSON ngay trong hướng dẫn cho mô hình kể cả ở chế độ `json_schema`, tự bỏ khung Markdown bao ngoài trước khi đọc JSON, vẫn từ chối dữ liệu sai cấu trúc. |
 
-### Tách hai lượt Phân đoạn và Dịch
+### Phân đoạn toàn chương và dịch theo nhóm
 
-Mỗi chương gửi hai yêu cầu tách biệt, đều gửi nguồn toàn chương và không tự chia nhỏ khi vượt giới hạn mô hình:
+Studio phân tích toàn chương trước khi dịch. Bản đọc nguyên tác bỏ qua bước dịch.
 
 1. Lượt **Phân đoạn** trả ranh giới câu, loại đoạn, người nói, người nghe, cảm xúc và bằng chứng (không trả bản dịch). Output dùng mã ngắn riêng từng request như `c1`, `c2`, `n` rồi ứng dụng mở rộng về ID thật trước khi kiểm tra và lưu. Mô hình có thể lược bỏ cảm xúc `neutral`, người nghe chưa rõ và các mảng dữ kiện/bí danh/nghỉ rỗng. Nếu pre-scan đã chốt POV cho chương, mô hình không cần lặp POV ở từng đoạn, nhưng nếu trả thêm thì phải khớp đầy đủ.
-2. Lượt **Dịch** chỉ trả `id` và `text_vi` dựa trên các phân đoạn đã lưu, không được đổi metadata hay ranh giới đoạn. Vì phân đoạn đã lưu sẵn trước khi dịch, tạm dừng hoặc lỗi dịch không phải phân đoạn lại. Receipt lưu ID thật nên bản hoàn tất không cần gửi lại khi đổi định dạng JSON; bản dịch từ kịch bản cũ vẫn tái sử dụng và lỗi metadata được sửa riêng.
+2. Bước **Dịch** chỉ trả `id` và `text_vi` cho các phân đoạn đã chốt. Chương ngắn có thể dịch trong một lượt. Với chương dài, Studio dịch tuần tự từng nhóm, thường khoảng 40 đoạn, tối đa 50. Studio ưu tiên ranh giới cảnh và tránh ngắt hội thoại. Nhóm có thể nhỏ hơn khi văn bản dài. Một đoạn đã gán vai luôn được giữ liền mạch.
+
+Studio vẫn đọc toàn tập khi quét trước và gửi đầy đủ các câu của chương khi phân tích. Khi đối chiếu nhân vật tạm, Studio giữ cả danh bạ và gửi các đoạn có liên quan, gồm những lần xuất hiện của tên, mô tả, bằng chứng và hai đoạn lân cận mỗi bên. Nếu không xác định được vị trí, bằng chứng quá dày hoặc chương ngắn, Studio gửi cả chương. Studio kiểm tra trích dẫn và danh tính trên nguyên tác đầy đủ.
+
+Khi dịch, mỗi đoạn chỉ xuất hiện một lần cùng mã đoạn, người nói và thông tin cần thiết về người nghe, cảm xúc và góc nhìn. Studio giữ thuật ngữ, cách xưng hô, văn phong, bản sửa tay và ngữ cảnh tập, chương. Với chương dài, mỗi nhóm nhận các hồ sơ nhân vật được tham chiếu hoặc có tên, bí danh trong ngữ cảnh. Studio thường gửi 5 đoạn dịch liền trước và 5 đoạn nguyên tác tiếp theo, tối đa 10 mỗi phía khi lời thoại ngắn, có giới hạn độ dài. Khi đã có đủ văn bản dịch gần đó, Studio bỏ mẫu văn phong của chương trước. Các chương khác nhau vẫn có thể dịch song song.
+
+Khi **Tạm dừng** hoặc gặp lỗi, bấm **Tiếp tục** để dùng lại nhóm hợp lệ và xử lý phần còn thiếu. Một nhóm bị từ chối có thể phải gửi lại và phát sinh phí. Nếu chưa rõ máy chủ đã xử lý yêu cầu hay chưa, Studio cần bạn xác nhận. **Chạy lại** là yêu cầu tạo kết quả mới. Bản dịch đã sửa tay được giữ nguyên. Studio chỉ áp dụng bản dịch mới sau khi ghép đủ nhóm trong chương.
+
+Studio kiểm tra ID, số đoạn và nội dung trống. Nếu chỉ nhầm tên trường `text` thay cho `text_vi`, Studio chuẩn hóa tên trường rồi kiểm tra lại. Studio cũng so sánh độ dài nhiều đoạn liên tiếp để phát hiện dấu hiệu lệch lời. Phép kiểm tra này không đánh giá được đầy đủ nghĩa của bản dịch. Bạn vẫn có thể đối chiếu với nguyên tác trước khi tạo giọng đọc.
 
 Nếu AI trả bản dịch theo từng câu nguồn thay vì từng phân đoạn, ứng dụng tự ghép theo ranh giới câu đã chốt (giữ nguyên người nói, POV và cảm xúc) khi và chỉ khi đủ mọi ID câu nguồn đúng thứ tự, không thiếu, không lặp và không có bản dịch rỗng. Phản hồi theo câu đã lưu do lỗi này cũng được kiểm tra lại khi bạn bấm tiếp tục nếu ngữ cảnh còn khớp; các trường hợp thừa hoặc thiếu ID khác vẫn bị từ chối.
 
 <details>
 <summary>Quy tắc thử lại mạng, sửa lỗi tự động (tối đa 4 lượt) và kiểm tra trước TTS</summary>
 
+Khi phản hồi dịch có thêm đúng trường cấp cao nhất `invalid: false`, Studio bỏ cờ này rồi kiểm tra cấu trúc, ID, thứ tự, nội dung và độ khớp với nguồn như thường lệ. Cờ `invalid: true`, các giá trị sai kiểu và các trường lạ khác vẫn bị từ chối. Nút **Tiếp tục** áp dụng cùng quy tắc cho phản hồi đã lưu có ngữ cảnh còn khớp.
+
 #### Lỗi kết nối và tạm dừng
+
+Mỗi lần thiết lập kết nối có tối đa 20 giây cho DNS, TCP và TLS. Sau khi kết nối, thời gian chờ dữ liệu AI mặc định là 300 giây cho mỗi lần đọc. Một luồng SSE vẫn có thể chạy lâu hơn nếu dữ liệu tiếp tục về.
+
+Khi tác vụ dừng vì lỗi AI, mở **Giọng & Xuất** để xem chương và nhóm bị ảnh hưởng. **Kết nối** đo thời gian thiết lập kết nối. **Chờ HTTP** đo thời gian từ lúc gửi xong đến lúc nhận phần đầu phản hồi hoặc gặp lỗi trong khi chờ. Nếu nhiều chương gặp lỗi cùng lúc, Studio liệt kê riêng từng yêu cầu còn lỗi, ưu tiên yêu cầu cần xác nhận. Mở lịch sử token để xem từng lần thử, kể cả những lần kết nối lại thành công.
 
 Lỗi mạng trước khi gửi được tự thử lại tối đa 3 lần sau lần đầu, chờ 1 giây giữa mỗi lượt. Nếu yêu cầu đã gửi mà hết thời gian chờ hoặc mất kết nối, ứng dụng dừng và hỏi xác nhận trước khi gửi lại (áp dụng cho mọi máy chủ và mọi chế độ). Lỗi HTTP không tự thử lại.
 
@@ -307,13 +333,17 @@ Tổng lượt tạo mới và sửa tự động giới hạn 4 lượt (mỗi 
 
 JSON đọc được nhưng sai trường hoặc ID chỉ gửi lại các trường được phép sửa, bảng mã nhân vật và tối đa 4 trích đoạn nguồn ngắn (không gửi lại cả chương, không cho sửa bản dịch). Mọi bản sửa đều qua kiểm tra đầy đủ schema, ID, POV, bằng chứng và độ phủ câu. Kết quả cần sửa và số lượt được lưu để tiếp tục sau khi tạm dừng, mở lại hoặc đổi mô hình. Phản hồi bị cắt hoặc lỗi không thể sửa an toàn sẽ dừng trước TTS. Nhật ký tiến trình ghi riêng thời gian kiểm tra dữ liệu và lưu kịch bản.
 
+Khi ranh giới giữa lời kể và lời thoại bị trùng hoặc thiếu một câu, Studio đối chiếu với dấu thoại trong nguyên tác. Nếu xác định được trọn câu thoại, Studio chỉnh ranh giới ngay trên máy và có thể tách lời dẫn xen giữa hai câu thoại về giọng kể. Bấm **Tiếp tục** để kiểm tra lại phản hồi đã lưu khi ngữ cảnh còn khớp.
+
+Nếu còn tối đa bốn vị trí chưa rõ, Studio có thể hỏi AI câu đó thuộc đoạn trước hay đoạn sau. Mỗi vị trí chỉ gửi câu đang xét và hai câu liền kề, mỗi câu tối đa 1.200 ký tự. Lượt hỏi này có thể tính phí. Studio giữ nguyên đoạn sửa tay và dừng nếu không thể xác định ranh giới an toàn. Mọi câu phải xuất hiện đúng một lần, theo thứ tự gốc, trước khi chuyển sang bước tiếp theo.
+
 #### Kiểm tra người nghe (`addressee`)
 
 Loại `character` phải đi kèm ID cá nhân; `group`, `self`, `unknown` phải để ID `null`. Ứng dụng tự chuẩn hóa không gọi AI khi `group` đi kèm mã đám đông hoặc `self` đi kèm đúng ID người nói. Các cặp mâu thuẫn khác được sửa riêng theo nguồn; ứng dụng không tự bỏ ID cá nhân hay sửa bản dịch. Lượt phân đoạn và lượt dịch có trạng thái chưa rõ và bộ đếm lượt sửa riêng.
 
 #### Sửa căn cứ pre-scan (chung hạn mức 4 lượt)
 
-Khi pre-scan thiếu trích dẫn nguyên văn hoặc thiếu bằng chứng cho tên/bí danh, ứng dụng giữ kết quả quét và chỉ yêu cầu bổ sung căn cứ cùng trích đoạn nguồn giới hạn (không gửi lại toàn chương hay toàn tập; không cho sửa tên, bí danh, dữ liệu nhân vật hay POV trong lượt này). Tạm dừng và mở lại vẫn tiếp tục sửa căn cứ; chạy lại cả bước chuẩn bị hoặc chạy lại từ đầu tập sẽ bỏ bản đang sửa để quét lại từ đầu.
+Khi pre-scan thiếu trích dẫn nguyên văn hoặc thiếu bằng chứng cho tên/bí danh, ứng dụng giữ kết quả quét và chỉ yêu cầu bổ sung căn cứ cùng trích đoạn nguồn giới hạn (không gửi lại toàn chương hay toàn tập; không cho sửa tên, bí danh, dữ liệu nhân vật hay POV trong lượt này). Với lượt chạy thông thường, tạm dừng và mở lại vẫn tiếp tục sửa căn cứ. Khi chủ động chạy lại, Studio lưu mốc sau khi quét xong tập. Nếu ngắt giữa lúc sửa căn cứ, lần tiếp tục có thể cần quét lại tập đó.
 
 #### Đối chiếu POV ngôi thứ nhất chưa rõ danh tính
 
@@ -335,11 +365,17 @@ Trước khi gọi bộ đọc cục bộ, ứng dụng kiểm tra lại toàn b
 
 ### Xem thống kê token
 
-Trên giao diện web, bạn có thể xem tổng hợp token AI (Vào / Ra / Tổng và bảng tách theo loại yêu cầu) trong thẻ **Trạng thái & Token** trên trang **Cài đặt**, mở từ bánh răng ở chân cột bên trái (kể cả khi đang có tác vụ chạy nền). Bảng chi tiết 100 request tốn token nhất hiện vẫn lưu đầy đủ trong `token-usage.db` và chưa hiển thị trực tiếp trên giao diện web.
+Trong **Cài đặt → Trạng thái & Token**, mở **Lịch sử từng lần chạy**. Mặc định, thẻ **Lần sản xuất** cộng token của các lần thực thi cùng phạm vi. Nhấn tên bước để lọc yêu cầu hoặc mở danh sách lần thực thi để tra từng lần bắt đầu, tạm dừng và tiếp tục. Nhấn **Đối chiếu** ở một lần sản xuất khác để xem A và B. Dùng **Từng lần chạy** nếu muốn đối chiếu riêng từng tác vụ, bao gồm cả lượt thử kết nối AI. Nhấn **Làm mới** để cập nhật tác vụ đang chạy.
+
+- Mỗi lần khởi động tác vụ có mã thực thi riêng. Khi làm từng bước hoặc **Tiếp tục** sau lỗi, Studio cộng vào lần sản xuất đang mở của cùng phiên bản, ngôn ngữ, tập và các chương được bật. Chạy lại một bước, chạy từ một bước tới cuối hoặc chạy lại toàn bộ đều mở một lần sản xuất mới. Chạy lại một bước kết thúc ngay sau bước đó. Quy trình đầy đủ kết thúc khi ghép xong.
+- Nếu đang chạy lại mà bị gián đoạn, chọn đúng tập và ngôn ngữ rồi bấm **Tiếp tục** để thực hiện phần còn lại trong cùng lần sản xuất. Chọn **Chạy lại** lần nữa sẽ bắt đầu lượt mới. Yêu cầu AI chưa rõ kết quả vẫn cần xác nhận gửi lại. Các lượt cũ có mã tác vụ nhưng thiếu mã lần sản xuất được hiển thị riêng để tránh cộng nhầm.
+- Thời lượng của một lần sản xuất cộng thời gian thực thi từng tác vụ, bỏ qua khoảng chờ giữa hai tác vụ. Chọn hai lần chạy cùng phạm vi và kiểm tra số yêu cầu trước khi so sánh. Cột chênh lệch lấy B trừ A, phần trăm tính trên A khi A lớn hơn 0. Nếu một bước chỉ chạy ở một bên, còn đang chạy hoặc thiếu số liệu, cột này hiện `—`.
+- Một bước cục bộ hoặc dùng lại kết quả có thể có 0 yêu cầu. Lượt chưa gửi được ghi riêng. Phản hồi bị từ chối vẫn tính token nếu máy chủ đã báo. Dấu `*` đánh dấu số liệu chưa đầy đủ. Token suy luận nằm trong đầu ra, token cache nằm trong đầu vào. Studio không cộng thêm hai phần này vào tổng.
+- Trong bảng yêu cầu, mở **Mã yêu cầu** để tra cùng mã trong log lỗi. Mở ô **Kích thước** để xem số ký tự của các phần đã đo. Số ký tự không cho biết chính xác số token máy chủ sẽ tính.
 
 Mỗi lượt tạo mới hoặc sửa lỗi được ghi một dòng riêng trong `token-usage.db` (đặt trong thư mục thư viện), gồm thời điểm UTC, loại yêu cầu, mô hình/máy chủ, mã `request_id` cục bộ (không gửi ra máy chủ), chương/unit và số token máy chủ báo, kèm các mốc thời gian chuẩn bị, kết nối/TLS, gửi, chờ header, nhận và đọc JSON/schema. Mốc token đầu của SSE tính từ lúc bắt đầu yêu cầu và có thể là token suy luận; các mốc này không cộng trực tiếp với nhau.
 
-Token suy luận và token cache đã nằm trong tổng đầu ra hoặc đầu vào nên không cộng lặp lại. Số liệu thiếu hiển thị dấu `—`; tổng chưa đầy đủ hiển thị phần đã biết kèm `+ ?`. Số liệu cũ không được gán ngược mô hình, ID hay thời gian; tổng cũ chưa tách từng lượt nằm ở mục chưa phân loại. Bộ đếm không lưu nội dung truyện hay khóa API, và bộ đọc giọng cục bộ không tiêu tốn token chat.
+Lịch sử được lưu chung cho thư viện, gồm cả tên sách và tiêu đề chương. Bộ đếm không lưu văn bản đoạn truyện, bản dịch, chỉ dẫn gửi AI hay khóa API. Các yêu cầu cũ thiếu mã lần chạy vẫn nằm trong tổng thư viện và được đếm riêng. Studio không tự gán chúng cho một lần chạy mới.
 
 ### Đọc tệp log lỗi AI
 

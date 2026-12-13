@@ -41,6 +41,21 @@ def get_projects(service: WebService = Depends(get_web_service)) -> Response:
     return json_response(HTTPStatus.OK, {"projects": service.list_projects()})
 
 
+@router.post("/api/projects/import-preview", dependencies=_MUTATION_DEPS)
+async def post_projects_import_preview(
+    request: Request,
+    service: WebService = Depends(get_web_service),
+) -> Response:
+    _, temp_path, _ = await read_uploaded_file(request, service)
+    try:
+        source_language = await anyio.to_thread.run_sync(service.preview_import_source_language, temp_path)
+    finally:
+        with anyio.CancelScope(shield=True):
+            service.cleanup_temp_upload(temp_path)
+    return json_response(HTTPStatus.OK, {"source_language": source_language})
+
+
+@router.post("/api/projects", dependencies=_MUTATION_DEPS)
 @router.post("/api/projects/import", dependencies=_MUTATION_DEPS)
 async def post_projects_import(
     request: Request,
@@ -49,7 +64,13 @@ async def post_projects_import(
     safe_filename, temp_path, title = await read_uploaded_file(request, service)
     try:
         detail = await anyio.to_thread.run_sync(
-            lambda: service.create_project_from_upload(safe_filename, temp_path, title=title)
+            lambda: service.create_project_from_upload(
+                safe_filename,
+                temp_path,
+                title=title,
+                source_language=request.headers.get("X-Source-Language"),
+                audio_language=request.headers.get("X-Audio-Language"),
+            )
         )
     finally:
         with anyio.CancelScope(shield=True):
@@ -305,6 +326,9 @@ def post_project_run(
         rerun = raw_rerun
     else:
         rerun = False
+    resume_id = body.get("resume_production_id")
+    if resume_id is not None and (not isinstance(resume_id, str) or not resume_id.strip()):
+        raise WebServiceError(t("Mã lần sản xuất không hợp lệ."), status=400, code="invalid_production")
     raw_retry_token = body.get("retry_token")
     if raw_retry_token is not None and not isinstance(raw_retry_token, str):
         raise WebServiceError(
@@ -332,6 +356,7 @@ def post_project_run(
         repair_speakers=repair_speakers,
         rerun=rerun,
         retry_token=retry_token,
+        resume_production_id=resume_id,
     )
     return json_response(status_code, payload)
 

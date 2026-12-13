@@ -1,5 +1,5 @@
+import { visiblePhaseOrder } from "../constants.js";
 import {
-  PHASE_ORDER,
   callAction,
   composeRefCallbacks,
   createNativeInteropRef,
@@ -26,15 +26,16 @@ export function createWorkspaceAndOutputEventBindings(session) {
       return;
     }
     const stripEl = resolveEl(session, "phaseStrip", "phase-strip", event);
+    const order = visiblePhaseOrder(detail);
     const evDetail = getEventDetail(event);
     let nextPhase = evDetail && typeof evDetail.value === "string" ? evDetail.value : "";
-    if (!PHASE_ORDER.includes(nextPhase) && evDetail && Number.isInteger(evDetail.index)) {
-      nextPhase = PHASE_ORDER[evDetail.index] || "";
+    if (!order.includes(nextPhase) && evDetail && Number.isInteger(evDetail.index)) {
+      nextPhase = order[evDetail.index] || "";
     }
-    if (!PHASE_ORDER.includes(nextPhase) && stripEl && typeof stripEl.value === "string") {
+    if (!order.includes(nextPhase) && stripEl && typeof stripEl.value === "string") {
       nextPhase = stripEl.value;
     }
-    if (!PHASE_ORDER.includes(nextPhase)) return;
+    if (!order.includes(nextPhase)) return;
 
     state.selectedPhaseId = nextPhase;
     const pickedPhase = detail.phases.find((p) => p && p.id === nextPhase) || null;
@@ -102,6 +103,35 @@ export function createWorkspaceAndOutputEventBindings(session) {
     callAction(session, "handleGuardedAudioDownloadClick", anchor, event);
   };
 
+  const handleExportM4bClick = (event) => {
+    const btn = resolveEl(session, "exportM4bBtn", "export-m4b-btn", event);
+    callAction(session, "openM4bExportDialog", btn);
+  };
+
+  const handleM4bExportDialogCancel = (event) => {
+    callAction(session, "handleM4bExportDialogCancel", event);
+  };
+
+  const handleM4bExportSubmit = (event) => {
+    callAction(session, "handleM4bExportSubmit", event);
+  };
+
+  const handleM4bTitleInput = () => {
+    callAction(session, "handleM4bTitleInput");
+  };
+
+  const handleM4bCoverChange = () => {
+    callAction(session, "handleM4bCoverChange");
+  };
+
+  const handleM4bCoverClearClick = () => {
+    callAction(session, "handleM4bCoverClear");
+  };
+
+  const handleM4bExportCancelClick = () => {
+    callAction(session, "closeM4bExportDialog", { restoreFocus: true });
+  };
+
   const handlePlayPreviousExportClick = () => {
     const state = getSessionState(session);
     if (state && state.projectDetail) {
@@ -127,18 +157,25 @@ export function createWorkspaceAndOutputEventBindings(session) {
     if (!detail || !edition || state.editionBusy) return;
     const selectEl = resolveEl(session, "editionLanguageSelect", "edition-language-select", event);
     const nextLang = String((selectEl && selectEl.value) || "").trim().toLowerCase();
-    const curLang = callAction(session, "getEditionLanguage", detail);
-    if (!nextLang || nextLang === curLang) return;
-    callAction(
-      session,
-      "patchProjectEdition",
-      { language: nextLang },
-      {
-        toastSuccess: translate(session, "Đã chuyển sang bản {language}.", {
-          language: callAction(session, "getEditionLanguageLabel", nextLang),
-        }),
-      },
-    );
+    callAction(session, "selectAudioVersion", nextLang);
+  };
+
+  const handleEditionAddToggle = () => callAction(session, "toggleEditionAddLanguage");
+  const handleEditionAddCancel = () => callAction(session, "closeEditionAddLanguage");
+  const handleEditionAddChange = (event) => {
+    const selectEl = resolveEl(session, "editionAddLanguageSelect", "edition-add-language-select", event);
+    callAction(session, "handleEditionAddLanguageChange", selectEl?.value || "");
+  };
+  const handleEditionAddSubmit = (event) => {
+    event?.preventDefault();
+    callAction(session, "handleEditionAddLanguageSubmit");
+  };
+  const handleEditionAddKeyDown = (event) => {
+    if (event?.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      handleEditionAddCancel();
+    }
   };
 
   const handleEditionTtsEngineChange = (event) => {
@@ -297,12 +334,15 @@ export function createWorkspaceAndOutputEventBindings(session) {
         state.selectedVolumeId = updated.selected_volume_id;
         callAction(session, "renderOutputPane", updated);
       }
+      const resumeProductionId = pending.resumeProductionId || null;
+      const keepPhase =
+        !resumeProductionId && (pending.mode === "single" || pending.mode === "from_phase");
       await callAction(session, "startStudioRun", {
         projectId: pending.projectId,
         title: pending.title,
         volumes: pending.volumes,
-        mode: pending.mode,
-        phase: pending.mode === "single" ? pending.phase : null,
+        mode: resumeProductionId ? "continue" : pending.mode,
+        phase: keepPhase ? pending.phase : null,
         volumeId: pending.volumeId,
         chapterId: pending.chapterId,
         runNumber: pending.runNumber,
@@ -311,7 +351,11 @@ export function createWorkspaceAndOutputEventBindings(session) {
         model: pending.model,
         voiceStrategy: pending.voiceStrategy,
         repairSpeakers: pending.repairSpeakers,
-        rerun: Boolean(pending.rerun),
+        rerun: resumeProductionId ? false : Boolean(pending.rerun),
+        resumeProductionId,
+        pendingRerunMode: pending.displayRerunMode || null,
+        pendingRerunPhase: pending.displayPhase || null,
+        retryToken: pending.retryToken || null,
         fromPrimaryAction: Boolean(pending.fromPrimaryAction),
         language: pending.language,
         editionMode: pending.editionMode,
@@ -360,12 +404,15 @@ export function createWorkspaceAndOutputEventBindings(session) {
     state.pendingUncertain = null;
     callAction(session, "closeModalAndRestoreFocus", dialog);
     if (!pending || !pending.projectId || !pending.retryToken) return;
+    const resumeProductionId = pending.resumeProductionId || null;
+    const keepPhase =
+      !resumeProductionId && (pending.mode === "single" || pending.mode === "from_phase");
     await callAction(session, "startStudioRun", {
       projectId: pending.projectId,
       title: pending.title,
       volumes: pending.volumes,
-      mode: pending.mode,
-      phase: pending.mode === "single" ? pending.phase : null,
+      mode: resumeProductionId ? "continue" : pending.mode,
+      phase: keepPhase ? pending.phase : null,
       volumeId: pending.volumeId,
       chapterId: pending.chapterId,
       runNumber: pending.runNumber,
@@ -374,7 +421,10 @@ export function createWorkspaceAndOutputEventBindings(session) {
       model: pending.model,
       voiceStrategy: pending.voiceStrategy,
       repairSpeakers: pending.repairSpeakers,
-      rerun: Boolean(pending.rerun),
+      rerun: resumeProductionId ? false : Boolean(pending.rerun),
+      resumeProductionId,
+      pendingRerunMode: pending.displayRerunMode || null,
+      pendingRerunPhase: pending.displayPhase || null,
       fromPrimaryAction: Boolean(pending.fromPrimaryAction),
       language: pending.language,
       editionMode: pending.editionMode,
@@ -382,10 +432,30 @@ export function createWorkspaceAndOutputEventBindings(session) {
     });
   };
 
+  const handleRerunAllClick = (event) => {
+    callAction(session, "handleRerunAllClick", event);
+  };
+
+  const handleRerunConfirmCancelClick = () => {
+    callAction(session, "closeRerunConfirmDialog", { restoreFocus: true });
+  };
+
+  const handleRerunConfirmDialogCancel = (event) => {
+    if (event && typeof event.preventDefault === "function") event.preventDefault();
+    callAction(session, "closeRerunConfirmDialog", { restoreFocus: true });
+  };
+
+  const handleRerunConfirmClick = () => {
+    callAction(session, "handleRerunConfirmClick");
+  };
+
   return {
     phaseStrip: {
       onChange: handlePhaseStripChange,
-      ref: createNativeInteropRef([{ type: "change", handler: handlePhaseStripChange }]),
+      ref: composeRefCallbacks(
+        (node) => { if (session?.els) session.els.phaseStrip = node; },
+        createNativeInteropRef([{ type: "change", handler: handlePhaseStripChange }]),
+      ),
     },
     phaseProgress: {
       ref: createNativeInteropRef([
@@ -407,6 +477,10 @@ export function createWorkspaceAndOutputEventBindings(session) {
       onClick: handleOpenAudioFolderClick,
       ref: createNativeInteropRef([{ type: "click", handler: handleOpenAudioFolderClick }]),
     },
+    rerunAllBtn: {
+      onClick: handleRerunAllClick,
+      ref: createNativeInteropRef([{ type: "click", handler: handleRerunAllClick }]),
+    },
     playMergedBtn: {
       onClick: handlePlayMergedClick,
       ref: createNativeInteropRef([{ type: "click", handler: handlePlayMergedClick }]),
@@ -414,6 +488,33 @@ export function createWorkspaceAndOutputEventBindings(session) {
     downloadMergedLink: {
       onClick: handleDownloadMergedClick,
       ref: createNativeInteropRef([{ type: "click", handler: handleDownloadMergedClick }]),
+    },
+    exportM4bBtn: {
+      onClick: handleExportM4bClick,
+      ref: createNativeInteropRef([{ type: "click", handler: handleExportM4bClick }]),
+    },
+    m4bExportDialog: {
+      onCancel: handleM4bExportDialogCancel,
+    },
+    m4bExportForm: {
+      onSubmit: handleM4bExportSubmit,
+      ref: createNativeInteropRef([{ type: "submit", handler: handleM4bExportSubmit }]),
+    },
+    m4bTitleInput: {
+      onInput: handleM4bTitleInput,
+      ref: createNativeInteropRef([{ type: "input", handler: handleM4bTitleInput }]),
+    },
+    m4bCoverInput: {
+      onChange: handleM4bCoverChange,
+      ref: createNativeInteropRef([{ type: "change", handler: handleM4bCoverChange }]),
+    },
+    m4bCoverClearBtn: {
+      onClick: handleM4bCoverClearClick,
+      ref: createNativeInteropRef([{ type: "click", handler: handleM4bCoverClearClick }]),
+    },
+    m4bExportCancelBtn: {
+      onClick: handleM4bExportCancelClick,
+      ref: createNativeInteropRef([{ type: "click", handler: handleM4bExportCancelClick }]),
     },
     playPreviousExportBtn: {
       onClick: handlePlayPreviousExportClick,
@@ -430,6 +531,26 @@ export function createWorkspaceAndOutputEventBindings(session) {
     editionLanguageSelect: {
       onChange: handleEditionLanguageChange,
       ref: createNativeInteropRef([{ type: "change", handler: handleEditionLanguageChange }]),
+    },
+    editionAddToggle: {
+      onClick: handleEditionAddToggle,
+      ref: createNativeInteropRef([{ type: "click", handler: handleEditionAddToggle }]),
+    },
+    editionAddForm: {
+      onSubmit: handleEditionAddSubmit,
+      onKeyDown: handleEditionAddKeyDown,
+      ref: createNativeInteropRef([
+        { type: "submit", handler: handleEditionAddSubmit },
+        { type: "keydown", handler: handleEditionAddKeyDown },
+      ]),
+    },
+    editionAddLanguageSelect: {
+      onChange: handleEditionAddChange,
+      ref: createNativeInteropRef([{ type: "change", handler: handleEditionAddChange }]),
+    },
+    editionAddCancel: {
+      onClick: handleEditionAddCancel,
+      ref: createNativeInteropRef([{ type: "click", handler: handleEditionAddCancel }]),
     },
     editionTtsEngineSelect: {
       onChange: handleEditionTtsEngineChange,
@@ -487,6 +608,22 @@ export function createWorkspaceAndOutputEventBindings(session) {
     uncertainConfirmBtn: {
       onClick: handleUncertainConfirmClick,
       ref: createNativeInteropRef([{ type: "click", handler: handleUncertainConfirmClick }]),
+    },
+    rerunConfirmDialog: {
+      onCancel: handleRerunConfirmDialogCancel,
+      ref: (node) => {
+        if (session && session.els) {
+          session.els.rerunConfirmDialog = node;
+        }
+      },
+    },
+    rerunConfirmCancelBtn: {
+      onClick: handleRerunConfirmCancelClick,
+      ref: createNativeInteropRef([{ type: "click", handler: handleRerunConfirmCancelClick }]),
+    },
+    rerunConfirmBtn: {
+      onClick: handleRerunConfirmClick,
+      ref: createNativeInteropRef([{ type: "click", handler: handleRerunConfirmClick }]),
     },
   };
 }

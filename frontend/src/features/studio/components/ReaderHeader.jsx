@@ -124,6 +124,7 @@ export function ReaderHeader() {
   const inc = readerHeader.chapterInclusion;
   const incDataset = inc.dataset || {};
   const srcBar = edition.sourceBar;
+  const addLanguage = edition.addLanguage;
 
   return (
     <header id="reader-header" ref={headerRootRef} className="reader-header shrink-0">
@@ -221,20 +222,20 @@ export function ReaderHeader() {
         id="edition-bar"
         className="edition-bar"
         role="region"
-        aria-label={t("Bản ngôn ngữ")}
+        aria-label={t("Bản âm thanh")}
         data-i18n-attrs="aria-label"
         hidden={edition.hidden}
       >
         <div className="edition-controls-row flex flex-wrap items-center">
           <div className="edition-field">
             <label className="edition-field-label" htmlFor="edition-language-select" data-i18n="">
-              {t("Bản ngôn ngữ")}
+              {t("Bản âm thanh")}
             </label>
             <sakuga-select
               id="edition-language-select"
               ref={mergedEditionLangRef}
               className="edition-select"
-              label={t("Bản ngôn ngữ")}
+              label={t("Bản âm thanh")}
               data-i18n-attrs="label"
               value={edition.languageValue}
               disabled={edition.languageDisabled || undefined}
@@ -251,6 +252,22 @@ export function ReaderHeader() {
               ))}
             </sakuga-select>
           </div>
+          <sakuga-action variant="secondary" size="xs">
+            <button
+              id="edition-add-toggle"
+              className="edition-source-btn edition-add-toggle"
+              type="button"
+              disabled={edition.languageDisabled || undefined}
+              aria-expanded={!addLanguage.hidden}
+              aria-controls="edition-add-form"
+              {...bindStudioControlProps(workspaceEvents, "editionAddToggle")}
+            >
+              <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
+                <path d="M10 4v12M4 10h12" />
+              </svg>
+              <span data-i18n="">{t("Thêm ngôn ngữ")}</span>
+            </button>
+          </sakuga-action>
           <div className="edition-badges inline-flex flex-wrap items-center">
             <span
               id="edition-mode-badge"
@@ -270,6 +287,56 @@ export function ReaderHeader() {
             </span>
           </div>
         </div>
+
+        <form
+          id="edition-add-form"
+          className="edition-add-form"
+          hidden={addLanguage.hidden}
+          aria-label={t("Thêm ngôn ngữ")}
+          data-i18n-attrs="aria-label"
+          {...bindStudioControlProps(workspaceEvents, "editionAddForm")}
+        >
+          <p id="edition-add-hint" className="edition-add-hint" data-i18n="">
+            {t("Dùng lại nội dung gốc. Mỗi bản có bản dịch, giọng đọc và âm thanh riêng.")}
+          </p>
+          <div className="edition-add-controls">
+            <label className="edition-field-label" htmlFor="edition-add-language-select" data-i18n="">
+              {t("Ngôn ngữ bản âm thanh")}
+            </label>
+            <select
+              id="edition-add-language-select"
+              name="language"
+              className="edition-add-select"
+              value={addLanguage.value}
+              disabled={addLanguage.disabled}
+              aria-describedby="edition-add-hint"
+              {...bindStudioControlProps(workspaceEvents, "editionAddLanguageSelect")}
+            >
+              {addLanguage.options.map((opt) => (
+                <option key={opt.value} value={opt.value} data-i18n={opt.isStaticDefault ? "" : undefined}>
+                  {opt.isStaticDefault ? t(opt.label) : opt.label}
+                </option>
+              ))}
+            </select>
+            <sakuga-action variant="primary" size="xs">
+              <button id="edition-add-submit" className="edition-source-btn" type="submit" disabled={addLanguage.submitDisabled} data-i18n="">
+                {t(addLanguage.submitText)}
+              </button>
+            </sakuga-action>
+            <sakuga-action variant="ghost" size="xs">
+              <button
+                id="edition-add-cancel"
+                className="edition-source-btn"
+                type="button"
+                disabled={addLanguage.disabled}
+                data-i18n=""
+                {...bindStudioControlProps(workspaceEvents, "editionAddCancel")}
+              >
+                {t("Hủy")}
+              </button>
+            </sakuga-action>
+          </div>
+        </form>
 
         <div id="edition-source-bar" className={srcBar.className} hidden={srcBar.hidden}>
           <div className="edition-source-summary">
@@ -353,6 +420,7 @@ export function ReaderHeader() {
         hidden={phases.stripRowHidden}
       >
         <sakuga-tabs
+          key={localizedPhaseTabs.length}
           id="phase-strip"
           ref={mergedPhaseStripRef}
           className="header-phase-tabs"

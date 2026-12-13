@@ -119,83 +119,6 @@ def normalize_edition_language(
     return _canonical_if_supported(validated)
 
 
-def _discover_known_editions(project: Project) -> set[str]:
-    known: set[str] = set()
-
-    def _add(raw_val: object) -> None:
-        if not isinstance(raw_val, str):
-            return
-        cleaned = raw_val.strip().lower().replace("_", "-")
-        if not cleaned:
-            return
-        if cleaned == "original":
-            known.add("original")
-            return
-        try:
-            validated = language_code(cleaned)
-        except ValueError:
-            return
-        known.add(validated)
-        canonical = _canonical_if_supported(validated)
-        if canonical:
-            known.add(canonical)
-
-    _add(project_editions.selected_edition_language(project))
-    _add(project.setting("target_language", TARGET) or TARGET)
-
-    if table_exists(project.db, "translations"):
-        for (lang,) in project.db.execute("SELECT DISTINCT language FROM translations"):
-            _add(lang)
-    if table_exists(project.db, "voices"):
-        for (ver,) in project.db.execute("SELECT DISTINCT version FROM voices"):
-            _add(ver)
-    if table_exists(project.db, "audio"):
-        for (ver,) in project.db.execute("SELECT DISTINCT version FROM audio"):
-            _add(ver)
-    if table_exists(project.db, "chapter_runs"):
-        for (ver,) in project.db.execute(
-            "SELECT DISTINCT version FROM chapter_runs WHERE version <> ''"
-        ):
-            _add(ver)
-    if table_exists(project.db, "work"):
-        for (ver,) in project.db.execute(
-            "SELECT DISTINCT version FROM work WHERE version <> ''"
-        ):
-            _add(ver)
-    if table_exists(project.db, "reading_pauses"):
-        for (ver,) in project.db.execute(
-            "SELECT DISTINCT version FROM reading_pauses WHERE version <> ''"
-        ):
-            _add(ver)
-    if table_exists(project.db, "settings"):
-        for (name,) in project.db.execute(
-            "SELECT name FROM settings "
-            "WHERE name LIKE 'edition_tts_engine:%' "
-            "OR name LIKE 'single_voice:%' "
-            "OR name LIKE 'audio_export:%' "
-            "OR name LIKE 'voice_whitelist:%' "
-            "OR name LIKE 'voice_share:%'"
-        ):
-            key = str(name)
-            if key.startswith("edition_tts_engine:"):
-                _add(key.split(":", 1)[1])
-            elif key.startswith("single_voice:"):
-                parts = key.split(":")
-                if len(parts) >= 2:
-                    _add(parts[1])
-            elif key.startswith("audio_export:"):
-                parts = key.split(":")
-                if len(parts) >= 3 and parts[1] == "__previous__":
-                    _add(parts[2])
-                elif len(parts) >= 2 and parts[1] != "__previous__":
-                    _add(parts[1])
-            elif key.startswith(("voice_whitelist:", "voice_share:")):
-                parts = key.split(":")
-                if len(parts) >= 3:
-                    _add(parts[2])
-    return known
-
-
 def chapter_source_language(project: Project, chapter: Chapter) -> str:
     """Resolve the normalized per-volume source language for *chapter* (read-only)."""
     info = project_editions.volume_source_info(project, chapter.volume_id)
@@ -239,7 +162,7 @@ def resolve_edition_context(
     volume_id: int | None = None,
 ) -> EditionContext:
     """Resolve and validate the target edition version and spoken reading language."""
-    known = _discover_known_editions(project)
+    known = project_editions.discover_known_editions(project)
 
     if requested_language is None:
         raw_default = (project.setting("target_language", TARGET) or TARGET).strip().lower().replace("_", "-")

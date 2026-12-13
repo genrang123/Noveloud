@@ -17,10 +17,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "ruff", "mypy", "pyright", "soundfile"]
+mcp = ["mcp>=1.12,<2"]
+dev = ["pytest", "ruff", "mypy", "pyright", "soundfile", "mcp>=1.12,<2"]
 
 [project.scripts]
 story-audiobook = "story_audiobook.app:main"
+story-audiobook-mcp = "story_audiobook.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

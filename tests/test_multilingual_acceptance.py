@@ -288,21 +288,15 @@ class _LocalFixedChatServer:
                 }
 
             # 3) Script translation (per-edition translation)
-            if "sentences" in payload and "segments" in payload and "target_language" in payload:
+            if "segments" in payload and "target_language" in payload:
+                assert "sentences" not in payload
                 target_lang = str(payload.get("target_language", "")).strip().lower()
                 self.counts.translation += 1
                 self.counts.translation_by_language[target_lang] += 1
                 self.counts.history.append(("script_translation", target_lang))
-                sentences_by_id = {int(s["id"]): str(s["text"]) for s in payload["sentences"]}
                 translations: list[dict[str, Any]] = []
                 for seg in payload["segments"]:
-                    first_id = int(seg["first"])
-                    last_id = int(seg["last"])
-                    joined = "".join(
-                        sentences_by_id[sid]
-                        for sid in range(first_id, last_id + 1)
-                        if sid in sentences_by_id
-                    )
+                    joined = str(seg["text"])
                     translations.append(
                         {
                             "id": int(seg["id"]),
@@ -320,9 +314,9 @@ class _LocalFixedChatServer:
                 bob_code = _find_character_wire_code(payload.get("registry"), "Bob") or "m"
                 has_authoritative_pov = "pov_type" in payload
                 segments: list[dict[str, Any]] = []
-                for sent in payload["sentences"]:
-                    sid = int(sent["id"])
-                    text = str(sent["text"]).strip()
+                for number, sentence in payload["sentences"]:
+                    sid = int(number)
+                    text = str(sentence).strip()
                     if text in {'"Did you bring the silver compass?"', '"Then we must hurry to the gate."'}:
                         seg: dict[str, Any] = {
                             "first": sid,
@@ -801,7 +795,10 @@ def test_multilingual_en_original_to_zh_edit_preview_rerun_restore_and_restart(
             )
             project_id = str(imported["id"])
             run_no = int(imported["active_run_number"])
-            initial_lang = str(imported["target_language"])
+
+            # Step 2: English metadata selects the original audio edition at import.
+            assert imported["target_language"] == "en"
+            assert imported["edition"]["audio_languages"] == ["en"]
             assert imported["edition"]["available_languages"] == [
                 "vi",
                 "en",
@@ -819,31 +816,15 @@ def test_multilingual_en_original_to_zh_edit_preview_rerun_restore_and_restart(
                 "id",
             ]
             assert imported["source_language"] == "en"
+            assert imported["edition"]["mode"] == "original"
+            assert imported["edition"]["source_confirmed"] is True
             assert chat_srv.counts.total == 0
 
-            # Step 2: Select original EN edition via PATCH /api/projects/{id}/edition
-            _, en_detail = _http_json(
-                server_1,
-                "PATCH",
-                f"/api/projects/{project_id}/edition",
-                body={
-                    "language": "en",
-                    "source_language": "en",
-                    "expected_run_number": run_no,
-                    "expected_language": initial_lang,
-                },
-                auth=True,
-            )
-            assert en_detail["target_language"] == "en"
-            assert en_detail["edition"]["mode"] == "original"
-            assert en_detail["edition"]["source_confirmed"] is True
-            assert chat_srv.counts.total == 0
-
-            # Step 3: Materialize real English MP3 through production pipeline + real local FFmpeg
+            # Step 3: Render the default English edition directly after import.
             en_done = _grant_consent_and_run_continue(
                 server_1,
                 project_id,
-                en_detail,
+                imported,
                 chat_base_url=chat_srv.base_url,
             )
             assert en_done["target_language"] == "en"
@@ -1082,6 +1063,7 @@ def test_multilingual_en_original_to_zh_edit_preview_rerun_restore_and_restart(
         with running_web_server(server_2):
             _, after_restart_detail = _http_json(server_2, "GET", f"/api/projects/{project_id}")
             assert after_restart_detail["target_language"] == "en"
+            assert sorted(after_restart_detail["edition"]["audio_languages"]) == ["en", "zh"]
             assert after_restart_detail["merged_audio"]["stream_url"] == saved_merged_en_url
             assert after_restart_detail["chapters"][0]["audio_url"] == saved_ch1_en_url
 

@@ -7,6 +7,7 @@ import http.client
 import io
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import threading
 import time
@@ -20,6 +21,7 @@ from story_audiobook.chat.chat_client import ChatClient
 from story_audiobook.pipeline.backend import UncertainError
 from story_audiobook.pipeline.script_pipeline import validate_chapter
 from story_audiobook.pipeline.workflow import TARGET, included_chapters, voice_roles
+from story_audiobook.projects import importers, project_runs
 from story_audiobook.projects.editions import (
     CANONICAL_EDITION_LANGUAGES,
     edition_tts_engine_override,
@@ -537,6 +539,214 @@ def test_editions_public_helpers_and_legacy_fallback(tmp_path: Path) -> None:
         assert source_language_for_volume(proj, v2) == "zh"
 
 
+def test_import_preview_reads_only_bounded_package_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    library = tmp_path / "library"
+    svc = WebService(library, machine=_FakeMachine(), max_upload_bytes=16 * 1024)
+    server = create_server(library_dir=library, port=0, service=svc)
+    _start_server(server)
+    try:
+        path = "/api/projects/import-preview"
+        epub = _build_epub_bytes("Sakura", [("Chapter 1", "A new day.")], lang="ja-JP")
+        headers = {"Content-Type": "application/octet-stream", "X-File-Name": "Sakura.epub"}
+        assert _http_json(server, "POST", path, raw_body=epub, headers=headers)[0] == 403
+
+        opened: list[str] = []
+        original_open = zipfile.ZipFile.open
+
+        def track_member(archive: zipfile.ZipFile, member: str | zipfile.ZipInfo, *args: Any, **kwargs: Any):
+            opened.append(member.filename if isinstance(member, zipfile.ZipInfo) else member)
+            return original_open(archive, member, *args, **kwargs)
+
+        with monkeypatch.context() as scope:
+            scope.setattr(zipfile.ZipFile, "open", track_member)
+            status, preview = _http_json(server, "POST", path, raw_body=epub, headers=headers, auth=True)
+        assert status == 200
+        assert preview == {"source_language": "ja"}
+        assert opened == ["META-INF/container.xml", "OEBPS/content.opf"]
+
+        for language in (None, "ar-SA", "mul"):
+            book = _build_epub_bytes("Other book", [("Chapter 1", "Another day.")], lang=language)
+            assert _http_json(server, "POST", path, raw_body=book, headers=headers, auth=True) == (
+                200, {"source_language": None}
+            )
+        pdf = _build_minimal_pdf_bytes("First page of the book.")
+        assert _http_json(
+            server, "POST", path, raw_body=pdf, headers={**headers, "X-File-Name": "book.pdf"}, auth=True
+        ) == (200, {"source_language": None})
+        with monkeypatch.context() as scope:
+            scope.setattr(importers, "_MAX_META_BYTES", 64)
+            assert _http_json(server, "POST", path, raw_body=epub, headers=headers, auth=True) == (
+                200, {"source_language": None}
+            )
+        assert _http_json(server, "POST", path, raw_body=b"a" * (16 * 1024 + 1), headers=headers, auth=True)[0] == 413
+        assert list(library.iterdir()) == []
+        assert list(svc.upload_dir.iterdir()) == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_project_create_language_defaults_overrides_and_invalid_headers(tmp_path: Path) -> None:
+    library = tmp_path / "library"
+    svc = WebService(library, machine=_FakeMachine())
+    server = create_server(library_dir=library, port=0, service=svc)
+    _start_server(server)
+    try:
+        epub = _build_epub_bytes("Sakura", [("Chapter 1", "A new day.")], lang="ja-JP")
+        headers = {"Content-Type": "application/octet-stream", "X-File-Name": "Sakura.epub"}
+        for update, error_code in (
+            ({"X-Source-Language": "other"}, "invalid_source_language"),
+            ({"X-Source-Language": ""}, "invalid_source_language"),
+            ({"X-Audio-Language": "ar"}, "invalid_audio_language"),
+            ({"X-Audio-Language": ""}, "invalid_audio_language"),
+        ):
+            status, error = _http_json(
+                server, "POST", "/api/projects", raw_body=epub, headers={**headers, **update}, auth=True
+            )
+            assert status == 400
+            assert error["code"] == error_code
+        assert list(library.iterdir()) == []
+
+        for update, source, audio, origin in (
+            ({}, "ja", "ja", "epub_metadata"),
+            ({"X-Source-Language": "en-GB"}, "en", "en", "manual"),
+            ({"X-Audio-Language": "fr-FR"}, "ja", "fr", "epub_metadata"),
+            ({"X-Source-Language": "en-GB", "X-Audio-Language": "vi"}, "en", "vi", "manual"),
+        ):
+            status, detail = _http_json(
+                server, "POST", "/api/projects", raw_body=epub, headers={**headers, **update}, auth=True
+            )
+            assert status == 201
+            assert detail["target_language"] == audio
+            assert detail["edition"]["audio_languages"] == [audio]
+            assert detail["edition"]["source_language"] == source
+            assert detail["edition"]["source_confirmed"] is True
+            assert detail["edition"]["mode"] == ("original" if source == audio else "translation")
+            assert detail["volumes"][0]["source_origin"] == origin
+            assert detail["job"]["active"] is False
+
+        pdf = _build_minimal_pdf_bytes("First page of the book.")
+        status, legacy = _http_json(
+            server, "POST", "/api/projects/import", raw_body=pdf,
+            headers={**headers, "X-File-Name": "book.pdf"}, auth=True,
+        )
+        assert status == 201
+        assert legacy["edition"]["audio_languages"] == ["vi"]
+        assert legacy["edition"]["source_language"] == ""
+        assert legacy["edition"]["source_confirmation_required"] is True
+        assert list(svc.upload_dir.iterdir()) == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_audio_edition_catalog_recovers_legacy_versions_and_stays_run_local(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    library = tmp_path / "library"
+    root = library / "legacy-book"
+    source = tmp_path / "legacy.epub"
+    source.write_bytes(_build_epub_bytes("Legacy", [("Chapter 1", "First chapter.")], lang="ja"))
+    with Project(root, create=True) as project:
+        volume_id = project.append_volume(source, [DraftChapter("Chapter 1", "First chapter.")])
+        record_volume_source_language(project, volume_id, "ja", origin="epub_metadata")
+        project.set_setting("target_language", "vi")
+        chapter = project.chapters()[0]
+        with project.script_transaction():
+            project.apply_analysis(chapter.id, 0, len(chapter.text), [AnalysisSpan(0, len(chapter.text), "narrator", "")], [], {})
+            span = project.spans(chapter.id)[0]
+            project.set_translation(span.id, "fr", "Retouche française.")
+            project.db.execute("INSERT INTO chapter_runs VALUES (?, 'analyze', 'ja', 'done')", (chapter.id,))
+            project.db.execute("INSERT INTO audio VALUES (?, 'en', 'existing', 1)", (chapter.id,))
+        audio_path = project.audio_path(chapter.id, "en")
+        audio_path.parent.mkdir(parents=True, exist_ok=True)
+        audio_path.write_bytes(b"ID3existing")
+
+    queries: list[str] = []
+    connect = sqlite3.connect
+
+    def traced_connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(queries.append)
+        return db
+
+    with monkeypatch.context() as scope:
+        scope.setattr(sqlite3, "connect", traced_connect)
+        svc = WebService(library, machine=_FakeMachine())
+        server = create_server(library_dir=library, port=0, service=svc)
+        _start_server(server)
+        try:
+            path = "/api/projects/legacy-book"
+            status, legacy = _http_json(server, "GET", path)
+            assert status == 200
+            assert legacy["edition"]["language"] == "vi"
+            assert legacy["edition"]["audio_languages"] == ["vi", "en", "fr"]
+            assert any("SELECT DISTINCT language FROM translations" in query for query in queries)
+            assert not any("INSERT INTO settings" in query for query in queries)
+
+            status, selected = _http_json(
+                server, "PATCH", f"{path}/edition",
+                body={"language": "de", "expected_language": "vi", "expected_run_number": 1}, auth=True,
+            )
+            assert status == 200
+            assert set(selected["edition"]["audio_languages"]) == {"vi", "en", "fr", "de"}
+            assert not selected["job"]["active"]
+
+            queries.clear()
+            status, current = _http_json(server, "GET", path)
+            assert status == 200
+            assert current["edition"]["language"] == "de"
+            assert current["edition"]["audio_languages"] == selected["edition"]["audio_languages"]
+            assert not any(query.startswith(("SELECT DISTINCT language", "SELECT DISTINCT version")) for query in queries)
+
+            status, reopened = _http_json(
+                server, "PATCH", f"{path}/edition",
+                body={"language": "fr", "expected_language": "de", "expected_run_number": 1}, auth=True,
+            )
+            assert status == 200
+            assert reopened["edition"]["audio_languages"] == selected["edition"]["audio_languages"]
+            status, reader = _http_json(server, "GET", f"{path}/chapters/{chapter.id}/reader")
+            assert status == 200
+            assert reader["cards"][0]["text"] == "Retouche française."
+            assert reader["cards"][0]["edited"]
+
+            with Project(root, create=False) as project:
+                assert project.spans(chapter.id, "fr")[0].translation == "Retouche française."
+                assert project.db.execute("SELECT current FROM audio WHERE chapter=? AND version='en'", (chapter.id,)).fetchone() == (1,)
+                assert audio_path.read_bytes() == b"ID3existing"
+                project_runs.new_run(project)
+
+            pin = {"expected_language": "fr", "expected_run_number": 2}
+            status, new_run = _http_json(
+                server, "PATCH", f"{path}/edition", body={"language": "ko", **pin}, auth=True,
+            )
+            assert status == 200
+            assert set(new_run["edition"]["audio_languages"]) == {"vi", "en", "fr", "de", "ko"}
+
+            with Project(root, create=False) as project:
+                project_runs.select_run(project, 1)
+            status, original_run = _http_json(server, "GET", path)
+            assert status == 200
+            assert original_run["edition"]["language"] == "fr"
+            assert original_run["edition"]["audio_languages"] == selected["edition"]["audio_languages"]
+
+            added = _build_epub_bytes("Second Volume", [("Chapter 2", "Second chapter.")], lang="ko")
+            status, appended = _http_json(
+                server, "POST", f"{path}/volumes?expected_run_number=1&expected_language=fr",
+                headers={"Content-Type": "application/octet-stream", "X-File-Name": "second.epub"},
+                raw_body=added, auth=True,
+            )
+            assert status == 201
+            assert appended["edition"]["language"] == "fr"
+            assert appended["edition"]["audio_languages"] == selected["edition"]["audio_languages"]
+            assert appended["volumes"][-1]["source_language"] == "ko"
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
 # ---------------------------------------------------------------------------
 # 2. Full integration smoke: English EPUB + VieNeu global + installed Kokoro
 #    PATCH vi -> en (original, 0 translate) -> en -> zh (reuses analysis) -> rerun -> vi
@@ -575,6 +785,7 @@ def test_smoke_english_epub_kokoro_original_to_zh_translation_and_rerun(tmp_path
             headers={
                 "Content-Type": "application/octet-stream",
                 "X-File-Name": quote("Two Heroes.epub"),
+                "X-Audio-Language": "vi",
             },
             auth=True,
         )
@@ -694,6 +905,9 @@ def test_smoke_english_epub_kokoro_original_to_zh_translation_and_rerun(tmp_path
         assert en_phases_run == ["analyze", "assign_voices", "synthesize_audio", "merge_export"]
         assert all(c["version"] == "en" for c in calls)
         assert [c["engine"] for c in calls if "engine" in c] == ["kokoro", "kokoro"]
+        built_en = svc.get_project_detail(proj_id)
+        assert built_en["chapters"][0]["audio_ready"]
+        assert built_en["merged_audio"]["available"]
 
         # Verify frozen intent persisted in studio_job includes edition/source/engine and no purpose
         with Project(lib_dir / proj_id, create=False) as check_proj:
@@ -821,6 +1035,20 @@ def test_smoke_english_epub_kokoro_original_to_zh_translation_and_rerun(tmp_path
             assert check_proj.audio_path(ch1.id, "zh").is_file()
             zh_tr = check_proj.spans(ch1.id, "zh")[0].translation or ""
             assert zh_tr.startswith("[zh]")
+
+        calls.clear()
+        status, reopened_en = _http_json(
+            server,
+            "PATCH",
+            f"/api/projects/{proj_id}/edition",
+            body={"language": "en", "expected_language": "vi", "expected_run_number": 1},
+            auth=True,
+        )
+        assert status == 200
+        assert reopened_en["edition"]["audio_languages"] == ["vi", "en", "zh"]
+        assert reopened_en["chapters"][0]["audio_ready"]
+        assert reopened_en["merged_audio"]["stream_url"] == built_en["merged_audio"]["stream_url"]
+        assert calls == []
     finally:
         server.shutdown()
         server.server_close()
@@ -864,6 +1092,7 @@ def test_unknown_pdf_prompts_before_costly_work_and_mixed_volume_translate(tmp_p
         )
         assert st_imp == 201
         proj_id = detail_pdf["id"]
+        assert detail_pdf["target_language"] == "vi"
         assert detail_pdf["edition"]["source_language"] == ""
         assert detail_pdf["edition"]["source_confirmed"] is False
         assert detail_pdf["edition"]["source_confirmation_required"] is True
@@ -1027,6 +1256,7 @@ def test_stale_edition_guards_retry_token_and_legacy_purpose_ignored(tmp_path: P
             headers={
                 "Content-Type": "application/octet-stream",
                 "X-File-Name": quote("Policy.epub"),
+                "X-Audio-Language": "vi",
             },
             auth=True,
         )
@@ -1323,7 +1553,7 @@ def test_injected_phase_callables_without_version_kwarg_still_work(tmp_path: Pat
     )
     epub_path = tmp_path / "book.epub"
     epub_path.write_bytes(_build_epub_bytes("Legacy Callable", [("Ch 1", "Hello world.")], lang="en"))
-    detail = svc.create_project_from_upload("book.epub", epub_path)
+    detail = svc.create_project_from_upload("book.epub", epub_path, audio_language="vi")
     proj_id = detail["id"]
     svc.grant_consent(proj_id, "http://127.0.0.1:18080/v1", expected_run_number=1, expected_language="vi")
     status_code, _ = svc.start_run(
@@ -1399,7 +1629,7 @@ def test_original_materialization_for_single_synth_edition_switch_and_mixed_scop
     en_epub.write_bytes(
         _build_epub_bytes("Orig Book", [("Chapter 1", "Alice greeted Bob in English.")], lang="en")
     )
-    detail_vi = svc.create_project_from_upload("en_v1.epub", en_epub)
+    detail_vi = svc.create_project_from_upload("en_v1.epub", en_epub, audio_language="vi")
     proj_id = detail_vi["id"]
     svc.grant_consent(proj_id, "http://127.0.0.1:18080/v1", expected_run_number=1, expected_language="vi")
     st_an, _ = svc.start_run(
@@ -1774,6 +2004,7 @@ def test_patch_edition_tts_engine_override_choices_isolation_and_same_edition_st
             headers={
                 "Content-Type": "application/octet-stream",
                 "X-File-Name": quote("DualEngine.epub"),
+                "X-Audio-Language": "vi",
             },
             auth=True,
         )
@@ -2163,6 +2394,7 @@ def test_registered_supertonic_en_support_ignores_legacy_commercial_ranking(
             headers={
                 "Content-Type": "application/octet-stream",
                 "X-File-Name": quote("Supertonic.epub"),
+                "X-Audio-Language": "vi",
             },
             auth=True,
         )
@@ -2685,7 +2917,7 @@ def test_non_english_sources_and_new_targets_http_flow_and_source_correction(
         # ---- Part A: Japanese EPUB -> French target (ja->fr) AND Japanese original (ja->ja, 0 AI translate) ----
         ja_text = "「おはよう、ボブ」とアリスが言った。静かな朝だった。"
         ja_epub = _build_epub_bytes("Sakura Tale", [("第1章", ja_text)], lang="ja-JP")
-        st_imp, detail_vi = _http_json(
+        st_imp, imported_ja = _http_json(
             server,
             "POST",
             "/api/projects/import",
@@ -2697,15 +2929,16 @@ def test_non_english_sources_and_new_targets_http_flow_and_source_correction(
             auth=True,
         )
         assert st_imp == 201
-        ja_pid = detail_vi["id"]
-        assert detail_vi["target_language"] == "vi"
+        ja_pid = imported_ja["id"]
+        assert imported_ja["target_language"] == "ja"
+        assert imported_ja["edition"]["mode"] == "original"
         # Confirmed Japanese source from EPUB metadata (no English default/pivot!)
-        assert detail_vi["edition"]["source_language"] == "ja"
-        assert detail_vi["edition"]["source_confirmed"] is True
-        assert detail_vi["volumes"][0]["source_language"] == "ja"
-        assert detail_vi["volumes"][0]["source_language_label"] == "Tiếng Nhật"
-        assert detail_vi["volumes"][0]["source_origin"] == "epub_metadata"
-        assert detail_vi["volumes"][0]["source_confirmed"] is True
+        assert imported_ja["edition"]["source_language"] == "ja"
+        assert imported_ja["edition"]["source_confirmed"] is True
+        assert imported_ja["volumes"][0]["source_language"] == "ja"
+        assert imported_ja["volumes"][0]["source_language_label"] == "Tiếng Nhật"
+        assert imported_ja["volumes"][0]["source_origin"] == "epub_metadata"
+        assert imported_ja["volumes"][0]["source_confirmed"] is True
 
         # Switch target to French ('fr') via normal PATCH /edition -> Auto chooses eSpeak
         st_fr, detail_fr = _http_json(
@@ -2715,7 +2948,7 @@ def test_non_english_sources_and_new_targets_http_flow_and_source_correction(
             body={
                 "language": "fr",
                 "expected_run_number": 1,
-                "expected_language": "vi",
+                "expected_language": "ja",
             },
             auth=True,
         )
@@ -2862,6 +3095,7 @@ def test_non_english_sources_and_new_targets_http_flow_and_source_correction(
         )
         assert st_ar == 201
         ar_pid = detail_ar["id"]
+        assert detail_ar["target_language"] == "vi"
         assert detail_ar["edition"]["source_language"] == "ar"
         assert detail_ar["edition"]["source_language_label"] == "Tiếng Ả Rập"
         assert detail_ar["edition"]["source_confirmed"] is True

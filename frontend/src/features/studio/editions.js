@@ -1,9 +1,11 @@
 import {
-  PHASE_ORDER,
+  visiblePhaseOrder,
   SOURCE_BCP47_RE,
   SOURCE_PRESET_CODES,
 } from "./constants.js";
+import { configuredAudioLanguages } from "./audioVersions.js";
 import {
+  CANONICAL_EDITION_SET,
   defaultTtsEnginesForLanguage,
   formatEditionLanguageLabel,
   formatSourceLanguageLabel,
@@ -18,6 +20,9 @@ import {
 export function createEditionsModule(ctx) {
   const { state, els, actions, core, notify, workspacePresentation } = ctx;
   let forceResetSourceDraft = false;
+  let editionAddScopeKey = "";
+  let editionAddOpen = false;
+  let editionAddLanguage = "";
 
   function parsePositiveVolumeId(raw) {
     if (typeof raw === "number") {
@@ -236,6 +241,12 @@ export function createEditionsModule(ctx) {
     if (!workspacePresentation) return;
     const edition = getDetailEdition(detail);
     const prevEdition = workspacePresentation.getSlice("edition");
+    const addScopeKey = detail ? `${detail.id}:${detail.selected_volume_id ?? "all"}:${detail.active_run_number || 1}` : "";
+    if (editionAddScopeKey !== addScopeKey) {
+      editionAddScopeKey = addScopeKey;
+      editionAddOpen = false;
+      editionAddLanguage = "";
+    }
     if (detail && edition) {
       const rawSrc = typeof edition.source_language === "string" ? edition.source_language.trim() : "";
       const sourceScopeKey = `${detail.id || ""}:${detail.selected_volume_id ?? "all"}:${rawSrc}:${edition.mixed_source_languages ? "m" : "s"}:${edition.source_confirmed === false ? "0" : "1"}`;
@@ -263,6 +274,8 @@ export function createEditionsModule(ctx) {
         editionBusy: state.editionBusy,
         busyUpload: state.busyUpload,
         editionSourceEditorOpen: state.editionSourceEditorOpen,
+        editionAddOpen,
+        editionAddLanguage,
         prevSourceBar: prevEdition.sourceBar,
         draftSelectValue,
         draftCustomValue,
@@ -284,7 +297,7 @@ export function createEditionsModule(ctx) {
   async function patchProjectEdition(patchFields, { toastSuccess = "" } = {}) {
     const detail = state.projectDetail;
     const edition = getDetailEdition(detail);
-    if (!detail || !detail.id || !edition || state.editionBusy) return null;
+    if (!detail || !detail.id || !edition || state.editionBusy || state.busyUpload) return null;
     if (detail.job && detail.job.active) {
       core.showToast(core.t("Dự án đang chạy tác vụ nền. Hãy tạm dừng hoặc đợi hoàn tất trước khi đổi bản ngôn ngữ."), "error");
       renderEditionBar(detail);
@@ -339,6 +352,8 @@ export function createEditionsModule(ctx) {
       }
       state.editionBusy = false;
       state.editionSourceEditorOpen = false;
+      editionAddOpen = false;
+      editionAddLanguage = "";
       state.projectDetail = updated;
       state.selectedVolumeId = updated.selected_volume_id === undefined ? null : updated.selected_volume_id;
       state.revealedChapterActionKey = "";
@@ -395,6 +410,59 @@ export function createEditionsModule(ctx) {
       core.showToast((err && err.message) || core.t("Không thể cập nhật thiết lập bản ngôn ngữ."), "error");
       return null;
     }
+  }
+
+  function closeEditionAddLanguage() {
+    editionAddOpen = false;
+    renderEditionBar(state.projectDetail);
+    actions.safeFocus(els.editionAddToggle);
+  }
+
+  function toggleEditionAddLanguage() {
+    const detail = state.projectDetail;
+    if (!detail || state.editionBusy || state.busyUpload || detail.job?.active) return;
+    if (editionAddOpen) {
+      closeEditionAddLanguage();
+      return;
+    }
+    // Render first so a project/run change resets its draft before opening.
+    renderEditionBar(detail);
+    editionAddOpen = true;
+    renderEditionBar(detail);
+    actions.safeFocus(els.editionAddLanguageSelect);
+  }
+
+  function handleEditionAddLanguageChange(nextValue) {
+    editionAddLanguage = String(nextValue || "").trim().toLowerCase();
+    renderEditionBar(state.projectDetail);
+  }
+
+  async function selectAudioVersion(nextValue, { allowCreate = false } = {}) {
+    const detail = state.projectDetail;
+    const edition = getDetailEdition(detail);
+    const language = String(nextValue || "").trim().toLowerCase();
+    if (!detail || !edition || !language || state.editionBusy || state.busyUpload) return null;
+    const exists = configuredAudioLanguages(edition).includes(language);
+    if (!exists && (!allowCreate || !CANONICAL_EDITION_SET.has(language))) return null;
+    if (language === getEditionLanguage(detail)) {
+      if (editionAddOpen) closeEditionAddLanguage();
+      return null;
+    }
+    const updated = await patchProjectEdition({ language }, {
+      toastSuccess: exists
+        ? core.t("Đã chuyển sang bản {language}.", { language: getEditionLanguageLabel(language) })
+        : core.t("Đã thêm bản âm thanh {language} từ nội dung gốc.", { language: getEditionLanguageLabel(language) }),
+    });
+    if (updated && !state.disposed && state.projectDetail === updated) {
+      actions.safeFocus(els.editionLanguageSelect);
+    }
+    return updated;
+  }
+
+  function handleEditionAddLanguageSubmit() {
+    const selected = String(els.editionAddLanguageSelect?.value || editionAddLanguage || "").trim();
+    const fallback = workspacePresentation?.getSlice("edition").addLanguage.value || "";
+    return selectAudioVersion(selected || fallback, { allowCreate: true });
   }
 
   async function handleEditionEngineChange(nextValue) {
@@ -481,13 +549,13 @@ export function createEditionsModule(ctx) {
           state.phaseScopeKey = scopeKey;
           state.selectedPhaseId = actions.pickInitialPhaseId(detail);
           state.phaseManualTabSelection = false;
-        } else if (!PHASE_ORDER.includes(state.selectedPhaseId)) {
+        } else if (!visiblePhaseOrder(detail).includes(state.selectedPhaseId)) {
           state.selectedPhaseId = actions.pickInitialPhaseId(detail);
         }
 
         actions.syncPhaseTabButtons(detail);
 
-        const targetIndex = Math.max(0, PHASE_ORDER.indexOf(state.selectedPhaseId));
+        const targetIndex = Math.max(0, visiblePhaseOrder(detail).indexOf(state.selectedPhaseId));
         if (workspacePresentation) {
           workspacePresentation.setSlice("phases", (prev) => ({
             ...prev,
@@ -534,6 +602,11 @@ export function createEditionsModule(ctx) {
     renderReaderSubtitle,
     renderEditionBar,
     patchProjectEdition,
+    selectAudioVersion,
+    toggleEditionAddLanguage,
+    closeEditionAddLanguage,
+    handleEditionAddLanguageChange,
+    handleEditionAddLanguageSubmit,
     handleEditionEngineChange,
     handleSentenceMutated,
     renderReaderHeader,

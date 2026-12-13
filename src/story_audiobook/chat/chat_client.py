@@ -12,17 +12,19 @@ import ssl
 import sys
 import time
 from collections.abc import Callable, Generator
+from concurrent.futures import Future
 from contextvars import ContextVar
 from contextlib import contextmanager
 from ctypes import wintypes
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from ..json_types import is_dict, is_list
+from .prompt_wire import compact_json, prepare_prompt
 from .token_usage import UsageContext
 
 __all__ = [
@@ -42,6 +44,7 @@ __all__ = [
 VALID_MODES = ("prompt", "json_schema")
 VALID_REASONING_EFFORTS = ("low", "medium", "high")
 _DEFAULT_TIMEOUT = 300.0
+_CONNECT_TIMEOUT = 20.0
 _MAX_CONNECTION_RETRIES = 3
 _CONNECTION_RETRY_DELAY = 1.0
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
@@ -75,6 +78,10 @@ class RequestCapture:
     usage: Any = field(default=None, repr=False)
     transport: dict[str, Any] = field(default_factory=dict[str, Any])
     transport_error: dict[str, Any] = field(default_factory=dict[str, Any])
+    batch_index: int | None = None
+    batch_count: int | None = None
+    connection_attempt: int = 1
+    on_rejection: Callable[[str], None] | None = field(default=None, repr=False, compare=False)
 
 
 _capture: ContextVar[RequestCapture | None] = ContextVar('unit_response', default=None)
@@ -344,6 +351,13 @@ def _json_type_name(value: Any) -> str:
     return type(value).__name__
 
 
+def normalize_translation_envelope(value: Any) -> Any:
+    """Strip only an explicit success flag. All translation checks still apply."""
+    if is_dict(value) and set(value) == {'translations', 'invalid'} and value['invalid'] is False:
+        return {'translations': value['translations']}
+    return value
+
+
 def _schema_mismatch(value: Any, schema: dict[str, Any], path: str = "$") -> str | None:
     expected_type = schema.get("type")
     if isinstance(expected_type, str):
@@ -560,8 +574,10 @@ def _stream_envelope(response: http.client.HTTPResponse, prefix: bytearray | Non
 
 def complete_unit(chat: ChatClient, instruction: str, payload: dict[str, Any], schema: dict[str, Any], *, kind: str,
                   chapter: int | None = None, unit: int | None = None,
-                  operation: str | None = None) -> tuple[dict[str, Any], RequestCapture]:
-    captured = RequestCapture(chapter=chapter, unit=unit, operation=operation or 'generate')
+                  operation: str | None = None, batch_index: int | None = None,
+                  batch_count: int | None = None) -> tuple[dict[str, Any], RequestCapture]:
+    captured = RequestCapture(chapter=chapter, unit=unit, operation=operation or 'generate',
+                              batch_index=batch_index, batch_count=batch_count)
     token = _capture.set(captured)
     try:
         result = chat.complete(instruction, payload, schema, kind=kind)
@@ -598,7 +614,8 @@ class ChatClient:
     """Chat completions client with bounded connection retries and no redirects."""
 
     def __init__(self, config: object, api_key: object = "", timeout: object = _DEFAULT_TIMEOUT, *,
-                 on_usage: Callable[[str, int | None, int | None, UsageContext], None] | None = None) -> None:
+                 on_usage: Callable[[str, int | None, int | None, UsageContext], None] | None = None,
+                 on_rejection: Callable[[str], None] | None = None) -> None:
         if not isinstance(config, ChatConfig):
             raise ValueError("config must be a ChatConfig instance")
         if not isinstance(api_key, str) or any(ch in api_key for ch in ("\r", "\n", "\x00")):
@@ -607,8 +624,10 @@ class ChatClient:
             raise ValueError("timeout must be a finite positive number")
         self.config = config
         self._on_usage = on_usage
+        self._on_rejection = on_rejection
         self._api_key = api_key
         self._timeout = float(timeout)
+        self._connect_timeout = min(_CONNECT_TIMEOUT, self._timeout)
         self._cancelled = Event()
         self._socket_lock = Lock()
         self._active_sockets: dict[http.client.HTTPConnection, socket.socket] = {}
@@ -642,16 +661,46 @@ class ChatClient:
                 cancel_sock.close()
         conn.close()
 
+    def _resolve_addresses(self, host: str, port: int, deadline: float) -> list[tuple[int, int, int, str, Any]]:
+        # getaddrinfo has no timeout. Only DNS may outlive this attempt, never a socket or POST.
+        result: Future[list[tuple[int, int, int, str, Any]]] = Future()
+
+        def lookup() -> None:
+            try:
+                result.set_result(list(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)))
+            except Exception as exc:
+                result.set_exception(exc)
+
+        if _is_literal_loopback(host):
+            lookup()
+        else:
+            Thread(target=lookup, name='chat-dns', daemon=True).start()
+        while not result.done():
+            self._check_cancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('Chat DNS lookup timed out')
+            try:
+                return result.result(timeout=min(remaining, 0.1))
+            except TimeoutError:
+                continue
+        return result.result()
+
     def _connect(self, conn: http.client.HTTPConnection, hosts: tuple[str, ...]) -> socket.socket:
+        deadline = time.monotonic() + self._connect_timeout
         last_err: OSError | None = None
         for host in hosts:
             self._check_cancelled()
             try:
-                infos = socket.getaddrinfo(host, conn.port, type=socket.SOCK_STREAM)
+                infos = self._resolve_addresses(host, conn.port, deadline)
+                if host == 'localhost' and any('%' in info[4][0] or not _is_literal_loopback(info[4][0]) for info in infos):
+                    raise ChatError('Localhost did not resolve exclusively to loopback', uncertain=False)
             except OSError as exc:
                 last_err = exc
                 continue
             for family, kind, proto, _, address in infos:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Chat connection timed out')
                 try:
                     with self._socket_lock:
                         self._check_cancelled()
@@ -665,7 +714,6 @@ class ChatClient:
                         sock.connect(address)
                     except (BlockingIOError, InterruptedError):
                         # Shutdown need not interrupt an unconnected socket on Windows.
-                        deadline = time.monotonic() + self._timeout
                         while True:
                             self._check_cancelled()
                             remaining = deadline - time.monotonic()
@@ -698,21 +746,18 @@ class ChatClient:
         port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
         request_path = parsed.path or "/chat/completions"
 
+        # TLS shares the time left after DNS and TCP. Each safe retry starts a fresh budget.
+        deadline = time.monotonic() + self._connect_timeout
         hosts: tuple[str, ...] = (host,)
         context = None
         conn: http.client.HTTPConnection
         if scheme == "https":
             context = ssl.create_default_context()
             context.sslsocket_class = _ChatTLSSocket
-            conn = http.client.HTTPSConnection(host, port=port, timeout=self._timeout, context=context)
+            conn = http.client.HTTPSConnection(host, port=port, timeout=self._connect_timeout, context=context)
         else:
             host = host.lower()
-            conn = http.client.HTTPConnection(host, port=port, timeout=self._timeout)
-            if host == "localhost":
-                hosts = _resolve_verified_loopback_ips(host, port)
-                self._check_cancelled()
-                if not hosts:
-                    raise ChatError("Localhost did not resolve exclusively to loopback", uncertain=False)
+            conn = http.client.HTTPConnection(host, port=port, timeout=self._connect_timeout)
 
         connected = False
         try:
@@ -729,9 +774,10 @@ class ChatClient:
                 setattr(tls_sock, 'cancelled', self._cancelled)
                 conn.sock = tls_sock
                 tls_sock.setblocking(False)
-                deadline = time.monotonic() + self._timeout
                 while True:
                     self._check_cancelled()
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('Chat TLS handshake timed out')
                     try:
                         tls_sock.do_handshake()
                         break
@@ -748,6 +794,8 @@ class ChatClient:
                 with self._socket_lock:
                     self._check_cancelled()
                     tls_sock.settimeout(self._timeout)
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Chat connection timed out')
             connected = True
             return conn, request_path
         except (OSError, http.client.HTTPException) as exc:
@@ -778,6 +826,7 @@ class ChatClient:
                 captured.timings = {}
                 captured.transport = {}
                 captured.transport_error = {}
+                captured.connection_attempt = attempt + 1
                 try:
                     return self._complete_once(instruction, payload, schema, kind=kind)
                 except _ChatConnectionError as exc:
@@ -802,11 +851,17 @@ class ChatClient:
         capture = _capture.get()
         assert capture is not None
         capture.request_id = uuid4().hex
+        capture.on_rejection = self._on_rejection
         started = time.monotonic()
         capture.transport['started_utc'] = datetime.now(UTC).isoformat(timespec='milliseconds')
         capture.transport['timeout_seconds'] = self._timeout
+        capture.transport['connect_timeout_seconds'] = self._connect_timeout
         conn = None
         sent = False
+        outcome = 'error'
+        failure_code = None
+        instruction_chars = payload_chars = schema_chars = None
+        sizes: dict[str, int] = {}
         try:
             with _measure(capture, 'prepare'):
                 if not isinstance(instruction, str) or not instruction.strip():
@@ -817,10 +872,24 @@ class ChatClient:
                     raise ValueError("schema must be a dict or None")
                 self._check_cancelled()
                 try:
-                    payload_json = json.dumps(payload, ensure_ascii=False, allow_nan=False)
-                    schema_json = json.dumps(schema, ensure_ascii=False, allow_nan=False) if schema is not None else None
+                    if capture.operation == 'generate':
+                        instruction, payload = prepare_prompt(kind, instruction, payload)
+                    payload_json = compact_json(payload)
+                    schema_json = compact_json(schema) if schema is not None else None
                 except (TypeError, ValueError):
                     raise ValueError("payload and schema must be JSON-serializable without NaN/Infinity") from None
+                if self._on_usage is not None:
+                    instruction_chars = len(instruction.strip())
+                    payload_chars = len(payload_json)
+                    schema_chars = len(schema_json or '')
+                    # Only measure known field names. Neither text nor arbitrary keys enter usage history.
+                    for key in ('sentences', 'segments', 'source_text', 'source_excerpts', 'chapters', 'registry', 'temp_entities',
+                                'glossary', 'facts', 'previous_translation_sample', 'previous_context',
+                                'preceding_translations', 'following_context', 'volume_context', 'chapter_context',
+                                'earlier_volume_background', 'manual_context', 'address_preferences', 'style_guide',
+                                'targets', 'samples', 'voices', 'roles', 'pairs', 'received_output'):
+                        if key in payload:
+                            sizes[key] = len(compact_json(payload[key]))
                 streaming = self.config.streaming
                 capture.transport['streaming'] = streaming
                 prompt_schema = self.config.mode == 'prompt' or urlsplit(self.config.base_url).hostname == '9router.sondoan.dev'
@@ -854,7 +923,7 @@ class ChatClient:
                             "schema": schema,
                         },
                     }
-                body_bytes = json.dumps(request_obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                body_bytes = compact_json(request_obj).encode("utf-8")
                 headers = {
                     "Content-Type": "application/json",
                     "Accept": "text/event-stream" if streaming else "application/json",
@@ -989,6 +1058,8 @@ class ChatClient:
                     parsed: Any = json.loads(content_text)
                 except ValueError:
                     raise ChatError("Chat response content was not valid JSON", uncertain=False) from None
+                if kind == 'script_translation' and capture.operation in (None, 'generate'):
+                    parsed = normalize_translation_envelope(parsed)
                 capture.parsed = parsed
                 if not is_dict(parsed):
                     raise ChatError("Chat response JSON must be an object", uncertain=False)
@@ -996,7 +1067,24 @@ class ChatClient:
                     mismatch = _schema_mismatch(parsed, schema)
                     if mismatch is not None:
                         raise ChatSchemaError(mismatch)
+                outcome = 'ok'
                 return parsed
+        except ChatError as exc:
+            if exc.cancelled:
+                failure_code = 'cancelled'
+            elif capture.transport_error.get('type') == 'TimeoutError':
+                failure_code = 'response_timeout' if sent else 'connect_timeout'
+            elif isinstance(exc, _ChatConnectionError) and sent:
+                failure_code = 'disconnected'
+            elif isinstance(exc, ChatSchemaError):
+                failure_code = 'schema'
+            if exc.uncertain:
+                outcome = 'uncertain'
+            elif is_clean_cancel(exc):
+                outcome = 'cancelled'
+            elif isinstance(exc, ChatSchemaError) or capture.content is not None:
+                outcome = 'invalid'
+            raise
         finally:
             try:
                 if conn is not None:
@@ -1016,12 +1104,26 @@ class ChatClient:
                         n = values.get(key) if is_dict(values) else None
                         return n if type(n) is int and 0 <= n < 2**53 else None
 
-                    self._on_usage(kind, count('prompt_tokens'), count('completion_tokens'), {
+                    def reported(primary: str, alias: str, detail: str | None = None) -> int | None:
+                        value = count(detail, primary) if detail else count(primary)
+                        if value is not None:
+                            return value
+                        return count(detail, alias) if detail else count(alias)
+
+                    self._on_usage(kind, reported('prompt_tokens', 'input_tokens'),
+                                   reported('completion_tokens', 'output_tokens'), {
                         'request_id': capture.request_id, 'chapter': capture.chapter, 'unit': capture.unit,
                         'model': self.config.model, 'host': urlsplit(self.config.base_url).hostname,
                         'operation': capture.operation or 'generate', 'sent': sent,
-                        'reasoning_tokens': count('reasoning_tokens', 'completion_tokens_details'),
-                        'cached_tokens': count('cached_tokens', 'prompt_tokens_details'),
+                        'reasoning_tokens': reported('completion_tokens_details', 'output_tokens_details', 'reasoning_tokens'),
+                        'cached_tokens': reported('prompt_tokens_details', 'input_tokens_details', 'cached_tokens'),
+                        'status': outcome, 'failure_code': failure_code,
+                        'started_at': capture.transport.get('started_utc'),
+                        'http_status': capture.transport.get('http_status'),
+                        'connection_attempt': capture.connection_attempt,
+                        'batch_index': capture.batch_index, 'batch_count': capture.batch_count,
+                        'instruction_chars': instruction_chars, 'schema_chars': schema_chars,
+                        'payload_chars': payload_chars, 'payload_sizes': sizes,
                         'timings': dict(capture.timings),
                     })
 

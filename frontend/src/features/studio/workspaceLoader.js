@@ -437,36 +437,98 @@ export function createWorkspaceLoaderModule(ctx) {
     els.appendFileInput.click();
   }
 
+  async function activateImportedProjectDetail(detail, mode = "import") {
+    if (!detail || state.disposed) return;
+
+    state.loadRequestSeq += 1;
+    state.selectedProjectId = detail.id;
+    state.selectedVolumeId = detail.selected_volume_id;
+    state.selectedChapterId = null;
+    state.projectDetail = detail;
+    actions.rememberProject(detail.id);
+    if (Array.isArray(detail.volumes) && detail.volumes.length > 1) {
+      actions.rememberProjectVolume(detail.id, detail.selected_volume_id);
+    } else {
+      actions.forgetProjectVolume(detail.id);
+    }
+
+    let refreshFailed = false;
+    try {
+      await refreshProjects();
+    } catch (_err) {
+      refreshFailed = true;
+    }
+    if (state.disposed) return;
+    if (!state.projects.some((p) => p && p.id === detail.id)) {
+      state.projects = [
+        {
+          id: detail.id,
+          title: detail.title || detail.id,
+          job_active: Boolean(detail.job && detail.job.active),
+        },
+        ...state.projects,
+      ];
+    }
+    await refreshStatus().catch(() => {});
+    if (state.disposed) return;
+    notify();
+
+    try {
+      await loadProject(detail.id, detail.selected_volume_id, { silent: true });
+    } catch (err) {
+      if (state.disposed) return;
+      actions.renderProjectList();
+      actions.renderVolumeAndChapters(detail);
+      actions.renderReaderHeader(detail, actions.getSelectedChapter(detail));
+      actions.renderOutputPane(detail);
+      core.showToast((err && err.message) || core.t("Không thể tải lại dự án."), "error");
+      return;
+    }
+    if (state.disposed) return;
+    if (refreshFailed) {
+      actions.renderProjectList();
+    }
+
+    core.showToast(
+      mode === "import"
+        ? core.t('Đã tạo dự án "{title}".', { title: detail.title })
+        : core.t('Đã thêm tập mới vào "{title}".', { title: detail.title }),
+      "success",
+    );
+    const fx = core.feedbackFx();
+    if (fx && typeof fx.onImportSuccess === "function") {
+      fx.onImportSuccess({ mode, targetEl: els.toastBanner });
+    }
+  }
+
   async function uploadStoryFile(file, mode, explicitAppendProjectId = null) {
-    if (!file || state.busyUpload) return;
+    if (!file || state.busyUpload || state.importSubmitBusy) return;
+    if (mode === "import") {
+      return actions.startBookImportPreview(file);
+    }
     const lower = (file.name || "").toLowerCase();
     if (!lower.endsWith(".epub") && !lower.endsWith(".pdf")) {
       core.showToast(core.t("Chỉ hỗ trợ tệp định dạng .epub hoặc .pdf."), "error");
       return;
     }
-    const appendProjectId = mode === "append"
-      ? (explicitAppendProjectId || state.pendingAppendProjectId || (state.projectDetail ? state.projectDetail.id : state.selectedProjectId))
-      : null;
-    if (mode === "append" && !appendProjectId) {
+    const appendProjectId = explicitAppendProjectId || state.pendingAppendProjectId || (state.projectDetail ? state.projectDetail.id : state.selectedProjectId);
+    if (!appendProjectId) {
       core.showToast(core.t("Chưa xác định được dự án để thêm tập."), "error");
       return;
     }
-    const appendRunNumber = mode === "append"
-      ? (
-        Number.isInteger(state.pendingAppendRunNumber) &&
-        state.pendingAppendRunNumber > 0 &&
-        (!explicitAppendProjectId || explicitAppendProjectId === state.pendingAppendProjectId)
-          ? state.pendingAppendRunNumber
-          : (
-            state.projectDetail &&
-            state.projectDetail.id === appendProjectId &&
-            Number.isInteger(state.projectDetail.active_run_number) &&
-            state.projectDetail.active_run_number > 0
-              ? state.projectDetail.active_run_number
-              : null
-          )
-      )
-      : null;
+    const appendRunNumber =
+      Number.isInteger(state.pendingAppendRunNumber) &&
+      state.pendingAppendRunNumber > 0 &&
+      (!explicitAppendProjectId || explicitAppendProjectId === state.pendingAppendProjectId)
+        ? state.pendingAppendRunNumber
+        : (
+          state.projectDetail &&
+          state.projectDetail.id === appendProjectId &&
+          Number.isInteger(state.projectDetail.active_run_number) &&
+          state.projectDetail.active_run_number > 0
+            ? state.projectDetail.active_run_number
+            : null
+        );
 
     state.busyUpload = true;
     patchCreateProjectDialogModel(ctx.settingsPresentation, { busyUpload: true });
@@ -474,19 +536,13 @@ export function createWorkspaceLoaderModule(ctx) {
     core.closeModalAndRestoreFocus(els.createDialog, { restoreFocus: false });
     actions.renderReaderHeader(state.projectDetail, actions.getSelectedChapter(state.projectDetail));
     actions.renderOutputPane(state.projectDetail);
-    core.showToast(
-      mode === "import"
-        ? core.t('Đang nhập "{name}"…', { name: file.name })
-        : core.t('Đang thêm tập từ "{name}"…', { name: file.name }),
-    );
+    core.showToast(core.t('Đang thêm tập từ "{name}"…', { name: file.name }));
 
     try {
       const appendRunQuery = Number.isInteger(appendRunNumber) && appendRunNumber > 0
         ? `?expected_run_number=${encodeURIComponent(String(appendRunNumber))}`
         : "";
-      const targetUrl = mode === "import"
-        ? "/api/projects/import"
-        : `/api/projects/${encodeURIComponent(appendProjectId)}/volumes${appendRunQuery}`;
+      const targetUrl = `/api/projects/${encodeURIComponent(appendProjectId)}/volumes${appendRunQuery}`;
       const detail = await actions.apiRequest(targetUrl, {
         method: "POST",
         headers: {
@@ -497,42 +553,14 @@ export function createWorkspaceLoaderModule(ctx) {
       });
       if (state.disposed) return;
 
-      state.loadRequestSeq += 1;
-      state.selectedProjectId = detail.id;
-      state.selectedVolumeId = detail.selected_volume_id;
-      state.selectedChapterId = null;
-      state.projectDetail = detail;
-      actions.rememberProject(detail.id);
-      if (Array.isArray(detail.volumes) && detail.volumes.length > 1) {
-        actions.rememberProjectVolume(detail.id, detail.selected_volume_id);
-      } else {
-        actions.forgetProjectVolume(detail.id);
-      }
-
-      await refreshProjects();
-      if (state.disposed) return;
-      await refreshStatus().catch(() => {});
-      if (state.disposed) return;
       state.busyUpload = false;
       patchCreateProjectDialogModel(ctx.settingsPresentation, { busyUpload: false });
       state.pendingAppendProjectId = null;
       state.pendingAppendRunNumber = null;
       if (els.importFileInput) els.importFileInput.value = "";
       if (els.appendFileInput) els.appendFileInput.value = "";
-      notify();
-      await loadProject(detail.id, detail.selected_volume_id, { silent: true });
-      if (state.disposed) return;
 
-      core.showToast(
-        mode === "import"
-          ? core.t('Đã tạo dự án "{title}".', { title: detail.title })
-          : core.t('Đã thêm tập mới vào "{title}".', { title: detail.title }),
-        "success",
-      );
-      const fx = core.feedbackFx();
-      if (fx && typeof fx.onImportSuccess === "function") {
-        fx.onImportSuccess({ mode, targetEl: els.toastBanner });
-      }
+      await activateImportedProjectDetail(detail, "append");
     } catch (err) {
       if (!state.disposed) {
         core.showToast(err.message || core.t("Không thể nhập tệp sách."), "error");
@@ -565,6 +593,7 @@ export function createWorkspaceLoaderModule(ctx) {
     loadProject,
     renderEmptyWorkspace,
     triggerAppendVolumePicker,
+    activateImportedProjectDetail,
     uploadStoryFile,
   };
 }

@@ -243,6 +243,9 @@ export function createSettingsModule(ctx) {
       els.projectRenameDialog,
       els.projectDeleteDialog,
     ];
+    if (els.projectImportDialog && els.projectImportDialog.open && !state.importSubmitBusy) {
+      actions.closeProjectImportDialog({ restoreFocus: false });
+    }
     for (const dlg of studioDialogs) {
       if (dlg && dlg.open) {
         if (dlg === els.voiceDialog) {

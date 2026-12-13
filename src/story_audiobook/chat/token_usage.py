@@ -18,6 +18,17 @@ class UsageContext(TypedDict, total=False):
     cached_tokens: int | None
     timings: dict[str, float] | None
     sent: bool
+    status: str
+    failure_code: str | None
+    started_at: str | None
+    http_status: int | None
+    instruction_chars: int | None
+    payload_chars: int | None
+    schema_chars: int | None
+    batch_index: int | None
+    batch_count: int | None
+    connection_attempt: int
+    payload_sizes: dict[str, int]
 
 
 @dataclass(frozen=True)
@@ -58,7 +69,7 @@ class RequestUsageRow:
 
 
 @contextmanager
-def _open(path: Path) -> Generator[sqlite3.Connection]:
+def open_usage_db(path: Path) -> Generator[sqlite3.Connection]:
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(path, timeout=30.0)) as db, db:
         # Keep the old schema so an older app can still read and increment these totals.
@@ -71,7 +82,12 @@ def _open(path: Path) -> Generator[sqlite3.Connection]:
         for name, kind in (('request_id', 'TEXT'), ('chapter', 'INTEGER'), ('unit', 'INTEGER'),
                            ('model', 'TEXT'), ('host', 'TEXT'), ('operation', 'TEXT'),
                            ('reasoning_tokens', 'INTEGER'), ('cached_tokens', 'INTEGER'), ('timings', 'TEXT'),
-                           ('sent', 'INTEGER')):
+                           ('sent', 'INTEGER'), ('job_id', 'TEXT'), ('phase', 'TEXT'),
+                           ('volume_id', 'INTEGER'), ('chapter_title', 'TEXT'), ('status', 'TEXT'),
+                           ('started_at', 'TEXT'), ('http_status', 'INTEGER'), ('batch_index', 'INTEGER'),
+                           ('batch_count', 'INTEGER'), ('connection_attempt', 'INTEGER'),
+                           ('instruction_chars', 'INTEGER'), ('payload_chars', 'INTEGER'),
+                           ('schema_chars', 'INTEGER'), ('payload_sizes', 'TEXT'), ('failure_code', 'TEXT')):
             if name not in columns:
                 try:
                     db.execute(f'ALTER TABLE attempts ADD COLUMN {name} {kind}')
@@ -81,6 +97,24 @@ def _open(path: Path) -> Generator[sqlite3.Connection]:
                         raise
                 else:
                     columns.add(name)
+        db.execute('CREATE INDEX IF NOT EXISTS attempts_by_job ON attempts(job_id,phase)')
+        db.execute('''CREATE TABLE IF NOT EXISTS usage_runs (
+            job_id TEXT PRIMARY KEY, project_id TEXT, project_title TEXT, run_number INTEGER,
+            volume_id INTEGER, chapter_id INTEGER, target_language TEXT, mode TEXT NOT NULL,
+            rerun INTEGER NOT NULL, phase TEXT NOT NULL, status TEXT NOT NULL,
+            started_at TEXT NOT NULL, finished_at TEXT, model TEXT, reasoning_effort TEXT,
+            response_mode TEXT, streaming INTEGER, session_id TEXT NOT NULL)''')
+        if not any(row[1] == 'production_id' for row in db.execute('PRAGMA table_info(usage_runs)')):
+            try:
+                db.execute('ALTER TABLE usage_runs ADD COLUMN production_id TEXT')
+            except sqlite3.OperationalError:
+                if not any(row[1] == 'production_id' for row in db.execute('PRAGMA table_info(usage_runs)')):
+                    raise
+        db.execute('''CREATE INDEX IF NOT EXISTS usage_by_production
+                      ON usage_runs(COALESCE(production_id,job_id))''')
+        db.execute('''CREATE TABLE IF NOT EXISTS usage_phases (
+            job_id TEXT NOT NULL, phase TEXT NOT NULL, status TEXT NOT NULL,
+            started_at TEXT NOT NULL, finished_at TEXT, PRIMARY KEY(job_id,phase))''')
         yield db
 
 
@@ -89,16 +123,28 @@ def record_usage(path: Path, kind: str, incoming: int | None,
                  chapter: int | None = None, unit: int | None = None,
                  model: str | None = None, host: str | None = None, operation: str | None = None,
                  reasoning_tokens: int | None = None, cached_tokens: int | None = None,
-                 timings: dict[str, float] | None = None, sent: bool = True) -> tuple[int, int, int]:
+                 timings: dict[str, float] | None = None, sent: bool = True,
+                 job_id: str | None = None, phase: str | None = None, volume_id: int | None = None,
+                 chapter_title: str | None = None, status: str | None = None, started_at: str | None = None,
+                 http_status: int | None = None, batch_index: int | None = None, batch_count: int | None = None,
+                 connection_attempt: int | None = None, instruction_chars: int | None = None,
+                 payload_chars: int | None = None, schema_chars: int | None = None,
+                 payload_sizes: dict[str, int] | None = None, failure_code: str | None = None) -> tuple[int, int, int]:
     """Record one UTC-timestamped attempt with local request context and return library totals."""
     if kind == "legacy":
         raise ValueError("'legacy' is reserved for unclassified totals")
 
-    with _open(path) as db:
-        db.execute("INSERT INTO attempts (kind,input,output,request_id,chapter,unit,model,host,operation,"
-                   "reasoning_tokens,cached_tokens,timings,sent) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                   (kind, incoming, outgoing, request_id, chapter, unit, model, host, operation,
-                    reasoning_tokens, cached_tokens, json.dumps(timings) if timings is not None else None, sent))
+    with open_usage_db(path) as db:
+        db.execute('''INSERT INTO attempts (
+            kind,input,output,request_id,chapter,unit,model,host,operation,reasoning_tokens,cached_tokens,
+            timings,sent,job_id,phase,volume_id,chapter_title,status,started_at,http_status,batch_index,
+            batch_count,connection_attempt,instruction_chars,payload_chars,schema_chars,payload_sizes,failure_code)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+            (kind, incoming, outgoing, request_id, chapter, unit, model, host, operation,
+             reasoning_tokens, cached_tokens, json.dumps(timings) if timings is not None else None, sent,
+             job_id, phase, volume_id, chapter_title, status, started_at, http_status, batch_index, batch_count,
+             connection_attempt, instruction_chars, payload_chars, schema_chars,
+             json.dumps(payload_sizes) if payload_sizes is not None else None, failure_code))
         if sent:
             db.execute("INSERT INTO totals VALUES (1,?,?,?) ON CONFLICT(id) DO UPDATE SET "
                        "input=input+excluded.input, output=output+excluded.output, "
@@ -113,13 +159,13 @@ def _read_totals(db: sqlite3.Connection) -> tuple[int, int, int] | None:
 
 def usage_totals(path: Path) -> tuple[int, int, int]:
     """Return recorded input, output, and missing-usage counts without scanning attempts."""
-    with _open(path) as db:
+    with open_usage_db(path) as db:
         return _read_totals(db) or (0, 0, 0)
 
 
 def usage_rows(path: Path) -> list[UsageRow]:
     """Rank operations by known tokens and report requests with either count missing."""
-    with _open(path) as db:
+    with open_usage_db(path) as db:
         db.execute("BEGIN")
         totals = _read_totals(db)
         rows = [UsageRow(*values) for values in db.execute(
@@ -141,7 +187,7 @@ def request_usage_rows(path: Path, limit: int = 100) -> list[RequestUsageRow]:
     """Rank requests by known input plus output; missing counts never imply a known total."""
     if type(limit) is not int or limit < 0:
         raise ValueError('limit must be a non-negative integer')
-    with _open(path) as db:
+    with open_usage_db(path) as db:
         values = db.execute(
             'SELECT kind,recorded_at,input,output,request_id,chapter,unit,model,host,operation,sent,'
             'reasoning_tokens,cached_tokens,timings FROM attempts '

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { withBrowserSession } from "./cdp_harness.mjs";
+import { chooseAudioVersion, selectStudioPhase } from "./audio_version_helpers.mjs";
 
 const cfg = JSON.parse(process.argv[2] || "{}");
 assert.ok(cfg.url, "Expected base URL");
@@ -9,12 +10,8 @@ const CANONICAL_LANGUAGES = Array.isArray(cfg.expectedCanonicalLanguages) && cfg
   ? cfg.expectedCanonicalLanguages
   : ["vi", "en", "zh", "ja", "ko", "fr", "de", "es", "it", "pt", "ru", "hi", "th", "id"];
 
-async function selectPhaseTab(session, index, value) {
-  await session.evalJs(`(() => {
-    const tabs = document.getElementById("phase-strip");
-    tabs.selected = ${index};
-    tabs.dispatchEvent(new CustomEvent("change", { detail: { index: ${index}, value: ${JSON.stringify(value)} } }));
-  })()`);
+async function selectPhaseTab(session, _index, value) {
+  await selectStudioPhase(session, value);
 }
 
 async function main() {
@@ -37,6 +34,7 @@ async function main() {
       return {
         langVal: sel?.value || "",
         langOpts,
+        addOptions: Array.from(document.getElementById("edition-add-language-select")?.options || []).map((o) => o.value),
         hasPurposeSelect: Boolean(document.getElementById("edition-purpose-select")),
         hasRightsPill: Boolean(document.getElementById("edition-rights-pill")),
         hasRightsNote: Boolean(document.getElementById("edition-rights-note")),
@@ -51,9 +49,10 @@ async function main() {
     assert.equal(initial.langVal, "en");
     assert.deepEqual(
       initial.langOpts,
-      CANONICAL_LANGUAGES,
-      `Edition picker must expose all 14 canonical languages in exact order, got ${JSON.stringify(initial.langOpts)}`,
+      ["en"],
+      "Audio version selector must show only persisted versions",
     );
+    assert.deepEqual(initial.addOptions, CANONICAL_LANGUAGES, "Add language exposes the supported output catalog");
     assert.equal(initial.hasPurposeSelect, false, "Retired purpose selector must not exist in DOM");
     assert.equal(initial.hasRightsPill, false, "Retired rights pill must not exist in DOM");
     assert.equal(initial.hasRightsNote, false, "Retired rights note must not exist in DOM");
@@ -99,12 +98,14 @@ async function main() {
       modeText: document.getElementById("edition-mode-badge")?.textContent.trim() || "",
       sourceStatus: document.getElementById("edition-source-status")?.textContent.trim() || "",
       sourceControlsHidden: Boolean(document.getElementById("edition-source-controls")?.hidden),
+      phaseValues: Array.from(document.getElementById("phase-strip")?.querySelectorAll("option") || []).map((option) => option.value),
       sourceToggleHidden: Boolean(document.getElementById("edition-source-edit-toggle")?.hidden),
       mergedHref: document.getElementById("download-merged-link")?.getAttribute("href") || "",
       mergedText: document.getElementById("download-merged-link")?.textContent.trim() || "",
       cardText0: document.querySelector('#reader-cards .reader-card[data-span-id="101"] .reader-card-text')?.textContent.trim() || "",
     }))()`);
     assert.equal(afterConfirm.modeText, "Đọc nguyên tác", "en-GB source with en edition must enter Read Original mode");
+    assert.deepEqual(afterConfirm.phaseValues, ["analyze", "assign_voices", "synthesize_audio", "merge_export"], "Original versions use four visible phases");
     assert.ok(afterConfirm.sourceStatus.includes("en-GB"), `Expected en-GB in source status: ${afterConfirm.sourceStatus}`);
     assert.equal(afterConfirm.sourceControlsHidden, true, "Confirmed source controls should collapse behind Đổi disclosure");
     assert.equal(afterConfirm.sourceToggleHidden, false, "Confirmed source must expose concise Đổi toggle");
@@ -119,11 +120,7 @@ async function main() {
     await session.waitFor(`Boolean(document.getElementById("edition-source-controls")?.hidden)`);
 
     // 3) Switch edition language to 'zh' (zero AI calls) and verify zh qualified download + reader + no purpose/rights UI
-    await session.evalJs(`(() => {
-      const sel = document.getElementById("edition-language-select");
-      sel.value = "zh";
-      sel.dispatchEvent(new Event("change", { bubbles: true }));
-    })()`);
+    await chooseAudioVersion(session, "zh");
     await session.waitFor(`document.getElementById("edition-language-select")?.value === "zh" && document.querySelector('#reader-cards .reader-card[data-span-id="101"] .reader-card-text')?.textContent.includes("你好")`);
     const zhState = await session.evalJs(`(() => ({
       modeText: document.getElementById("edition-mode-badge")?.textContent.trim() || "",
@@ -133,8 +130,10 @@ async function main() {
       hasRightsPill: Boolean(document.getElementById("edition-rights-pill")),
       hasRightsNote: Boolean(document.getElementById("edition-rights-note")),
       zhEngineOpts: Array.from(document.getElementById("edition-tts-engine-select")?.options || []).map((o) => o.value),
+      phaseValues: Array.from(document.getElementById("phase-strip")?.querySelectorAll("option") || []).map((option) => option.value),
     }))()`);
     assert.ok(zhState.modeText.includes("Quan thoại"), `Expected translate mode for zh: ${zhState.modeText}`);
+    assert.deepEqual(zhState.phaseValues, ["analyze", "translate", "assign_voices", "synthesize_audio", "merge_export"], "Translated versions retain the translation editor phase");
     assert.ok(zhState.mergedHref.includes("language=zh"), `Expected zh-qualified merged URL: ${zhState.mergedHref}`);
     assert.ok(zhState.mergedText.includes("Quan thoại"), `Expected zh download label: ${zhState.mergedText}`);
     assert.equal(zhState.hasPurposeSelect, false, "Retired purpose selector must remain absent on zh edition");
@@ -203,11 +202,7 @@ async function main() {
     await session.waitFor(`(() => { const d = document.getElementById("listening-dock"); const b = document.getElementById("player-track-badge"); return Boolean(d && !d.hidden && b && b.textContent.includes("Bản xuất trước")); })()`);
 
     // 5) Switch to Phase 2 (translate) and resolve stale manual edit (Cần xem lại -> Giữ bản sửa)
-    await session.evalJs(`(() => {
-      const tabs = document.getElementById("phase-strip");
-      tabs.selected = 1;
-      tabs.dispatchEvent(new CustomEvent("change", { detail: { index: 1, value: "translate" } }));
-    })()`);
+    await selectStudioPhase(session, "translate");
     await session.waitFor(`Boolean(document.querySelector('#phase-translation-view .pt-row[data-span-id="102"] .pt-review-box'))`);
     const reviewBefore = await session.evalJs(`(() => {
       const row = document.querySelector('#phase-translation-view .pt-row[data-span-id="102"]');
@@ -223,11 +218,7 @@ async function main() {
     await session.waitFor(`!document.querySelector('#phase-translation-view .pt-row[data-span-id="102"] .pt-review-box')`);
 
     // 6) Switch to Phase 3 (assign_voices): full catalog single-voice picker, voice preview, and overwrite confirmation
-    await session.evalJs(`(() => {
-      const tabs = document.getElementById("phase-strip");
-      tabs.selected = 2;
-      tabs.dispatchEvent(new CustomEvent("change", { detail: { index: 2, value: "assign_voices" } }));
-    })()`);
+    await selectStudioPhase(session, "assign_voices");
     await session.waitFor(`Boolean(document.querySelector('#phase-voices-view .pv-single-voice-box:not([hidden])'))`);
     const phase3Check = await session.evalJs(`(() => ({
       opts: Array.from(document.querySelectorAll('#phase-voices-view .pv-single-voice-select option')).map(o => ({ value: o.value, text: o.textContent })),
@@ -278,11 +269,7 @@ async function main() {
 
     // 7b) Non-Latin target regression (ja): picker -> translated reader -> per-edition engine -> Phase 3 voices -> audio
     await selectPhaseTab(session, 0, "analyze");
-    await session.evalJs(`(() => {
-      const sel = document.getElementById("edition-language-select");
-      sel.value = "ja";
-      sel.dispatchEvent(new Event("change", { bubbles: true }));
-    })()`);
+    await chooseAudioVersion(session, "ja");
     await session.waitFor(
       `document.getElementById("edition-language-select")?.value === "ja"
         && document.querySelector('#reader-cards .reader-card[data-span-id="101"] .reader-card-text')?.textContent.includes("朝の空")
@@ -347,11 +334,7 @@ async function main() {
 
     // 7c) Latin target regression (fr): picker -> translated reader -> per-edition engine -> Phase 3 voices -> audio
     await selectPhaseTab(session, 0, "analyze");
-    await session.evalJs(`(() => {
-      const sel = document.getElementById("edition-language-select");
-      sel.value = "fr";
-      sel.dispatchEvent(new Event("change", { bubbles: true }));
-    })()`);
+    await chooseAudioVersion(session, "fr");
     await session.waitFor(
       `document.getElementById("edition-language-select")?.value === "fr"
         && document.querySelector('#reader-cards .reader-card[data-span-id="101"] .reader-card-text')?.textContent.includes("vallée paisible")
@@ -415,11 +398,7 @@ async function main() {
     await session.waitFor(`document.getElementById("edition-tts-engine-select")?.value === "auto" && !document.getElementById("edition-tts-engine-select")?.disabled`);
 
     // 8) Switch back to 'en' edition -> verify Supertonic 3 per-edition override + en MP3 intact & 0 en/ja/fr AI calls & no rights UI
-    await session.evalJs(`(() => {
-      const sel = document.getElementById("edition-language-select");
-      sel.value = "en";
-      sel.dispatchEvent(new Event("change", { bubbles: true }));
-    })()`);
+    await chooseAudioVersion(session, "en");
     await session.waitFor(`document.getElementById("edition-language-select")?.value === "en" && document.getElementById("download-merged-link")?.getAttribute("href")?.includes("language=en")`);
 
     await session.evalJs(`(() => {

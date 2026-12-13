@@ -205,12 +205,13 @@ const derive = (edition, { id = "p1", vol = 1, ...extra } = {}) =>
     helpers,
   );
 
-// 1) Server-authoritative available_languages subset/order wins and localizes to active UI locale.
+// 1) Persisted audio_languages determine saved options; available_languages is the add catalog.
 i18n.setLocale("en", { persist: false });
 const serverAuthVm = derive({
   language: "ko",
   source_language: "vi",
   source_confirmed: true,
+  audio_languages: ["vi", "ko", "fr"],
   available_languages: [
     { code: "vi", label: "Tiếng Việt" },
     { code: "ko", label: "Tiếng Hàn" },
@@ -218,17 +219,18 @@ const serverAuthVm = derive({
   ],
 });
 assert.deepEqual(serverAuthVm.languageOptions.map((o) => [o.value, o.label]), [
-  ["vi", "Vietnamese"],
-  ["ko", "Korean"],
-  ["fr", "French"],
+  ["vi", "Vietnamese · Original"],
+  ["ko", "Korean · Translated"],
+  ["fr", "French · Translated"],
 ]);
 
-// 2) Fallback when available_languages is absent exposes all 14 localized options with no mixed VI/EN labels.
+// 2) Older details retain only their selected version; add-language falls back to all 14 supported languages.
 for (const loc of ["vi", "en"]) {
   i18n.setLocale(loc, { persist: false });
   const fbVm = derive({ language: "th", source_language: "vi", source_confirmed: true });
-  assert.deepEqual(fbVm.languageOptions.map((o) => o.value), canonical14);
-  for (const opt of fbVm.languageOptions) {
+  assert.deepEqual(fbVm.languageOptions.map((o) => o.value), ["th"]);
+  assert.deepEqual(fbVm.addLanguage.options.map((o) => o.value), canonical14);
+  for (const opt of fbVm.addLanguage.options) {
     assert.notEqual(opt.label, opt.value);
     if (loc === "en") assert.ok(!opt.label.includes("Tiếng") && !opt.label.includes("Quan thoại"));
   }
@@ -242,7 +244,7 @@ for (const code of new11) {
     const detail = { id: "p1", edition };
     const vm = derive(edition);
     assert.equal(vm.languageValue, code);
-    const label = vm.languageOptions.find((o) => o.value === code)?.label;
+    const label = vm.languageOptions.find((o) => o.value === code)?.languageLabel;
     assert.ok(label);
 
     if (loc === "vi") {
@@ -410,6 +412,38 @@ console.log("EDITIONS_MODULE_OK");
     assert "EDITIONS_MODULE_OK" in proc.stdout
 
 
+def test_original_audio_progress_skips_translation_and_starts_at_analysis() -> None:
+    harness = r"""
+import assert from 'node:assert/strict';
+import { derivePhaseTabsViewModel } from './frontend/src/features/studio/presentation/viewModels.js';
+import { createPhasesModule } from './frontend/src/features/studio/phases.js';
+import { createOutputModule } from './frontend/src/features/studio/output.js';
+import { PHASE_ORDER, createLocalizedLabels } from './frontend/src/features/studio/constants.js';
+const t = (s) => s;
+const ctx = {
+  state: { selectedPhaseId: 'analyze' }, els: {}, labels: createLocalizedLabels(t),
+  core: { t, isPhaseAutoEnabled: () => true },
+  actions: { getDetailEdition: (d) => d.edition, jobAppliesToDetailScope: () => false },
+};
+const original = {
+  supports_pipeline: true, edition: { mode: 'original', source_confirmed: true },
+  phases: PHASE_ORDER.map((id, i) => ({ id, index: i + 1, state: id === 'translate' ? 'done' : 'pending', skipped: id === 'translate' })),
+};
+const tabs = (detail) => derivePhaseTabsViewModel({detail}).tabs.map((t) => t.value);
+assert.deepEqual(tabs(original), ['analyze', 'assign_voices', 'synthesize_audio', 'merge_export']);
+assert.deepEqual(tabs({edition:{mode:'translation'}}), PHASE_ORDER);
+const phases = createPhasesModule(ctx);
+assert.equal(phases.pickInitialPhaseId(original), 'analyze');
+const output = createOutputModule(ctx);
+assert.equal(output.resolvePrimaryOutputAction(original).label, 'Bắt đầu');
+original.phases[0].state = 'done';
+assert.equal(phases.pickInitialPhaseId(original), 'assign_voices');
+assert.equal(output.resolvePrimaryOutputAction(original).targetPhase.id, 'assign_voices');
+console.log('ORIGINAL_AUDIO_PHASES_OK');
+"""
+    assert "ORIGINAL_AUDIO_PHASES_OK" in run_frontend_esm(harness, loader="js").stdout
+
+
 def test_settings_compact_espeak_guidance_and_voice_send_paths() -> None:
     harness = r"""
 import assert from "node:assert/strict";
@@ -546,8 +580,10 @@ console.log(JSON.stringify({ html, conflicts }));
     parsed = _parse_html(payload["html"])
 
     edition_opts = _select_options(parsed, "edition-language-select")
-    assert [v for v, _, _ in edition_opts] == CANONICAL_14
-    assert all(has_i18n for _, _, has_i18n in edition_opts)
+    assert edition_opts == []
+    add_opts = _select_options(parsed, "edition-add-language-select")
+    assert [v for v, _, _ in add_opts] == CANONICAL_14
+    assert all(has_i18n for _, _, has_i18n in add_opts)
 
     source_opts = _select_options(parsed, "edition-source-select")
     assert [v for v, _, _ in source_opts] == ["", *CANONICAL_14, "other"]

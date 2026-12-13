@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { withBrowserSession } from "./cdp_harness.mjs";
+import { chooseAudioVersion, selectStudioPhase } from "./audio_version_helpers.mjs";
 
 const cfg = JSON.parse(process.argv[2] || "{}");
 if (!cfg.url || !cfg.chromeBin || !cfg.espeakModelDir || !cfg.pythonExe) {
@@ -9,17 +10,8 @@ const CANONICAL_LANGUAGES = Array.isArray(cfg.expectedCanonicalLanguages) && cfg
   ? cfg.expectedCanonicalLanguages
   : ["vi", "en", "zh", "ja", "ko", "fr", "de", "es", "it", "pt", "ru", "hi", "th", "id"];
 
-async function selectPhaseTab(session, index, value) {
-  await session.evalJs(`(() => {
-    const tabs = document.getElementById("phase-strip")?.shadowRoot?.querySelectorAll('button[role="tab"]');
-    if (tabs && tabs[${index}]) {
-      tabs[${index}].click();
-    } else {
-      const strip = document.getElementById("phase-strip");
-      strip.selected = ${index};
-      strip.dispatchEvent(new CustomEvent("change", { detail: { index: ${index}, value: ${JSON.stringify(value)} } }));
-    }
-  })()`);
+async function selectPhaseTab(session, _index, value) {
+  await selectStudioPhase(session, value);
 }
 
 async function verifyEditionMediaAndAudio(session, lang, expectedMergedBytes, expectedChapterBytes) {
@@ -262,6 +254,8 @@ async function main() {
         const langSel = document.getElementById("edition-language-select");
         return {
           langOptions: Array.from(langSel?.options || langSel?.querySelectorAll("option") || []).map((o) => o.value),
+          currentLanguage: langSel?.value,
+          addOptions: Array.from(document.getElementById("edition-add-language-select")?.options || []).map((o) => o.value),
           hasPurposeSelect: Boolean(document.getElementById("edition-purpose-select")),
           hasRightsPill: Boolean(document.getElementById("edition-rights-pill")),
           hasRightsNote: Boolean(document.getElementById("edition-rights-note")),
@@ -269,21 +263,18 @@ async function main() {
         };
       })()`);
       assert.deepEqual(
-        retiredUiOnOpen.langOptions,
+        retiredUiOnOpen.addOptions,
         CANONICAL_LANGUAGES,
-        `Studio edition picker must expose all 14 canonical languages in exact order, got ${JSON.stringify(retiredUiOnOpen.langOptions)}`,
+        "Add language must expose all supported output languages",
       );
+      assert.ok(retiredUiOnOpen.langOptions.includes(retiredUiOnOpen.currentLanguage), "Saved audio versions include the current concrete edition");
       assert.equal(retiredUiOnOpen.hasPurposeSelect, false, "Retired purpose selector must not exist in Studio");
       assert.equal(retiredUiOnOpen.hasRightsPill, false, "Retired rights pill must not exist in Studio");
       assert.equal(retiredUiOnOpen.hasRightsNote, false, "Retired rights note must not exist in Studio");
       assert.equal(retiredUiOnOpen.rightsBadges, 0, "Retired rights badges must not render in Studio");
 
       // Switch edition language to 'en' (supported by espeak) and test compact per-edition engine override in sidebar Voices area
-      await session.evalJs(`(() => {
-        const langSel = document.getElementById("edition-language-select");
-        langSel.value = "en";
-        langSel.dispatchEvent(new Event("change", { bubbles: true }));
-      })()`);
+      await chooseAudioVersion(session, "en");
       await session.waitFor(
         `document.getElementById("edition-language-select")?.value === "en"
           && !document.getElementById("sidebar-edition-engine-row")?.hidden
@@ -375,16 +366,7 @@ async function main() {
       assert.ok(enMediaCheck.audioReadyState >= 1, `Expected loaded audio metadata, got readyState=${enMediaCheck.audioReadyState}`);
 
       // Open Phase 3 and verify positive English eSpeak catalog + compact engine override + 0 retired rights badges
-      await session.evalJs(`(() => {
-        const tabs = document.getElementById("phase-strip")?.shadowRoot?.querySelectorAll('button[role="tab"]');
-        if (tabs && tabs[2]) {
-          tabs[2].click();
-        } else {
-          const strip = document.getElementById("phase-strip");
-          strip.selected = 2;
-          strip.dispatchEvent(new CustomEvent("change", { detail: { index: 2, value: "assign_voices" } }));
-        }
-      })()`);
+      await selectStudioPhase(session, "assign_voices");
       await session.waitFor(
         `Boolean(document.querySelector("#phase-voices-view:not([hidden]) .pv-edition-engine-row:not([hidden]) [data-pv-edition-engine-select]"))
           && document.querySelectorAll('#phase-voices-view .pv-single-voice-select option[value]:not([value=""])').length >= 1`,
@@ -411,11 +393,7 @@ async function main() {
       assert.equal(enPhase3.singleApplyDisabled, false, "Single-voice apply button must be enabled when English eSpeak voices are listed");
 
       // 6) Multi-language per-edition engine override + reopening legacy project (zh had unknown/corrupt legacy purpose)
-      await session.evalJs(`(() => {
-        const langSel = document.getElementById("edition-language-select");
-        langSel.value = "zh";
-        langSel.dispatchEvent(new Event("change", { bubbles: true }));
-      })()`);
+      await chooseAudioVersion(session, "zh");
       await session.waitFor(
         `document.getElementById("edition-language-select")?.value === "zh"
           && document.getElementById("edition-tts-engine-select")?.value === "auto"`,
@@ -475,11 +453,7 @@ async function main() {
 
       // 7) Non-Latin target (ja): picker -> translated reader -> per-edition espeak override -> Phase 3 voices -> real audio
       await selectPhaseTab(session, 0, "analyze");
-      await session.evalJs(`(() => {
-        const langSel = document.getElementById("edition-language-select");
-        langSel.value = "ja";
-        langSel.dispatchEvent(new Event("change", { bubbles: true }));
-      })()`);
+      await chooseAudioVersion(session, "ja");
       await session.waitFor(
         `document.getElementById("edition-language-select")?.value === "ja"
           && Array.from(document.querySelectorAll("#reader-cards .reader-card-text")).some((el) => (el.textContent || "").includes("朝の空"))
@@ -541,11 +515,7 @@ async function main() {
 
       // 8) Latin target (fr): picker -> translated reader -> per-edition espeak override -> Phase 3 voices -> real audio -> reload
       await selectPhaseTab(session, 0, "analyze");
-      await session.evalJs(`(() => {
-        const langSel = document.getElementById("edition-language-select");
-        langSel.value = "fr";
-        langSel.dispatchEvent(new Event("change", { bubbles: true }));
-      })()`);
+      await chooseAudioVersion(session, "fr");
       await session.waitFor(
         `document.getElementById("edition-language-select")?.value === "fr"
           && Array.from(document.querySelectorAll("#reader-cards .reader-card-text")).some((el) => (el.textContent || "").includes("vallée paisible"))
@@ -614,11 +584,7 @@ async function main() {
       );
 
       // Switch back to en -> en override is STILL espeak and merged download STILL available
-      await session.evalJs(`(() => {
-        const langSel = document.getElementById("edition-language-select");
-        langSel.value = "en";
-        langSel.dispatchEvent(new Event("change", { bubbles: true }));
-      })()`);
+      await chooseAudioVersion(session, "en");
       await session.waitFor(
         `document.getElementById("edition-language-select")?.value === "en"
           && document.getElementById("edition-tts-engine-select")?.value === "espeak"
@@ -665,11 +631,7 @@ async function main() {
 
         // Confirming the source turns the earlier Japanese render into a previous export.
         await selectPhaseTab(session, 0, "analyze");
-        await session.evalJs(`(() => {
-          const langSel = document.getElementById("edition-language-select");
-          langSel.value = "ja";
-          langSel.dispatchEvent(new Event("change", { bubbles: true }));
-        })()`);
+        await chooseAudioVersion(session, "ja");
         await session.waitFor(
           `document.getElementById("edition-language-select")?.value === "ja"
             && document.getElementById("edition-mode-badge")?.textContent.trim() === "Đọc nguyên tác"
@@ -689,11 +651,7 @@ async function main() {
         assert.deepEqual(previousJapanese, { status: 200, size: cfg.expectedJaSrcJaMergedBytes });
 
         // Switch target directly to 'fr' (non-English ja source -> non-English fr target, no English pivot)
-        await session.evalJs(`(() => {
-          const langSel = document.getElementById("edition-language-select");
-          langSel.value = "fr";
-          langSel.dispatchEvent(new Event("change", { bubbles: true }));
-        })()`);
+        await chooseAudioVersion(session, "fr");
         await session.waitFor(
           `document.getElementById("edition-language-select")?.value === "fr"
             && document.getElementById("edition-mode-badge")?.textContent.includes("Tiếng Pháp")
@@ -751,7 +709,7 @@ async function main() {
           { timeoutMs: 10000, label: "Arbitrary BCP47 source 'ar' persisted on volume" },
         );
         const arSourceCheck = await session.evalJs(`(() => {
-          const langSel = document.getElementById("edition-language-select");
+          const langSel = document.getElementById("edition-add-language-select");
           return {
             sourceStatus: document.getElementById("edition-source-status")?.textContent.trim() || "",
             targetOptions: Array.from(langSel?.options || langSel?.querySelectorAll("option") || []).map((o) => o.value),

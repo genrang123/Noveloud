@@ -502,7 +502,7 @@ assert.strictEqual(shadowTabs[0].getAttribute("aria-label"), "Analyze — Done")
 assert.strictEqual(shadowTabs[1].textContent, "Translate");
 assert.strictEqual(byId("phase-panel-translate").querySelector(".phase-panel-title").textContent, "2. Translate");
 assert.strictEqual(byId("phase-panel-translate").querySelector(".phase-panel-counts").textContent, "1/2 chapters · Volume 1: Quyển Nhất");
-assert.strictEqual(byId("phase-panel-translate").querySelector(".phase-panel-rerun-btn").getAttribute("aria-label"), "Rerun 2. Translate");
+assert.strictEqual(byId("phase-panel-translate").querySelector(".phase-panel-rerun-btn").getAttribute("aria-label"), "Rerun this step only (2. Translate)");
 assert.strictEqual(prog.getAttribute("label"), "Step 2 progress: Translate script");
 assert.strictEqual(prog.getAttribute("done-label"), "Done ✓");
 assert.strictEqual(prog.pct.textContent, "Done ✓");

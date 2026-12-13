@@ -1,4 +1,10 @@
-import { PHASE_ORDER } from "./constants.js";
+import {
+  FROM_PHASE_ELIGIBLE_IDS,
+  PHASE_ORDER,
+  isReadOnlyDetail,
+  isSourceUnconfirmedDetail,
+  visiblePhaseOrder,
+} from "./constants.js";
 import {
   DEFAULT_PHASE_PANELS,
   derivePhasePanelsViewModel,
@@ -158,8 +164,14 @@ export function createPhasesModule(ctx) {
     state.scopeTransitioning = Boolean(inert);
     notify();
     if (!inert) return;
+    if (typeof actions.closeRerunConfirmDialog === "function") {
+      actions.closeRerunConfirmDialog({ restoreFocus: false });
+    }
     if (state.projectDetail) {
       renderSelectedPhasePanel(state.projectDetail);
+      if (typeof actions.renderOutputPane === "function") {
+        actions.renderOutputPane(state.projectDetail);
+      }
     } else {
       syncPhaseWorkspaces(null, null);
     }
@@ -169,22 +181,34 @@ export function createPhasesModule(ctx) {
     if (!detail || !Array.isArray(detail.phases) || detail.phases.length === 0) {
       return PHASE_ORDER[0];
     }
+    const order = visiblePhaseOrder(detail);
     const byId = new Map(detail.phases.filter((p) => p && p.id).map((p) => [p.id, p]));
-    const running = detail.phases.find((p) => p && p.state === "running" && PHASE_ORDER.includes(p.id));
+    const running = detail.phases.find((p) => p && p.state === "running" && order.includes(p.id));
     if (running) return running.id;
-    if (detail.next_phase && PHASE_ORDER.includes(detail.next_phase)) {
+    const pendingRerunPhase =
+      detail.pending_rerun &&
+      typeof detail.pending_rerun === "object" &&
+      typeof detail.pending_rerun.production_id === "string" &&
+      detail.pending_rerun.production_id.trim() &&
+      typeof detail.pending_rerun.phase === "string"
+        ? detail.pending_rerun.phase.trim()
+        : "";
+    if (pendingRerunPhase && order.includes(pendingRerunPhase) && byId.has(pendingRerunPhase)) {
+      return pendingRerunPhase;
+    }
+    if (detail.next_phase && order.includes(detail.next_phase)) {
       const nextEntry = byId.get(detail.next_phase);
       if (nextEntry && nextEntry.state !== "done") return detail.next_phase;
     }
-    const firstIncomplete = PHASE_ORDER.find((id) => {
+    const firstIncomplete = order.find((id) => {
       const p = byId.get(id);
       return p && p.state !== "done";
     });
     if (firstIncomplete) return firstIncomplete;
-    for (let i = PHASE_ORDER.length - 1; i >= 0; i -= 1) {
-      if (byId.has(PHASE_ORDER[i])) return PHASE_ORDER[i];
+    for (let i = order.length - 1; i >= 0; i -= 1) {
+      if (byId.has(order[i])) return order[i];
     }
-    return PHASE_ORDER[0];
+    return order[0];
   }
 
   function buildPhaseJobKey(detail) {
@@ -372,7 +396,7 @@ export function createPhasesModule(ctx) {
     const phaseId = PHASE_ORDER.includes(state.selectedPhaseId) ? state.selectedPhaseId : PHASE_ORDER[0];
     const phase = detail.phases.find((p) => p && p.id === phaseId) || null;
     const scopeKey = buildPhaseScopeKey(detail);
-    const progLabels = derivePhaseProgressLabels(phaseId, { t: core.t, labels: ctx.labels });
+    const progLabels = derivePhaseProgressLabels(phaseId, { t: core.t, labels: ctx.labels }, detail);
 
     if (workspacePresentation) {
       workspacePresentation.setSlice("phases", (prev) => ({
@@ -525,26 +549,27 @@ export function createPhasesModule(ctx) {
 
   function resolveAutoFollowTarget(detail, completedPhaseId) {
     if (!detail || !Array.isArray(detail.phases)) return null;
-    const curIdx = PHASE_ORDER.indexOf(completedPhaseId);
-    if (curIdx < 0 || curIdx >= PHASE_ORDER.length - 1) return null;
+    const order = visiblePhaseOrder(detail);
+    const curIdx = order.indexOf(completedPhaseId);
+    if (curIdx < 0 || curIdx >= order.length - 1) return null;
     const job = detail.job || {};
     const jobInScope = actions.jobAppliesToDetailScope(detail, job);
-    if (job.active && jobInScope && PHASE_ORDER.includes(job.phase)) {
-      const liveIdx = PHASE_ORDER.indexOf(job.phase);
+    if (job.active && jobInScope && order.includes(job.phase)) {
+      const liveIdx = order.indexOf(job.phase);
       if (liveIdx > curIdx) return job.phase;
     }
     if (jobInScope && (job.active || job.mode === "continue")) {
-      if (detail.next_phase && PHASE_ORDER.includes(detail.next_phase)) {
-        const nextIdx = PHASE_ORDER.indexOf(detail.next_phase);
+      if (detail.next_phase && order.includes(detail.next_phase)) {
+        const nextIdx = order.indexOf(detail.next_phase);
         if (nextIdx > curIdx) return detail.next_phase;
       }
       if (job.active) {
-        return PHASE_ORDER[curIdx + 1] || null;
+        return order[curIdx + 1] || null;
       }
       if (job.mode === "continue" && job.status === "completed") {
         const allDone = detail.phases.every((p) => p && p.state === "done");
-        if (allDone && completedPhaseId !== PHASE_ORDER[PHASE_ORDER.length - 1]) {
-          return PHASE_ORDER[PHASE_ORDER.length - 1];
+        if (allDone && completedPhaseId !== order[order.length - 1]) {
+          return order[order.length - 1];
         }
       }
     }
@@ -577,7 +602,7 @@ export function createPhasesModule(ctx) {
         rec.autoFollowConsumed = true;
         state.selectedPhaseId = nextPhaseId;
         notify();
-        const nextIdx = PHASE_ORDER.indexOf(nextPhaseId);
+        const nextIdx = visiblePhaseOrder(detail).indexOf(nextPhaseId);
         if (workspacePresentation && nextIdx >= 0) {
           workspacePresentation.setSlice("phases", (prev) => ({
             ...prev,
@@ -630,20 +655,39 @@ export function createPhasesModule(ctx) {
     }));
   }
 
-  function resolvePhaseRerunAction(phase, detail, pid, headingText) {
-    const label = core.t("Chạy lại {heading}", { heading: headingText });
-    const inert = Boolean(
+  function isPhaseControlInert() {
+    return Boolean(
       state.scopeTransitioning ||
       state.busyUpload ||
       state.deleteBusy ||
       state.primaryRequestBusy ||
-      state.phaseRerunRequestBusy,
+      state.phaseRerunRequestBusy ||
+      state.chapterInclusionBusy ||
+      state.editionBusy,
     );
-    const jobActive = Boolean(detail && detail.job && detail.job.active);
-    const supportsPipeline = Boolean(detail && detail.supports_pipeline);
-    const hasIncludedChapters = detail && detail.stats
+  }
+
+  function hasIncludedChaptersInDetail(phase, detail) {
+    return detail && detail.stats
       ? Number(detail.stats.included_chapters) > 0
       : (Number(phase && phase.total_units) || 0) > 0;
+  }
+
+  function isOriginalDetail(detail) {
+    if (!detail) return false;
+    if (visiblePhaseOrder(detail).length < PHASE_ORDER.length) return true;
+    const edition = actions.getDetailEdition(detail);
+    return Boolean(edition && actions.isOriginalReadingEdition(edition));
+  }
+
+  function resolvePhaseRerunAction(phase, detail, pid, headingText) {
+    const inert = isPhaseControlInert();
+    const jobActive = Boolean(detail && detail.job && detail.job.active);
+    const supportsPipeline = Boolean(detail && detail.supports_pipeline);
+    const readOnly = isReadOnlyDetail(detail);
+    const sourceUnconfirmed = isSourceUnconfirmedDetail(detail);
+    const originalTranslate = pid === "translate" && isOriginalDetail(detail);
+    const hasIncludedChapters = hasIncludedChaptersInDetail(phase, detail);
     const hasRerunnableData = Boolean(
       phase &&
       (phase.state === "done" || (phase.state === "partial" && (Number(phase.done_units) || 0) > 0)),
@@ -666,24 +710,44 @@ export function createPhasesModule(ctx) {
       inert ||
       !detail ||
       !supportsPipeline ||
+      readOnly ||
+      sourceUnconfirmed ||
+      originalTranslate ||
       jobActive ||
       !hasIncludedChapters ||
       !hasRerunnableData ||
       hasBlockingState ||
       missingChapterAudioForMerge,
     );
+    const baseTitle = core.t("Chỉ chạy lại bước này");
     const title = missingChapterAudioForMerge
-      ? core.t("{label} (cần tạo lại MP3 từng chương trước)", { label })
-      : (pid === "assign_voices" && actions.isMultiVolumeProject(detail, state.voicesData)
-        ? core.t("{label} (giữ nguyên giọng đã gán ở các tập trước, chỉ gán vai mới)", { label })
-        : label);
-    return { label, title, disabled };
+      ? core.t("{title} (cần tạo lại MP3 từng chương trước)", { title: baseTitle })
+      : (readOnly
+        ? core.t("{title} (chế độ chỉ đọc)", { title: baseTitle })
+        : (pid === "assign_voices" && actions.isMultiVolumeProject(detail, state.voicesData)
+          ? core.t("{title} (giữ nguyên giọng đã gán ở các tập trước, chỉ gán vai mới)", { title: baseTitle })
+          : baseTitle));
+    return { label: `${baseTitle} (${headingText})`, text: baseTitle, title, disabled };
+  }
+
+  function resolvePhaseFromHereAction(phase, detail, pid, headingText) {
+    if (!FROM_PHASE_ELIGIBLE_IDS.includes(pid)) return null;
+    if (pid === "translate" && isOriginalDetail(detail)) return null;
+
+    const text = core.t("Chạy lại từ bước này");
+    const ariaLabel = core.t("Chạy lại từ bước này ({heading} → ghép audio)", { heading: headingText });
+    const readOnly = isReadOnlyDetail(detail);
+    const { disabled } = resolvePhaseRerunAction(phase, detail, pid, headingText);
+    const title = readOnly
+      ? core.t("Chạy lại từ bước này (chế độ chỉ đọc)")
+      : core.t("Chạy lại từ {heading} qua các bước còn lại đến ghép audio.", { heading: headingText });
+    return { text, ariaLabel, title, disabled };
   }
 
   async function handlePhaseRerunClick(pid, scopeKey, event) {
     const rerunBtn = event && event.currentTarget ? event.currentTarget : null;
     if ((rerunBtn && rerunBtn.disabled) || state.phaseRerunRequestBusy) return;
-    if (state.scopeTransitioning || state.busyUpload || state.deleteBusy || state.primaryRequestBusy) return;
+    if (isPhaseControlInert()) return;
     const live = state.projectDetail;
     if (!live || buildPhaseScopeKey(live) !== scopeKey) return;
     if (state.selectedProjectId && state.selectedProjectId !== live.id) return;
@@ -694,6 +758,9 @@ export function createPhasesModule(ctx) {
     state.phaseRerunRequestBusy = true;
     if (state.projectDetail) {
       renderSelectedPhasePanel(state.projectDetail);
+      if (typeof actions.renderOutputPane === "function") {
+        actions.renderOutputPane(state.projectDetail);
+      }
     }
     try {
       await actions.startStudioRun({
@@ -708,9 +775,35 @@ export function createPhasesModule(ctx) {
         state.phaseRerunRequestBusy = false;
         if (state.projectDetail) {
           renderSelectedPhasePanel(state.projectDetail);
+          if (typeof actions.renderOutputPane === "function") {
+            actions.renderOutputPane(state.projectDetail);
+          }
         }
       }
     }
+  }
+
+  function handlePhaseFromHereClick(pid, scopeKey, event) {
+    const btn = event && event.currentTarget ? event.currentTarget : null;
+    if ((btn && btn.disabled) || state.phaseRerunRequestBusy) return;
+    if (isPhaseControlInert()) return;
+    const live = state.projectDetail;
+    if (!live || buildPhaseScopeKey(live) !== scopeKey) return;
+    if (state.selectedProjectId && state.selectedProjectId !== live.id) return;
+    if (state.selectedVolumeId !== undefined && state.selectedVolumeId !== live.selected_volume_id) return;
+    const livePhase = Array.isArray(live.phases) ? live.phases.find((p) => p && p.id === pid) || null : null;
+    const order = visiblePhaseOrder(live);
+    const liveHeading = order.length === PHASE_ORDER.length
+      ? (ctx.labels.PHASE_PANEL_LABELS[pid] || (livePhase && livePhase.label) || ctx.labels.PHASE_SHORT_LABELS[pid] || pid)
+      : `${order.indexOf(pid) + 1}. ${ctx.labels.PHASE_SHORT_LABELS[pid] || pid}`;
+    const action = resolvePhaseFromHereAction(livePhase, live, pid, liveHeading);
+    if (!action || action.disabled) return;
+    actions.openRerunConfirmDialog({
+      kind: "from_phase",
+      detail: live,
+      phase: pid,
+      opener: btn,
+    });
   }
 
   function renderSelectedPhasePanel(detail, opts = {}) {
@@ -730,6 +823,8 @@ export function createPhasesModule(ctx) {
         describePhaseDetailText,
         resolvePhaseRerunAction,
         onRerunPhase: handlePhaseRerunClick,
+        resolvePhaseFromHereAction,
+        onRerunFromPhase: handlePhaseFromHereClick,
       },
       { t: core.t, uiNumber: core.uiNumber, labels: ctx.labels },
     );
@@ -738,7 +833,7 @@ export function createPhasesModule(ctx) {
       workspacePresentation.setSlice("phases", (prev) => ({
         ...prev,
         selectedPhaseId: activeId,
-        selectedIndex: Math.max(0, PHASE_ORDER.indexOf(activeId)),
+        selectedIndex: Math.max(0, visiblePhaseOrder(detail).indexOf(activeId)),
         panels,
       }));
     }
@@ -777,7 +872,9 @@ export function createPhasesModule(ctx) {
     clearPhaseStripAndPanels,
     syncPhaseTabButtons,
     resolvePhaseRerunAction,
+    resolvePhaseFromHereAction,
     handlePhaseRerunClick,
+    handlePhaseFromHereClick,
     renderSelectedPhasePanel,
   };
 }

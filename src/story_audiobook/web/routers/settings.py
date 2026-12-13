@@ -5,7 +5,7 @@ from __future__ import annotations
 from http import HTTPStatus
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 
 from ..dependencies import get_web_service
 from ..i18n import t
@@ -23,6 +23,34 @@ _MUTATION_DEPS = [Depends(require_mutation_guards)]
 @router.api_route("/api/status", methods=["GET", "HEAD"])
 def get_status(service: WebService = Depends(get_web_service)) -> Response:
     return json_response(HTTPStatus.OK, service.get_status())
+
+
+@router.api_route("/api/usage/productions", methods=["GET", "HEAD"])
+def get_productions(
+    offset: int = Query(0, ge=0, le=2**31 - 1),
+    limit: int = Query(30, ge=1, le=100),
+    service: WebService = Depends(get_web_service),
+) -> Response:
+    return json_response(HTTPStatus.OK, service.get_usage_runs(offset=offset, limit=limit, productions=True))
+
+
+@router.api_route("/api/usage/productions/{production_id}", methods=["GET", "HEAD"])
+def get_production(production_id: str, service: WebService = Depends(get_web_service)) -> Response:
+    return json_response(HTTPStatus.OK, service.get_usage_run(production_id, production=True))
+
+
+@router.api_route("/api/usage/runs", methods=["GET", "HEAD"])
+def get_usage_runs(
+    offset: int = Query(0, ge=0, le=2**31 - 1),
+    limit: int = Query(30, ge=1, le=100),
+    service: WebService = Depends(get_web_service),
+) -> Response:
+    return json_response(HTTPStatus.OK, service.get_usage_runs(offset=offset, limit=limit))
+
+
+@router.api_route("/api/usage/runs/{job_id}", methods=["GET", "HEAD"])
+def get_usage_run(job_id: str, service: WebService = Depends(get_web_service)) -> Response:
+    return json_response(HTTPStatus.OK, service.get_usage_run(job_id))
 
 
 @router.api_route("/api/settings", methods=["GET", "HEAD"])

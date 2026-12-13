@@ -259,7 +259,10 @@ export function CreateProjectDialog() {
   const dropzoneProps = useMemo(() => {
     if (!session) return {};
     const onClick = () => {
-      if (!session.state.busyUpload) session.els.importFileInput?.click();
+      if (!session.state.busyUpload && !session.state.importSubmitBusy && session.els.importFileInput) {
+        session.els.importFileInput.value = "";
+        session.els.importFileInput.click();
+      }
     };
     const onKeyDown = (event) => {
       if (event.key === "Enter" || event.key === " ") {
@@ -276,7 +279,7 @@ export function CreateProjectDialog() {
       event.preventDefault();
       setDragOver(false);
       const file = event.dataTransfer?.files[0];
-      if (file) session.actions.uploadStoryFile(file, "import");
+      if (file) session.actions.startBookImportPreview(file);
     };
     const ref = createNativeInteropRef([
       { type: "click", handler: onClick }, { type: "keydown", handler: onKeyDown },

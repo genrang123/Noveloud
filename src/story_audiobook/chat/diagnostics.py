@@ -88,7 +88,7 @@ def _transport_metadata(response: RequestCapture) -> dict[str, str | int | float
         if key in ('received_bytes', 'events', 'content_bytes', 'reasoning_chars', 'http_status'):
             if type(value) is int and value >= 0:
                 fields[key] = value
-        elif key in ('last_read_ms', 'last_event_ms', 'timeout_seconds'):
+        elif key in ('last_read_ms', 'last_event_ms', 'timeout_seconds', 'connect_timeout_seconds'):
             if type(value) in (int, float) and math.isfinite(value) and value >= 0:
                 fields[key] = value
         elif key in ('streaming', 'done', 'eof') and type(value) is bool:
@@ -140,6 +140,35 @@ def _is_package_frame(module: object, package: object, source: Path) -> bool:
     )
 
 
+def prior_failure_codes(path: Path, request_ids: set[str]) -> dict[str, str]:
+    """Recover only known error classes for old receipts. Never return raw log content."""
+    codes: dict[str, str] = {}
+    if not request_ids:
+        return codes
+    try:
+        with path.open('rb') as stream:
+            # Read at most the recent tail, even for a long-running library.
+            size = stream.seek(0, 2)
+            stream.seek(max(0, size - 256 * 1024))
+            lines = stream.read(256 * 1024).splitlines()
+    except OSError:
+        return codes
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeError, RecursionError):
+            continue
+        if not is_dict(row) or not isinstance(rid := row.get('request_id'), str) or rid not in request_ids:
+            continue
+        transport = row.get('transport')
+        error = transport.get('error') if is_dict(transport) else None
+        if row.get('failure_type') == 'ChatSchemaError':
+            codes[rid] = 'schema'
+        elif is_dict(error) and error.get('type') == 'RemoteDisconnected':
+            codes[rid] = 'disconnected'
+    return codes
+
+
 def record_failure(root: Path, exc: Exception, *, stage: str, chapter: int | None = None,
                    unit: int | None = None, offset: int | None = None, started: float | None = None,
                    text_chars: int | None = None, chat: ChatConfig | None = None,
@@ -147,6 +176,10 @@ def record_failure(root: Path, exc: Exception, *, stage: str, chapter: int | Non
                    response: RequestCapture | None = None, validation_code: str | None = None) -> Path | None:
     """Best-effort append. Use application-defined labels and validation codes, never exception text."""
     try:
+        # A response can pass JSON checks but fail a later check (for example, shifted dialogue).
+        if (response is not None and isinstance(exc, ValueError) and response.request_id
+                and response.on_rejection is not None):
+            response.on_rejection(response.request_id)
         log_path = root.resolve() / _LOG_NAME
         with _LOCK:
             seen: set[int] = set()

@@ -276,6 +276,49 @@ sakuga-toggle.output-auto-toggle::part(text) {
   @apply hidden;
 }
 
+.output-rerun-actions {
+  @apply flex w-full min-w-0;
+}
+
+.output-rerun-actions[hidden] {
+  @apply hidden;
+}
+
+.output-rerun-action {
+  @apply flex w-full max-w-full;
+}
+
+.output-rerun-btn {
+  @apply inline-flex items-center justify-center gap-[6px] w-full max-w-full py-[5px] px-[10px] rounded-[7px] bg-studio-bg text-studio-ink-secondary text-[12px] font-semibold leading-[1.25] text-center whitespace-normal cursor-pointer;
+  appearance: none;
+  min-height: 30px;
+  border: 1.5px solid var(--studio-border-strong);
+  font-family: inherit;
+  overflow-wrap: anywhere;
+  box-shadow: 1.5px 2px 0 var(--sk-track, #E5E7EB);
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+}
+
+.output-rerun-btn:hover:not(:disabled) {
+  @apply bg-studio-primary-soft border-studio-primary text-studio-primary;
+  box-shadow: 1.5px 2px 0 var(--sk-soft, #C4B5FD);
+}
+
+.output-rerun-btn:focus-visible {
+  outline: 2.5px solid var(--sk-acc, #FF5FA8);
+  outline-offset: 2px;
+}
+
+.output-rerun-btn:disabled {
+  @apply cursor-not-allowed;
+  opacity: 0.45;
+  box-shadow: none;
+}
+
+.output-rerun-icon {
+  @apply block shrink-0;
+}
+
 .output-merged-actions {
   @apply flex flex-col items-stretch gap-[6px] w-full min-w-0;
 }
@@ -308,6 +351,12 @@ sakuga-toggle.output-auto-toggle::part(text) {
   outline-offset: 2px;
 }
 
+.output-merged-link:disabled {
+  @apply cursor-not-allowed;
+  opacity: 0.45;
+  box-shadow: none;
+}
+
 .btn-icon-svg {
   @apply shrink-0;
 }
@@ -328,6 +377,26 @@ sakuga-toggle.output-auto-toggle::part(text) {
 
 .job-status-text {
   @apply text-[12px] font-semibold text-studio-ink leading-[1.4];
+}
+
+.job-request-issues {
+  @apply m-0 list-none p-0 overflow-y-auto text-[12px] leading-[1.4] text-studio-ink;
+  max-height: min(13rem, 28dvh);
+  overflow-wrap: anywhere;
+}
+
+.job-request-issues li {
+  @apply flex flex-col gap-[2px];
+}
+
+.job-request-issues li + li {
+  margin-top: 7px;
+  padding-top: 7px;
+  border-top: 1px solid var(--studio-divider);
+}
+
+.job-request-timing {
+  @apply text-studio-muted tabular-nums;
 }
 
 .job-status-actions {

@@ -278,7 +278,7 @@ async function runWebJourneys() {
       assert.equal(initialAudit.emptyLibCtaTag, "SAKUGA-BUTTON");
       assert.equal(initialAudit.emptyLibCtaShadowBtn, true);
 
-      // Click + Create to open #create-dialog, then import EPUB
+      // Click + Create to open #create-dialog, then import EPUB with explicit Vietnamese audio output
       await session.evalJs(`document.getElementById("create-project-btn").click()`);
       await session.waitFor(`Boolean(document.getElementById("create-dialog")?.open)`, {
         timeoutMs: 5000,
@@ -286,7 +286,21 @@ async function runWebJourneys() {
       });
       await session.setFileInput("#import-file-input", [cfg.epubPath]);
       await session.waitFor(
-        `document.querySelectorAll("#chapter-list .chapter-item").length === 2 && !document.getElementById("create-dialog").open && document.getElementById("toast-banner").getAttribute("tone") === "success"`,
+        `Boolean(document.getElementById("project-import-dialog")?.open) && !document.getElementById("create-dialog").open && document.getElementById("project-import-source-select")?.value === "en" && !document.getElementById("project-import-submit-btn")?.disabled`,
+        { timeoutMs: 10000, label: "import preview dialog opens with detected English source" },
+      );
+      await session.evalJs(`(() => {
+        const audioSel = document.getElementById("project-import-audio-select");
+        audioSel.value = "vi";
+        audioSel.dispatchEvent(new Event("change", { bubbles: true }));
+      })()`);
+      await session.waitFor(
+        `document.getElementById("project-import-audio-select")?.value === "vi" && document.getElementById("project-import-mode-badge")?.textContent.includes("Dịch") && !document.getElementById("project-import-submit-btn")?.disabled`,
+        { timeoutMs: 5000, label: "import dialog updates summary to translate into Vietnamese" },
+      );
+      await session.evalJs(`document.getElementById("project-import-submit-btn").click()`);
+      await session.waitFor(
+        `document.querySelectorAll("#chapter-list .chapter-item").length === 2 && !document.getElementById("project-import-dialog").open && !document.getElementById("create-dialog").open && document.getElementById("toast-banner").getAttribute("tone") === "success"`,
         { timeoutMs: 10000, label: "EPUB import renders both chapters and confirms success" },
       );
 
@@ -1255,7 +1269,13 @@ async function runWebJourneys() {
       });
       await session.setFileInput("#import-file-input", [cfg.epub2Path]);
       await session.waitFor(
-        `document.querySelectorAll("#project-list .rail-project-tile").length === 2
+        `Boolean(document.getElementById("project-import-dialog")?.open) && !document.getElementById("project-import-submit-btn")?.disabled`,
+        { timeoutMs: 10000, label: "import preview dialog opens for 2nd project" },
+      );
+      await session.evalJs(`document.getElementById("project-import-submit-btn").click()`);
+      await session.waitFor(
+        `!document.getElementById("project-import-dialog").open
+          && document.querySelectorAll("#project-list .rail-project-tile").length === 2
           && document.getElementById("project-title").textContent.includes(${JSON.stringify(cfg.expectedTitle2)})
           && !document.getElementById("voices-empty").hidden`,
         { timeoutMs: 10000, label: "second project and its empty voice list have loaded" },

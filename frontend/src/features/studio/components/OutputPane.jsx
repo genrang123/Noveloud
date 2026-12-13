@@ -1,4 +1,5 @@
 import React, { useRef } from "react";
+import { requestFailureLabel, requestTiming } from "../../requestIssues.js";
 import { FolderIcon } from "../../../shared/components/Icons.jsx";
 import {
   bindStudioControlProps,
@@ -26,6 +27,52 @@ import {
   useLocalizedDefaultText,
   useLocalizedRootRef,
 } from "../../../i18n/index.jsx";
+
+function RerunAllIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      width="13"
+      height="13"
+      className="output-rerun-icon"
+      aria-hidden="true"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
+      <path d="M21 3v5h-5" />
+    </svg>
+  );
+}
+
+function RequestIssues({ issues }) {
+  const { t, number } = useI18n();
+  if (!issues?.length) return null;
+  return (
+    <ul className="job-request-issues" aria-label={t("Chi tiết lỗi AI")}>
+      {issues.map((issue, index) => {
+        const target = [
+          issue.volume_id && t("Tập {id}", { id: issue.volume_id }),
+          issue.chapter_title || (issue.chapter && t("Chương {id}", { id: issue.chapter })),
+          issue.batch_index && (issue.batch_count
+            ? t("Nhóm {index}/{total}", { index: issue.batch_index, total: issue.batch_count })
+            : t("Nhóm {index}", { index: issue.batch_index })),
+        ].filter(Boolean).join(" · ");
+        const timing = requestTiming(issue, t, number);
+        return (
+          <li key={index}>
+            {target && <strong dir="auto">{target}</strong>}
+            <span>{requestFailureLabel(issue, t)}</span>
+            {timing && <span className="job-request-timing">{timing}</span>}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
 
 export function OutputPane() {
   const { t } = useI18n();
@@ -67,9 +114,11 @@ export function OutputPane() {
   const openAudioFolderProps = bindStudioControlProps(workspaceEvents, "openAudioFolderBtn");
 
   const primary = output.primary;
+  const rerunAll = output.rerunAll || {};
   const folder = output.audioFolder;
   const merged = output.merged;
   const mergedDlDs = merged.downloadDataset || {};
+  const mergedM4bDs = merged.m4bDataset || {};
   const mergedPlayDs = merged.playDataset || {};
   const prev = output.previousExport;
   const prevDlDs = prev.downloadDataset || {};
@@ -152,6 +201,31 @@ export function OutputPane() {
           </div>
         </div>
 
+        {rerunAll.visible ? (
+          <div id="output-rerun-actions" className="output-rerun-actions">
+            <sakuga-action
+              id="rerun-all-action"
+              variant="ghost"
+              size="sm"
+              className="output-rerun-action"
+            >
+              <button
+                id="rerun-all-btn"
+                type="button"
+                className="output-rerun-btn"
+                data-action-kind="rerun-all"
+                disabled={Boolean(rerunAll.disabled)}
+                aria-label={rerunAll.ariaLabel || t("Chạy lại toàn bộ")}
+                title={rerunAll.title}
+                {...bindStudioControlProps(workspaceEvents, "rerunAllBtn")}
+              >
+                <RerunAllIcon />
+                <span>{rerunAll.label || t("Chạy lại toàn bộ")}</span>
+              </button>
+            </sakuga-action>
+          </div>
+        ) : null}
+
         <div
           id="output-merged-actions"
           className="output-merged-actions"
@@ -180,6 +254,30 @@ export function OutputPane() {
             >
               {t(merged.downloadText)}
             </a>
+          </sakuga-action>
+          <sakuga-action
+            id="export-m4b-action"
+            variant="ghost"
+            size="sm"
+            className="output-merged-action"
+            hidden={merged.m4bHidden}
+          >
+            <button
+              id="export-m4b-btn"
+              className="output-merged-link output-m4b-btn"
+              type="button"
+              aria-label={merged.m4bAriaLabel}
+              title={merged.m4bTitle}
+              disabled={merged.m4bDisabled || undefined}
+              data-merged-scope={mergedM4bDs.mergedScope}
+              data-audio-revision={mergedM4bDs.audioRevision}
+              data-edition-language={mergedM4bDs.editionLanguage}
+              data-i18n=""
+              hidden={merged.m4bHidden}
+              {...bindStudioControlProps(workspaceEvents, "exportM4bBtn")}
+            >
+              {t(merged.m4bText)}
+            </button>
           </sakuga-action>
           <sakuga-action
             id="play-merged-action"
@@ -284,6 +382,7 @@ export function OutputPane() {
             {jobStatus.text}
           </span>
         </div>
+        <RequestIssues issues={jobStatus.issues} />
         <div
           id="job-status-actions"
           className="job-status-actions"

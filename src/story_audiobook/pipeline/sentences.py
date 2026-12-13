@@ -1,8 +1,16 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, TypedDict
 
-__all__ = ['numbered_sentences']
+__all__ = ['SourceSentence', 'dialogue_ranges', 'numbered_sentences']
+
+
+class SourceSentence(TypedDict):
+    id: int
+    text: str
+    start: int
+    end: int
+
 
 _OPEN_TO_CLOSE = {'“': '”', '„': '“', '«': '»', '「': '」', '『': '』', '‘': '’'}
 _CLOSERS = frozenset(_OPEN_TO_CLOSE.values())
@@ -371,6 +379,12 @@ def _has_pre_quote_split(text: str, cursor: int, q_lo: int) -> bool:
         if ch == '\n':
             return True
     return False
+
+
+def dialogue_ranges(text: str) -> list[tuple[int, int]]:
+    """Return matched outer dialogue quotes, including attached punctuation."""
+    return [(start, end) for lo, hi, _ in _paragraph_spans(text)
+            for start, _, _, end in _dialogue_spans(text, lo, hi)]
 
 
 def numbered_sentences(text: str) -> list[dict[str, Any]]:

@@ -1,4 +1,5 @@
-import React, { useMemo } from "react";
+import React, { useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   bindStudioControlProps,
   useVoiceAndOmniEvents,
@@ -6,6 +7,10 @@ import {
 } from "../StudioEvents.jsx";
 import { DialogUncertainItemsList } from "./DialogStatus.jsx";
 import { DialogVoiceCatalogOptions, DialogVoiceRoleInfo } from "../../voices/components/DialogVoice.jsx";
+import {
+  composeRefs,
+  useWorkspaceSlice,
+} from "../presentation/index.js";
 import {
   SettingsInstallSlot,
   useFeedbackText,
@@ -208,6 +213,108 @@ export function VoiceAssignmentDialog() {
   );
 }
 
+export function RerunConfirmDialog() {
+  const { t } = useI18n();
+  const workspaceEvents = useWorkspaceAndOutputEvents();
+  const session = useSettingsSession();
+  const rerunConfirm = useWorkspaceSlice("rerunConfirm");
+  const [mounted, setMounted] = useState(false);
+
+  useEffect(() => {
+    setMounted(true);
+  }, []);
+
+  const hasSession = Boolean(session);
+  const dialogProps = bindStudioControlProps(workspaceEvents, "rerunConfirmDialog");
+  const localizedRef = useLocalizedRootRef(dialogProps.ref);
+
+  if (!mounted || typeof document === "undefined" || !document.body) {
+    return null;
+  }
+
+  return createPortal(
+    <dialog
+      id="rerun-confirm-dialog"
+      className="modal-dialog"
+      aria-labelledby="rerun-confirm-title"
+      aria-describedby="rerun-confirm-subtitle"
+      {...dialogProps}
+      ref={composeRefs(dialogProps.ref, localizedRef)}
+    >
+      <form method="dialog" className="modal-form flex flex-col">
+        <header className="modal-header shrink-0">
+          <h2 id="rerun-confirm-title" className="modal-title">
+            {hasSession && rerunConfirm.title
+              ? rerunConfirm.title
+              : t("Xác nhận chạy lại toàn bộ")}
+          </h2>
+          <p id="rerun-confirm-subtitle" className="modal-subtitle">
+            {hasSession ? rerunConfirm.subtitle : ""}
+          </p>
+        </header>
+        <div className="modal-body flex min-h-0 flex-1 flex-col overflow-y-auto">
+          <dl className="detail-list">
+            <dt data-i18n="">{t("Dự án")}</dt>
+            <dd id="rerun-confirm-project">{hasSession ? rerunConfirm.projectName : ""}</dd>
+            <dt id="rerun-confirm-run-label" data-i18n="" hidden={!hasSession || !rerunConfirm.showRun}>
+              {t("Phiên bản")}
+            </dt>
+            <dd id="rerun-confirm-run" className="mono-data" hidden={!hasSession || !rerunConfirm.showRun}>
+              {hasSession && rerunConfirm.showRun ? rerunConfirm.runText : ""}
+            </dd>
+            <dt id="rerun-confirm-scope-label" data-i18n="" hidden={!hasSession || !rerunConfirm.showScope}>
+              {t("Phạm vi")}
+            </dt>
+            <dd id="rerun-confirm-scope" hidden={!hasSession || !rerunConfirm.showScope}>
+              {hasSession && rerunConfirm.showScope ? rerunConfirm.scopeText : ""}
+            </dd>
+            <dt id="rerun-confirm-edition-label" data-i18n="" hidden={!hasSession || !rerunConfirm.showEdition}>
+              {t("Bản ngôn ngữ")}
+            </dt>
+            <dd id="rerun-confirm-edition" hidden={!hasSession || !rerunConfirm.showEdition}>
+              {hasSession && rerunConfirm.showEdition ? rerunConfirm.editionText : ""}
+            </dd>
+            <dt data-i18n="">{t("Các bước sẽ chạy")}</dt>
+            <dd id="rerun-confirm-steps" className="rerun-confirm-steps">
+              {hasSession ? rerunConfirm.stepsText : ""}
+            </dd>
+            <dt data-i18n="">{t("Ảnh hưởng")}</dt>
+            <dd id="rerun-confirm-effect" className="rerun-confirm-effect">
+              {hasSession ? rerunConfirm.effectNotice : ""}
+            </dd>
+            <dt data-i18n="">{t("Chi phí")}</dt>
+            <dd id="rerun-confirm-cost">{hasSession ? rerunConfirm.costNotice : ""}</dd>
+          </dl>
+        </div>
+        <footer className="modal-footer flex shrink-0 items-center justify-end gap-2">
+          <sakuga-studio-button variant="secondary" sfx="none">
+            <button
+              id="rerun-confirm-cancel-btn"
+              type="button"
+              data-i18n=""
+              {...bindStudioControlProps(workspaceEvents, "rerunConfirmCancelBtn")}
+            >
+              {t("Hủy")}
+            </button>
+          </sakuga-studio-button>
+          <sakuga-studio-button variant="primary" sfx="none">
+            <button
+              id="rerun-confirm-btn"
+              type="button"
+              {...bindStudioControlProps(workspaceEvents, "rerunConfirmBtn")}
+            >
+              {hasSession && rerunConfirm.confirmLabel
+                ? rerunConfirm.confirmLabel
+                : t("Xác nhận chạy lại toàn bộ")}
+            </button>
+          </sakuga-studio-button>
+        </footer>
+      </form>
+    </dialog>,
+    document.body,
+  );
+}
+
 export function ConsentDialog() {
   const { t } = useI18n();
   const workspaceEvents = useWorkspaceAndOutputEvents();
@@ -219,13 +326,14 @@ export function ConsentDialog() {
   const dialogRef = useLocalizedRootRef(dialogProps.ref);
 
   return (
-    <dialog
-      id="consent-dialog"
-      className="modal-dialog"
-      aria-labelledby="consent-title"
-      {...dialogProps}
-      ref={dialogRef}
-    >
+    <>
+      <dialog
+        id="consent-dialog"
+        className="modal-dialog"
+        aria-labelledby="consent-title"
+        {...dialogProps}
+        ref={dialogRef}
+      >
       <form method="dialog" className="modal-form flex flex-col">
         <header className="modal-header shrink-0">
           <h2 id="consent-title" className="modal-title" data-i18n="">
@@ -299,6 +407,8 @@ export function ConsentDialog() {
         </footer>
       </form>
     </dialog>
+    <RerunConfirmDialog />
+    </>
   );
 }
 

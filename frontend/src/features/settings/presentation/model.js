@@ -257,6 +257,32 @@ export function createInitialSettingsPresentationState() {
       busyUpload: false,
     }),
 
+    projectImportDialog: Object.freeze({
+      open: false,
+      fileName: "",
+      fileSize: 0,
+      previewStatus: "idle",
+      previewBusy: false,
+      submitBusy: false,
+      detectedSourceCode: "",
+      sourceSelection: "",
+      sourceSyncSeq: 0,
+      customSourceCode: "",
+      customSourceHidden: true,
+      customInputSyncSeq: 0,
+      audioSelection: "same",
+      audioSyncSeq: 0,
+      resolvedSourceCode: "",
+      resolvedAudioCode: "",
+      canonicalAudioForSource: "",
+      mode: "incomplete",
+      needsExplicitTarget: false,
+      canSubmit: false,
+      sourceError: EMPTY_FEEDBACK,
+      previewError: EMPTY_FEEDBACK,
+      submitError: EMPTY_FEEDBACK,
+    }),
+
     // Workflow Dialogs
     voiceDialog: Object.freeze({
       open: false,
@@ -374,6 +400,16 @@ export function createInitialSettingsPresentationState() {
       cancelDisabled: false,
       confirmDisabled: false,
       confirmText: "Xóa giọng",
+      error: EMPTY_FEEDBACK,
+    }),
+
+    m4bExportDialog: Object.freeze({
+      open: false,
+      busy: false,
+      scopeSummary: "",
+      titleInitial: "",
+      formSyncSeq: 0,
+      hasCover: false,
       error: EMPTY_FEEDBACK,
     }),
   });

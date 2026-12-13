@@ -203,7 +203,7 @@ sakuga-tabs.header-phase-tabs::part(status-pending)::before {
 }
 
 .phase-panel {
-  @apply flex items-center justify-between gap-y-[6px] gap-x-[10px] flex-nowrap min-w-0;
+  @apply flex items-center justify-between gap-y-[6px] gap-x-[10px] flex-wrap min-w-0;
 }
 
 .phase-panel[hidden] {
@@ -212,7 +212,7 @@ sakuga-tabs.header-phase-tabs::part(status-pending)::before {
 
 .phase-panel-main {
   @apply flex flex-col gap-[2px] min-w-0;
-  flex: 1 1 0;
+  flex: 1 1 135px;
 }
 
 .phase-panel-head {
@@ -275,7 +275,7 @@ sakuga-tabs.header-phase-tabs::part(status-pending)::before {
 }
 
 .phase-panel-actions {
-  @apply inline-flex items-center gap-[6px] shrink-0 flex-wrap;
+  @apply inline-flex items-center gap-[6px] flex-wrap max-w-full;
 }
 
 .phase-panel-btn {
@@ -297,10 +297,7 @@ sakuga-tabs.header-phase-tabs::part(status-pending)::before {
 }
 
 .phase-panel-rerun-btn {
-  @apply inline-flex items-center justify-center p-0 rounded-[7px] bg-studio-bg text-studio-ink-secondary;
-  width: 28px;
-  min-width: 28px;
-  height: 28px;
+  @apply inline-flex items-center justify-center gap-[5px] px-[9px] rounded-[7px] bg-studio-bg text-studio-ink-secondary text-[11.5px];
   min-height: 28px;
   border: 1.5px solid var(--studio-border-strong);
   box-shadow: 2px 2px 0 var(--sk-track, #E5E7EB);
@@ -319,6 +316,44 @@ sakuga-tabs.header-phase-tabs::part(status-pending)::before {
 
 .phase-panel-rerun-icon {
   @apply block shrink-0;
+}
+
+.phase-panel-from-phase-action {
+  @apply inline-flex shrink-0;
+}
+
+.phase-panel-from-phase-btn {
+  @apply inline-flex items-center gap-[5px] py-[4px] px-[9px] rounded-[7px] bg-studio-bg text-studio-ink-secondary text-[11.5px] font-semibold leading-[1.2] whitespace-nowrap cursor-pointer;
+  min-height: 28px;
+  border: 1.5px solid var(--studio-border-strong);
+  box-shadow: 2px 2px 0 var(--sk-track, #E5E7EB);
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, box-shadow 120ms ease;
+}
+
+.phase-panel-from-phase-btn:hover:not(:disabled) {
+  @apply bg-studio-primary-soft border-studio-primary text-studio-primary;
+  box-shadow: 2px 2px 0 var(--sk-soft, #C4B5FD);
+}
+
+.phase-panel-from-phase-btn:focus-visible {
+  outline: 2.5px solid var(--sk-acc, #FF5FA8);
+  outline-offset: 2px;
+}
+
+.phase-panel-from-phase-btn:disabled {
+  @apply cursor-not-allowed;
+  opacity: 0.45;
+  box-shadow: none;
+}
+
+.rerun-confirm-steps {
+  @apply font-semibold text-studio-ink;
+  overflow-wrap: anywhere;
+}
+
+.rerun-confirm-effect {
+  @apply text-[12.5px] leading-[1.45] text-studio-ink;
+  overflow-wrap: anywhere;
 }
 
 /* Reader Scroll Area */

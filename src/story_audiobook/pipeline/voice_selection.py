@@ -33,6 +33,7 @@ from ..projects.store import (
 )
 from .script_pipeline import DialogueNarratorSpeakerError, is_dialogue_narrator_span, voice_role_for_span
 from .voice_policy import voice_policy
+from .rerun_progress import RerunProgress
 from ..projects import volume_state
 
 _OUTPUT_RETRY_GUIDANCE = (
@@ -282,6 +283,7 @@ def propose_voices(
     progress: Callable[[str], None] = lambda _: None,
     volume_id: int | None = None,
     rerun: bool = False,
+    checkpoint: RerunProgress | None = None,
 ) -> None:
     """Propose voices for unmapped/unlocked relevant roles using a loaded catalog."""
     version = _normalize_version(version)
@@ -419,6 +421,14 @@ def propose_voices(
             chat.config.base_url, chat.config.model, chat.config.mode,
             _VOICE_INSTRUCTION, voice_payload,
         )
+        # A pause can arrive after a successful AI reply but before Studio advances the step.
+        # Reuse only the exact published assignments for this production and request.
+        if checkpoint is not None:
+            fingerprint = _digest(fingerprint, identity, chat.config.streaming, chat.config.reasoning_effort)
+            if all_currently_valid and not retry_uncertain:
+                assigned = {role: current[role][1] for role in missing}
+                if checkpoint.load('voice', 0, _digest(fingerprint, assigned)) is not None:
+                    return
         goal = project.setting('goal_mode') == '1'
         chapter = None if volume_id is None else project.db.execute(
             'SELECT min(id) FROM active_chapters WHERE volume_id=?', (volume_id,),
@@ -552,4 +562,7 @@ def propose_voices(
                         del voices[voice]
                 project.set_voice(version, role, identity, proposals[role], False)
     _write_receipt(project, version, 'done', fingerprint, volume_id)
+    if chat is not None and checkpoint is not None:
+        with project.script_transaction():
+            checkpoint.finish('voice', _digest(fingerprint, proposals))
 

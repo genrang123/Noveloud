@@ -35,7 +35,7 @@ from ..pipeline.workflow import (
 )
 from ..projects import project_library, project_runs
 from ..projects import registry as char_registry
-from ..projects.editions import primary_language_code
+from ..projects.editions import primary_language_code, register_audio_edition
 from ..projects.store import (
     Chapter,
     Project,
@@ -3488,8 +3488,9 @@ class WebStudioController:
                             )
 
                     try:
-                        # Changing only `locked` keeps audio.current=1 intact inside Project.set_voice().
-                        project.set_voice(target_lang, clean_role, identity, clean_voice, bool(locked))
+                        with project.script_transaction():
+                            project.set_voice(target_lang, clean_role, identity, clean_voice, bool(locked))
+                            register_audio_edition(project, target_lang)
                     except ValueError as exc:
                         raise WebServiceError(
                             localize_known_core_error(str(exc)), status=400, code="invalid_role"

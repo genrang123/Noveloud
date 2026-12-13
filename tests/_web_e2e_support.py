@@ -23,7 +23,9 @@ E2E_SCRIPTS_DIR = REPO_ROOT / "tests" / "e2e"
 MIN_NODE_MAJOR = 22
 
 
-def build_epub_bytes(title: str, chapters: list[tuple[str, str]], *, lang: str = "en") -> bytes:
+def build_epub_bytes(
+    title: str, chapters: list[tuple[str, str]], *, lang: str = "en", cover_png: bytes | None = None
+) -> bytes:
     """Build a minimal valid EPUB 3 archive in memory for isolated upload tests."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
@@ -36,6 +38,9 @@ def build_epub_bytes(title: str, chapters: list[tuple[str, str]], *, lang: str =
         )
         manifest_items: list[str] = []
         spine_items: list[str] = []
+        if cover_png is not None:
+            zf.writestr("OEBPS/art.png", cover_png)
+            manifest_items.append('<item id="art" href="art.png" media-type="image/png" properties="cover-image"/>')
         for idx, (ch_title, ch_body) in enumerate(chapters, 1):
             href = f"ch{idx}.xhtml"
             manifest_items.append(f'<item id="ch{idx}" href="{href}" media-type="application/xhtml+xml"/>')

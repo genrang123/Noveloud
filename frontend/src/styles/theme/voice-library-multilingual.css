@@ -632,6 +632,7 @@ sakuga-studio-button.danger-action > button.danger-confirm-btn:hover:not(:disabl
 .edition-source-row[hidden],
 .edition-chip[hidden],
 .edition-source-custom-input[hidden],
+.edition-add-form[hidden],
 .output-previous-export[hidden],
 .previous-export-rebuild-note[hidden],
 .previous-export-caption[hidden],
@@ -654,8 +655,50 @@ sakuga-studio-button.danger-action > button.danger-confirm-btn:hover:not(:disabl
 }
 
 .edition-select {
-  min-width: 148px;
-  max-width: 210px;
+  min-width: 180px;
+  max-width: 280px;
+}
+
+.edition-add-toggle {
+  @apply inline-flex items-center justify-center gap-[5px];
+  min-height: 32px;
+}
+
+.edition-add-form {
+  @apply flex flex-col gap-[6px] pt-[8px];
+  border-top: 1px solid var(--studio-surface-sep);
+}
+
+.edition-add-hint {
+  @apply m-0 text-[12px] leading-[1.5];
+  color: var(--studio-surface-muted);
+}
+
+.edition-add-controls {
+  @apply flex flex-wrap items-center gap-[6px];
+}
+
+.edition-add-select {
+  @apply min-w-0 rounded-[8px] px-[9px] text-[12px];
+  flex: 1 1 160px;
+  max-width: 280px;
+  min-height: 34px;
+  border: 1px solid var(--studio-border-strong);
+  color: var(--studio-ink);
+  background: var(--studio-bg);
+  font-family: inherit;
+}
+
+.edition-add-select:focus-visible,
+.edition-add-toggle:focus-visible,
+.edition-add-controls button:focus-visible {
+  outline: 2px solid var(--studio-primary);
+  outline-offset: 2px;
+}
+
+.edition-add-select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .edition-badges {
@@ -1079,6 +1122,21 @@ sakuga-studio-button.danger-action > button.danger-confirm-btn:hover:not(:disabl
 
   .edition-source-controls {
     @apply w-full;
+  }
+
+  .edition-add-controls .edition-field-label {
+    flex-basis: 100%;
+  }
+
+  .edition-add-select {
+    max-width: none;
+    font-size: 16px;
+    min-height: 44px;
+  }
+
+  .edition-add-toggle,
+  .edition-add-controls button {
+    min-height: 44px;
   }
 
   .edition-source-select,

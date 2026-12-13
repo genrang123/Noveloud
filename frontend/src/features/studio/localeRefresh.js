@@ -413,6 +413,9 @@ export function createLocaleRefreshModule(ctx) {
     if (els.uncertainDialog && els.uncertainDialog.open && state.pendingUncertain) {
       actions.renderUncertainDialogContent(state.pendingUncertain);
     }
+    if (els.rerunConfirmDialog && els.rerunConfirmDialog.open && state.pendingRerunConfirm) {
+      actions.renderRerunConfirmDialogContent(state.pendingRerunConfirm);
+    }
     if (els.voiceDialog && els.voiceDialog.open && state.pendingVoiceRole) {
       rerenderOpenVoiceDialogLocalized(state.voicesData);
     }
@@ -427,6 +430,12 @@ export function createLocaleRefreshModule(ctx) {
     }
     if (els.omniDeleteVoiceDialog && els.omniDeleteVoiceDialog.open) {
       actions.rerenderOpenOmniDeleteVoiceDialogLocalized();
+    }
+    if (els.m4bExportDialog && els.m4bExportDialog.open) {
+      actions.rerenderOpenM4bExportDialogLocalized();
+    }
+    if (els.projectImportDialog && els.projectImportDialog.open && typeof actions.rerenderOpenProjectImportDialogLocalized === "function") {
+      actions.rerenderOpenProjectImportDialogLocalized();
     }
     const batch = core.batchApi();
     if (batch && typeof batch.rerenderLocalized === "function") {

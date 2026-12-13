@@ -44,6 +44,7 @@ export {
   patchOmniDetailModel,
   patchProjectContextMenuModel,
   patchProjectDeleteDialogModel,
+  patchProjectImportDialogModel,
   patchProjectRenameDialogModel,
   patchSettingsAiModel,
   patchSettingsOverviewModel,

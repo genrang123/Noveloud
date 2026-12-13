@@ -15,6 +15,8 @@ import {
  */
 export function createUploadAndProjectEventBindings(session) {
   const handleCreateProjectClick = (event) => {
+    const state = getSessionState(session);
+    if (state && (state.busyUpload || state.importSubmitBusy)) return;
     const opener = resolveEl(session, "createProjectBtn", "create-project-btn", event);
     const dialog = resolveEl(session, "createDialog", "create-dialog");
     callAction(session, "closeDrawers");
@@ -24,7 +26,8 @@ export function createUploadAndProjectEventBindings(session) {
   const handleCreateChooseFileClick = () => {
     const state = getSessionState(session);
     const input = resolveEl(session, "importFileInput", "import-file-input");
-    if (!input || (state && state.busyUpload)) return;
+    if (!input || (state && (state.busyUpload || state.importSubmitBusy))) return;
+    input.value = "";
     if (typeof input.click === "function") input.click();
   };
 
@@ -42,8 +45,49 @@ export function createUploadAndProjectEventBindings(session) {
     const input = resolveEl(session, "importFileInput", "import-file-input", event);
     const file = input && input.files && input.files[0];
     if (file) {
-      callAction(session, "uploadStoryFile", file, "import");
+      callAction(session, "startBookImportPreview", file);
     }
+  };
+
+  const handleProjectImportDialogCancel = (event) => {
+    callAction(session, "handleProjectImportDialogCancel", event);
+  };
+
+  const handleProjectImportSubmit = (event) => {
+    callAction(session, "handleProjectImportSubmit", event);
+  };
+
+  const handleProjectImportChooseAnotherClick = () => {
+    callAction(session, "handleImportChooseAnotherFile");
+  };
+
+  const handleProjectImportPreviewRetryClick = () => {
+    callAction(session, "handleImportPreviewRetry");
+  };
+
+  const handleProjectImportSourceChange = (event) => {
+    const sel = resolveEl(session, "projectImportSourceSelect", "project-import-source-select", event);
+    callAction(session, "handleImportSourceLanguageChange", sel ? sel.value : undefined);
+  };
+
+  const handleProjectImportSourceCustomInput = (event) => {
+    const inp = resolveEl(session, "projectImportSourceCustomInput", "project-import-source-custom-input", event);
+    callAction(session, "handleImportSourceCustomInput", inp ? inp.value : undefined);
+  };
+
+  const handleProjectImportSourceCustomKeyDown = (event) => {
+    if (event && event.key === "Enter" && isComposingEvent(event)) {
+      if (typeof event.preventDefault === "function") event.preventDefault();
+    }
+  };
+
+  const handleProjectImportAudioChange = (event) => {
+    const sel = resolveEl(session, "projectImportAudioSelect", "project-import-audio-select", event);
+    callAction(session, "handleImportAudioLanguageChange", sel ? sel.value : undefined);
+  };
+
+  const handleProjectImportCancelClick = () => {
+    callAction(session, "closeProjectImportDialog", { restoreFocus: true });
   };
 
   const handleAppendVolumeClick = () => {
@@ -283,6 +327,41 @@ export function createUploadAndProjectEventBindings(session) {
     importFileInput: {
       onChange: handleImportFileChange,
       ref: createNativeInteropRef([{ type: "change", handler: handleImportFileChange }]),
+    },
+    projectImportDialog: {
+      onCancel: handleProjectImportDialogCancel,
+    },
+    projectImportForm: {
+      onSubmit: handleProjectImportSubmit,
+      ref: createNativeInteropRef([{ type: "submit", handler: handleProjectImportSubmit }]),
+    },
+    projectImportChooseAnotherBtn: {
+      onClick: handleProjectImportChooseAnotherClick,
+      ref: createNativeInteropRef([{ type: "click", handler: handleProjectImportChooseAnotherClick }]),
+    },
+    projectImportPreviewRetryBtn: {
+      onClick: handleProjectImportPreviewRetryClick,
+      ref: createNativeInteropRef([{ type: "click", handler: handleProjectImportPreviewRetryClick }]),
+    },
+    projectImportSourceSelect: {
+      onChange: handleProjectImportSourceChange,
+      ref: createNativeInteropRef([{ type: "change", handler: handleProjectImportSourceChange }]),
+    },
+    projectImportSourceCustomInput: {
+      onInput: handleProjectImportSourceCustomInput,
+      onKeyDown: handleProjectImportSourceCustomKeyDown,
+      ref: createNativeInteropRef([
+        { type: "input", handler: handleProjectImportSourceCustomInput },
+        { type: "keydown", handler: handleProjectImportSourceCustomKeyDown },
+      ]),
+    },
+    projectImportAudioSelect: {
+      onChange: handleProjectImportAudioChange,
+      ref: createNativeInteropRef([{ type: "change", handler: handleProjectImportAudioChange }]),
+    },
+    projectImportCancelBtn: {
+      onClick: handleProjectImportCancelClick,
+      ref: createNativeInteropRef([{ type: "click", handler: handleProjectImportCancelClick }]),
     },
     appendVolumeBtn: {
       onClick: handleAppendVolumeClick,

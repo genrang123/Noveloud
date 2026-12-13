@@ -189,7 +189,13 @@
   }
 
   .phase-panel {
-    @apply gap-y-[6px] gap-x-[8px] items-start;
+    @apply flex-wrap gap-y-[6px] gap-x-[8px] items-start;
+  }
+
+  .phase-panel-rerun-btn,
+  .phase-panel-from-phase-btn {
+    @apply whitespace-normal text-left;
+    min-height: 30px;
   }
 
   .reader-title {

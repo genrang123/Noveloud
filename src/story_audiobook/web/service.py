@@ -25,6 +25,7 @@ import tempfile
 import threading
 from time import monotonic
 from typing import Any, BinaryIO, Literal, Protocol
+from urllib.parse import quote
 from uuid import uuid4
 import weakref
 
@@ -32,6 +33,8 @@ from ..projects import legacy_runs, project_library, project_runs, volume_presca
 from ..projects.editions import (
     CANONICAL_EDITION_LANGUAGES,
     DEFAULT_EDITION_LANGUAGE,
+    SourceOrigin,
+    configured_audio_languages,
     edition_tts_engine_override,
     engine_supports_language,
     is_original_language,
@@ -69,7 +72,7 @@ from ..chat.chat_client import (
 )
 from ..chat.diagnostics import record_failure
 from ..json_types import is_dict, is_list
-from ..projects.importers import load_epub, load_story
+from ..projects.importers import load_epub, load_story, read_epub_source_language
 from ..speech.local_tts import (
     TtsConfig,
     Voice,
@@ -107,6 +110,7 @@ from ..projects.store import (
     table_exists,
 )
 from ..chat.token_usage import UsageContext, record_usage, usage_rows, usage_totals
+from ..chat.usage_history import UsageRun, list_runs as list_usage_runs, request_issues, run_detail as usage_run_detail
 from ..pipeline.workflow import (
     PHASE_IDS,
     PHASE_LABELS,
@@ -131,6 +135,7 @@ from .omni_upload import (
     list_public_omni_voices,
     update_omni_voice_preset,
 )
+from .production import Production, ProductionScope
 from .pipeline_state import (
     collect_uncertain_items,
     evaluate_pipeline_plan,
@@ -185,6 +190,18 @@ from .settings import (
     validate_installed_tts_profile,
     validate_tts_payload,
     validate_tts_probe_payload,
+)
+from .m4b_export import (
+    DEFAULT_MAX_M4B_CONCURRENCY,
+    DEFAULT_MAX_M4B_DOWNLOADS,
+    DEFAULT_M4B_DOWNLOAD_TTL_SECONDS,
+    M4bDownloadStore,
+    M4bExportError,
+    M4bExportPayload,
+    m4b_epub_defaults,
+    m4b_epub_sources,
+    m4b_epub_title,
+    resolve_m4b_chapter_boundaries,
 )
 
 ALLOWED_UPLOAD_SUFFIXES: frozenset[str] = frozenset({".epub", ".pdf"})
@@ -497,6 +514,23 @@ class WebServiceError(Exception):
         self.status = status
         self.code = code
         self.details = details or {}
+
+
+def _parse_execution(mode: str, phase: str | None, rerun: bool, chapter: int | None,
+                     repair: bool, resume_id: str | None) -> tuple[str, str | None]:
+    mode = mode.strip().lower()
+    phase = phase.strip() if isinstance(phase, str) and phase.strip() else None
+    if mode not in {"continue", "single", "from_phase", "rerun_all"}:
+        raise WebServiceError(t("Chế độ chạy không hợp lệ."), status=400, code="invalid_mode")
+    if (mode == "continue" and rerun
+            or mode in {"from_phase", "rerun_all"} and (not rerun or chapter is not None or repair)
+            or mode == "rerun_all" and phase is not None
+            or resume_id is not None and (mode != "continue" or phase is not None or repair)):
+        raise WebServiceError(t("Phạm vi chạy lại không hợp lệ."), status=400, code="invalid_rerun")
+    if (mode in {"single", "from_phase"} or phase is not None) and phase not in PHASE_IDS:
+        raise WebServiceError(t("Tên pha không hợp lệ: {phases}", phases=", ".join(PHASE_IDS)),
+                              status=400, code="invalid_phase")
+    return mode, phase
 
 
 def _language_label(code: str) -> str:
@@ -1125,6 +1159,7 @@ class _UncertainRetryToken:
     items_signature: str
     work_keys: frozenset[tuple[int, str, str, int]]
     allow_voice_retry: bool
+    execution_key: str
     created_at: float
     target_language: str = DEFAULT_EDITION_LANGUAGE
 
@@ -1150,7 +1185,8 @@ class _ProjectJob:
     project_id: str
     job_id: str = field(default_factory=lambda: uuid4().hex[:16])
     status: str = "idle"  # idle | running | pausing | paused | completed | error | uncertain
-    mode: str = ""  # continue | single | ""
+    mode: str = ""
+    production_id: str | None = None
     phase: str | None = None
     rerun: bool = False
     volume_id: int | None = None
@@ -1241,6 +1277,7 @@ class _ProjectJob:
                 ]
         return {
             "job_id": self.job_id if self.status != "idle" else "",
+            "production_id": self.production_id,
             "status": self.status,
             "active": self.active,
             "mode": self.mode,
@@ -1409,6 +1446,9 @@ class WebService:
         tts_install_fn: _TtsInstallFn | None = None,
         tts_describe_install_fn: _TtsDescribeInstallFn | None = None,
         tts_runtime_dir: Path | None = None,
+        m4b_download_ttl_seconds: float = DEFAULT_M4B_DOWNLOAD_TTL_SECONDS,
+        max_m4b_downloads: int = DEFAULT_MAX_M4B_DOWNLOADS,
+        max_m4b_concurrency: int = DEFAULT_MAX_M4B_CONCURRENCY,
     ) -> None:
         self.library_dir = Path(library_dir).resolve()
         self.library_dir.mkdir(parents=True, exist_ok=True)
@@ -1439,6 +1479,11 @@ class WebService:
 
         self._upload_tmpdir = tempfile.TemporaryDirectory(prefix="story-audiobook-web-uploads-")
         self.upload_dir = Path(self._upload_tmpdir.name)
+        self._m4b_store = M4bDownloadStore(
+            ttl_seconds=m4b_download_ttl_seconds,
+            max_downloads=max_m4b_downloads,
+        )
+        self._m4b_semaphore = threading.BoundedSemaphore(max(1, int(max_m4b_concurrency)))
         self._lock = threading.RLock()
         self._tts_config_lock = threading.RLock()
         self._omni_voices_lock = threading.RLock()
@@ -1512,6 +1557,7 @@ class WebService:
             if remaining > 0:
                 thread.join(timeout=remaining)
         self.cleanup_pending_deletions()
+        self._m4b_store.close()
         self._upload_tmpdir.cleanup()
 
     def _is_tts_install_active_locked(self, engine: str | None = None) -> bool:
@@ -1850,6 +1896,21 @@ class WebService:
             ],
         }
 
+    def get_usage_runs(self, *, offset: int, limit: int, productions: bool = False) -> dict[str, Any]:
+        try:
+            return list_usage_runs(self.usage_path, offset=offset, limit=limit, productions=productions)
+        except (OSError, sqlite3.Error) as exc:
+            raise WebServiceError(t("Không đọc được bộ đếm token cục bộ."), status=500, code="usage_error") from exc
+
+    def get_usage_run(self, job_id: str, *, production: bool = False) -> dict[str, Any]:
+        try:
+            detail = usage_run_detail(self.usage_path, job_id, production=production)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            raise WebServiceError(t("Không đọc được bộ đếm token cục bộ."), status=500, code="usage_error") from exc
+        if detail is None:
+            raise WebServiceError(t("Không tìm thấy lần chạy này."), status=404, code="usage_run_not_found")
+        return detail
+
     def get_settings(self, *, project_id: str | None = None) -> dict[str, Any]:
         """Return editable global/project settings without ever exposing API secrets."""
         defaults = MachineDefaults(self.machine)
@@ -2129,16 +2190,24 @@ class WebService:
             ) from exc
         cfg = validated.chat_config()
         assert cfg is not None
+        usage_run = UsageRun(self.usage_path, uuid4().hex[:16], 'probe', 'probe')
+        usage_run.start(model=cfg.model, reasoning_effort=cfg.reasoning_effort,
+                        response_mode=cfg.mode, streaming=cfg.streaming)
+        usage_run.begin_phase('probe')
+        outcome = 'error'
         try:
             secret = "" if validated.clear_api_key else (validated.api_key or self._get_secret(cfg.base_url))
-            client = self._build_chat_client(cfg, api_key=secret, timeout=AI_PROBE_TIMEOUT_SECONDS)
+            client = self._build_chat_client(cfg, api_key=secret, timeout=AI_PROBE_TIMEOUT_SECONDS, usage_run=usage_run)
             client.probe()
+            outcome = 'completed'
         except (ValueError, ChatError) as exc:
             raise WebServiceError(
                 t("Kiểm tra kết nối AI thất bại: {detail}", detail=exc),
                 status=502,
                 code="ai_probe_failed",
             ) from exc
+        finally:
+            usage_run.finish(outcome)
 
         sig = chat_signature(cfg.base_url, cfg.model, cfg.mode, cfg.streaming, cfg.reasoning_effort)
         try:
@@ -2396,7 +2465,7 @@ class WebService:
                 continue
             if job.tts_engine:
                 continue
-            if job.mode == "continue" or job.phase in {"assign_voices", "synthesize_audio"}:
+            if job.mode in {"continue", "from_phase", "rerun_all"} or job.phase in {"assign_voices", "synthesize_audio"}:
                 if effective_engine is None:
                     try:
                         effective_engine = self._effective_engine()
@@ -4314,6 +4383,7 @@ class WebService:
         empty_logs: list[dict[str, str]] = []
         return {
             "job_id": persisted["job_id"],
+            "production_id": intent.get("production_id"),
             "status": effective_state,
             "active": False,
             "mode": str(intent.get("mode", "")),
@@ -4335,6 +4405,14 @@ class WebService:
             "updated_at": persisted["updated_at"],
             "recent_logs": empty_logs,
         }
+
+    def _with_request_issues(self, root: Path, project_id: str, run_number: int, job: dict[str, Any]) -> dict[str, Any]:
+        if job.get('status') in ('uncertain', 'error') and job.get('job_id') and job.get('phase'):
+            log = root / 'chat-errors.jsonl'
+            job['request_issues'] = request_issues(
+                self.usage_path, project_id, run_number, job['job_id'], job['phase'],
+                diagnostics_path=log if log.is_file() and not _is_reparse_or_symlink(log) else None)
+        return job
 
     def get_project_job(
         self,
@@ -4392,7 +4470,7 @@ class WebService:
                 return {
                     "project_id": project_id,
                     "active_run_number": active_run_number,
-                    "job": job_dict,
+                    "job": self._with_request_issues(root, project_id, active_run_number, job_dict),
                 }
         except WebServiceError:
             raise
@@ -4479,6 +4557,7 @@ class WebService:
                     )
 
                     volume_titles = {v.id: v.title for v in volumes}
+                    epub_sources = m4b_epub_sources(project)
                     volume_summaries: list[dict[str, Any]] = []
                     for vol in volumes:
                         vol_chapters = [c for c in all_chapters if c.volume_id == vol.id]
@@ -4503,6 +4582,7 @@ class WebService:
                             {
                                 "id": vol.id,
                                 "title": vol.title,
+                                "m4b_title": m4b_epub_title(epub_sources[vol.id]) if vol.id in epub_sources else "",
                                 "chapter_count": len(vol_chapters),
                                 "included_count": len(vol_inc),
                                 "current_audio_count": vol_audio,
@@ -4924,6 +5004,7 @@ class WebService:
                         "unconfirmed_volume_ids": list(scope_source.unconfirmed_volume_ids),
                         "mixed_source_languages": scope_source.mixed_source_languages,
                         "mode": scope_source.mode,
+                        "audio_languages": configured_audio_languages(project),
                         "available_languages": list(CANONICAL_EDITION_LANGUAGES),
                         "tts_engine": readiness_report.tts_engine,
                         "tts_engine_override": current_engine_override,
@@ -4946,6 +5027,9 @@ class WebService:
                         "selected_volume_id": selected_volume,
                         "phases": plan.phases,
                         "next_phase": plan.next_phase,
+                        "pending_rerun": None if job_active else ProductionScope.for_target(
+                            project, active_run_number, target_lang, selected_volume, None, plan.scoped_included,
+                        ).pending(project),
                         "scope_revision": plan.scope_revision,
                         "dialogue_narrator_issues": plan.dialogue_issues,
                         "consent": consent_info,
@@ -4954,7 +5038,7 @@ class WebService:
                         "merged_audio": merged_audio,
                         "previous_export": previous_export,
                         "audio_folder": audio_folder_info,
-                        "job": job_dict,
+                        "job": self._with_request_issues(root, project_id, active_run_number, job_dict),
                         "stats": {
                             "total_chapters": len(plan.scoped_all),
                             "included_chapters": len(plan.scoped_included),
@@ -5240,12 +5324,12 @@ class WebService:
                     if not project.setting("quick_import_state"):
                         project.set_setting("quick_import_state", "ready")
 
-                self._materialize_original_chapters(
-                    project,
-                    project.chapters(),
-                    norm_lang,
-                    skip_if_current_audio=True,
-                )
+                    self._materialize_original_chapters(
+                        project,
+                        project.chapters(),
+                        norm_lang,
+                        skip_if_current_audio=True,
+                    )
 
                 with self._lock:
                     self._invalidate_project_uncertain_tokens_locked(project_id)
@@ -5262,15 +5346,43 @@ class WebService:
     # Project creation & volume import
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def preview_import_source_language(temp_path: Path) -> str | None:
+        """Return a supported source language suggested by the uploaded book's metadata."""
+        if temp_path.suffix.lower() != ".epub":
+            return None
+        detected = reliable_epub_source_language(read_epub_source_language(temp_path))
+        return detected if is_supported_edition(detected) else None
+
     def create_project_from_upload(
         self,
         original_filename: str,
         temp_path: Path,
         *,
         title: str | None = None,
+        source_language: str | None = None,
+        audio_language: str | None = None,
     ) -> dict[str, Any]:
-        """Create a new Quick-mode project from an uploaded EPUB or PDF (no AI calls)."""
+        """Create a Quick-mode project with the source and initial audio edition selected."""
         _, safe_stem = sanitize_upload_filename(original_filename)
+        try:
+            confirmed_source = normalize_source_language(source_language) if source_language is not None else None
+        except ValueError as exc:
+            raise WebServiceError(
+                t("Ngôn ngữ gốc của tập không hợp lệ."), status=400, code="invalid_source_language"
+            ) from exc
+        try:
+            selected_audio = normalize_edition_language(audio_language) if audio_language is not None else None
+        except ValueError as exc:
+            raise WebServiceError(
+                t(
+                    "Ngôn ngữ bản xuất bản không hợp lệ hoặc chưa được hỗ trợ (các mã hỗ trợ: {supported}).",
+                    supported=", ".join(CANONICAL_EDITION_LANGUAGES),
+                ),
+                status=400,
+                code="invalid_audio_language",
+            ) from exc
+
         try:
             display_name = project_library.checked_title((title or safe_stem)[:160])
         except ValueError as exc:
@@ -5288,11 +5400,14 @@ class WebService:
                 code="invalid_story_file",
             ) from exc
 
-        reliable_source = (
-            reliable_epub_source_language(raw_source)
-            if temp_path.suffix.lower() == ".epub"
-            else None
-        )
+        book_language = confirmed_source or reliable_epub_source_language(raw_source)
+        if selected_audio is None:
+            selected_audio = book_language if book_language and is_supported_edition(book_language) else TARGET
+        source_origin: SourceOrigin = "unknown"
+        if confirmed_source is not None:
+            source_origin = "manual"
+        elif book_language is not None:
+            source_origin = "epub_metadata"
 
         project = project_library.create_named(self.library_dir, display_name)
         project_root = project.root
@@ -5303,23 +5418,9 @@ class WebService:
                 if value and not project.setting(key):
                     project.set_setting(key, value)
             volume_id = project.append_volume(temp_path, drafts)
-            if reliable_source is not None:
-                record_volume_source_language(
-                    project,
-                    volume_id,
-                    reliable_source,
-                    origin="epub_metadata",
-                )
-            else:
-                record_volume_source_language(
-                    project,
-                    volume_id,
-                    None,
-                    origin="unknown",
-                )
-            if not project.setting("target_language"):
-                project.set_setting("target_language", TARGET)
-            if is_supported_edition(selected_edition_language(project)):
+            with project.script_transaction():
+                record_volume_source_language(project, volume_id, book_language, origin=source_origin)
+                set_selected_edition_language(project, selected_audio, new_project=True)
                 project.set_setting("quick_import_state", "ready")
         except BaseException as exc:
             project.close()
@@ -5582,6 +5683,7 @@ class WebService:
         *,
         api_key: str | None = None,
         timeout: float | None = None,
+        usage_run: UsageRun | None = None,
     ) -> ChatClient:
         def on_usage(
             kind: str,
@@ -5589,6 +5691,9 @@ class WebService:
             outgoing: int | None,
             context: UsageContext,
         ) -> None:
+            if usage_run is not None:
+                usage_run.record(kind, incoming, outgoing, context)
+                return
             try:
                 record_usage(self.usage_path, kind, incoming, outgoing, **context)
             except (OSError, sqlite3.Error):
@@ -5599,7 +5704,8 @@ class WebService:
             return self._chat_factory(config, resolved_key, on_usage)
         if timeout is not None:
             return ChatClient(config, resolved_key, timeout=timeout, on_usage=on_usage)
-        return ChatClient(config, resolved_key, on_usage=on_usage)
+        return ChatClient(config, resolved_key, on_usage=on_usage,
+                          on_rejection=usage_run.reject if usage_run is not None else None)
 
     @staticmethod
     def _uncertain_items_signature(items: list[dict[str, Any]]) -> str:
@@ -5635,6 +5741,7 @@ class WebService:
         phase: str,
         items: list[dict[str, Any]],
         target_language: str = DEFAULT_EDITION_LANGUAGE,
+        execution_key: str = "",
     ) -> str:
         work_keys = frozenset(
             (int(item["chapter_id"]), str(item["kind"]), str(item["version"]), int(item["unit"]))
@@ -5653,6 +5760,7 @@ class WebService:
             model=model,
             phase=phase,
             items_signature=sig,
+            execution_key=execution_key,
             work_keys=work_keys,
             allow_voice_retry=allow_voice,
             created_at=monotonic(),
@@ -5674,6 +5782,7 @@ class WebService:
         model: str,
         items: list[dict[str, Any]],
         target_language: str = DEFAULT_EDITION_LANGUAGE,
+        execution_key: str = "",
     ) -> tuple[set[tuple[int, str, str, int]], bool]:
         """Consume a one-use retry token immediately; verify frozen snapshot and exact uncertain units."""
         with self._lock:
@@ -5694,6 +5803,7 @@ class WebService:
             or entry.endpoint != endpoint
             or entry.model != model
             or entry.items_signature != actual_sig
+            or entry.execution_key != execution_key
         ):
             raise WebServiceError(
                 t(
@@ -5729,41 +5839,18 @@ class WebService:
         repair_speakers: bool = False,
         rerun: bool = False,
         retry_token: str | None = None,
+        resume_production_id: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        """Start a 5-phase Studio run ('continue' or 'single'). Returns (200|202, payload)."""
+        """Start normal work, a bounded rerun, or the remainder of a pinned rerun."""
         if type(rerun) is not bool:
             raise WebServiceError(
                 t("Tham số chạy lại (rerun) phải là giá trị boolean (true hoặc false)."),
                 status=400,
                 code="invalid_rerun",
             )
-        clean_mode = mode.strip().lower()
-        if clean_mode not in {"continue", "single"}:
-            raise WebServiceError(
-                t("Chế độ chạy (mode) phải là 'continue' hoặc 'single'."),
-                status=400,
-                code="invalid_mode",
-            )
-        if rerun and clean_mode != "single":
-            raise WebServiceError(
-                t("Chỉ hỗ trợ chạy lại (rerun=true) cho từng bước riêng lẻ (mode='single')."),
-                status=400,
-                code="invalid_rerun",
-            )
-        clean_phase = phase.strip() if isinstance(phase, str) and phase.strip() else None
-        if clean_mode == "single":
-            if clean_phase is None or clean_phase not in PHASE_IDS:
-                raise WebServiceError(
-                    t("Khi mode='single', cần chỉ định đúng một pha hợp lệ: {phases}", phases=", ".join(PHASE_IDS)),
-                    status=400,
-                    code="invalid_phase",
-                )
-        elif clean_phase is not None and clean_phase not in PHASE_IDS:
-            raise WebServiceError(
-                t("Tên pha không hợp lệ: {phases}", phases=", ".join(PHASE_IDS)),
-                status=400,
-                code="invalid_phase",
-            )
+        clean_mode, clean_phase = _parse_execution(
+            mode, phase, rerun, chapter_id, repair_speakers, resume_production_id,
+        )
         clean_strategy = voice_strategy.strip().lower()
         if clean_strategy not in {"ai", "local"}:
             raise WebServiceError(
@@ -5855,6 +5942,21 @@ class WebService:
                         code="invalid_chapter",
                     )
 
+            target_chapters = [target_chapter] if target_chapter is not None else scoped
+            production_scope = ProductionScope.for_target(
+                owner, active_run_number, target_lang, volume_id, chapter_id, target_chapters,
+            )
+            prior = production_scope.load(owner)
+            execution_mode = clean_mode
+            if resume_production_id is not None:
+                if prior is None or prior.id != resume_production_id or prior.mode == "continue":
+                    raise WebServiceError(
+                        t("Lần sản xuất đã thay đổi. Hãy tải lại dự án trước khi tiếp tục."),
+                        status=409, code="stale_revision",
+                    )
+                clean_mode, clean_phase, clean_strategy = prior.mode, prior.phase, prior.strategy
+                rerun = True
+
             effective_settings = self._effective_project_settings(owner)
             readiness_report = self.evaluate_edition_readiness(
                 effective_settings,
@@ -5909,7 +6011,6 @@ class WebService:
                 )
 
             # Determine exact target chapters and phases to execute
-            target_chapters = [target_chapter] if target_chapter is not None else scoped
             target_all_original = all(plan.chapter_is_original.get(c.id, False) for c in target_chapters)
             target_unconfirmed_vols = sorted(
                 {
@@ -5988,6 +6089,14 @@ class WebService:
                     detail = self.get_project_detail(project_id, volume_id=volume_id, use_saved_volume=False)
                     return 200, {**detail, "status": "already_complete", "phase": clean_phase}
                 phases_to_run = [clean_phase]
+            elif rerun:
+                first = clean_phase or "analyze"
+                if first == "translate" and target_all_original and resume_production_id is None:
+                    raise WebServiceError(
+                        t("Bản ngôn ngữ này đang ở chế độ đọc nguyên tác nên không cần dịch."),
+                        status=409, code="original_language_no_translation",
+                    )
+                phases_to_run = list(PHASE_IDS[PHASE_IDS.index(first):])
             else:
                 candidate_phases = (
                     ["analyze", "translate", "assign_voices", "synthesize_audio"]
@@ -6046,9 +6155,9 @@ class WebService:
                 )
 
             is_series = len(volumes) > 1
-            # Enforce single-phase prerequisites strictly
-            if clean_mode == "single":
-                assert clean_phase is not None
+            # Only the first requested step needs existing inputs. Later ones get fresh results.
+            if clean_mode == "single" or rerun:
+                clean_phase = phases_to_run[0]
                 if clean_phase in {"translate", "assign_voices"} and not _is_phase_done_for_target("analyze"):
                     raise WebServiceError(
                         t("Cần hoàn tất bước 1. Phân tích trước khi chạy bước này."),
@@ -6056,7 +6165,12 @@ class WebService:
                         code="prerequisite_incomplete",
                         details={"phase": clean_phase, "required_phase": "analyze"},
                     )
-                if clean_phase == "assign_voices" and rerun and not is_series:
+                if clean_phase == "assign_voices" and clean_mode != "single" and not _is_phase_done_for_target("translate"):
+                    raise WebServiceError(
+                        t("Cần hoàn tất bước 2. Dịch trước khi tạo audio."), status=409,
+                        code="prerequisite_incomplete", details={"phase": clean_phase, "required_phase": "translate"},
+                    )
+                if clean_phase == "assign_voices" and clean_mode == "single" and rerun and not is_series:
                     scope_roles = voice_roles(owner, volume_id, chapter_id=chapter_id)
                     saved_v = owner.voice_assignments(target_lang, readiness_report.tts_engine)
                     if scope_roles and all(role in saved_v and saved_v[role][2] for role in scope_roles):
@@ -6169,6 +6283,9 @@ class WebService:
             allow_voice_retry = False
             ep_str = cur_cfg.base_url if cur_cfg is not None else ""
             model_str = cur_cfg.model if cur_cfg is not None else ""
+            # A confirmation for continuing an interrupted production cannot authorize a fresh rerun.
+            execution_key = (f"{clean_mode}:{phases_to_run[0]}:{resume_production_id or ''}:{clean_strategy}"
+                             if rerun else "")
             if relevant_uncertain:
                 if clean_retry_token is None:
                     token_str = self._issue_uncertain_token(
@@ -6179,6 +6296,7 @@ class WebService:
                         model=model_str,
                         phase=clean_phase or phases_to_run[0],
                         items=relevant_uncertain,
+                        execution_key=execution_key,
                         target_language=target_lang,
                     )
                     raise WebServiceError(
@@ -6209,6 +6327,7 @@ class WebService:
                     endpoint=ep_str,
                     model=model_str,
                     items=relevant_uncertain,
+                    execution_key=execution_key,
                     target_language=target_lang,
                 )
             elif clean_retry_token is not None:
@@ -6337,7 +6456,7 @@ class WebService:
             job = _ProjectJob(
                 project_id=project_id,
                 status="running",
-                mode=clean_mode,
+                mode=execution_mode,
                 phase=phases_to_run[0],
                 rerun=rerun,
                 volume_id=volume_id,
@@ -6351,6 +6470,16 @@ class WebService:
                 started_at=now_iso,
                 updated_at=now_iso,
             )
+            # Each explicit rerun starts a new production. Ordinary single steps share
+            # a production until merge, even when the application is reopened.
+            production_id = resume_production_id or uuid4().hex[:16]
+            if not rerun and prior is not None and prior.mode == "continue":
+                production_id = prior.id
+            production = Production(
+                production_scope, production_id,
+                clean_mode if rerun else "continue", phases_to_run[0], clean_strategy,
+            )
+            job.production_id = production.id
             job.owner_project = owner
             job.add_log_entry(
                 LocalizedText.make("Đang chạy lại {phase}…", phase=PhaseRef(phases_to_run[0]))
@@ -6358,7 +6487,8 @@ class WebService:
                 else LocalizedText.make("Đang khởi chạy {phase}…", phase=PhaseRef(phases_to_run[0]))
             )
             intent_snapshot: dict[str, Any] = {
-                "mode": clean_mode,
+                "mode": execution_mode,
+                "production_id": production.id,
                 "phases": phases_to_run,
                 "rerun": rerun,
                 "volume_id": volume_id,
@@ -6389,6 +6519,7 @@ class WebService:
                     root,
                     phases_to_run,
                     intent_snapshot,
+                    production,
                     target_lang,
                     tts_cfg,
                     chat_cfg,
@@ -6418,7 +6549,19 @@ class WebService:
             raise
 
         detail = self.get_project_detail(project_id, volume_id=volume_id, use_saved_volume=False)
-        return 202, {**detail, "status": "started", "job_id": job.job_id}
+        return 202, {**detail, "status": "started", "job_id": job.job_id, "production_id": production.id}
+
+    @staticmethod
+    def _start_usage_run(run: UsageRun, worker: Project, config: ChatConfig | None) -> None:
+        run.project_title = project_library.project_display_title(worker)
+        run.chapters = {cid: (vid, title) for cid, vid, title in worker.db.execute(
+            'SELECT id,volume_id,title FROM active_chapters'
+        )}
+        if config is None:
+            run.start()
+        else:
+            run.start(model=config.model, reasoning_effort=config.reasoning_effort,
+                      response_mode=config.mode, streaming=config.streaming)
 
     def _run_studio_worker(
         self,
@@ -6427,6 +6570,7 @@ class WebService:
         root: Path,
         phases_to_run: list[str],
         intent_snapshot: dict[str, Any],
+        production: Production,
         target_lang: str,
         tts_cfg: TtsConfig | None,
         chat_cfg: ChatConfig | None,
@@ -6475,13 +6619,100 @@ class WebService:
                 except (OSError, sqlite3.Error):
                     pass
 
+        def run_translation(worker: Project, chat: ChatClient | None) -> bool:
+            """Dispatch the translation step and report whether it was skipped for originals."""
+            nonlocal paused_before_or_after
+            pid = "translate"
+            self._materialize_original_scope(
+                worker,
+                target_lang,
+                volume_id=volume_id,
+                chapter_id=chapter_id,
+            )
+            worker_scoped = included_chapters(worker.chapters(), volume_id)
+            if chapter_id is not None:
+                worker_targets = [c for c in worker_scoped if c.id == chapter_id]
+            else:
+                worker_targets = worker_scoped
+            foreign_vols = sorted(
+                {
+                    c.volume_id
+                    for c in worker_targets
+                    if not is_original_language(
+                        source_language_for_volume(worker, c.volume_id),
+                        target_lang,
+                    )
+                }
+            )
+            all_target_vols = sorted({c.volume_id for c in worker_targets})
+            if not foreign_vols:
+                emit_localized(
+                    LocalizedText(
+                        "2. Dịch · Bỏ qua bước dịch vì đang đọc nguyên tác."
+                    )
+                )
+                return True
+            else:
+                emit_localized(
+                    LocalizedText(
+                        "2. Dịch · Đang chạy lại dịch kịch bản (giữ nguyên các đoạn đã sửa tay)…"
+                        if rerun
+                        else "2. Dịch · Đang dịch kịch bản trên các phân đoạn đã lưu…"
+                    )
+                )
+                is_mixed_volumes = (
+                    chapter_id is None
+                    and volume_id is None
+                    and len(foreign_vols) < len(all_target_vols)
+                )
+                vol_dispatch: list[int | None] = (
+                    [int(vid) for vid in foreign_vols] if is_mixed_volumes else [volume_id]
+                )
+                for dispatch_vol in vol_dispatch:
+                    if is_paused():
+                        paused_before_or_after = ("before", pid)
+                        raise PausedError(f"Đã tạm dừng trước bước {PHASE_LABELS[pid]}.")
+                    trans_kwargs: dict[str, Any] = {
+                        "retry_uncertain": remaining_work_retry,
+                        "volume_id": dispatch_vol,
+                        "chapter_id": chapter_id,
+                    }
+                    if _accepts_kwarg(self._translate_fn, "version"):
+                        trans_kwargs["version"] = target_lang
+                    if rerun:
+                        if _accepts_kwarg(self._translate_fn, "rerun"):
+                            trans_kwargs["rerun"] = True
+                            if _accepts_kwarg(self._translate_fn, "production_id"):
+                                trans_kwargs["production_id"] = production.id
+                        elif _accepts_kwarg(self._translate_fn, "restart"):
+                            trans_kwargs["restart"] = True
+                    self._translate_fn(
+                        worker,
+                        chat,
+                        emit,
+                        is_paused,
+                        **trans_kwargs,
+                    )
+                if chapter_id is not None:
+                    with self._lock:
+                        if chapter_id not in job.changed_chapter_ids:
+                            job.changed_chapter_ids.append(chapter_id)
+            return False
+
+        usage_run = UsageRun(
+            self.usage_path, job.job_id, current_phase, job.mode, project_id=job.project_id,
+            run_number=job.run_number, volume_id=volume_id, chapter_id=chapter_id,
+            target_language=target_lang, rerun=rerun and job.mode != "continue", production_id=production.id,
+        )
         try:
             worker = owner.open_worker()
+            production.begin(worker)
+            self._start_usage_run(usage_run, worker, chat_cfg)
             if is_paused():
                 paused_before_or_after = ("before", current_phase)
                 raise PausedError(f"Đã tạm dừng trước bước {PHASE_LABELS[current_phase]}.")
             chat = (
-                self._build_chat_client(chat_cfg, api_key=api_key_snapshot)
+                self._build_chat_client(chat_cfg, api_key=api_key_snapshot, usage_run=usage_run)
                 if chat_cfg is not None
                 else None
             )
@@ -6506,6 +6737,8 @@ class WebService:
                 with self._lock:
                     job.phase = pid
                 persist_state(pid, "running")
+                usage_run.begin_phase(pid)
+                phase_skipped = False
 
                 if pid == "analyze":
                     emit_localized(
@@ -6527,10 +6760,11 @@ class WebService:
                     if rerun:
                         if _accepts_kwarg(self._analyze_fn, "rerun"):
                             kwargs["rerun"] = True
+                            if _accepts_kwarg(self._analyze_fn, "production_id"):
+                                kwargs["production_id"] = production.id
                         elif _accepts_kwarg(self._analyze_fn, "restart"):
                             kwargs["restart"] = True
                     self._analyze_fn(worker, chat, emit, is_paused, **kwargs)
-                    remaining_work_retry = False
                     self._materialize_original_scope(
                         worker,
                         target_lang,
@@ -6543,79 +6777,7 @@ class WebService:
                                 job.changed_chapter_ids.append(chapter_id)
 
                 elif pid == "translate":
-                    self._materialize_original_scope(
-                        worker,
-                        target_lang,
-                        volume_id=volume_id,
-                        chapter_id=chapter_id,
-                    )
-                    worker_scoped = included_chapters(worker.chapters(), volume_id)
-                    if chapter_id is not None:
-                        worker_targets = [c for c in worker_scoped if c.id == chapter_id]
-                    else:
-                        worker_targets = worker_scoped
-                    foreign_vols = sorted(
-                        {
-                            c.volume_id
-                            for c in worker_targets
-                            if not is_original_language(
-                                source_language_for_volume(worker, c.volume_id),
-                                target_lang,
-                            )
-                        }
-                    )
-                    all_target_vols = sorted({c.volume_id for c in worker_targets})
-                    if not foreign_vols:
-                        emit_localized(
-                            LocalizedText(
-                                "2. Dịch · Bỏ qua bước dịch vì đang đọc nguyên tác."
-                            )
-                        )
-                        remaining_work_retry = False
-                    else:
-                        emit_localized(
-                            LocalizedText(
-                                "2. Dịch · Đang chạy lại dịch kịch bản (giữ nguyên các đoạn đã sửa tay)…"
-                                if rerun
-                                else "2. Dịch · Đang dịch kịch bản trên các phân đoạn đã lưu…"
-                            )
-                        )
-                        is_mixed_volumes = (
-                            chapter_id is None
-                            and volume_id is None
-                            and len(foreign_vols) < len(all_target_vols)
-                        )
-                        vol_dispatch: list[int | None] = (
-                            [int(vid) for vid in foreign_vols] if is_mixed_volumes else [volume_id]
-                        )
-                        for dispatch_vol in vol_dispatch:
-                            if is_paused():
-                                paused_before_or_after = ("before", pid)
-                                raise PausedError(f"Đã tạm dừng trước bước {PHASE_LABELS[pid]}.")
-                            trans_kwargs: dict[str, Any] = {
-                                "retry_uncertain": remaining_work_retry,
-                                "volume_id": dispatch_vol,
-                                "chapter_id": chapter_id,
-                            }
-                            if _accepts_kwarg(self._translate_fn, "version"):
-                                trans_kwargs["version"] = target_lang
-                            if rerun:
-                                if _accepts_kwarg(self._translate_fn, "rerun"):
-                                    trans_kwargs["rerun"] = True
-                                elif _accepts_kwarg(self._translate_fn, "restart"):
-                                    trans_kwargs["restart"] = True
-                            self._translate_fn(
-                                worker,
-                                chat,
-                                emit,
-                                is_paused,
-                                **trans_kwargs,
-                            )
-                            remaining_work_retry = False
-                        if chapter_id is not None:
-                            with self._lock:
-                                if chapter_id not in job.changed_chapter_ids:
-                                    job.changed_chapter_ids.append(chapter_id)
+                    phase_skipped = run_translation(worker, chat)
 
                 elif pid == "assign_voices":
                     worker_is_series = len(worker.volumes()) > 1
@@ -6642,6 +6804,8 @@ class WebService:
                         assign_kwargs["version"] = target_lang
                     if rerun and _accepts_kwarg(self._assign_voices_fn, "rerun"):
                         assign_kwargs["rerun"] = True
+                        if _accepts_kwarg(self._assign_voices_fn, "production_id"):
+                            assign_kwargs["production_id"] = production.id
                     self._assign_voices_fn(
                         worker,
                         tts_cfg,
@@ -6685,6 +6849,8 @@ class WebService:
                     if rerun:
                         if _accepts_kwarg(self._synthesize_fn, "rerun"):
                             synth_kwargs["rerun"] = True
+                            if _accepts_kwarg(self._synthesize_fn, "production_id"):
+                                synth_kwargs["production_id"] = production.id
                         elif _accepts_kwarg(self._synthesize_fn, "restart"):
                             synth_kwargs["restart"] = True
                     done_ids: Any = self._synthesize_fn(
@@ -6730,13 +6896,15 @@ class WebService:
                 if is_paused():
                     paused_before_or_after = ("after", pid)
                     raise PausedError(f"Đã tạm dừng sau bước {PHASE_LABELS[pid]}.")
+                production.completed_step(worker, pid)
+                usage_run.end_phase('skipped' if phase_skipped else 'completed')
 
             final_status = "completed"
             final_phase = None
             final_error = ""
             final_recovery_hint_entry = None
             final_uncertain = False
-            if rerun:
+            if rerun and production.mode == "single":
                 final_log_entry = LocalizedText.make(
                     "Hoàn tất chạy lại bước {phase}.",
                     phase=PhaseRef(phases_to_run[-1]),
@@ -6865,6 +7033,7 @@ class WebService:
                     "Không thể giải phóng khóa dự án sau khi kết thúc tác vụ. Hãy tải lại hoặc kiểm tra tiến trình đang dùng dự án."
                 )
                 final_log_entry = LocalizedText.make("Lỗi khi đóng dự án: {detail}", detail=close_msg)
+            usage_run.finish(final_status)
             with self._lock:
                 job.status = final_status
                 job.phase = final_phase
@@ -7204,6 +7373,7 @@ class WebService:
                 self._invalidate_project_uncertain_tokens_locked(project_id)
                 self._write_busy.discard(project_id)
                 self._write_busy_keys.discard(key)
+            self._m4b_store.purge_project(key)
 
             try:
                 self._rmtree_staged(staged_path)
@@ -7984,6 +8154,366 @@ class WebService:
             expected_audio_revision=expected_audio_revision,
         ) as stream:
             return stream.path, stream.download_name
+
+    def export_m4b(
+        self,
+        project_id: str,
+        payload: M4bExportPayload,
+        *,
+        volume_id: int | None = None,
+        language: str | None = None,
+        expected_run_number: int | None = None,
+        expected_audio_revision: str | None = None,
+    ) -> dict[str, str]:
+        """Stage pinned current merged MP3 + metadata, compute exact TOC boundaries, and build an M4B download."""
+        validated_lang = self._validate_optional_media_language(language)
+        validated_run, validated_rev = self._validate_media_pins(
+            expected_run_number, expected_audio_revision
+        )
+        root = self._resolve_project_root(project_id)
+        project_key = _canonical_project_key(root)
+        with self._lock:
+            if self._closed:
+                raise WebServiceError(
+                    t("Máy chủ cục bộ đang tắt, không thể tạo tệp M4B."),
+                    status=503,
+                    code="server_shutting_down",
+                )
+        extra_details: dict[str, Any] = {"volume_id": volume_id}
+        if validated_lang is not None:
+            extra_details["language"] = validated_lang
+
+        from ..speech import m4b as speech_m4b
+
+        # Keep deletion/recreation of the same project ID from racing download publication.
+        with self._m4b_semaphore, self._project_read_lease(root):
+            with self._lock:
+                if self._closed:
+                    raise WebServiceError(
+                        t("Máy chủ cục bộ đang tắt, không thể tạo tệp M4B."),
+                        status=503,
+                        code="server_shutting_down",
+                    )
+
+            staging_dir = tempfile.TemporaryDirectory(prefix="story-audiobook-m4b-stage-")
+            try:
+                staging_root = Path(staging_dir.name)
+                staged_source = staging_root / "source.mp3"
+                staged_cover: Path | None = None
+
+                with self._project_read_lease(root):
+                    active_run_number = self._assert_media_active_run(
+                        root,
+                        expected_run_number=validated_run,
+                        resource="m4b_export",
+                        extra_details=extra_details,
+                    )
+                    merged_handle: BinaryIO | None = None
+                    try:
+                        with self._readonly_project(project_id, root) as project:
+                            project_run_number = self._assert_project_bound_run(
+                                root,
+                                project,
+                                active_run_number=active_run_number,
+                                expected_run_number=validated_run,
+                                resource="m4b_export",
+                                extra_details=extra_details,
+                            )
+                            effective_lang = (
+                                validated_lang
+                                if validated_lang is not None
+                                else (project.setting("target_language", TARGET) or TARGET)
+                            )
+                            extra_details["language"] = effective_lang
+                            volumes = project.volumes()
+                            if volume_id is not None and volume_id not in {v.id for v in volumes}:
+                                raise WebServiceError(t("Tập không tồn tại."), status=404, code="volume_not_found")
+                            all_chapters = project.chapters()
+                            scoped_chapters = included_chapters(all_chapters, volume_id)
+                            scoped_ids = [ch.id for ch in scoped_chapters]
+                            merged_path = self._resolve_current_merged_audio(
+                                project, all_chapters, volume_id, effective_lang
+                            )
+                            if merged_path is None or not scoped_ids:
+                                raise WebServiceError(
+                                    t("Chưa có tệp MP3 gộp hiện hành cho phạm vi này."),
+                                    status=404,
+                                    code="merged_audio_not_available",
+                                )
+                            safe_path = self._ensure_media_path_within(project, merged_path)
+                            merged_scope = self._merged_scope_for_path(safe_path, volume_id)
+                            expected_sha256 = project.merged_export_digest(effective_lang, merged_scope)
+                            receipt_raw = project.setting(f"audio_export:{effective_lang}:{merged_scope}")
+                            saved_chapters: list[tuple[int, str]] = []
+                            if receipt_raw:
+                                try:
+                                    parsed_receipt: object = json.loads(receipt_raw)
+                                    if is_dict(parsed_receipt):
+                                        raw_chapters = parsed_receipt.get("chapters")
+                                        if is_list(raw_chapters):
+                                            for row in raw_chapters:
+                                                if (
+                                                    is_list(row)
+                                                    and len(row) == 2
+                                                    and type(row[0]) is int
+                                                    and isinstance(row[1], str)
+                                                ):
+                                                    saved_chapters.append((int(row[0]), row[1]))
+                                except ValueError:
+                                    pass
+                            if not saved_chapters or [cid for cid, _ in saved_chapters] != scoped_ids:
+                                raise WebServiceError(
+                                    t("Chưa có tệp MP3 gộp hiện hành cho phạm vi này."),
+                                    status=404,
+                                    code="merged_audio_not_available",
+                                )
+
+                            base_fp = f"{effective_lang}:{safe_path.name}"
+                            merged_handle, f_stat, actual_rev, actual_digest = self._open_verified_audio_handle(
+                                root=root,
+                                safe_path=safe_path,
+                                project_run_number=project_run_number,
+                                fingerprint=base_fp,
+                                expected_run_number=validated_run,
+                                expected_audio_revision=validated_rev,
+                                resource="m4b_export",
+                                extra_details=extra_details,
+                                expected_sha256=expected_sha256,
+                            )
+
+                            ffmpeg_bin = self._which_fn("ffmpeg")
+                            if not ffmpeg_bin or not str(ffmpeg_bin).strip():
+                                raise WebServiceError(
+                                    t("Không tìm thấy FFmpeg trong PATH. Hãy cài đặt FFmpeg rồi thử lại."),
+                                    status=422,
+                                    code="ffmpeg_unavailable",
+                                )
+                            ffmpeg_bin_str = str(ffmpeg_bin).strip()
+
+                            merged_handle.seek(0)
+                            with staged_source.open("wb") as out_f:
+                                shutil.copyfileobj(merged_handle, out_f, length=64 * 1024)
+                            self._verify_opened_audio_unchanged(
+                                root=root,
+                                safe_path=safe_path,
+                                f_stat=f_stat,
+                                project_run_number=project_run_number,
+                                fingerprint=self._audio_identity_fingerprint(base_fp, actual_digest),
+                                audio_revision=actual_rev,
+                                expected_run_number=validated_run,
+                                expected_audio_revision=validated_rev,
+                                resource="m4b_export",
+                                extra_details=extra_details,
+                                handle=merged_handle,
+                                expected_sha256=actual_digest,
+                            )
+                            merged_handle.close()
+                            merged_handle = None
+
+                            cover_bytes = payload.cover_bytes
+                            epub_title = ""
+                            if volumes and (cover_bytes is None or not payload.title):
+                                source_volume = volume_id if volume_id is not None else volumes[0].id
+                                epub = m4b_epub_sources(project).get(source_volume)
+                                if epub is not None:
+                                    epub_title, embedded = m4b_epub_defaults(epub, include_cover=cover_bytes is None)
+                                    if cover_bytes is None:
+                                        cover_bytes = embedded
+                            if cover_bytes is not None:
+                                staged_cover = staging_root / "cover"
+                                staged_cover.write_bytes(cover_bytes)
+
+                            effective_title = payload.title or epub_title or project_library.project_display_title(project)
+                            safe_title = (
+                                _INVALID_FILENAME_CHARS_RE.sub("_", effective_title).strip(" .")[:80]
+                                or "sach-noi"
+                            )
+                            lang_part = "" if effective_lang == TARGET else f"-{effective_lang}"
+                            suffix = f"-tap-{volume_id:04d}" if volume_id is not None else "-toan-bo"
+                            download_name = f"{safe_title}{lang_part}{suffix}.m4b"
+
+                            chapter_by_id = {ch.id: ch for ch in scoped_chapters}
+                            try:
+                                chapters_toc = resolve_m4b_chapter_boundaries(
+                                    root=root,
+                                    project=project,
+                                    project_run_number=project_run_number,
+                                    effective_lang=effective_lang,
+                                    saved_chapters=saved_chapters,
+                                    chapter_by_id=chapter_by_id,
+                                    ffmpeg_bin=ffmpeg_bin_str,
+                                    open_verified_audio_handle_fn=self._open_verified_audio_handle,
+                                    verify_opened_audio_unchanged_fn=self._verify_opened_audio_unchanged,
+                                    ensure_media_path_within_fn=self._ensure_media_path_within,
+                                )
+                            except M4bExportError as exc:
+                                raise WebServiceError(
+                                    exc.message,
+                                    status=exc.status,
+                                    code=exc.code,
+                                    details=exc.details,
+                                ) from exc
+                    finally:
+                        if merged_handle is not None:
+                            merged_handle.close()
+
+                try:
+                    download_id, slot_dir = self._m4b_store.allocate_slot()
+                except M4bExportError as exc:
+                    raise WebServiceError(
+                        exc.message,
+                        status=exc.status,
+                        code=exc.code,
+                        details=exc.details,
+                    ) from exc
+                dest_path = slot_dir / "book.m4b"
+
+                try:
+                    try:
+                        speech_m4b.write_m4b(
+                            staged_source,
+                            dest_path,
+                            chapters=chapters_toc,
+                            title=effective_title,
+                            author=payload.author,
+                            narrator=payload.narrator,
+                            language=effective_lang,
+                            cover=staged_cover,
+                            allow_invalid_cover=payload.cover_bytes is None,
+                            ffmpeg=ffmpeg_bin_str,
+                        )
+                    except WebServiceError:
+                        raise
+                    except FileNotFoundError as exc:
+                        detail = f"{exc} {getattr(exc, 'filename', '') or ''}".lower()
+                        if "ffprobe" in detail:
+                            raise WebServiceError(
+                                t("Không tìm thấy công cụ FFprobe đi kèm FFmpeg để đọc mốc thời gian chương."),
+                                status=422,
+                                code="ffprobe_unavailable",
+                            ) from exc
+                        raise WebServiceError(
+                            t("Không tìm thấy FFmpeg trong PATH. Hãy cài đặt FFmpeg rồi thử lại."),
+                            status=422,
+                            code="ffmpeg_unavailable",
+                        ) from exc
+                    except (TimeoutError, subprocess.TimeoutExpired) as exc:
+                        raise WebServiceError(
+                            t("Quá trình xuất tệp M4B vượt quá thời gian chờ. Hãy thử lại hoặc xuất từng tập riêng lẻ."),
+                            status=504,
+                            code="m4b_export_timeout",
+                        ) from exc
+                    except speech_m4b.InvalidCoverError as exc:
+                        raise WebServiceError(
+                            t("Ảnh bìa tải lên không hợp lệ hoặc bị hỏng."),
+                            status=400,
+                            code="invalid_cover",
+                        ) from exc
+                    except ValueError as exc:
+                        raise WebServiceError(
+                            t("Dữ liệu xuất M4B không hợp lệ: {detail}", detail=exc),
+                            status=400,
+                            code="invalid_m4b_export",
+                        ) from exc
+                    except (RuntimeError, OSError) as exc:
+                        raise WebServiceError(
+                            t("Không thể xuất tệp M4B: {detail}", detail=exc),
+                            status=500,
+                            code="m4b_export_failed",
+                        ) from exc
+
+                    if _is_reparse_or_symlink(dest_path) or not dest_path.is_file():
+                        raise WebServiceError(
+                            t("Tệp M4B đầu ra không hợp lệ sau khi xuất."),
+                            status=500,
+                            code="m4b_export_failed",
+                        )
+                    dest_stat = os.lstat(dest_path)
+                    if not stat.S_ISREG(dest_stat.st_mode) or dest_stat.st_size <= 0:
+                        raise WebServiceError(
+                            t("Tệp M4B đầu ra bị rỗng sau khi xuất."),
+                            status=500,
+                            code="m4b_export_failed",
+                        )
+
+                    verified_root = self._resolve_project_root(project_id)
+                    if _canonical_project_key(verified_root) != project_key:
+                        raise WebServiceError(
+                            t("Không tìm thấy dự án trong thư viện cục bộ."),
+                            status=404,
+                            code="project_not_found",
+                        )
+                    self._assert_media_active_run(
+                        verified_root,
+                        expected_run_number=project_run_number,
+                        resource="m4b_export",
+                        extra_details=extra_details,
+                    )
+
+                    try:
+                        self._m4b_store.register(
+                            download_id=download_id,
+                            project_key=project_key,
+                            slot_dir=slot_dir,
+                            file_path=dest_path,
+                            download_name=download_name,
+                            file_size=int(dest_stat.st_size),
+                        )
+                    except M4bExportError as exc:
+                        raise WebServiceError(
+                            exc.message,
+                            status=exc.status,
+                            code=exc.code,
+                            details=exc.details,
+                        ) from exc
+                except BaseException:
+                    self._m4b_store.discard_slot(slot_dir)
+                    raise
+
+                return {
+                    "download_url": f"/api/projects/{quote(project_id, safe='')}/audio/m4b/downloads/{download_id}",
+                }
+            finally:
+                staging_dir.cleanup()
+
+    @contextmanager
+    def open_m4b_download_stream(
+        self,
+        project_id: str,
+        download_id: str,
+    ) -> Generator[OpenedAudioStream, None, None]:
+        """Atomically open a generated M4B download isolated to project_id."""
+        root = self._resolve_project_root(project_id)
+        project_key = _canonical_project_key(root)
+        try:
+            handle, file_size, file_mtime_ns, download_name, release_fn = (
+                self._m4b_store.open_download(
+                    project_key=project_key,
+                    download_id=download_id,
+                )
+            )
+        except M4bExportError as exc:
+            raise WebServiceError(
+                exc.message,
+                status=exc.status,
+                code=exc.code,
+                details=exc.details,
+            ) from exc
+        try:
+            yield OpenedAudioStream(
+                path=Path(download_name),
+                download_name=download_name,
+                handle=handle,
+                file_size=file_size,
+                file_mtime_ns=file_mtime_ns,
+                active_run_number=0,
+                audio_revision="",
+            )
+        finally:
+            try:
+                handle.close()
+            finally:
+                release_fn()
 
     @contextmanager
     def open_previous_merged_audio_stream(

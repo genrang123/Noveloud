@@ -8,6 +8,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { withBrowserSession } from "./cdp_harness.mjs";
+import { chooseAudioVersion } from "./audio_version_helpers.mjs";
 
 const cfg = JSON.parse(process.argv[2] || "{}");
 assert.ok(cfg.url, "Expected server base URL");
@@ -73,6 +74,7 @@ async function main() {
         return {
           langVal: sel?.value || "",
           options: opts,
+          addOptions: Array.from(document.getElementById("edition-add-language-select")?.options || []).map((o) => o.value),
           modeText: document.getElementById("edition-mode-badge")?.textContent.trim() || "",
           mergedHref: document.getElementById("download-merged-link")?.getAttribute("href") || "",
           editButtons: document.querySelectorAll('#reader-cards [data-reader-sentence-action="edit"]').length,
@@ -83,7 +85,8 @@ async function main() {
       })()`);
 
       assert.equal(enState.langVal, "en", `Expected initial edition 'en', got ${enState.langVal}`);
-      assert.deepEqual(enState.options, [
+      assert.ok(enState.options.includes("en"), "Saved audio selector includes the English original");
+      assert.deepEqual(enState.addOptions, [
         "vi", "en", "zh", "ja", "ko", "fr", "de", "es", "it", "pt", "ru", "hi", "th", "id",
       ]);
       assert.ok(enState.mergedHref.includes("language=en"), `Expected EN merged download link: ${enState.mergedHref}`);
@@ -97,11 +100,7 @@ async function main() {
       assert.equal(enAudioBefore.sha256, cfg.expectedEnSha256, "Initial EN merged audio SHA-256 mismatch");
 
       // 2) Switch to Mandarin (zh) via edition selector
-      await session.evalJs(`(() => {
-        const sel = document.getElementById("edition-language-select");
-        sel.value = "zh";
-        sel.dispatchEvent(new Event("change", { bubbles: true }));
-      })()`);
+      await chooseAudioVersion(session, "zh");
       const spanSelector = `#reader-cards .reader-card[data-span-id="${cfg.editSpanId}"]`;
       await session.waitFor(
         `(() => {
@@ -171,11 +170,7 @@ async function main() {
       );
 
       // 5) Switch back to English, reload browser, verify EN persists & old EN URL bytes are identical
-      await session.evalJs(`(() => {
-        const sel = document.getElementById("edition-language-select");
-        sel.value = "en";
-        sel.dispatchEvent(new Event("change", { bubbles: true }));
-      })()`);
+      await chooseAudioVersion(session, "en");
       await session.waitFor(
         `(() => {
           const sel = document.getElementById("edition-language-select");

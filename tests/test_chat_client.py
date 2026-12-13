@@ -279,7 +279,7 @@ def test_explicit_streaming_choice_overrides_endpoint_default(monkeypatch, hostn
     else:
         assert 'stream_options' not in request
     if hostname == '9router.sondoan.dev':
-        assert json.dumps(schema) in request['messages'][0]['content']
+        assert json.dumps(schema, separators=(',', ':')) in request['messages'][0]['content']
 
 
 @pytest.mark.parametrize('streaming', [0, 1, 'true', [], {}])
@@ -627,7 +627,7 @@ def test_chat_client_selects_strict_only_for_all_required_schemas(mode: str) -> 
         if mode == "prompt":
             assert "response_format" not in body
             assert body["messages"][0]["content"].endswith(
-                "\nRequired JSON schema:\n" + json.dumps(schema, ensure_ascii=False, allow_nan=False)
+                "\nRequired JSON schema:\n" + json.dumps(schema, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
             )
         else:
             assert body["response_format"] == {
@@ -1128,7 +1128,7 @@ def test_9router_stream_completion(
     assert request["stream"] is True
     assert request["max_tokens"] == 131072
     assert request["stream_options"] == {"include_usage": True}
-    assert json.dumps(schema) in request['messages'][0]['content']
+    assert json.dumps(schema, separators=(',', ':')) in request['messages'][0]['content']
     assert request["response_format"] == {
         "type": "json_schema",
         "json_schema": {"name": "response", "strict": True, "schema": schema},

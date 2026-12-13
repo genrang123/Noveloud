@@ -9,12 +9,25 @@ import re
 from urllib.parse import unquote, urlsplit
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 
-__all__ = ["DraftChapter", "load_epub", "load_story", "split_txt"]
+__all__ = [
+    "DraftChapter",
+    "EpubM4bMetadata",
+    "load_epub",
+    "load_story",
+    "read_epub_m4b_metadata",
+    "read_epub_source_language",
+    "split_txt",
+]
 
 _MAX_META_BYTES = 16 * 1024 * 1024
 _MAX_DOC_BYTES = 32 * 1024 * 1024
 _MAX_TOTAL_EPUB_BYTES = 256 * 1024 * 1024
+_MAX_COVER_BYTES = 5 * 1024 * 1024
+_MAX_METADATA_EPUB_BYTES = 32 * 1024 * 1024
+_MAX_COVER_WRAPPER_ATTEMPTS = 4
+_MAX_COVER_IMAGE_ATTEMPTS = 8
 _MAX_PDF_BYTES = 256 * 1024 * 1024
 _MAX_PDF_PAGES = 5000
 _MAX_PDF_TEXT_CHARS = 64 * 1024 * 1024
@@ -45,6 +58,26 @@ _NON_READING_TYPES = frozenset(
 
 _HTML_MEDIA_TYPES = frozenset({"application/xhtml+xml", "text/html"})
 _HTML_EXTENSIONS = frozenset({".xhtml", ".html", ".htm"})
+_COVER_TYPES = frozenset({"cover", "doc-cover"})
+_COVER_PNG_MEDIA_TYPES = frozenset({"image/png"})
+_COVER_JPEG_MEDIA_TYPES = frozenset({"image/jpeg", "image/jpg", "image/pjpeg"})
+_COVER_FALLBACK_MEDIA_TYPES = frozenset({"", "application/octet-stream"})
+_COVER_PNG_EXTENSIONS = frozenset({".png"})
+_COVER_JPEG_EXTENSIONS = frozenset({".jpg", ".jpeg"})
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_JPEG_SIGNATURE = b"\xff\xd8\xff"
+_HIDDEN_STYLE_RE = re.compile(
+    r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b", re.IGNORECASE
+)
+_TITLE_TYPE_PRIORITY: dict[str, int] = {
+    "main": 0,
+    "": 1,
+    "extended": 2,
+    "short": 3,
+    "edition": 5,
+    "collection": 6,
+    "subtitle": 7,
+}
 
 _QUOTE_STARTERS = ('"', "'", "“", "”", "‘", "’", "「", "『", "《", "—", "–", "-", "*", "•")
 _SENTENCE_ENDINGS = (".", "。", ",", "，", ";", "；")
@@ -164,10 +197,32 @@ class DraftChapter:
 
 
 @dataclass(frozen=True, slots=True)
+class EpubM4bMetadata:
+    """Bounded optional book title and cover art extracted from an EPUB archive."""
+
+    title: str | None = None
+    cover: bytes | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class _ManifestItem:
     href: str
     media_type: str
     properties: frozenset[str]
+
+
+@dataclass(frozen=True, slots=True)
+class _ParsedOpf:
+    manifest: dict[str, _ManifestItem]
+    manifest_items: tuple[_ManifestItem, ...]
+    manifest_by_href: dict[str, _ManifestItem]
+    spine_items: list[tuple[str, bool]]
+    ncx_id: str | None
+    guide_non_reading: set[str]
+    guide_cover_hrefs: tuple[str, ...]
+    meta_cover_refs: tuple[str, ...]
+    book_title: str | None
+    source_language: str | None
 
 
 def load_story(path: Path, encoding: str | None = None) -> list[DraftChapter]:
@@ -196,6 +251,39 @@ def load_epub(path: Path) -> tuple[list[DraftChapter], str | None]:
     if epub_path.suffix.lower() != ".epub":
         raise ValueError(f"Expected an .epub file: {epub_path}")
     return _load_epub(epub_path)
+
+
+def read_epub_source_language(path: Path) -> str | None:
+    """Read the bounded EPUB package metadata without opening any chapter or cover entries."""
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            reader = _BudgetedEpubReader(zf, _MAX_METADATA_EPUB_BYTES)
+            _, opf_path, opf_bytes = _read_epub_package_header(reader)
+            return _parse_opf_document(
+                opf_bytes, posixpath.dirname(opf_path), strict_paths=False
+            ).source_language
+    except (ValueError, OSError, zipfile.BadZipFile, EOFError, RuntimeError, zlib.error, LookupError):
+        return None
+
+
+def read_epub_m4b_metadata(path: Path, *, include_cover: bool = True) -> EpubM4bMetadata:
+    """Safely read bounded title and optional JPEG/PNG cover from an EPUB for M4B export."""
+    try:
+        epub_path = Path(path)
+        if not epub_path.is_file():
+            return EpubM4bMetadata()
+        total_budget = min(_MAX_TOTAL_EPUB_BYTES, _MAX_METADATA_EPUB_BYTES)
+        with zipfile.ZipFile(epub_path, "r") as zf:
+            reader = _BudgetedEpubReader(zf, total_budget)
+            obfuscated_paths, opf_path, opf_bytes = _read_epub_package_header(reader)
+            opf_dir = posixpath.dirname(opf_path)
+            parsed = _parse_opf_document(opf_bytes, opf_dir, strict_paths=False)
+            if not include_cover:
+                return EpubM4bMetadata(title=parsed.book_title, cover=None)
+            cover = _discover_epub_cover(reader, obfuscated_paths, opf_dir, parsed)
+            return EpubM4bMetadata(title=parsed.book_title, cover=cover)
+    except (ValueError, OSError, zipfile.BadZipFile, EOFError, RuntimeError, zlib.error):
+        return EpubM4bMetadata()
 
 def _load_pdf(path: Path) -> list[DraftChapter]:
     from pypdf import PdfReader
@@ -315,6 +403,55 @@ def _is_chapter_heading(raw_line: str) -> bool:
     return False
 
 
+class _BudgetedEpubReader:
+    """Read ZIP archive entries within per-member and cumulative uncompressed byte limits."""
+
+    def __init__(self, zf: zipfile.ZipFile, total_limit: int) -> None:
+        self.zf = zf
+        self.members = _index_zip_members(zf)
+        self.total_limit = total_limit
+        self.total_read = 0
+
+    def read(self, info: zipfile.ZipInfo, max_bytes: int) -> bytes:
+        remaining = self.total_limit - self.total_read
+        if remaining <= 0 or (info.file_size <= max_bytes and info.file_size > remaining):
+            raise ValueError("EPUB uncompressed content exceeds safety limit")
+        limit = min(max_bytes, remaining)
+        try:
+            data = _read_member_bytes(self.zf, info, limit)
+        except ValueError as exc:
+            if "exceeds uncompressed limit" in str(exc):
+                self.total_read += limit + 1
+            if limit < max_bytes and "exceeds" in str(exc):
+                raise ValueError("EPUB uncompressed content exceeds safety limit") from exc
+            raise
+        self.total_read += len(data)
+        if self.total_read > self.total_limit:
+            raise ValueError("EPUB uncompressed content exceeds safety limit")
+        return data
+
+
+def _read_epub_package_header(reader: _BudgetedEpubReader) -> tuple[set[str], str, bytes]:
+    for drm_marker in ("META-INF/rights.xml", "META-INF/sinf.xml", "META-INF/license.lcpl"):
+        if drm_marker in reader.members:
+            raise ValueError(f"DRM-protected EPUB is not supported ({drm_marker})")
+
+    obfuscated_paths: set[str] = set()
+    if "META-INF/encryption.xml" in reader.members:
+        enc_bytes = reader.read(reader.members["META-INF/encryption.xml"], _MAX_META_BYTES)
+        obfuscated_paths = _parse_encryption_xml(enc_bytes)
+
+    if "META-INF/container.xml" not in reader.members:
+        raise ValueError("Invalid EPUB: missing META-INF/container.xml")
+    container_bytes = reader.read(reader.members["META-INF/container.xml"], _MAX_META_BYTES)
+    opf_path = _parse_container_xml(container_bytes)
+
+    if opf_path in obfuscated_paths or opf_path not in reader.members:
+        raise ValueError(f"EPUB package document unavailable or encrypted: {opf_path}")
+    opf_bytes = reader.read(reader.members[opf_path], _MAX_META_BYTES)
+    return obfuscated_paths, opf_path, opf_bytes
+
+
 def _load_epub(path: Path) -> tuple[list[DraftChapter], str | None]:
     try:
         zf_ctx = zipfile.ZipFile(path, "r")
@@ -322,43 +459,9 @@ def _load_epub(path: Path) -> tuple[list[DraftChapter], str | None]:
         raise ValueError(f"Invalid EPUB archive: {path}") from exc
 
     with zf_ctx as zf:
-        members = _index_zip_members(zf)
-        total_read = 0
-
-        def read_budgeted(info: zipfile.ZipInfo, max_bytes: int) -> bytes:
-            nonlocal total_read
-            remaining = _MAX_TOTAL_EPUB_BYTES - total_read
-            if remaining <= 0 or (info.file_size <= max_bytes and info.file_size > remaining):
-                raise ValueError("EPUB uncompressed content exceeds safety limit")
-            limit = min(max_bytes, remaining)
-            try:
-                data = _read_member_bytes(zf, info, limit)
-            except ValueError as exc:
-                if limit < max_bytes and "exceeds" in str(exc):
-                    raise ValueError("EPUB uncompressed content exceeds safety limit") from exc
-                raise
-            total_read += len(data)
-            if total_read > _MAX_TOTAL_EPUB_BYTES:
-                raise ValueError("EPUB uncompressed content exceeds safety limit")
-            return data
-
-        for drm_marker in ("META-INF/rights.xml", "META-INF/sinf.xml", "META-INF/license.lcpl"):
-            if drm_marker in members:
-                raise ValueError(f"DRM-protected EPUB is not supported ({drm_marker})")
-
-        obfuscated_paths: set[str] = set()
-        if "META-INF/encryption.xml" in members:
-            enc_bytes = read_budgeted(members["META-INF/encryption.xml"], _MAX_META_BYTES)
-            obfuscated_paths = _parse_encryption_xml(enc_bytes)
-
-        if "META-INF/container.xml" not in members:
-            raise ValueError("Invalid EPUB: missing META-INF/container.xml")
-        container_bytes = read_budgeted(members["META-INF/container.xml"], _MAX_META_BYTES)
-        opf_path = _parse_container_xml(container_bytes)
-
-        if opf_path in obfuscated_paths or opf_path not in members:
-            raise ValueError(f"EPUB package document unavailable or encrypted: {opf_path}")
-        opf_bytes = read_budgeted(members[opf_path], _MAX_META_BYTES)
+        reader = _BudgetedEpubReader(zf, _MAX_TOTAL_EPUB_BYTES)
+        members = reader.members
+        obfuscated_paths, opf_path, opf_bytes = _read_epub_package_header(reader)
 
         opf_dir = posixpath.dirname(opf_path)
         manifest, spine_items, ncx_id, guide_non_reading, source_language = _parse_opf_xml(
@@ -375,8 +478,8 @@ def _load_epub(path: Path) -> tuple[list[DraftChapter], str | None]:
             seen_nav.add(nav_item.href)
             if nav_item.href in obfuscated_paths or nav_item.href not in members:
                 raise ValueError(f"EPUB navigation document unavailable or encrypted: {nav_item.href}")
-            nav_bytes = read_budgeted(members[nav_item.href], _MAX_META_BYTES)
-            parsed_titles, parsed_non_reading = _parse_nav_document(
+            nav_bytes = reader.read(members[nav_item.href], _MAX_META_BYTES)
+            parsed_titles, parsed_non_reading, _ = _parse_nav_document(
                 nav_bytes, posixpath.dirname(nav_item.href)
             )
             for href, title in parsed_titles.items():
@@ -393,7 +496,7 @@ def _load_epub(path: Path) -> tuple[list[DraftChapter], str | None]:
         if ncx_item is not None and ncx_item.href in members:
             if ncx_item.href in obfuscated_paths:
                 raise ValueError(f"EPUB NCX document is encrypted: {ncx_item.href}")
-            ncx_bytes = read_budgeted(members[ncx_item.href], _MAX_META_BYTES)
+            ncx_bytes = reader.read(members[ncx_item.href], _MAX_META_BYTES)
             ncx_titles = _parse_ncx_xml(ncx_bytes, posixpath.dirname(ncx_item.href))
 
         non_reading_paths = guide_non_reading | nav_non_reading
@@ -414,7 +517,7 @@ def _load_epub(path: Path) -> tuple[list[DraftChapter], str | None]:
             if item.href not in members:
                 raise ValueError(f"EPUB spine item missing from archive: {item.href}")
 
-            doc_bytes = read_budgeted(members[item.href], _MAX_DOC_BYTES)
+            doc_bytes = reader.read(members[item.href], _MAX_DOC_BYTES)
 
             doc_text = _decode_txt_bytes(doc_bytes)
             extracted_text, first_heading, head_title, doc_non_reading = _extract_html_content(
@@ -465,7 +568,7 @@ def _read_member_bytes(zf: zipfile.ZipFile, info: zipfile.ZipInfo, limit: int) -
     try:
         with zf.open(info, "r") as handle:
             data = handle.read(limit + 1)
-    except RuntimeError as exc:
+    except (RuntimeError, zipfile.BadZipFile, EOFError, zlib.error, NotImplementedError) as exc:
         raise ValueError(f"Failed to read encrypted or invalid ZIP entry: {info.filename}") from exc
     if len(data) > limit:
         raise ValueError(f"Archive member exceeds uncompressed limit: {info.filename}")
@@ -569,15 +672,65 @@ def _parse_container_xml(data: bytes) -> str:
     raise ValueError("Invalid EPUB container.xml: missing OPF rootfile")
 
 
-def _parse_opf_xml(
-    data: bytes, opf_dir: str
-) -> tuple[dict[str, _ManifestItem], list[tuple[str, bool]], str | None, set[str], str | None]:
+def _safe_resolve_optional_path(base_dir: str, raw_href: str) -> str | None:
+    try:
+        return _resolve_archive_path(base_dir, raw_href, allow_external=True)
+    except ValueError:
+        return None
+
+
+def _clean_epub_metadata_text(raw: str) -> str:
+    cleaned = "".join(ch if ord(ch) >= 32 and ord(ch) != 127 else " " for ch in raw)
+    return " ".join(cleaned.split())
+
+
+_MAX_DISPLAY_SEQ_DIGITS = 9
+_DEFAULT_DISPLAY_SEQ = 10**_MAX_DISPLAY_SEQ_DIGITS
+
+
+def _parse_optional_display_seq(raw: str) -> int | None:
+    if not raw or not raw.isascii() or not raw.isdigit():
+        return None
+    normalized = raw.lstrip("0") or "0"
+    if len(normalized) > _MAX_DISPLAY_SEQ_DIGITS:
+        return None
+    return int(normalized)
+
+
+def _select_book_title(
+    raw_titles: list[tuple[str, str, int]],
+    title_types: dict[str, str],
+    display_seqs: dict[str, int],
+) -> str | None:
+    if not raw_titles:
+        return None
+    best_key: tuple[int, int, int] | None = None
+    best_title: str | None = None
+    for title_id, text, doc_idx in raw_titles:
+        title_type = title_types.get(title_id, "") if title_id else ""
+        priority = _TITLE_TYPE_PRIORITY.get(title_type, 4)
+        seq = display_seqs.get(title_id, _DEFAULT_DISPLAY_SEQ) if title_id else _DEFAULT_DISPLAY_SEQ
+        key = (priority, seq, doc_idx)
+        if best_key is None or key < best_key:
+            best_key = key
+            best_title = text
+    return best_title
+
+
+def _parse_opf_document(data: bytes, opf_dir: str, *, strict_paths: bool) -> _ParsedOpf:
     root = _parse_xml_bytes(data, "OPF package")
     manifest: dict[str, _ManifestItem] = {}
+    manifest_items: list[_ManifestItem] = []
+    manifest_by_href: dict[str, _ManifestItem] = {}
     spine_items: list[tuple[str, bool]] = []
     ncx_id: str | None = None
     guide_non_reading: set[str] = set()
+    guide_cover_hrefs: list[str] = []
+    meta_cover_refs: list[str] = []
     languages: list[str] = []
+    raw_titles: list[tuple[str, str, int]] = []
+    title_types: dict[str, str] = {}
+    display_seqs: dict[str, int] = {}
 
     for elem in root:
         section = _local_name(elem.tag)
@@ -587,18 +740,25 @@ def _parse_opf_xml(
                     continue
                 item_id = child.attrib.get("id", "").strip()
                 raw_href = child.attrib.get("href", "").strip()
-                if not item_id or not raw_href:
+                if not raw_href:
                     continue
-                resolved = _resolve_archive_path(opf_dir, raw_href)
+                if strict_paths:
+                    if not item_id:
+                        continue
+                    resolved = _resolve_archive_path(opf_dir, raw_href)
+                else:
+                    resolved = _safe_resolve_optional_path(opf_dir, raw_href)
                 if resolved is None:
                     continue
                 media_type = child.attrib.get("media-type", "").strip().lower()
                 props = frozenset(child.attrib.get("properties", "").lower().split())
-                manifest[item_id] = _ManifestItem(
-                    href=resolved,
-                    media_type=media_type,
-                    properties=props,
-                )
+                item = _ManifestItem(href=resolved, media_type=media_type, properties=props)
+                manifest_items.append(item)
+                if item_id:
+                    manifest[item_id] = item
+                existing = manifest_by_href.get(resolved)
+                if existing is None or (not existing.media_type and media_type):
+                    manifest_by_href[resolved] = item
         elif section == "spine":
             raw_toc = elem.attrib.get("toc", "").strip()
             ncx_id = raw_toc or None
@@ -617,41 +777,108 @@ def _parse_opf_xml(
                 ref_type = child.attrib.get("type", "").strip().lower()
                 raw_href = child.attrib.get("href", "").strip()
                 if ref_type in _NON_READING_TYPES and raw_href:
-                    resolved = _resolve_archive_path(opf_dir, raw_href, allow_external=True)
+                    resolved = (
+                        _resolve_archive_path(opf_dir, raw_href, allow_external=True)
+                        if strict_paths
+                        else _safe_resolve_optional_path(opf_dir, raw_href)
+                    )
                     if resolved is not None:
                         guide_non_reading.add(resolved)
-
+                        if ref_type in _COVER_TYPES and resolved not in guide_cover_hrefs:
+                            guide_cover_hrefs.append(resolved)
         elif section == "metadata":
+            meta_nodes: list[ET.Element] = []
             for child in elem:
-                if _local_name(child.tag) != "language":
-                    continue
+                if _local_name(child.tag) in ("dc-metadata", "x-metadata"):
+                    meta_nodes.extend(child)
+                else:
+                    meta_nodes.append(child)
+            for child in meta_nodes:
+                child_name = _local_name(child.tag)
                 ns = (
                     child.tag[1:].split("}", 1)[0]
                     if child.tag.startswith("{") and "}" in child.tag
                     else ""
                 )
-                if ns and ns != _DC_NAMESPACE:
-                    continue
-                cleaned = "".join(child.itertext()).replace("_", "-").strip().lower()
-                if not cleaned or not _LANG_TAG_RE.fullmatch(cleaned):
-                    continue
-                primary = cleaned.split("-", 1)[0]
-                if cleaned in _IGNORED_LANGUAGES or primary in _IGNORED_LANGUAGES:
-                    continue
-                if cleaned not in languages:
-                    languages.append(cleaned)
-    if not spine_items:
-        raise ValueError("Invalid EPUB: empty spine")
+                if child_name == "language":
+                    if ns and ns != _DC_NAMESPACE:
+                        continue
+                    cleaned = "".join(child.itertext()).replace("_", "-").strip().lower()
+                    if not cleaned or not _LANG_TAG_RE.fullmatch(cleaned):
+                        continue
+                    primary = cleaned.split("-", 1)[0]
+                    if cleaned in _IGNORED_LANGUAGES or primary in _IGNORED_LANGUAGES:
+                        continue
+                    if cleaned not in languages:
+                        languages.append(cleaned)
+                elif child_name == "title":
+                    if ns and ns != _DC_NAMESPACE:
+                        continue
+                    cleaned_title = _clean_epub_metadata_text("".join(child.itertext()))
+                    if cleaned_title:
+                        title_id = (
+                            child.attrib.get("id")
+                            or child.attrib.get("{http://www.w3.org/XML/1998/namespace}id")
+                            or ""
+                        ).strip()
+                        raw_titles.append((title_id, cleaned_title, len(raw_titles)))
+                elif child_name == "meta":
+                    meta_name = (child.attrib.get("name") or "").strip().lower()
+                    if meta_name == "cover":
+                        meta_content = (child.attrib.get("content") or "").strip()
+                        if meta_content and meta_content not in meta_cover_refs:
+                            meta_cover_refs.append(meta_content)
+                    refines = (child.attrib.get("refines") or "").strip()
+                    prop = (child.attrib.get("property") or "").strip().lower()
+                    if refines.startswith("#") and len(refines) > 1 and prop:
+                        ref_id = refines[1:].strip()
+                        if ref_id:
+                            val = _clean_epub_metadata_text("".join(child.itertext())).lower()
+                            if prop == "title-type" and val:
+                                title_types.setdefault(ref_id, val)
+                            elif prop == "display-seq":
+                                seq = _parse_optional_display_seq(val)
+                                if seq is not None:
+                                    display_seqs.setdefault(ref_id, seq)
+
     source_language: str | None = None
     if languages and len({lang.split("-", 1)[0] for lang in languages}) == 1:
         source_language = languages[0]
-    return manifest, spine_items, ncx_id, guide_non_reading, source_language
+
+    return _ParsedOpf(
+        manifest=manifest,
+        manifest_items=tuple(manifest_items),
+        manifest_by_href=manifest_by_href,
+        spine_items=spine_items,
+        ncx_id=ncx_id,
+        guide_non_reading=guide_non_reading,
+        guide_cover_hrefs=tuple(guide_cover_hrefs),
+        meta_cover_refs=tuple(meta_cover_refs),
+        book_title=_select_book_title(raw_titles, title_types, display_seqs),
+        source_language=source_language,
+    )
+
+
+def _parse_opf_xml(
+    data: bytes, opf_dir: str
+) -> tuple[dict[str, _ManifestItem], list[tuple[str, bool]], str | None, set[str], str | None]:
+    parsed = _parse_opf_document(data, opf_dir, strict_paths=True)
+    if not parsed.spine_items:
+        raise ValueError("Invalid EPUB: empty spine")
+    return (
+        parsed.manifest,
+        parsed.spine_items,
+        parsed.ncx_id,
+        parsed.guide_non_reading,
+        parsed.source_language,
+    )
 
 
 class _NavHtmlParser(HTMLParser):
-    def __init__(self, base_dir: str) -> None:
+    def __init__(self, base_dir: str, *, skip_invalid_refs: bool = False) -> None:
         super().__init__(convert_charrefs=True)
         self._base_dir = base_dir
+        self._skip_invalid_refs = skip_invalid_refs
         self._nav_stack: list[str] = []
         self._in_link = False
         self._link_href = ""
@@ -659,6 +886,7 @@ class _NavHtmlParser(HTMLParser):
         self._link_text_parts: list[str] = []
         self.toc_links: list[tuple[str, str, str, bool]] = []
         self.non_reading_paths: set[str] = set()
+        self.cover_paths: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_l = tag.lower()
@@ -697,10 +925,17 @@ class _NavHtmlParser(HTMLParser):
             nav_kind = self._nav_stack[-1] if self._nav_stack else ""
             raw_href = self._link_href
             if raw_href:
-                resolved = _resolve_archive_path(self._base_dir, raw_href, allow_external=True)
+                resolved = (
+                    _safe_resolve_optional_path(self._base_dir, raw_href)
+                    if self._skip_invalid_refs
+                    else _resolve_archive_path(self._base_dir, raw_href, allow_external=True)
+                )
                 if resolved is not None:
-                    if nav_kind == "landmarks" and (self._link_types & _NON_READING_TYPES):
-                        self.non_reading_paths.add(resolved)
+                    if nav_kind == "landmarks":
+                        if self._link_types & _NON_READING_TYPES:
+                            self.non_reading_paths.add(resolved)
+                        if self._link_types & _COVER_TYPES and resolved not in self.cover_paths:
+                            self.cover_paths.append(resolved)
                     elif nav_kind in ("toc", "fallback_toc"):
                         label = _WHITESPACE_RE.sub(" ", "".join(self._link_text_parts)).strip()
                         if label:
@@ -714,9 +949,11 @@ class _NavHtmlParser(HTMLParser):
             self._nav_stack.pop()
 
 
-def _parse_nav_document(data: bytes, base_dir: str) -> tuple[dict[str, str], set[str]]:
+def _parse_nav_document(
+    data: bytes, base_dir: str, *, skip_invalid_refs: bool = False
+) -> tuple[dict[str, str], set[str], tuple[str, ...]]:
     text = _decode_txt_bytes(data)
-    parser = _NavHtmlParser(base_dir)
+    parser = _NavHtmlParser(base_dir, skip_invalid_refs=skip_invalid_refs)
     parser.feed(text)
     parser.close()
 
@@ -732,7 +969,217 @@ def _parse_nav_document(data: bytes, base_dir: str) -> tuple[dict[str, str], set
 
     merged: dict[str, str] = dict(first_titles)
     merged.update(exact_titles)
-    return merged, parser.non_reading_paths
+    return merged, parser.non_reading_paths, tuple(parser.cover_paths)
+
+
+class _CoverWrapperHtmlParser(HTMLParser):
+    """Extract ordered image references from an explicit cover XHTML wrapper."""
+
+    def __init__(self, base_dir: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self._base_dir = base_dir
+        self._stack: list[tuple[str, bool]] = []
+        self._skip_depth = 0
+        self.image_paths: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_l = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        is_hidden = "hidden" in attr_map or bool(_HIDDEN_STYLE_RE.search(attr_map.get("style", "")))
+
+        if tag_l == "img":
+            if self._skip_depth == 0 and not is_hidden:
+                raw_src = attr_map.get("src", "").strip()
+                if not raw_src:
+                    srcset = attr_map.get("srcset", "").strip()
+                    if srcset:
+                        first_candidate = srcset.split(",", 1)[0].strip()
+                        raw_src = first_candidate.split(None, 1)[0] if first_candidate else ""
+                self._record_image_ref(raw_src)
+            return
+
+        if tag_l == "image":
+            if self._skip_depth == 0 and not is_hidden:
+                raw_href = (
+                    attr_map.get("xlink:href")
+                    or attr_map.get("href")
+                    or next((v for k, v in attr_map.items() if k.endswith(":href") and v), "")
+                ).strip()
+                self._record_image_ref(raw_href)
+            return
+
+        if tag_l in _VOID_TAGS:
+            return
+
+        skipped = tag_l in _SKIP_TAGS or is_hidden
+        self._stack.append((tag_l, skipped))
+        if skipped:
+            self._skip_depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_l = tag.lower()
+        for idx in range(len(self._stack) - 1, -1, -1):
+            if self._stack[idx][0] == tag_l:
+                while len(self._stack) > idx:
+                    _, popped_skipped = self._stack.pop()
+                    if popped_skipped:
+                        self._skip_depth -= 1
+                return
+
+    def _record_image_ref(self, raw_ref: str) -> None:
+        if not raw_ref:
+            return
+        resolved = _safe_resolve_optional_path(self._base_dir, raw_ref)
+        if resolved is not None and resolved not in self.image_paths:
+            self.image_paths.append(resolved)
+
+
+def _expected_cover_format(href: str, media_type: str) -> str | None:
+    mt = media_type.strip().lower()
+    if mt in _COVER_PNG_MEDIA_TYPES:
+        return "png"
+    if mt in _COVER_JPEG_MEDIA_TYPES:
+        return "jpeg"
+    if mt in _COVER_FALLBACK_MEDIA_TYPES:
+        ext = posixpath.splitext(href)[1].lower()
+        if ext in _COVER_PNG_EXTENSIONS:
+            return "png"
+        if ext in _COVER_JPEG_EXTENSIONS:
+            return "jpeg"
+    return None
+
+
+def _matches_cover_signature(data: bytes, expected_format: str) -> bool:
+    if expected_format == "png":
+        return data.startswith(_PNG_SIGNATURE) and len(data) > len(_PNG_SIGNATURE)
+    if expected_format == "jpeg":
+        return data.startswith(_JPEG_SIGNATURE) and len(data) >= 4
+    return False
+
+
+def _is_html_path(href: str, item: _ManifestItem | None = None) -> bool:
+    if item is not None:
+        return _is_html_item(item)
+    return posixpath.splitext(href)[1].lower() in _HTML_EXTENSIONS
+
+
+def _extract_wrapper_cover_images(html_text: str, base_dir: str) -> tuple[str, ...]:
+    parser = _CoverWrapperHtmlParser(base_dir)
+    parser.feed(html_text)
+    parser.close()
+    return tuple(parser.image_paths)
+
+
+def _discover_epub_cover(
+    reader: _BudgetedEpubReader,
+    obfuscated_paths: set[str],
+    opf_dir: str,
+    parsed: _ParsedOpf,
+) -> bytes | None:
+    seen_wrappers: set[str] = set()
+    seen_images: set[str] = set()
+    wrapper_attempts = 0
+    image_attempts = 0
+
+    def try_image(href: str, media_type: str = "") -> bytes | None:
+        nonlocal image_attempts
+        if href in seen_images or href in obfuscated_paths or href not in reader.members:
+            return None
+        seen_images.add(href)
+        if not media_type and href in parsed.manifest_by_href:
+            media_type = parsed.manifest_by_href[href].media_type
+        expected_format = _expected_cover_format(href, media_type)
+        if expected_format is None or image_attempts >= _MAX_COVER_IMAGE_ATTEMPTS:
+            return None
+        image_attempts += 1
+        try:
+            data = reader.read(reader.members[href], _MAX_COVER_BYTES)
+        except (ValueError, OSError, zipfile.BadZipFile, EOFError, RuntimeError, zlib.error):
+            return None
+        return data if _matches_cover_signature(data, expected_format) else None
+
+    def try_wrapper(wrapper_href: str) -> bytes | None:
+        nonlocal wrapper_attempts
+        if (
+            wrapper_href in seen_wrappers
+            or wrapper_href in obfuscated_paths
+            or wrapper_href not in reader.members
+            or wrapper_attempts >= _MAX_COVER_WRAPPER_ATTEMPTS
+        ):
+            return None
+        seen_wrappers.add(wrapper_href)
+        wrapper_attempts += 1
+        try:
+            wrapper_bytes = reader.read(reader.members[wrapper_href], _MAX_META_BYTES)
+            if _has_entity_declaration(wrapper_bytes):
+                return None
+            wrapper_text = _decode_txt_bytes(wrapper_bytes)
+            img_hrefs = _extract_wrapper_cover_images(wrapper_text, posixpath.dirname(wrapper_href))
+        except (ValueError, UnicodeError, OSError, zipfile.BadZipFile, EOFError, RuntimeError, zlib.error):
+            return None
+        for img_href in img_hrefs:
+            cover = try_image(img_href)
+            if cover is not None:
+                return cover
+        return None
+
+    def try_target(href: str, item: _ManifestItem | None = None) -> bytes | None:
+        resolved_item = item or parsed.manifest_by_href.get(href)
+        if _is_html_path(href, resolved_item):
+            return try_wrapper(href)
+        media_type = resolved_item.media_type if resolved_item is not None else ""
+        return try_image(href, media_type)
+
+    # 1. EPUB 3 manifest cover-image
+    for item in parsed.manifest_items:
+        if "cover-image" in item.properties:
+            cover = try_image(item.href, item.media_type)
+            if cover is not None:
+                return cover
+
+    # 2. EPUB 2 <meta name="cover" content="..."/>
+    for ref in parsed.meta_cover_refs:
+        item = parsed.manifest.get(ref)
+        if item is not None:
+            cover = try_target(item.href, item)
+            if cover is not None:
+                return cover
+            continue
+        resolved = _safe_resolve_optional_path(opf_dir, ref)
+        if resolved is not None:
+            cover = try_target(resolved)
+            if cover is not None:
+                return cover
+
+    # 3. OPF <guide> cover reference (image or XHTML wrapper)
+    for guide_href in parsed.guide_cover_hrefs:
+        cover = try_target(guide_href)
+        if cover is not None:
+            return cover
+
+    # 4. EPUB 3 nav landmarks cover link (image or XHTML wrapper)
+    seen_nav: set[str] = set()
+    for nav_item in parsed.manifest_items:
+        if "nav" not in nav_item.properties or nav_item.href in seen_nav:
+            continue
+        seen_nav.add(nav_item.href)
+        if nav_item.href in obfuscated_paths or nav_item.href not in reader.members:
+            continue
+        try:
+            nav_bytes = reader.read(reader.members[nav_item.href], _MAX_META_BYTES)
+            if _has_entity_declaration(nav_bytes):
+                continue
+            _, _, landmark_covers = _parse_nav_document(
+                nav_bytes, posixpath.dirname(nav_item.href), skip_invalid_refs=True
+            )
+        except (ValueError, UnicodeError, OSError, zipfile.BadZipFile, EOFError, RuntimeError, zlib.error):
+            continue
+        for landmark_href in landmark_covers:
+            cover = try_target(landmark_href)
+            if cover is not None:
+                return cover
+
+    return None
 
 
 def _parse_ncx_xml(data: bytes, base_dir: str) -> dict[str, str]:

@@ -79,6 +79,137 @@ def _mapping(temp, action, speaker=None, *, name=None, gender='unknown', evidenc
             'gender': gender, 'aliases': list(aliases), 'evidence': [{'quote': quote} for quote in evidence]}
 
 
+def _long_translation(project):
+    text = '\n'.join(f'Passage {n} in the old town.' for n in range(1, 121))
+    _create(project, text)
+    chapter = project.chapters()[0]
+    endpoint = Endpoint(lambda _, payload: _script(payload, [
+        _segment(row['id'], row['id']) for row in payload['sentences']]))
+    assert analyze_chapter(project, chapter, endpoint)
+    assert len(project.spans(chapter.id)) == 120
+    assert [kind for kind, _, _ in endpoint.calls] == ['script']
+    return chapter
+
+
+def _batch_reply(payload):
+    return {'translations': [{'id': row['id'], 'text_vi': 'Dịch ' + row['text'].strip()}
+                             for row in payload['sentences']]}
+
+
+@pytest.mark.parametrize('fault', ['blank', 'pause', 'uncertain'])
+def test_translation_batches_reopen_with_context_and_no_paid_replay(tmp_path, fault):
+    root = tmp_path / 'book'
+    calls = []
+
+    def translate(payload):
+        calls.append(payload)
+        result = _batch_reply(payload)
+        if len(calls) == 1:
+            row = result['translations'][5]
+            row['text'] = row.pop('text_vi')
+        if len(calls) == 2:
+            if fault == 'blank':
+                result['translations'][-1]['text_vi'] = '  '
+            elif fault == 'uncertain':
+                raise ChatError('Lost connection', uncertain=True)
+        return result
+
+    with Project(root, create=True) as project:
+        chapter = _long_translation(project)
+        spans = project.spans(chapter.id)
+        project.set_translation(spans[36].id, 'vi', 'Giữ bản sửa tay.')
+        chat = Endpoint(translate=translate)
+        if fault == 'pause':
+            assert not translate_chapter(project, chapter, chat, pause=lambda: len(calls) == 1)
+        else:
+            with pytest.raises(UncertainError if fault == 'uncertain' else ValueError):
+                translate_chapter(project, chapter, chat)
+        assert project.status(chapter.id, 'translate', 'vi') != 'done'
+        assert len(calls[0]['segments']) == 40
+        assert calls[0]['following_context'][0] == spans[40].text
+        assert calls[0]['chapter_context'] and calls[0]['volume_context']
+        assert not any(s.translation and s.id != spans[36].id for s in project.spans(chapter.id, 'vi'))
+
+    with Project(root) as project:
+        new_calls = len(calls)
+        chat = Endpoint(translate=translate)
+        if fault == 'uncertain':
+            with pytest.raises(UncertainError):
+                translate_chapter(project, chapter, chat)
+            assert len(calls) == new_calls
+        assert translate_chapter(project, chapter, chat, retry_uncertain={(chapter.id, 'script_translation', 'vi', spans[40].start)})
+        assert len(calls) == new_calls + 2
+        assert calls[-2]['sentences'][0]['text'] == spans[40].text
+        assert calls[-2]['preceding_translations'][-4] == 'Giữ bản sửa tay.'
+        assert calls[-1]['preceding_translations'][-1] == 'Dịch ' + spans[79].text.strip()
+        assert calls[-1]['following_context'] == []
+        result = project.spans(chapter.id, 'vi')
+        assert [s.translation for s in result] == [
+            'Giữ bản sửa tay.' if s.id == spans[36].id else 'Dịch ' + s.text.strip() for s in spans]
+        assert translate_chapter(project, chapter, chat)
+        assert len(calls) == new_calls + 2
+        assert project.db.execute('SELECT unit FROM script_chunks WHERE unit>=0').fetchall() == [(0,)]
+
+
+def test_translation_batch_rejects_shift_with_complete_ids_and_preserves_staged_book(tmp_path):
+    from story_audiobook.pipeline.workflow import translate_book
+
+    with Project(tmp_path / 'book', create=True) as project:
+        sizes = [10, 180, 30, 300, 20, 120, 12, 240, 24, 160] * 8
+        _create(project, '\n'.join('x' * size + '.' for size in sizes))
+        chapter = project.chapters()[0]
+        chat = Endpoint(lambda _, payload: _script(payload, [
+            _segment(row['id'], row['id']) for row in payload['sentences']]), translate=_batch_reply)
+        assert analyze_chapter(project, chapter, chat)
+        translate_book(project, chat, lambda _: None, lambda: False)
+        before = project.spans(chapter.id, 'vi')
+        receipts = project.db.execute('SELECT * FROM script_chunks ORDER BY unit').fetchall()
+        calls = []
+
+        def shifted(payload):
+            calls.append(payload)
+            rows = _batch_reply(payload)['translations']
+            if len(calls) == 2:
+                values = [row['text_vi'] for row in rows]
+                for row, value in zip(rows, values[1:] + values[:1]):
+                    row['text_vi'] = value
+            return {'translations': rows}
+
+        with pytest.raises(ValueError, match='nhóm 2/2.*lệch lời'):
+            translate_book(project, Endpoint(translate=shifted), lambda _: None, lambda: False, rerun=True)
+        assert len(calls) == 2
+        assert project.spans(chapter.id, 'vi') == before
+        assert project.db.execute('SELECT * FROM script_chunks ORDER BY unit').fetchall() == receipts
+        validate_chapter(project, chapter.id, 'vi')
+
+
+def test_translation_batch_planner_respects_scene_and_source_budget(tmp_path):
+    from dataclasses import replace
+    from story_audiobook.pipeline.translation_batches import plan_batches
+
+    with Project(tmp_path / 'book', create=True) as project:
+        spans = project.spans(_long_translation(project).id)
+        spans[36] = replace(spans[36], text='End of scene.\n\n')
+        assert plan_batches(spans)[0] == (0, 37)
+        spans[0] = replace(spans[0], text='漢' * 2600)
+        groups = plan_batches(spans)
+        assert groups[0] == (0, 1)
+        assert [i for a, b in groups for i in range(a, b)] == list(range(len(spans)))
+
+
+def test_short_translation_rechecks_then_retries_only_on_continue(tmp_path):
+    with Project(tmp_path / 'book', create=True) as project:
+        _create(project, 'Only one.')
+        chapter = project.chapters()[0]
+        chat = Endpoint(translate=lambda _: {'translations': [{'id': 1, 'text_vi': ''}]})
+        with pytest.raises(ValueError, match='để trống'):
+            prepare_chapter(project, chapter, chat)
+        assert [kind for kind, _, _ in chat.calls] == ['script', 'script_translation']
+        resumed = Endpoint(translate=_batch_reply)
+        assert translate_chapter(project, chapter, resumed)
+        assert [kind for kind, _, _ in resumed.calls] == ['script_translation']
+
+
 def test_pov_binds_narration_thought_and_dialogue_to_one_voice_without_crowd_character(tmp_path):
     with Project(tmp_path / 'book', create=True) as project:
         _create(project, 'Alice waited.\nA thought returned.\nShe spoke.\nThe crowd roared.')

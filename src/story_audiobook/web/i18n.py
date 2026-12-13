@@ -430,6 +430,7 @@ _EN_CATALOG: dict[str, CatalogEntry] = {
 
     # --- Service: settings, probes, TTS install ---
     "Không đọc được bộ đếm token cục bộ.": "Could not read the local token usage counter.",
+    "Không tìm thấy lần chạy này.": "This run was not found.",
     "Không đọc được cài đặt của dự án: {detail}": "Could not read project settings: {detail}",
     "Phạm vi cài đặt không hợp lệ (chỉ chấp nhận 'global' hoặc 'project').": (
         "Invalid settings scope (must be 'global' or 'project')."
@@ -647,11 +648,11 @@ _EN_CATALOG: dict[str, CatalogEntry] = {
         "Project context or the list of uncertain requests changed after the confirmation token was issued. "
         "Review and confirm again before retrying."
     ),
-    "Chế độ chạy (mode) phải là 'continue' hoặc 'single'.": (
-        "Run mode must be 'continue' or 'single'."
-    ),
-    "Chỉ hỗ trợ chạy lại (rerun=true) cho từng bước riêng lẻ (mode='single').": (
-        "Rerunning (rerun=true) is only supported for a single phase (mode='single')."
+    "Chế độ chạy không hợp lệ.": "Invalid run mode.",
+    "Mã lần sản xuất không hợp lệ.": "Invalid production ID.",
+    "Phạm vi chạy lại không hợp lệ.": "Invalid rerun scope.",
+    "Lần sản xuất đã thay đổi. Hãy tải lại dự án trước khi tiếp tục.": (
+        "The production has changed. Reload the project before continuing."
     ),
     "Khi mode='single', cần chỉ định đúng một pha hợp lệ: {phases}": (
         "When mode='single', specify one valid phase: {phases}"
@@ -1261,6 +1262,68 @@ _EN_CATALOG: dict[str, CatalogEntry] = {
     "Không thể lưu bộ giọng OmniVoice vào thư viện cục bộ.": (
         "Could not save the OmniVoice voice preset to the local library."
     ),
+
+    # --- M4B audiobook export ---
+    "Yêu cầu xuất M4B phải dùng định dạng multipart/form-data.": (
+        "M4B export requests must use multipart/form-data."
+    ),
+    "Ảnh bìa vượt quá giới hạn tối đa {limit_mb} MB.": (
+        "Cover image exceeds the {limit_mb} MB limit."
+    ),
+    "Tệp ảnh bìa bị rỗng.": "Cover image file is empty.",
+    "Ảnh bìa phải là tệp PNG hoặc JPEG hợp lệ.": (
+        "Cover image must be a valid PNG or JPEG file."
+    ),
+    "Ảnh bìa tải lên không hợp lệ hoặc không thể đọc được.": (
+        "Uploaded cover image is invalid or unreadable."
+    ),
+    "Ảnh bìa tải lên không hợp lệ hoặc bị hỏng.": (
+        "Uploaded cover image is invalid or corrupted."
+    ),
+    "Trường '{field}' chứa ký tự điều khiển hoặc vượt quá {max_chars} ký tự.": (
+        "Field '{field}' contains control characters or exceeds {max_chars} characters."
+    ),
+    "Chưa có chương hợp lệ nào trong tệp MP3 gộp hiện hành.": (
+        "No valid chapters were found in the current merged MP3."
+    ),
+    "Dữ liệu chương trong tệp MP3 gộp không khớp với danh sách chương hiện hành.": (
+        "Chapter metadata in the merged MP3 does not match the current chapter list."
+    ),
+    "Chương {chapter_id}": "Chapter {chapter_id}",
+    "Không thể dựng mục lục chương chính xác cho M4B vì tệp MP3 riêng của chương {chapter_id} không còn trên đĩa. Hãy tạo lại MP3 chương hoặc ghép lại âm thanh trước khi xuất M4B.": (
+        "Cannot build accurate M4B chapter boundaries because the per-chapter MP3 for chapter {chapter_id} "
+        "is no longer on disk. Regenerate chapter MP3s or re-merge audio before exporting M4B."
+    ),
+    "Quá trình đo thời lượng chương {chapter_id} bằng FFprobe vượt quá thời gian chờ.": (
+        "Measuring chapter {chapter_id} duration with FFprobe timed out."
+    ),
+    "Không tìm thấy công cụ FFprobe đi kèm FFmpeg để đọc mốc thời gian chương.": (
+        "FFprobe (bundled with FFmpeg) was not found to read chapter timestamps."
+    ),
+    "Không tìm thấy FFmpeg trong PATH. Hãy cài đặt FFmpeg rồi thử lại.": (
+        "FFmpeg was not found in PATH. Install FFmpeg and try again."
+    ),
+    "Không đọc được thời lượng MP3 của chương {chapter_id} để dựng mục lục M4B: {detail}": (
+        "Could not read MP3 duration for chapter {chapter_id} to build M4B chapters: {detail}"
+    ),
+    "Thời lượng MP3 của chương {chapter_id} không hợp lệ để dựng mục lục M4B.": (
+        "Invalid MP3 duration for chapter {chapter_id} while building M4B chapters."
+    ),
+    "Máy chủ cục bộ đang tắt, không thể tạo tệp M4B.": (
+        "Local server is shutting down; cannot generate M4B file."
+    ),
+    "Liên kết tải tệp M4B không tồn tại hoặc đã hết hạn.": (
+        "M4B download link does not exist or has expired."
+    ),
+    "Tệp M4B không hợp lệ hoặc không an toàn.": "M4B file is invalid or unsafe.",
+    "Tệp M4B không còn hợp lệ.": "M4B file is no longer valid.",
+    "Quá trình xuất tệp M4B vượt quá thời gian chờ. Hãy thử lại hoặc xuất từng tập riêng lẻ.": (
+        "M4B export timed out. Please retry or export individual volumes."
+    ),
+    "Dữ liệu xuất M4B không hợp lệ: {detail}": "Invalid M4B export parameters: {detail}",
+    "Không thể xuất tệp M4B: {detail}": "Failed to export M4B: {detail}",
+    "Tệp M4B đầu ra không hợp lệ sau khi xuất.": "Generated M4B output file is invalid.",
+    "Tệp M4B đầu ra bị rỗng sau khi xuất.": "Generated M4B output file is empty.",
 }
 
 

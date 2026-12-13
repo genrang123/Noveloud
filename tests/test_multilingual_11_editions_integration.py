@@ -319,7 +319,8 @@ def test_multilingual_new_targets_ja_and_fr_end_to_end_translate_to_merge_and_do
         )
         pid = str(created["id"])
         run_no = int(created["active_run_number"])
-        assert created["edition"]["language"] == "vi"
+        assert created["edition"]["language"] == "en"
+        assert created["edition"]["mode"] == "original"
         assert created["edition"]["source_language"] == "en"
         assert created["edition"]["source_confirmed"] is True
         assert created["edition"]["available_languages"] == list(EXPECTED_CANONICAL_EDITIONS)
@@ -336,14 +337,14 @@ def test_multilingual_new_targets_ja_and_fr_end_to_end_translate_to_merge_and_do
             expected_status=409,
         )
 
-        # Switch vi -> ja, pin espeak, and verify unconsented run is blocked with 0 AI calls.
+        # Switch en -> ja, pin espeak, and verify unconsented run is blocked with 0 AI calls.
         _, ja_ed = _http_json(
             server,
             "PATCH",
             f"/api/projects/{pid}/edition",
             body={
                 "language": "ja",
-                "expected_language": "vi",
+                "expected_language": "en",
                 "expected_run_number": run_no,
                 "tts_engine": "espeak",
                 "expected_tts_engine": "auto",
@@ -487,22 +488,11 @@ def test_non_english_multi_source_direct_translation_pairs_without_english_pivot
             else:
                 assert created["edition"]["source_language"] == src_lang
                 assert created["edition"]["source_confirmed"] is True
-                if src_lang == "ja":
-                    # Same non-English source+target enters Read Original directly.
-                    _, orig_ed = _http_json(
-                        server,
-                        "PATCH",
-                        f"/api/projects/{pid}/edition",
-                        body={"language": "ja", "expected_language": "vi", "expected_run_number": run_no},
-                        auth=True,
-                    )
-                    assert orig_ed["edition"]["mode"] == "original"
-                    prev_lang = "ja"
-                else:
-                    prev_lang = "vi"
+                assert created["edition"]["language"] == src_lang
+                assert created["edition"]["mode"] == "original"
                 patch_body = {
                     "language": tgt_lang,
-                    "expected_language": prev_lang,
+                    "expected_language": src_lang,
                     "expected_run_number": run_no,
                     "tts_engine": "espeak",
                     "expected_tts_engine": "auto",

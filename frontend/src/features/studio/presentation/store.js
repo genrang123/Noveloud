@@ -4,13 +4,7 @@ import {
   EDITION_LANGUAGE_KEYS,
 } from "../../../i18n/languages.js";
 
-export const PHASE_ORDER = Object.freeze([
-  "analyze",
-  "translate",
-  "assign_voices",
-  "synthesize_audio",
-  "merge_export",
-]);
+export { PHASE_ORDER } from "../constants.js";
 
 export const DEFAULT_EDITION_LANGUAGE_OPTIONS = Object.freeze(
   CANONICAL_EDITION_LANGUAGES.map((code) =>
@@ -176,9 +170,17 @@ export const DEFAULT_WORKSPACE_SNAPSHOT = Object.freeze({
   }),
   edition: Object.freeze({
     hidden: true,
-    languageOptions: DEFAULT_EDITION_LANGUAGE_OPTIONS,
+    languageOptions: EMPTY_ARRAY,
     languageValue: "vi",
     languageDisabled: false,
+    addLanguage: Object.freeze({
+      hidden: true,
+      disabled: false,
+      options: DEFAULT_EDITION_LANGUAGE_OPTIONS,
+      value: "",
+      submitDisabled: true,
+      submitText: "Thêm bản âm thanh",
+    }),
     modeBadge: Object.freeze({
       hidden: true,
       text: "",
@@ -241,6 +243,13 @@ export const DEFAULT_WORKSPACE_SNAPSHOT = Object.freeze({
       ariaLabel: "Mở thư mục MP3 cục bộ (chưa chọn dự án)",
       title: "Chọn dự án có tệp MP3 để mở thư mục cục bộ.",
     }),
+    rerunAll: Object.freeze({
+      visible: false,
+      disabled: true,
+      label: "Chạy lại toàn bộ",
+      title: undefined,
+      ariaLabel: "Chạy lại toàn bộ",
+    }),
     merged: Object.freeze({
       containerHidden: true,
       downloadHidden: true,
@@ -250,6 +259,12 @@ export const DEFAULT_WORKSPACE_SNAPSHOT = Object.freeze({
       downloadAriaLabel: undefined,
       downloadTitle: undefined,
       downloadDataset: EMPTY_DATASET,
+      m4bHidden: true,
+      m4bDisabled: false,
+      m4bText: "Xuất M4B",
+      m4bAriaLabel: undefined,
+      m4bTitle: undefined,
+      m4bDataset: EMPTY_DATASET,
       playHidden: true,
       playText: "Nghe tệp MP3 gộp",
       playDataset: EMPTY_DATASET,
@@ -294,6 +309,23 @@ export const DEFAULT_WORKSPACE_SNAPSHOT = Object.freeze({
       "Chưa có danh sách nhân vật. Chạy bước 1 (Phân tích) để nhận diện nhân vật.",
     rows: EMPTY_ARRAY,
     onOpenVoiceDialog: null,
+  }),
+  rerunConfirm: Object.freeze({
+    open: false,
+    kind: "rerun_all",
+    title: "",
+    subtitle: "",
+    projectName: "",
+    showRun: false,
+    runText: "",
+    showScope: false,
+    scopeText: "",
+    showEdition: false,
+    editionText: "",
+    stepsText: "",
+    effectNotice: "",
+    costNotice: "",
+    confirmLabel: "",
   }),
 });
 

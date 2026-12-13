@@ -1017,8 +1017,8 @@ assert.strictEqual(btns.length, 1, "Phase panel must only render the single reru
 assert.strictEqual(btns[0].type, "button");
 assert.strictEqual(btns[0].dataset.actionKind, "rerun");
 assert.strictEqual(btns[0].dataset.phase, "analyze");
-assert.strictEqual(btns[0].getAttribute("aria-label"), "Chạy lại 1. Phân tích");
-assert.strictEqual(btns[0].title, "Chạy lại 1. Phân tích");
+assert.strictEqual(btns[0].getAttribute("aria-label"), "Chỉ chạy lại bước này (1. Phân tích)");
+assert.strictEqual(btns[0].title, "Chỉ chạy lại bước này");
 assert.strictEqual(btns[0].disabled, false);
 assert.strictEqual(btns[0].children.length, 1);
 assert.strictEqual(btns[0].children[0].tagName.toLowerCase(), "svg");
@@ -1042,21 +1042,27 @@ await flush();
 // 2) Partial phase with done_units > 0 (translate) -> enabled
 await selectTab(1, "translate");
 btns = findButtons(byId("phase-panel-translate"));
-assert.strictEqual(btns.length, 1);
-assert.strictEqual(btns[0].getAttribute("aria-label"), "Chạy lại 2. Dịch");
+assert.strictEqual(btns.length, 2);
+assert.strictEqual(btns[1].dataset.actionKind, "rerun-from-phase");
+assert.strictEqual(btns[1].disabled, false);
+assert.strictEqual(btns[0].getAttribute("aria-label"), "Chỉ chạy lại bước này (2. Dịch)");
 assert.strictEqual(btns[0].disabled, false);
 
 // 3) Pending phase (assign_voices) -> disabled
 await selectTab(2, "assign_voices");
 btns = findButtons(byId("phase-panel-assign_voices"));
-assert.strictEqual(btns.length, 1);
-assert.strictEqual(btns[0].getAttribute("aria-label"), "Chạy lại 3. Gán giọng");
+assert.strictEqual(btns.length, 2);
+assert.strictEqual(btns[1].dataset.actionKind, "rerun-from-phase");
+assert.strictEqual(btns[1].disabled, true);
+assert.strictEqual(btns[0].getAttribute("aria-label"), "Chỉ chạy lại bước này (3. Gán giọng)");
 assert.strictEqual(btns[0].disabled, true);
 
 // 4) Blocked phase (synthesize_audio) -> disabled
 await selectTab(3, "synthesize_audio");
 btns = findButtons(byId("phase-panel-synthesize_audio"));
-assert.strictEqual(btns.length, 1);
+assert.strictEqual(btns.length, 2);
+assert.strictEqual(btns[1].dataset.actionKind, "rerun-from-phase");
+assert.strictEqual(btns[1].disabled, true);
 assert.strictEqual(btns[0].disabled, true);
 
 // 5) Uncertain phase (merge_export) -> disabled
@@ -1144,8 +1150,9 @@ st.currentDetail.volumes = [
 await reloadProject();
 await selectTab(2, "assign_voices");
 btns = findButtons(byId("phase-panel-assign_voices"));
-assert.strictEqual(btns.length, 1);
-assert.strictEqual(btns[0].getAttribute("aria-label"), "Chạy lại 3. Gán giọng");
+assert.strictEqual(btns.length, 2);
+assert.strictEqual(btns[1].dataset.actionKind, "rerun-from-phase");
+assert.strictEqual(btns[0].getAttribute("aria-label"), "Chỉ chạy lại bước này (3. Gán giọng)");
 assert.ok(btns[0].title.includes("giữ nguyên giọng đã gán"), `Expected multi-volume voice rerun tooltip to explain keeping voices, got: ${btns[0].title}`);
 """
 

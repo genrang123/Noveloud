@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from ..speech import espeak_spec, tts_manifests
-from .store import language_code
+from .store import language_code, table_exists
 
 if TYPE_CHECKING:
     from .store import Project, Volume
@@ -19,6 +19,8 @@ __all__ = [
     "ScopeSourceSummary",
     "SourceOrigin",
     "VolumeSourceInfo",
+    "configured_audio_languages",
+    "discover_known_editions",
     "edition_tts_engine_override",
     "engine_supports_language",
     "is_original_language",
@@ -29,6 +31,7 @@ __all__ = [
     "preferred_engines_for_language",
     "primary_language_code",
     "record_volume_source_language",
+    "register_audio_edition",
     "reliable_epub_source_language",
     "scope_source_summary",
     "selected_edition_language",
@@ -43,6 +46,8 @@ SourceOrigin = Literal["epub_metadata", "manual", "legacy", "unknown"]
 
 DEFAULT_EDITION_LANGUAGE = "vi"
 
+_AUDIO_EDITION_CATALOG = "audio_edition_catalog_initialized"
+_AUDIO_EDITION_PREFIX = "audio_edition:"
 _EDITION_TTS_ENGINE_PREFIX = "edition_tts_engine:"
 _VOLUME_SOURCE_LANG_PREFIX = "volume_source_language:"
 _VOLUME_SOURCE_ORIGIN_PREFIX = "volume_source_language_origin:"
@@ -262,11 +267,98 @@ def selected_edition_language(project: Project) -> str:
     return _CANONICAL_LANG_ALIASES.get(cleaned, cleaned)
 
 
-def set_selected_edition_language(project: Project, language: str) -> str:
-    """Persist selected edition language into `target_language`."""
+def register_audio_edition(project: Project, language: str) -> None:
+    """Remember the version of a saved audio edition in the active run."""
+    if language != "original":
+        code = language_code(language)
+        project.set_setting(f"{_AUDIO_EDITION_PREFIX}{code}", "1")
+
+
+def set_selected_edition_language(project: Project, language: str, *, new_project: bool = False) -> str:
+    """Register and select an audio edition, recovering legacy editions once on the first write."""
     canonical = normalize_edition_language(language)
-    project.set_setting("target_language", canonical)
+    with project.script_transaction():
+        if project.setting(_AUDIO_EDITION_CATALOG) != "1":
+            if not new_project:
+                for saved in discover_known_editions(project):
+                    register_audio_edition(project, saved)
+            project.set_setting(_AUDIO_EDITION_CATALOG, "1")
+        register_audio_edition(project, canonical)
+        project.set_setting("target_language", canonical)
     return canonical
+
+
+def discover_known_editions(project: Project) -> set[str]:
+    """Find configured editions and versions with persisted edition-specific data in this run."""
+    known: set[str] = set()
+
+    def add(raw: object) -> None:
+        if not isinstance(raw, str):
+            return
+        cleaned = raw.strip().lower().replace("_", "-")
+        if cleaned == "original":
+            known.add(cleaned)
+            return
+        try:
+            validated = language_code(cleaned)
+        except ValueError:
+            return
+        known.add(validated)
+        primary = primary_language_code(validated)
+        if primary in _CANONICAL_EDITION_SET:
+            known.add(primary)
+
+    add(selected_edition_language(project))
+    add(project.setting("target_language", DEFAULT_EDITION_LANGUAGE))
+
+    # Analysis work can carry a source-language version. Only edition-specific work counts.
+    version_queries = {
+        "translations": "SELECT DISTINCT language FROM translations",
+        "voices": "SELECT DISTINCT version FROM voices",
+        "audio": "SELECT DISTINCT version FROM audio",
+        "chapter_runs": "SELECT DISTINCT version FROM chapter_runs WHERE kind IN ('translate', 'audio')",
+        "work": "SELECT DISTINCT version FROM work WHERE kind IN ('translate', 'script_translation', 'address')",
+        "reading_pauses": "SELECT DISTINCT version FROM reading_pauses",
+    }
+    if project.setting(_AUDIO_EDITION_CATALOG) != "1":
+        for table, query in version_queries.items():
+            if table_exists(project.db, table):
+                for (version,) in project.db.execute(query):
+                    add(version)
+
+    for (name,) in project.db.execute(
+        "SELECT name FROM settings "
+        "WHERE (name GLOB 'audio_edition:*' AND value = '1') "
+        "OR name GLOB 'edition_tts_engine:*' "
+        "OR name GLOB 'single_voice:*' "
+        "OR name GLOB 'audio_export:*' "
+        "OR name GLOB 'voice_whitelist:*' "
+        "OR name GLOB 'voice_share:*'"
+    ):
+        parts = name.split(":")
+        if parts[0] in {"voice_whitelist", "voice_share"} or (
+            parts[0] == "audio_export" and parts[1] == "__previous__"
+        ):
+            if len(parts) >= 3:
+                add(parts[2])
+        else:
+            add(parts[1])
+    return known
+
+
+def configured_audio_languages(project: Project) -> list[str]:
+    """Return selectable Studio audio editions and any legacy selection."""
+    known = discover_known_editions(project)
+    languages = [code for code in CANONICAL_EDITION_LANGUAGES if code in known]
+    selected = selected_edition_language(project)
+    if selected not in languages:
+        try:
+            normalize_source_language(selected)
+        except ValueError:
+            pass
+        else:
+            languages.insert(0, selected)
+    return languages
 
 
 def edition_tts_engine_override(
