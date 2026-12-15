@@ -461,7 +461,7 @@ export component Production inherits FocusScope {
                             if root.tail-summary == "": Action { height: 36px; enabled: !root.busy && root.ai-url!="" && root.ai-model!=""; label: root.en ? "Review missing translations on a Python copy" : "Xem nhóm dịch còn thiếu trên bản sao Python"; clicked => {root.operation("prepare-copy");} }
                             if root.tail-summary != "": VerticalLayout { spacing: 8px;
                                 Action { height: 32px; enabled: !root.busy; label: root.en ? "Close Python continuation" : "Đóng phần tiếp tục bản sao Python"; clicked => {root.clear-tail(); root.ai-consent=false;} }
-                                Label { text: root.tail-summary; }
+                                Hint { text: root.tail-summary; color: #282241; font-size: 14px; font-weight: 600; }
                                 if root.tail-ready && root.migrated: Action { height: 36px; primary: true; enabled: !root.busy; label: root.en ? "Fill missing translations in Native copy" : "Điền bản dịch còn thiếu vào bản sao Native"; clicked => {root.operation("apply-copy");} }
                                 if !root.tail-ready: Hint { text: root.en ? "Use a closed copy. The API receives one group and its context, including character details, glossary and manual translations. Keep the Native journal." : "Dùng bản sao đã đóng. API nhận một nhóm kèm ngữ cảnh, gồm thông tin nhân vật, thuật ngữ và bản dịch sửa tay. Hãy giữ nhật ký Native."; }
                                 if root.tail-new: Hint { color: #934c1b; text: root.en ? "New journal. Check for previous charges and missing receipts before sending." : "Nhật ký mới. Đối soát chi phí và biên nhận còn thiếu trước khi gửi."; }

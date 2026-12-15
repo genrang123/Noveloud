@@ -34,7 +34,7 @@ impl Continuation {
         self.expected.retry.is_some()
     }
     pub fn fresh(&self) -> bool {
-        self.expected.new
+        self.expected.new && !self.complete()
     }
     pub fn matches(&self, book: &reader_storage::Book, chapter: i64, options: &Options) -> bool {
         book.project_root().is_ok_and(|p| p == self.project)
@@ -84,6 +84,16 @@ impl Continuation {
         } else {
             "Đã xác minh bản dịch. Lưu thành tệp văn bản mới.".into()
         };
+        let summary = if plan.recovered_draft() {
+            let n = plan.first_missing().batch;
+            if en {
+                format!("Draft {n} verified offline · {summary}")
+            } else {
+                format!("Đã kiểm tra nháp {n} tại máy · {summary}")
+            }
+        } else {
+            summary
+        };
         (
             Expected {
                 hash: plan.input_fingerprint().to_owned(),
@@ -100,7 +110,7 @@ impl Continuation {
         folder: &Path,
     ) -> Result<(Progress, bool)> {
         if !folder.try_exists()? {
-            return Ok((Progress::Pending(plan.first_missing().clone()), true));
+            return Ok((plan.initial_progress()?, true));
         }
         let config = options.config()?;
         let consent = Consent::confirmed(config.endpoint.clone(), plan.novel_id(), options.target)?;
@@ -201,7 +211,7 @@ impl Continuation {
                 .canonicalize()?;
             ensure!(
                 !parent.starts_with(self.project.canonicalize()?)
-                    && !parent.starts_with(folder.canonicalize()?),
+                    && !parent.starts_with(workspace.join("python-continuations")),
                 "Choose a destination outside the copy and journal"
             );
             let mut file = tempfile::NamedTempFile::new_in(parent)?;

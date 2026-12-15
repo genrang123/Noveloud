@@ -3,7 +3,7 @@
 use crate::{AiError, Result};
 use serde_json::Value;
 
-pub(super) fn decode(text: &str, allow_repair: bool) -> Result<Value> {
+pub fn decode(text: &str, allow_repair: bool) -> Result<Value> {
     let invalid = || AiError::Invalid("assistant content must be JSON");
     let bytes = text.as_bytes();
     let mut start = 0;

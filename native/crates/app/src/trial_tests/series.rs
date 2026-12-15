@@ -195,13 +195,17 @@ fn multi_volume_parallel_translation_preserves_order_and_replays_serially() -> R
 
 #[test]
 fn closed_copy_commands_bind_approval_and_export_verified_text_without_resend() -> Result<()> {
-    continuation_case(false)
+    continuation_case(false, false)
 }
 #[test]
 fn migrated_chapter_fills_only_missing_lines_after_server_stops() -> Result<()> {
-    continuation_case(true)
+    continuation_case(true, false)
 }
-fn continuation_case(migrate: bool) -> Result<()> {
+#[test]
+fn final_python_draft_can_be_exported_and_applied_offline() -> Result<()> {
+    continuation_case(true, true)
+}
+fn continuation_case(migrate: bool, final_draft: bool) -> Result<()> {
     use reader_pipeline::python_checkpoints::{ContinueRequest, PythonProviderConfig};
     let tmp = tempfile::tempdir()?;
     let data_root = tempfile::tempdir()?;
@@ -263,36 +267,79 @@ main()"#,
         };
         Ok(*state)
     };
-    let state = inspect()?;
-    assert!(state.fresh() && !state.complete());
-    let stale = inspect()?;
-    let replies = expected["ch3_replay"]["replies"]
-        .as_array()
-        .unwrap()
-        .clone();
-    assert_eq!(replies.len(), 3);
-    let server = thread::spawn(move || -> Result<()> {
-        for batch in replies {
-            respond(&listener, Some(batch["response"].clone()))?;
+    if final_draft {
+        let db = rusqlite::Connection::open(project.join(".project-runs/run-000002/project.db"))?;
+        let batches = expected["ch3_replay"]["replies"].as_array().unwrap();
+        for (i, b) in batches.iter().enumerate() {
+            let (state, result) = if i + 1 == batches.len() {
+                (
+                    "pending",
+                    json!({"_repair_candidate":b["response"],"_repair_attempt":1}),
+                )
+            } else {
+                let texts = b["response"]["translations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| &r["text_vi"])
+                    .collect::<Vec<_>>();
+                ("done", json!({"batch_texts":texts}))
+            };
+            let unit = b["unit"].as_i64().unwrap();
+            let fp = b["fingerprint"].as_str().unwrap();
+            db.execute(
+                "INSERT INTO work VALUES(?,'script_translation','vi',?,?,?)",
+                rusqlite::params![request.chapter_id, unit, fp, state],
+            )?;
+            db.execute(
+                "INSERT INTO script_chunks VALUES(?,'vi',?,?,?,?,?)",
+                rusqlite::params![
+                    request.chapter_id,
+                    unit,
+                    b["end_offset"].as_i64().unwrap(),
+                    fp,
+                    state,
+                    result.to_string()
+                ],
+            )?;
         }
-        Ok(())
-    });
-    state.advance(&ctx, None)?;
-    assert!(stale.advance(&ctx, None).is_err());
-    for _ in 0..2 {
-        inspect()?.advance(&ctx, None)?;
+        drop(db);
+        drop(listener);
+        let ready = inspect()?;
+        assert!(ready.complete() && !ready.fresh() && ready.summary.contains("verified offline"));
+        assert!(analysis::usage(&ctx.workspace)?.is_empty());
+    } else {
+        let state = inspect()?;
+        assert!(state.fresh() && !state.complete());
+        let stale = inspect()?;
+        let replies = expected["ch3_replay"]["replies"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(replies.len(), 3);
+        let server = thread::spawn(move || -> Result<()> {
+            for batch in replies {
+                respond(&listener, Some(batch["response"].clone()))?;
+            }
+            Ok(())
+        });
+        state.advance(&ctx, None)?;
+        assert!(stale.advance(&ctx, None).is_err());
+        for _ in 0..2 {
+            inspect()?.advance(&ctx, None)?;
+        }
+        server.join().unwrap()?;
+        let attempts = analysis::usage(&ctx.workspace)?;
+        assert_eq!(attempts.len(), 3);
+        assert!(
+            attempts
+                .iter()
+                .all(|s| s.contains("Python continuation") && s.contains("In 100  Out 30"))
+        );
+        let totals = analysis::productions(&ctx.workspace, false)?;
+        assert_eq!(totals.len(), 1);
+        assert!(totals[0].contains("Dịch tiếp từ Python") && totals[0].contains("In 300  Out 90"));
     }
-    server.join().unwrap()?;
-    let attempts = analysis::usage(&ctx.workspace)?;
-    assert_eq!(attempts.len(), 3);
-    assert!(
-        attempts
-            .iter()
-            .all(|s| s.contains("Python continuation") && s.contains("In 100  Out 30"))
-    );
-    let totals = analysis::productions(&ctx.workspace, false)?;
-    assert_eq!(totals.len(), 1);
-    assert!(totals[0].contains("Dịch tiếp từ Python") && totals[0].contains("In 300  Out 90"));
     let out = tmp.path().join("bản dịch.txt");
     let state = inspect()?;
     assert!(state.complete());

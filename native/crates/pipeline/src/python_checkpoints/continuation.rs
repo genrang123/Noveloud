@@ -47,6 +47,7 @@ pub struct PythonTranslationPlan {
     input_fingerprint: String,
     first_missing: PendingTranslationBatch,
     missing_batches: usize,
+    recovered_draft: bool,
 }
 
 /// Approval target displayed after a native request was interrupted or returned an HTTP error.
@@ -109,13 +110,17 @@ impl PythonTranslationPlan {
             ));
         }
         request.target_language = language_code(&request.target_language)?;
+        let mut recovered_draft = false;
         let partial = match inspect::inspect_chapter_continue(
             &project.db,
             project.active_run(),
             project.novel_id(),
             &request,
             None,
-            Some(&mut |_, _, _| Ok(None)),
+            Some(&mut |_, _, _, draft| {
+                recovered_draft = draft.is_some();
+                Ok(None)
+            }),
         )? {
             ContinueOutcome::Partial(partial) => partial,
             ContinueOutcome::Blocked(block) => {
@@ -188,6 +193,7 @@ impl PythonTranslationPlan {
             input_fingerprint,
             first_missing,
             missing_batches: partial.pending_stages.len(),
+            recovered_draft,
         })
     }
 
@@ -203,11 +209,37 @@ impl PythonTranslationPlan {
         &self.input_fingerprint
     }
 
+    /// First group without an accepted Python receipt. It may have a local
+    /// draft. Use initial_progress or preview to determine the actual next send.
     pub fn first_missing(&self) -> &PendingTranslationBatch {
         &self.first_missing
     }
 
-    /// Number of groups missing from the Python copy before consulting the native journal.
+    pub fn recovered_draft(&self) -> bool {
+        self.recovered_draft
+    }
+
+    /// No journal or credentials are needed to validate the local draft, even
+    /// when it finishes the chapter. Never send during this preview.
+    pub fn initial_progress(&self) -> Result<PythonTranslationProgress> {
+        if !self.recovered_draft {
+            return Ok(PythonTranslationProgress::Pending(
+                self.first_missing.clone(),
+            ));
+        }
+        let (project, _lock) = self.reopen()?;
+        let outcome = inspect::inspect_chapter_continue(
+            &project.db,
+            project.active_run,
+            project.novel_id(),
+            &self.request,
+            None,
+            Some(&mut |_, _, _, draft| Ok(draft)),
+        )?;
+        Self::progress(outcome)
+    }
+
+    /// Number of groups without accepted Python receipts, including a rechecked draft.
     pub fn missing_batches(&self) -> usize {
         self.missing_batches
     }
@@ -288,7 +320,7 @@ impl PythonTranslationPlan {
             project.novel_id(),
             &self.request,
             None,
-            Some(&mut |batch, prompt, source| {
+            Some(&mut |batch, prompt, source, draft| {
                 let name = format!("batch/{}", batch.unit);
                 let unit = Unit {
                     book: &self.novel_id,
@@ -298,6 +330,12 @@ impl PythonTranslationPlan {
                     name: &name,
                 };
                 let prior = journal.history(unit)?.pop();
+                if let Some(texts) = draft {
+                    if prior.is_some() || batch != &self.first_missing || !self.recovered_draft {
+                        return Err(PythonCheckpointError::ContinuationChanged);
+                    }
+                    return Ok(Some(texts));
+                }
                 let retryable = prior
                     .as_ref()
                     .filter(|attempt| matches!(attempt.state.as_str(), "uncertain" | "http_error"));
@@ -358,6 +396,10 @@ impl PythonTranslationPlan {
         if let Some(approval) = confirmation {
             return Ok(PythonTranslationProgress::RetryRequired(approval));
         }
+        Self::progress(outcome)
+    }
+
+    fn progress(outcome: ContinueOutcome) -> Result<PythonTranslationProgress> {
         match outcome {
             ContinueOutcome::Complete(chapter) => Ok(PythonTranslationProgress::Complete(
                 Box::new(PythonTranslationResult { chapter }),

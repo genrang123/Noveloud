@@ -874,10 +874,67 @@ fn valid_translation_prefix(
     Ok(true)
 }
 
+/// Decode a saved Python request envelope without accepting duplicate keys.
+/// Only the assistant's nested string may use the local comma repair rules.
+fn saved_translation_candidate(raw: &str) -> reader_ai::Result<Value> {
+    let invalid = || reader_ai::AiError::Invalid("unsupported saved translation draft");
+    let mut envelope = reader_ai::decode_saved_json(raw, false)?;
+    let fields = envelope.as_object_mut().ok_or_else(invalid)?;
+    if fields.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "_repair_attempt"
+                | "_repair_candidate"
+                | "_listener_pair_repair"
+                | "_repair_fingerprint"
+        )
+    }) || !matches!(
+        fields.get("_repair_attempt").and_then(Value::as_u64),
+        Some(1..=3)
+    ) || fields
+        .get("_repair_fingerprint")
+        .is_some_and(|v| !v.is_null())
+        || fields
+            .get("_listener_pair_repair")
+            .is_some_and(|v| !v.is_boolean())
+    {
+        return Err(invalid());
+    }
+    match fields.remove("_repair_candidate").ok_or_else(invalid)? {
+        Value::String(text) => reader_ai::decode_saved_json(&text, true),
+        value @ Value::Object(_) => Ok(value),
+        _ => Err(invalid()),
+    }
+}
+
+// A Python draft can supply only the next contiguous group. Require the two
+// matching pending rows and reject any other incomplete work before allowing
+// the caller to inspect or send a later group.
+fn matching_pending_draft(
+    db: &Connection,
+    chapter: i64,
+    version: &str,
+    unit: i64,
+    fingerprint: &str,
+) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM work WHERE chapter=?1 AND version=?2 AND unit=?3
+            AND kind='script_translation' AND fingerprint=?4 AND state='pending')
+         AND NOT EXISTS(SELECT 1 FROM work WHERE chapter=?1 AND version=?2
+            AND kind IN ('script_translation','translate') AND state IS NOT 'done'
+            AND (unit IS NOT ?3 OR kind<>'script_translation'))
+         AND NOT EXISTS(SELECT 1 FROM script_chunks WHERE chapter=?1 AND version=?2
+            AND unit>=0 AND unit<>?3 AND state IS NOT 'done')",
+        params![chapter, version, unit, fingerprint],
+        |r| r.get(0),
+    )?)
+}
+
 pub(crate) type TranslationResolver<'a> = dyn FnMut(
         &super::PendingTranslationBatch,
         reader_ai::Prompt,
         &[translation::Passage<'_>],
+        Option<Vec<String>>,
     ) -> Result<Option<Vec<String>>>
     + 'a;
 
@@ -2135,7 +2192,7 @@ pub(crate) fn inspect_chapter_continue(
         let mut stopped_at_pending = false;
         let mut next_translation = None;
         // A later unaccepted draft must not be bypassed by replaying an earlier gap.
-        let clean_tail = check_layout && !pending_trans_work && !db.query_row(
+        let mut clean_tail = check_layout && !pending_trans_work && !db.query_row(
             "SELECT EXISTS(SELECT 1 FROM script_chunks WHERE chapter=?1 AND version=?2 AND unit>=0 AND state IS NOT 'done')",
             params![chapter.id, target_version], |row| row.get::<_, bool>(0),
         )?;
@@ -2159,9 +2216,28 @@ pub(crate) fn inspect_chapter_continue(
                 req_payload["preceding_translations"].clone(),
             ])?;
 
-            let (texts, stored) = if let Some((_, stored_fp, state, raw_result)) =
-                load_chunk(&target_version, unit)?
+            let mut receipt = load_chunk(&target_version, unit)?;
+            let mut draft = None;
+            if let Some((end, fp, state, raw)) = &receipt
+                && native.is_some()
+                && check_layout
+                && !reusable_batches.is_empty()
+                && state == "pending"
+                && *end == end_offset
+                && fp == &batch_fp
+                && matching_pending_draft(db, chapter.id, &target_version, unit, fp)?
             {
+                let candidate = saved_translation_candidate(raw)?;
+                draft = Some(translation::validate_batch(
+                    &candidate,
+                    &passage_slices[range.clone()],
+                )?);
+                // Keep the original receipt pending in Python. The Native
+                // resolver must consume the checked text without a request.
+                receipt = None;
+                clean_tail = true;
+            }
+            let (texts, stored) = if let Some((_, stored_fp, state, raw_result)) = receipt {
                 if state == "uncertain" {
                     let receipts = if p2_uncertain.is_empty() {
                         vec![UncertainReceiptKey {
@@ -2358,7 +2434,7 @@ pub(crate) fn inspect_chapter_continue(
                         payload: Value::Object(req_payload),
                         schema: Schema::Translation.json(),
                     };
-                    resolve(&pending, prompt, source)?
+                    resolve(&pending, prompt, source, draft)?
                 } else if let Some(reply) = replay.as_mut().and_then(|it| it.next()) {
                     if reply.fingerprint != pending.fingerprint {
                         return Err(PythonCheckpointError::InvalidInput(format!(

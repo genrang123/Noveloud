@@ -573,6 +573,132 @@ fn chapter_request(expected: &MainExpected, chapter: &str) -> ContinueRequest {
 }
 
 #[test]
+fn a_paid_pending_translation_draft_is_rechecked_locally_before_sending() {
+    let response = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let response_for_server = response.clone();
+    let fake = ai_support::Fake::start(move |_| {
+        ai_support::completion(
+            response_for_server
+                .lock()
+                .unwrap()
+                .take()
+                .expect("unexpected send"),
+        )
+    });
+    let fixture = generate_fixtures(Some(&fake.url));
+    let expected: ExpectedFile =
+        serde_json::from_slice(&fs::read(fixture.path().join("expected.json")).unwrap()).unwrap();
+    let expected = expected.main;
+    let request = chapter_request(&expected, "ch3");
+    let tmp = scratch();
+    let copy = tmp.path().join("draft");
+    copy_dir_all(&fixture.path().join("python_continue"), &copy);
+    let path = copy.join(".project-runs/run-000002/project.db");
+    let provider = fixture_client(&fake.url, &expected.provider.model);
+    for (i, reply) in expected.ch3_replay.replies.iter().enumerate() {
+        let candidate = if i == 0 {
+            serde_json::Value::String(format!(
+                "{},}}",
+                reply.response.to_string().trim_end_matches('}')
+            ))
+        } else {
+            reply.response.clone()
+        };
+        let envelope = serde_json::json!({"_repair_candidate":candidate,"_repair_attempt":1,"_listener_pair_repair":true,"_repair_fingerprint":null});
+        let db = Connection::open(&path).unwrap();
+        db.execute(
+            "INSERT INTO work VALUES(?,'script_translation','vi',?,?,'pending')",
+            rusqlite::params![request.chapter_id, reply.unit, reply.fingerprint],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO script_chunks VALUES(?,'vi',?,?,?,'pending',?)",
+            rusqlite::params![
+                request.chapter_id,
+                reply.unit,
+                reply.end_offset,
+                reply.fingerprint,
+                envelope.to_string()
+            ],
+        )
+        .unwrap();
+        drop(db);
+        let before = dir_snapshot(&copy);
+        let plan = PythonTranslationPlan::prepare(&copy, request.clone()).unwrap();
+        assert!(plan.recovered_draft());
+        let initial = plan.initial_progress().unwrap();
+        let journal = tmp.path().join(format!("journal-{i}"));
+        let consent =
+            Consent::confirmed(Endpoint::parse(&fake.url).unwrap(), plan.novel_id(), "vi").unwrap();
+        plan.create_journal(&journal).unwrap();
+        match plan.preview(&journal, &provider, &consent).unwrap() {
+            PythonTranslationProgress::Pending(next) => {
+                assert_eq!(next.batch, i + 3);
+                assert!(
+                    matches!(initial, PythonTranslationProgress::Pending(ref offline) if *offline==next)
+                );
+                assert_eq!(
+                    next.fingerprint,
+                    expected.ch3_replay.replies[i + 1].fingerprint
+                );
+            }
+            PythonTranslationProgress::Complete(result) => {
+                assert_eq!(i, 2);
+                assert!(
+                    matches!(initial, PythonTranslationProgress::Complete(ref offline) if offline.text()==result.text())
+                );
+                assert_eq!(result.text(), expected.ch3_replay.translations.join("\n"));
+            }
+            _ => panic!("draft cannot trigger resend"),
+        }
+        assert_eq!(dir_snapshot(&copy), before);
+        assert_eq!(fake.received.lock().unwrap().len(), usize::from(i > 0));
+        if i == 0 {
+            *response.lock().unwrap() = Some(expected.ch3_replay.replies[1].response.clone());
+            assert!(
+                matches!(plan.resume_one(&journal,&provider,&consent,None).unwrap(),PythonTranslationProgress::Pending(b) if b.batch==4)
+            );
+            assert!(
+                matches!(plan.preview(&journal,&provider,&consent).unwrap(),PythonTranslationProgress::Pending(b) if b.batch==4)
+            );
+            assert_eq!(fake.received.lock().unwrap().len(), 1);
+            // Each alteration invalidates the plan. Neither mismatched metadata
+            // nor another uncertain group can be treated as a clean suffix.
+            for (index,change) in [
+                "UPDATE work SET state='uncertain' WHERE state='pending' AND kind='script_translation'",
+                "UPDATE work SET fingerprint='wrong' WHERE state='pending' AND kind='script_translation'",
+                "UPDATE script_chunks SET fingerprint='wrong' WHERE state='pending'",
+                "UPDATE script_chunks SET end_offset=end_offset+1 WHERE state='pending'",
+                "UPDATE script_chunks SET state='failed' WHERE state='pending'",
+                "UPDATE script_chunks SET result=json_set(result,'$._rejected',1) WHERE state='pending'",
+                "UPDATE script_chunks SET result=json_set(result,'$._repair_candidate',json('{}')) WHERE state='pending'",
+                "UPDATE script_chunks SET result=json_set(result,'$._repair_attempt',4) WHERE state='pending'",
+                "INSERT INTO script_chunks VALUES(3,'vi',999999,1000000,'other','pending','{}')",
+                "INSERT INTO work VALUES(3,'script_translation','vi',999999,'other','pending')",
+            ].iter().enumerate(){
+                let changed=tmp.path().join(format!("bad-{index}"));
+                copy_dir_all(&copy,&changed);
+                let other=Connection::open(changed.join(".project-runs/run-000002/project.db")).unwrap();
+                assert_ne!(other.execute(change,[]).unwrap(),0);
+                drop(other);
+                assert!(PythonTranslationPlan::prepare(&changed,request.clone()).is_err(),"{change}");
+            }
+        }
+        let db = Connection::open(&path).unwrap();
+        let texts: Vec<_> = reply.response["translations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| &r["text_vi"])
+            .collect();
+        db.execute("UPDATE script_chunks SET result=?,state='done' WHERE chapter=? AND version='vi' AND unit=?",
+            rusqlite::params![serde_json::json!({"batch_texts":texts}).to_string(),request.chapter_id,reply.unit]).unwrap();
+        db.execute("UPDATE work SET state='done' WHERE chapter=? AND kind='script_translation' AND version='vi' AND unit=?",
+            rusqlite::params![request.chapter_id,reply.unit]).unwrap();
+    }
+}
+
+#[test]
 fn native_continuation_replays_paid_prefix_and_recovers_after_one_use_retry() {
     use std::sync::{Arc, Mutex};
 

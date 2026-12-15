@@ -60,12 +60,15 @@ Keep ai-trial/checkpoint.sqlite3 and python-continuations in the workspace.
 Use the full workspace backup in Settings. Reruns create separate books and
 may incur repeat charges. To copy edits, open the original Native analysis,
 choose the same files in the same order and select the same languages. Choose
-manual translations and/or saved voices and role corrections. Copying is local.
+manual translations and/or saved voices, roles and reading edits. Copying is
+local. Studio copies explicit emotions and pauses. An interior pause requires
+the same translated wording. Keep manual wording when copying its pauses.
 Sending approved address terms for matching dialogue requires a separate opt-in.
 Keep the same terms and settings when continuing. Changed passage boundaries or
 conflicting identities block publication. The old book remains available.
-Check Python receipts offline only on a closed, restored test copy. Continuing
-an eligible translation sends one group per approval. Context can include your
+Check Python receipts offline only on a closed, restored test copy. Studio
+can recheck a pending translation draft after a verified prefix. A valid draft
+is used locally. Each approval sends at most one missing group. Context can include your
 manual wording, character names and glossary. Save the verified result to a new
 TXT file outside the copy. Never delete a journal to bypass an uncertain request.
 To test migration, open an offline WebApp test library, then choose Settings >

@@ -656,6 +656,22 @@ fn provider_controls_clear_sensitive_values_and_consent_when_address_changes() -
     ui.set_copy_directions(false);
     tick();
     assert!(!ui.get_send_address());
+    ui.set_ai_file("".into());
+    ui.set_book_name("Lighthouse".into());
+    ui.set_chapter_name("The crossing".into());
+    window.set_size(slint::LogicalSize::new(640., 960.));
+    tick();
+    ui.set_tail_summary("Đã kiểm tra nháp 2 tại máy · Tiếp theo · Nhóm 3/4 · Đoạn 81–107".into());
+    tick();
+    assert!(!ui.get_tail_consent());
+    snapshot(&ui, "draft-vi");
+    ui.set_en(true);
+    ui.set_tail_ready(true);
+    ui.set_tail_summary(
+        "Draft 4 verified offline · Translation verified. Save a new text file.".into(),
+    );
+    tick();
+    snapshot(&ui, "draft-en");
     ui.set_key_input("temporary".into());
     ui.invoke_studio_page(3);
     tick();

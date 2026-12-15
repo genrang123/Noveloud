@@ -10,5 +10,6 @@ mod transport;
 
 pub use journal::*;
 pub use prompt::*;
+pub use syntax::decode as decode_saved_json;
 pub use translation::*;
 pub use transport::*;
