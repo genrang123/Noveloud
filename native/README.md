@@ -1,8 +1,8 @@
 # Noveloud Native · Studio cho Windows x64
 
-**0.1.0-alpha.1 · m6-internal-30 · Bản thử nội bộ, chưa ký.** Giữ WebApp cho công việc sản xuất. [Bảng nghiệm thu M0–M6](ACCEPTANCE.md) ghi riêng những chức năng đã chạy và điều kiện còn thiếu. Studio dùng Rust, Slint, SQLite và Rodio. Đọc sách và phát MP3 không cần trình duyệt, Python, FFmpeg hay kết nối AI.
+**0.1.0-alpha.1 · m6-internal-32 · Bản thử nội bộ, chưa ký.** Giữ WebApp cho công việc sản xuất. [Bảng nghiệm thu M0–M6](ACCEPTANCE.md) ghi riêng những chức năng đã chạy và điều kiện còn thiếu. Studio dùng Rust, Slint, SQLite và Rodio. Đọc sách và phát MP3 không cần trình duyệt, Python, FFmpeg hay kết nối AI.
 
-Trên máy phát triển, dùng gói trong `target/packaging/m6-internal-30/`. [Đối chiếu mã SHA-256](ACCEPTANCE.md#studio--m6-internal-30) trước khi dùng.
+Trên máy phát triển, dùng gói trong `target/packaging/m6-internal-32/`. [Đối chiếu mã SHA-256](ACCEPTANCE.md#studio--m6-internal-32) trước khi dùng.
 
 Xem [đối chiếu WebApp và cách quay lại bản cũ](WEBAPP-CUTOVER.md) trước khi chuyển thư viện.
 
@@ -200,6 +200,8 @@ Khi chạy phân tích mới, **Nạp các tập gốc** cần tệp nguồn đ�
 4. Sau khi hoàn tất, **Lưu chương dịch thành TXT** tạo tệp mới ở ngoài thư viện. Giữ bản sao và thư mục `python-continuations` của Native để mở lại. Studio kiểm tra vị trí, phiên bản và mã băm dữ liệu trước khi tiếp tục. Không ghi kết quả vào cơ sở dữ liệu Python.
 5. Nếu đang dùng **bản sao Native đã chuyển**, chọn đúng bản dịch rồi bấm **Điền bản dịch còn thiếu vào bản sao Native**. Thao tác này đọc kết quả đã kiểm chứng tại máy, tạo bản dự phòng trước khi lưu và giữ nguyên các câu đã có. Studio dừng nếu phát hiện câu đã đổi, khác biên hoặc cần duyệt. Sau đó có thể tạo audio từ chương vừa hoàn thành. Muốn giữ TXT riêng, hãy xuất trước khi điền hoặc dùng chức năng xuất văn bản của Reader sau khi lưu.
 
+Nếu có một bản nháp dịch đang chờ ngay sau các nhóm đã hoàn tất, Studio thử kiểm tra lại tại máy. Khi hiện **Đã kiểm tra nháp**, nhóm đó được dùng lại miễn phí. Hãy kiểm tra số nhóm và phạm vi đoạn tiếp theo trước khi duyệt gửi. Nếu bản nháp khép lại chương, bạn có thể lưu TXT hoặc điền bản dịch trên bản sao Native ngay. Studio vẫn chặn bản nháp phân tích, bản dịch chưa rõ trạng thái gửi, đã bị từ chối hoặc không khớp dữ liệu.
+
 ### Sửa vai, bằng chứng và ranh giới khi phân tích
 
 Nếu phản hồi có dấu phẩy thừa ở cuối hoặc thiếu dấu phẩy giữa hai đối tượng JSON, Rust thử sửa ngay trên máy. Studio vẫn kiểm tra cấu trúc và nội dung trước khi lưu. Phản hồi bị cắt hoặc trùng khóa bị từ chối.
@@ -216,7 +218,9 @@ Mở sách Native đã phân tích, vào **Phân tích và dịch**, chọn lạ
 
 Studio kiểm tra tệp, nội dung chương, bản đọc và trạng thái bản sửa trước khi chạy. Lời sửa tay được chép cục bộ sau bước dịch. API vẫn có thể tính phí dịch cả đoạn đó. Sách mới giữ cả bản máy lẫn bản tay. Nếu bản sửa thay đổi giữa chừng hoặc đoạn đã sửa bị tách, gộp, Studio dừng trước khi lưu sách mới và tạo audio. Kiểm tra lại sách cũ. Có thể bỏ chọn chép và dùng **Bắt đầu hoặc tiếp tục** với cùng cấu hình để tạo bản riêng từ biên nhận hợp lệ. Không chọn chạy lại có phí chỉ để xuất lại.
 
-**Chép giọng đã lưu, vai đã sửa và quy tắc xưng hô** giữ giọng mặc định, các vai đã khóa, lựa chọn người nói, người nghe và ngôi kể sửa theo đoạn, cùng các quy tắc đã duyệt của bản dịch. Khi đổi vai hoặc xưng hô, kiểm tra lại những câu dịch máy được đánh dấu trước khi tạo audio. Quy tắc chưa duyệt, khoảng nghỉ và cảm xúc không được chuyển. Nếu thiếu nhân vật, tên hoặc biên đoạn đã đổi, Studio dừng để tránh gán sai người.
+**Chép giọng, vai, xưng hô và chỉ dẫn đọc** giữ giọng mặc định, các vai đã khóa, lựa chọn người nói, người nghe và ngôi kể sửa theo đoạn, cùng các quy tắc đã duyệt của bản dịch. Khi đổi vai hoặc xưng hô, kiểm tra lại những câu dịch máy được đánh dấu trước khi tạo audio. Nếu thiếu nhân vật, tên hoặc biên đoạn đã đổi, Studio dừng để tránh gán sai người. Quy tắc chưa duyệt vẫn ở sách cũ.
+
+Từ bản 31, Studio đánh dấu cảm xúc bạn chọn cho lời thoại. Khi chép chỉ dẫn, bản mới nhận các lựa chọn đã đánh dấu, kể cả khi bạn đổi về trung tính. Cảm xúc tự động và cảm xúc từ bản cũ chưa có dấu sửa tay sẽ theo kết quả phân tích mới. Khoảng nghỉ nguyên tác giữ vị trí theo ký tự Unicode. Mốc cuối đoạn dịch đi theo cuối câu mới. Mốc bên trong đoạn cần lời dịch khớp, kể cả khi hai bản dài bằng nhau. Hãy bật thêm **Chép bản dịch sửa tay** nếu đã đặt mốc trên đoạn bạn từng sửa. Nếu không khớp, Studio giữ sách cũ và dừng trước khi lưu sách mới.
 
 **Gửi từ xưng hô đã duyệt cho API dịch** là quyền riêng, mặc định tắt. Chọn khi dịch lại để đưa từ xưng và từ gọi vào đúng nhóm có lời thoại khớp nhân vật. Studio giữ ghi chú ở máy. Mỗi từ xưng hoặc từ gọi gửi cho API giới hạn ở 80 ký tự. Khi tiếp tục, dùng lại lựa chọn và quy tắc của lần gửi đầu. Khi đã dịch xong, thay đổi từ xưng hô cần một lượt dịch lại có xác nhận phí.
 
@@ -318,7 +322,17 @@ Bản thử trên máy phát triển được build bằng `rustc 1.100.1` cho `
 
 ### Kiểm thử khi đã tách WebApp
 
-Các bài đối chiếu hai chiều dùng mã Python đọc và ghi dữ liệu thử. Giữ bộ tham chiếu riêng, ngoài gói Studio. Nếu còn thư mục `src/` và `.venv/` của dự án gốc, các bài thử mặc định vẫn dùng chúng. Để thử độc lập, xuất từ bản lưu WebApp trong Git Bash ở gốc repo có nhánh lưu trữ. Dùng thư mục đích mới.
+Các bài đối chiếu hai chiều dùng mã Python đọc và ghi dữ liệu thử. Giữ bộ tham chiếu riêng, ngoài gói Studio. Nếu còn thư mục `src/` và `.venv/` của dự án gốc, các bài thử mặc định vẫn dùng chúng.
+
+Trên Windows, mở PowerShell trong `native/` với Git, Python 3.12, FFmpeg và Rust trong PATH. [Use-TestReference.ps1](tools/Use-TestReference.ps1) xuất 56 tệp Python từ commit lưu trữ đã ghim vào thư mục mới bên dưới `target/`. Lệnh này tạo môi trường riêng, sinh thư viện mẫu và đặt các biến kiểm thử trong phiên PowerShell hiện tại. Nếu thiếu commit lưu trữ, [khôi phục nhánh từ bundle](WEBAPP-CUTOVER.md#quay-lại-webapp-mà-không-thay-đổi-cây-đang-mở) trước.
+
+```powershell
+.\tools\Use-TestReference.ps1
+& $env:READER_REFERENCE_PYTHON -I -S -B .\worker\test_standalone.py -v
+cargo test --workspace --release --locked
+```
+
+Để chuẩn bị thủ công trong Git Bash, chạy từ gốc repo có nhánh lưu trữ. Dùng thư mục đích mới.
 
 ```bash
 mkdir -p native/target
