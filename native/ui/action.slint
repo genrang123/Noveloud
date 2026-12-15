@@ -1,0 +1,74 @@
+import { Hint } from "info.slint";
+import { Sk, Spring } from "sakuga.slint";
+
+export component Action inherits Rectangle {
+    in property <string> label;
+    in property <string> description: label;
+    in property <bool> enabled: true;
+    in property <bool> primary;
+    in property <bool> dark;
+    in property <bool> tab;
+    in property <length> size: 13.5px;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: description;
+    accessible-enabled: enabled;
+    Hint { hovered: hit.has-hover && !hit.pressed; detail: root.description == root.label ? "" : root.description; }
+    accessible-action-default => { root.activate(); }
+    forward-focus: keys;
+    min-height: 32px;
+    preferred-width: max(32px, caption.preferred-width + 24px);
+    min-width: 0px;
+    horizontal-stretch: 1;
+    opacity: enabled ? 1 : 0.52;
+    private property <bool> held: hit.pressed || self.key-down;
+    private property <bool> key-down;
+    private property <bool> filled: primary && !tab;
+    private property <length> depth: root.dark ? 2px : root.primary ? 4px : 3px;
+    function activate() {
+        if !root.enabled { return; }
+        spring.kick(root.filled ? 0.09 : 0.055);
+        Sk.hit(root.filled ? "don" : "ticks", root.absolute-position.x + root.width / 2, root.absolute-position.y + root.height / 2, root.width * 0.46);
+        root.clicked();
+    }
+    spring := Spring { target: root.held ? (root.filled ? 0.8 : 0.88) : 1; }
+    Rectangle {
+        width: (root.width - root.depth) * (1 + (1 - spring.value) * 0.3);
+        height: (root.height - root.depth) * spring.value;
+        x: (parent.width - self.width - root.depth) / 2;
+        y: (parent.height - self.height - root.depth) / 2 + (root.held ? 2px : root.tab && root.primary ? -2px : 0px);
+        Rectangle {
+            x: root.held ? 1px : root.depth; y: root.held ? 1px : root.depth;
+            border-radius: 8px;
+            background: root.dark ? #100d24 : root.primary || root.tab ? Sk.soft : #e5e7eb;
+        }
+        Rectangle {
+            border-radius: 8px;
+            border-width: keys.has-focus || root.tab ? 2px : 1px;
+            border-color: keys.has-focus ? (root.filled || root.dark ? #bdafff : Sk.violet) : root.dark ? #736b96 : root.tab || root.primary ? Sk.line : hit.has-hover ? Sk.muted : Sk.border;
+            background: root.filled ? (root.held ? #3f1fc7 : hit.has-hover ? Sk.hover : Sk.violet) : root.dark ? (hit.has-hover ? #514a77 : #3d3759) : root.tab && root.primary ? #f3f0ff : hit.has-hover ? #f8f9fb : white;
+            caption := Text {
+                x: 4px; width: max(0px, parent.width - 8px); text: root.label;
+                color: root.filled || root.dark ? white : root.tab && root.primary ? Sk.violet : Sk.ink;
+                font-size: root.size; font-weight: root.primary || root.tab ? 750 : 600;
+                horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+            }
+            @children
+        }
+    }
+    keys := FocusScope {
+        enabled: root.enabled;
+        changed has-focus => { if !self.has-focus { root.key-down = false; } }
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return { root.key-down = true; return accept; }
+            return reject;
+        }
+        key-released(e) => {
+            if root.key-down && (e.text == " " || e.text == Key.Return) {
+                root.key-down = false; root.activate(); return accept;
+            }
+            return reject;
+        }
+    }
+    hit := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.activate(); } }
+}

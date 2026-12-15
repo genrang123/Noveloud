@@ -1,0 +1,28 @@
+{
+  "type": "object",
+  "properties": {
+    "translations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "text_vi": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "text_vi"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "translations"
+  ],
+  "additionalProperties": false
+}

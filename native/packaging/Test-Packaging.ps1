@@ -1,0 +1,254 @@
+[CmdletBinding()]
+param([switch]$CompileInstaller)
+. "$PSScriptRoot/Common.ps1"
+. "$PSScriptRoot/UpdatePolicy.ps1"
+$nativeRoot = Split-Path -Parent $PSScriptRoot
+$root = Join-Path $nativeRoot ('target/packaging/tests-' + [guid]::NewGuid().ToString('N'))
+[void](New-Item -ItemType Directory -Path $root)
+$script:checks = 0
+function Check([bool]$Condition, [string]$Message) {
+    if (-not $Condition) { throw "FAIL: $Message" }
+    $script:checks++
+}
+function Reject([scriptblock]$Action, [string]$Message) {
+    $rejected = $false
+    try { & $Action | Out-Null } catch { $rejected = $true }
+    Check $rejected $Message
+}
+
+# Inventory fixture: verifies traversal, dev exclusion, license copying and no
+# private absolute source paths in the bundled inventory. It is not a real SBOM.
+$crate = Join-Path $root 'fixture-crate'
+[void](New-Item -ItemType Directory -Path $crate)
+Write-Utf8 (Join-Path $crate 'LICENSE') "Fixture MIT license for packaging tests only.`n"
+$texts = Join-Path $crate 'LICENSES'
+[void](New-Item -ItemType Directory -Path $texts)
+Write-Utf8 (Join-Path $texts 'MIT.txt') 'Nested fixture text'
+Write-Utf8 (Join-Path $texts 'LicenseRef-Example.md') 'Additional terms fixture'
+Write-Utf8 (Join-Path $texts 'unrelated.exe') 'Ignored fixture'
+$metadata = @{
+    packages = @(
+        @{ id = 'app'; name = 'story-audiobook-native'; version = '0.1.0-alpha.1'; manifest_path = "$crate/Cargo.toml"; source = $null; license = $null; license_file = $null; repository = $null },
+        @{ id = 'lib'; name = 'fixture-library'; version = '1.0.0'; manifest_path = "$crate/Cargo.toml"; source = 'registry+fixture'; license = 'MIT'; license_file = $null; repository = 'https://example.invalid/fixture' },
+        @{ id = 'dev'; name = 'fixture-dev-only'; version = '1.0.0'; manifest_path = "$crate/Cargo.toml"; source = 'registry+fixture'; license = 'MIT'; license_file = $null; repository = $null }
+    )
+    resolve = @{ nodes = @(
+        @{ id = 'app'; deps = @(@{ pkg = 'lib'; dep_kinds = @(@{ kind = $null }) }, @{ pkg = 'dev'; dep_kinds = @(@{ kind = 'dev' }) }) },
+        @{ id = 'lib'; deps = @() }, @{ id = 'dev'; deps = @() }
+    ) }
+}
+$metadataPath = Join-Path $root 'fixture-metadata.json'
+Write-Utf8 $metadataPath ($metadata | ConvertTo-Json -Depth 20)
+$payload = Join-Path $root 'payload'
+[void](New-Item -ItemType Directory -Path $payload)
+& "$PSScriptRoot/New-LicenseInventory.ps1" -MetadataPath $metadataPath -Destination (Join-Path $payload 'licenses')
+$inventoryText = Get-Content -LiteralPath (Join-Path $payload 'licenses/inventory.json') -Raw
+$inventory = $inventoryText | ConvertFrom-Json
+Check ($inventory.packages.Count -eq 2) 'Inventory includes app and normal dependency only'
+Check (-not $inventoryText.Contains($crate)) 'Inventory excludes private source paths'
+Check (Test-Path -LiteralPath (Join-Path $payload 'licenses/fixture-library-1.0.0/LICENSE')) 'License copied'
+
+$library = @($inventory.packages | Where-Object name -eq 'fixture-library')[0]
+Check ($library.licenseFiles.Count -eq 3) 'Nested texts inventoried without unrelated binaries'
+foreach ($text in @('MIT.txt','LicenseRef-Example.md')) {
+    $rel = "fixture-library-1.0.0/LICENSES/$text"
+    Check ($library.licenseFiles -ccontains $rel) 'Nested license path preserved'
+    Check ((Get-Sha256 (Join-Path $payload "licenses/$rel")) -eq (Get-Sha256 (Join-Path $texts $text))) 'Nested text matches source bytes'
+}
+
+# Use a separate synthetic fixture to exercise the upstream notice fallback.
+$fixture = Join-Path $root 'pinned'
+[void](New-Item -ItemType Directory -Path $fixture)
+$pin = (Get-Content -LiteralPath "$PSScriptRoot/notices/index.json" -Raw | ConvertFrom-Json).'taffy-0.15.1'
+$metadata.packages[1].name = 'taffy'
+$metadata.packages[1].version = '0.15.1'
+$metadata.packages[1].manifest_path = "$fixture/Cargo.toml"
+$pinMetadata = Join-Path $root 'pinned-metadata.json'
+Write-Utf8 $pinMetadata ($metadata | ConvertTo-Json -Depth 20)
+Write-Utf8 "$fixture/.cargo_vcs_info.json" '{"git":{"sha1":"wrong"}}'
+Reject { & "$PSScriptRoot/New-LicenseInventory.ps1" -MetadataPath $pinMetadata -Destination "$root/wrong-revision" } 'Reject unrelated source revision'
+Write-Utf8 "$fixture/.cargo_vcs_info.json" (@{git=@{sha1=$pin.revision}} | ConvertTo-Json)
+& "$PSScriptRoot/New-LicenseInventory.ps1" -MetadataPath $pinMetadata -Destination "$root/pinned-licenses"
+$pinned = (Get-Content -LiteralPath "$root/pinned-licenses/inventory.json" -Raw | ConvertFrom-Json).packages | Where-Object name -eq 'taffy'
+Check ($pinned.upstreamRevision -ceq $pin.revision -and $pinned.reviewRequired) 'Retain review for repository-level terms'
+Check ((Get-Sha256 "$root/pinned-licenses/taffy-0.15.1/upstream/LICENSE") -ieq $pin.files[0].sha256) 'Preserve upstream license bytes'
+
+$exe = Join-Path $nativeRoot 'target/release/story-audiobook-native.exe'
+Assert-X64Executable $exe
+$info = (Get-Item -LiteralPath $exe).VersionInfo
+Check ($info.ProductName -ceq 'Noveloud' -and $info.OriginalFilename -ceq 'Noveloud.exe') 'Studio resources match the packaged Noveloud executable'
+Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'Noveloud.exe')
+Copy-Item -LiteralPath (Join-Path $nativeRoot 'target/release/reader-mcp.exe') -Destination (Join-Path $payload 'reader-mcp.exe')
+foreach ($name in @('INTERNAL-PREVIEW.txt', 'LICENSE-REVIEW.md')) {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $payload $name)
+}
+$manifest = [ordered]@{
+    schema = 1; channel = 'internal-preview'; publicReleaseAllowed = $false
+    appVersion = '0.1.0-alpha.1'; packageVersion = '0.1.0.1'
+    testFixtureOnly = $true
+    files = @(foreach ($name in Get-RelativeNames $payload) {
+        $path = Join-Path $payload $name
+        [ordered]@{ path = $name; size = (Get-Item -LiteralPath $path).Length; sha256 = Get-Sha256 $path }
+    })
+}
+Write-Utf8 (Join-Path $payload 'package-manifest.json') ($manifest | ConvertTo-Json -Depth 12)
+$null = Assert-Payload $payload
+$zip1 = Join-Path $root 'Noveloud-0.1.0-alpha.1-internal-portable.zip'
+$zip2 = Join-Path $root 'second.zip'
+New-ReproducibleZip $payload $zip1
+# Timestamp changes do not alter the ZIP, nor do payload folder absolute paths.
+foreach ($file in Get-PayloadFiles $payload) { $file.LastWriteTimeUtc = [datetime]::new(2020, 5, 3) }
+New-ReproducibleZip $payload $zip2
+Check ((Get-Sha256 $zip1) -ceq (Get-Sha256 $zip2)) 'Portable ZIP bytes are reproducible across timestamps'
+Assert-Zip $zip1 $payload
+Write-Utf8 "$zip1.sha256" ((Get-Sha256 $zip1) + '  ' + [IO.Path]::GetFileName($zip1) + "`n")
+& "$PSScriptRoot/Verify-Packages.ps1" -PackageDirectory $root -ExpectedZipSha256 (Get-Sha256 $zip1)
+Check $true 'Public package verification command passes fixture ZIP'
+$unpacked = Join-Path $root 'unpacked'
+[IO.Compression.ZipFile]::ExtractToDirectory($zip1, $unpacked)
+$null = Assert-Payload $unpacked
+Check $true 'ZIP round-trip and manifest verified'
+
+$readme = Join-Path $payload 'INTERNAL-PREVIEW.txt'
+[IO.File]::AppendAllText($readme, 'tampered')
+Reject { Assert-Payload $payload } 'Tampered payload rejected'
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'INTERNAL-PREVIEW.txt') -Destination $readme -Force
+Write-Utf8 (Join-Path $payload 'unexpected.exe') 'extra'
+Reject { Assert-Payload $payload } 'Extra executable rejected'
+Remove-Item -LiteralPath (Join-Path $payload 'unexpected.exe')
+foreach ($unsafe in @('../escape', '/absolute', 'C:/drive', 'file:stream', 'a\b', 'a//b', 'a/./b')) {
+    Reject { Assert-SafeRelativePath $unsafe } "Unsafe path rejected: $unsafe"
+}
+$archive = [IO.Compression.ZipFile]::Open($zip2, [IO.Compression.ZipArchiveMode]::Update)
+try { $null = $archive.CreateEntry('../escape') } finally { $archive.Dispose() }
+Reject { Assert-Zip $zip2 $payload } 'Traversal ZIP entry rejected without extraction'
+$badExe = Join-Path $root 'not-pe.exe'
+Write-Utf8 $badExe ('x' * 200)
+Reject { Assert-X64Executable $badExe } 'Invalid executable rejected'
+
+$good = @{
+    ActualSha256 = ('a' * 64); ExpectedSha256 = ('a' * 64)
+    SignatureStatus = 'Valid'; ActualSigner = ('b' * 40); ExpectedSigner = ('b' * 40)
+    CurrentVersion = [version]'0.1.0.1'; CandidateVersion = [version]'0.1.0.2'
+    ActualVersion = [version]'0.1.0.2'; ApplicationIdle = $true; RunningProcessCount = 0
+}
+Check ([string]::IsNullOrEmpty((Get-UpdateRejection @good))) 'Valid update policy fixture accepted'
+foreach ($case in @(
+    @{ key = 'ActualSha256'; value = ('c' * 64) },
+    @{ key = 'SignatureStatus'; value = 'NotSigned' },
+    @{ key = 'SignatureStatus'; value = 'HashMismatch' },
+    @{ key = 'ActualSigner'; value = ('c' * 40) },
+    @{ key = 'ApplicationIdle'; value = $false },
+    @{ key = 'RunningProcessCount'; value = 1 },
+    @{ key = 'CandidateVersion'; value = [version]'0.1.0.1' },
+    @{ key = 'CandidateVersion'; value = [version]'0.0.9.0' },
+    @{ key = 'ActualVersion'; value = [version]'9.0.0.0' }
+)) {
+    $facts = $good.Clone()
+    $facts[$case.key] = $case.value
+    Check (-not [string]::IsNullOrEmpty((Get-UpdateRejection @facts))) "Unsafe update rejected: $($case.key)=$($case.value)"
+}
+Reject {
+    & "$PSScriptRoot/Test-Update.ps1" -Candidate $exe -ExpectedSha256 (Get-Sha256 $exe) `
+        -ExpectedSignerThumbprint ('b' * 40) -CurrentVersion '0.0.0.0' -CandidateVersion '0.1.0.2' -ApplicationIdle
+} 'Real unsigned EXE cannot pass update verification'
+
+if ($CompileInstaller) {
+    $compiler = Join-Path $nativeRoot '.tools/inno/7.1.1/ISCC.exe'
+    # Exercise the Inno selection decoder and argument builder in a code-only
+    # fixture. No application files, registration, shortcuts or download hooks.
+    $scriptText = Get-Content -Raw -Encoding UTF8 -LiteralPath "$PSScriptRoot/StoryAudiobook.iss"
+    $page = $scriptText.Substring($scriptText.IndexOf('[Code]'))
+    $page = $page.Substring(0, $page.IndexOf('{ End of standalone TTS selection fixture }'))
+    Check ($page -notmatch 'Exec\(') 'Selection fixture cannot launch the downloader'
+    Check ($scriptText.Contains('SW_HIDE, ewWaitUntilTerminated') -and $scriptText.Contains('RedirectionGuard=yes') -and !$scriptText.Contains('--install-tts')) 'Run only the hidden guarded TTS worker'
+    $ui = Get-Content -Raw -Encoding UTF8 -LiteralPath "$nativeRoot/ui/setup.slint"
+    $translations = Get-Content -Raw -Encoding UTF8 -LiteralPath "$nativeRoot/ui/setup-locales.json" | ConvertFrom-Json
+    $codes = @($translations.PSObject.Properties.Name)
+    Check ($scriptText.Contains('AppName=Noveloud') -and $scriptText.Contains('Name: "{autodesktop}\Noveloud"; Filename: "{app}\Noveloud.exe"') -and $scriptText.Contains("''story-audiobook-native.exe'' OR Name = ''Noveloud.exe''")) 'Noveloud shortcuts and both generations of Studio process guards'
+    Check ($codes.Count -eq 14 -and $codes[0] -eq 'en' -and $scriptText.Contains(',' + ($codes -join ',') + ',')) 'Inno accepts the same 14 languages as Setup'
+    Check ($scriptText -notmatch 'InfoBeforeFile=' -and $ui.Contains('root.t("later")') -and $translations.en.later.Contains('add more models later')) 'Brief localized model notice without the full manual'
+    Check ($scriptText -match '(?m)^UsePreviousLanguage=no' -and $scriptText -match '(?m)^ShowLanguageDialog=no') 'Disable Inno language preselection and previous-language reuse'
+    Check ($ui.Contains('current-index <=> root.language') -and $ui.Contains('property <int> language: 0') -and $ui.Contains('root.count > 0') -and $scriptText.Contains('Result := WizardSilent and')) 'Language and model selections belong to the Slint launcher'
+    Check ($scriptText.Contains('Name: "{code:ShortcutFolder}\Uninstall"; Filename: "{uninstallexe}"') -and $scriptText.Contains('Name: "{group}\Uninstall Noveloud"; Filename: "{uninstallexe}"')) 'Both uninstall shortcuts use the registered Inno uninstaller'
+    $location = Get-Content -Raw -Encoding UTF8 -LiteralPath "$PSScriptRoot/DataRoot.iss"
+    Check ($scriptText.Contains('#include "Uninstall.iss"') -and $scriptText.Contains('#include "DataRoot.iss"') -and $location.Contains("PinnedRuntime := Root + '\TTS\v1'") -and $location.Contains('DataMarker(Root)') -and $scriptText -notmatch '(?i)\[UninstallDelete\]') 'TTS uninstall scope uses only the validated managed subtree'
+    Check ($ui.Contains('text <=> root.folder') -and -not $ui.Contains('data-folder') -and ([regex]::Matches($ui, 'root\.browse\(')).Count -eq 1) 'Setup has exactly one folder picker'
+    Check ($scriptText.Contains('ValueName: "InstallRoot"') -and $scriptText.Contains('ValueName: "DataRoot"') -and $location.Contains('DataRootDigest') -and $location.Contains('''\Data''')) 'App and Data share one root'
+    foreach ($asset in @('art/studio.ico', 'art/studio.png', 'art/lighthouse.png', 'Vietnamese.isl', 'Uninstall.iss', 'DataRoot.iss', 'LegacyBrand.iss')) {
+        Check (Test-Path -LiteralPath (Join-Path $PSScriptRoot $asset) -PathType Leaf) "Setup resource $asset"
+    }
+    $removalUi = Get-Content -Raw -Encoding UTF8 -LiteralPath "$nativeRoot/ui/removal-locales.json" | ConvertFrom-Json
+    $removalScript = Get-Content -Raw -Encoding UTF8 -LiteralPath "$PSScriptRoot/Uninstall.iss"
+    Check (($removalUi.PSObject.Properties.Name -join ',') -ceq ($codes -join ',') -and $scriptText.Contains('Result := SetupLocale') -and $removalScript.Contains("+ RemovalLanguage;")) 'Removal uses the exact selected language and all 14 locales'
+    Check ($scriptText.Contains('UninstallFilesDir={code:LogDirectory}') -and $removalScript.Contains('HideLegacyFile(Engine)') -and $removalScript.Contains('ValidWizard(Exe)') -and !$removalScript.Contains('CreateCustomForm')) 'Single visible uninstall entry and verified Slint companion'
+    $wizardTest = @"
+[Setup]
+AppName=Model selection fixture
+AppVersion=1
+OutputDir=.
+OutputBaseFilename=check-choices
+CreateAppDir=no
+Uninstallable=no
+PrivilegesRequired=lowest
+UsePreviousAppDir=no
+DisableStartupPrompt=yes
+$page
+procedure InitializeWizard;
+begin
+  SetupLocale := 'vi';
+  if ModelParameters(0) <> '' then RaiseException('Unexpected default choice');
+  if ModelParameters(32) <> '' then RaiseException('Invalid selection');
+  if ModelParameters(-1) <> '' then RaiseException('Negative mask');
+  if ModelParameters(8) <> '--setup-tts espeak' then RaiseException('Single selection');
+  if ModelParameters(25) <> '--setup-tts vieneu,espeak,supertonic' then RaiseException('Multiple selection');
+  SetupLocale := 'ja';
+  if ModelParameters(31) <> '--setup-tts vieneu,kokoro,omnivoice,espeak,supertonic' then RaiseException('All models');
+  if ModelParameters(0) <> '' then RaiseException('Silent download');
+  if not SaveStringToFile(ExpandConstant('{src}\checked.txt'), 'OK', False) then RaiseException('Test result');
+end;
+"@
+    $fixtureScript = Join-Path $root 'choices.iss'
+    Write-Utf8 $fixtureScript $wizardTest
+    & $compiler $fixtureScript
+    Check ($LASTEXITCODE -eq 0) 'Inno model selection fixture compiles'
+    $choiceTest = Start-Process -FilePath (Join-Path $root 'check-choices.exe') -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru
+    Check ($choiceTest.WaitForExit(30000) -and $choiceTest.ExitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $root 'checked.txt'))) 'Inno model choices and silent mode'
+    $removal = Join-Path $root 'wizard.exe'
+    & "$PSScriptRoot/New-RemovalWizard.ps1" -Destination $removal
+    & $compiler "/DRemovalWizard=$removal" "/DPayloadDir=$payload" "/DOutputDir=$root" '/DAppVersion=0.1.0-alpha.1' '/DPackageVersion=0.1.0.1' "$PSScriptRoot/StoryAudiobook.iss"
+    Check ($LASTEXITCODE -eq 0) 'Inno installer compiles'
+    $setup = Join-Path $root 'Noveloud-0.1.0-alpha.1-internal-setup.exe'
+    & "$PSScriptRoot/New-Setup.ps1" -Engine (Join-Path $root 'install.exe') -Studio $exe -Destination $setup
+    Assert-X64Executable $setup
+    Check ((Get-AuthenticodeSignature -LiteralPath $setup).Status -eq 'NotSigned') 'Test installer is unsigned as documented'
+    Write-Utf8 "$setup.sha256" ((Get-Sha256 $setup) + '  ' + [IO.Path]::GetFileName($setup) + "`n")
+    & "$PSScriptRoot/Verify-Packages.ps1" -PackageDirectory $root
+    Check $true 'Package verification includes compiled setup checksum'
+    $signatureRejection = ''
+    try {
+        & "$PSScriptRoot/Test-Update.ps1" -Candidate $setup -ExpectedSha256 (Get-Sha256 $setup) `
+            -ExpectedSignerThumbprint ('b' * 40) -CurrentVersion '0.1.0.0' -CandidateVersion '0.1.0.1' -ApplicationIdle
+    } catch { $signatureRejection = $_.Exception.Message }
+    Check ($signatureRejection -like '*Authenticode signature is not valid*') 'Real generated setup rejected specifically by signature gate'
+    Write-Output 'Compiled test installer uses a fixture license inventory. Do not distribute it.'
+}
+# Exercise the complete portable build command without touching a concurrently
+# changing Cargo workspace. Mock only its read-only metadata subprocess.
+$fixtureMetadataJson = Get-Content -LiteralPath $metadataPath -Raw
+$fixtureBuildName = 'tests-build-' + [guid]::NewGuid().ToString('N')
+function cargo { $global:LASTEXITCODE = 0; $fixtureMetadataJson }
+try {
+    & "$PSScriptRoot/Build-Packages.ps1" -OutputName $fixtureBuildName -SkipInstaller
+} finally { Remove-Item Function:cargo }
+$fixtureBuildRoot = Join-Path $nativeRoot "target/packaging/$fixtureBuildName"
+Write-Utf8 (Join-Path $fixtureBuildRoot 'FIXTURE-ONLY.txt') "Synthetic license inventory. Packaging test only. Do not distribute.`n"
+& "$PSScriptRoot/Verify-Packages.ps1" -PackageDirectory $fixtureBuildRoot
+Check $true 'Complete portable builder and verifier pass with fixture Cargo metadata'
+foreach ($fontNotice in @('nunito.OFL.txt', 'ibm-plex-mono.OFL.txt')) {
+    $source = Join-Path $nativeRoot "ui/fonts/$fontNotice"
+    $copy = Join-Path $fixtureBuildRoot "payload/licenses/$fontNotice"
+    Check ((Get-Sha256 $source) -ceq (Get-Sha256 $copy)) "Font notice preserved: $fontNotice"
+}
+Write-Output "PASS: $script:checks packaging checks. Artifacts: $root"
+Write-Output 'Installer install/upgrade/uninstall GUI and clean-machine behavior were not exercised.'

@@ -1,0 +1,7 @@
+/target/
+/.backups/
+/.tools/
+!/ui/samples/*.mp3
+!/test-support/the-letter.mp3
+/worker/__pycache__/
+/crates/pipeline/tests/fixtures/

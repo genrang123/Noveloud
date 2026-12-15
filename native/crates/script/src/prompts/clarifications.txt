@@ -1,0 +1,17 @@
+
+POV clarification overrides any requirement above to name a first-person narrator: first_person with
+pov_character_id=null means an unresolved first-person narrator, NOT external third-person narration.
+Keep that pair when the source or authoritative chapter POV does not establish the narrator's identity.
+Use n (SYS_NARRATOR) as the neutral rendering speaker for unresolved narration and inner_thought only.
+Keep actual dialogue speakers. Never invent a TEMP, character, gender or alias just to fill a null POV.
+Use supplied registry, glossary and prior POV context as evidence, not permission to guess: adjacency,
+another chapter's narrator or a single named person does not prove the same narrator.
+TEMP clarification: description MUST be a verbatim phrase copied from sample_context, not a paraphrase,
+summary or translated description. sample_context MUST be copied exactly from the numbered source.
+Keep TEMP IDs stable; do not invent a proper name or attributes to make the description match.
+Dialogue speaker invariant: NEVER assign n (SYS_NARRATOR) as speaker_id when type is dialogue.
+n (SYS_NARRATOR) is only for external narration or unresolved first-person narration/inner_thought.
+When the first-person narrator speaks dialogue, assign the narrator's character code (c*) or TEMP_ ID.
+When another person speaks—including an announcement or someone addressing the narrator (addressee_id=POV)—
+distinguish speaker from addressee and assign that speaker's c*, TEMP_*, g (crowd), or m/f only when gender
+is evidenced in the source; never use n and never assume dialogue belongs to the POV character.

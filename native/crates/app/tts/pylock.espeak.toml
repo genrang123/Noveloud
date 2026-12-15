@@ -1,0 +1,26 @@
+lock-version = "1.0"
+created-by = "uv"
+requires-python = ">=3.12.10"
+
+[[packages]]
+name = "deprecated"
+version = "3.0.1"
+wheels = [{ url = "https://files.pythonhosted.org/packages/82/f0/07de837adfa09d592747b82fd74316e88285d2d7057551f30e4b5ef81bd8/deprecated-3.0.1-py3-none-any.whl", upload-time = 2026-10-30T11:15:38Z, size = 22191, hashes = { sha256 = "eda314c115e8bc0fe52b90a6869e19240ac3cedb7449adfdba5981cf9ef693e1" } }]
+
+[[packages]]
+name = "jaconv"
+version = "0.5.0"
+wheels = [{ url = "https://files.pythonhosted.org/packages/3b/da/9657d637bcacdbaf6a914ce504000da5639f9d945f8d3552a940f021d6c0/jaconv-0.5.0-py3-none-any.whl", upload-time = 2026-02-08T11:15:55Z, size = 16831, hashes = { sha256 = "2914114fe761ca49fc7089e25e6ad4a400c26f262ffce84e13b176916b71610a" } }]
+
+[[packages]]
+name = "pykakasi"
+version = "2.3.0"
+wheels = [{ url = "https://files.pythonhosted.org/packages/0f/e8/11644fe823e05c583b330e9fb81e3e8fc5d079036512a8300fc157be349d/pykakasi-2.3.0-py3-none-any.whl", upload-time = 2024-06-24T04:57:18Z, size = 2395003, hashes = { sha256 = "26d21b090048ff45c6a4d8e962426b7951767216008ec30358e8a9d74af77f29" } }]
+
+[[packages]]
+name = "wrapt"
+version = "2.5.2"
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/7d/0a/ab645f8b4c594cac2db49bbc805bff97a9d3f2944061b865f67e0351b6c8/wrapt-2.5.2-cp312-cp312-win_amd64.whl", upload-time = 2026-10-29T23:04:58Z, size = 106220, hashes = { sha256 = "36021ef761856bdbc10d5f3da9a95af93ef60d6acf9c72c8f849937ba2b902aa" } },
+    { url = "https://files.pythonhosted.org/packages/77/8b/1ea57b936b70f98e8e7620a352578096d778dbee95b262f73c066d210ffb/wrapt-2.5.2-py3-none-any.whl", upload-time = 2026-10-29T23:06:38Z, size = 82025, hashes = { sha256 = "61eb54e9540ea522c2c4752a57549a83d3c67e6704ed708403d28e067aaf90f0" } },
+]

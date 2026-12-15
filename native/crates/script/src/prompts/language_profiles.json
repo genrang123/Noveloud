@@ -1,0 +1,46 @@
+{
+  "ja": [
+    "Japanese (日本語)",
+    "standard Japanese script and punctuation"
+  ],
+  "ko": [
+    "Korean (한국어)",
+    "Hangul with natural speech levels"
+  ],
+  "fr": [
+    "French (français)",
+    "standard French orthography and punctuation"
+  ],
+  "de": [
+    "German (Deutsch)",
+    "standard German orthography and punctuation"
+  ],
+  "es": [
+    "Spanish (español)",
+    "standard Spanish orthography and punctuation"
+  ],
+  "it": [
+    "Italian (italiano)",
+    "standard Italian orthography and punctuation"
+  ],
+  "pt": [
+    "Portuguese (português)",
+    "standard Portuguese orthography and punctuation"
+  ],
+  "ru": [
+    "Russian (русский)",
+    "Cyrillic script with standard Russian punctuation"
+  ],
+  "hi": [
+    "Hindi (हिन्दी)",
+    "Devanagari script with natural spoken cadence"
+  ],
+  "th": [
+    "Thai (ภาษาไทย)",
+    "Thai script with natural spoken phrasing"
+  ],
+  "id": [
+    "Indonesian (Bahasa Indonesia)",
+    "standard Indonesian orthography and punctuation"
+  ]
+}

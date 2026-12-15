@@ -1,0 +1,119 @@
+use crate::{SAMPLE_RATE, process::checkpoint};
+use anyhow::{Context, Result, ensure};
+use std::{
+    fs::File,
+    io::{BufReader, Read, Seek, SeekFrom, Write},
+    path::Path,
+    sync::atomic::AtomicBool,
+};
+
+const CHUNK: usize = 65_536;
+const QUIET_STEP: u64 = SAMPLE_RATE as u64 / 100;
+
+pub(crate) struct Stats {
+    pub frames: u64,
+    pub peaks: Vec<u8>,
+    pub audible: bool,
+}
+
+pub(crate) fn frame_count(path: &Path) -> Result<u64> {
+    let length = path.metadata()?.len();
+    ensure!(
+        length > 0 && length.is_multiple_of(2),
+        "empty or truncated PCM: {}",
+        path.display()
+    );
+    Ok(length / 2)
+}
+
+pub(crate) fn scan(path: &Path, max_bins: usize, cancel: &AtomicBool) -> Result<Stats> {
+    let frames = frame_count(path)?;
+    let bins = frames.min(max_bins as u64).max(1);
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut buffer = vec![0; CHUNK];
+    let mut peaks = Vec::with_capacity(bins as usize);
+    let mut peak_all = 0u32;
+    let mut sum_sq = 0u128;
+    for bin in 0..bins {
+        let mut remaining = ((u128::from(bin + 1) * u128::from(frames) / u128::from(bins))
+            - (u128::from(bin) * u128::from(frames) / u128::from(bins)))
+            as u64;
+        let mut peak = 0u32;
+        while remaining > 0 {
+            checkpoint(cancel)?;
+            let take = remaining.min((CHUNK / 2) as u64) as usize;
+            reader.read_exact(&mut buffer[..take * 2])?;
+            for pair in buffer[..take * 2].as_chunks::<2>().0 {
+                let value = i32::from(i16::from_le_bytes([pair[0], pair[1]])).unsigned_abs();
+                peak = peak.max(value);
+                sum_sq += u128::from(value) * u128::from(value);
+            }
+            remaining -= take as u64;
+        }
+        peak_all = peak_all.max(peak);
+        peaks.push(((peak * 255 + 16_384) / 32_768).min(255) as u8);
+    }
+    Ok(Stats {
+        frames,
+        peaks: if max_bins == 0 { vec![] } else { peaks },
+        audible: peak_all >= 32 && (peak_all >= 64 || sum_sq >= u128::from(frames) * 64),
+    })
+}
+
+/// Count naturally quiet edge blocks, matching Python's 10 ms RMS test.
+pub(crate) fn quiet_edge(path: &Path, limit: u64, tail: bool, cancel: &AtomicBool) -> Result<u64> {
+    let frames = frame_count(path)?;
+    let mut source = File::open(path)?;
+    let mut buffer = vec![0; QUIET_STEP as usize * 2];
+    let quiet_power = (32768.0 * 10.0_f64.powf(-46.0 / 20.0)).powi(2);
+    let mut quiet = 0;
+    while quiet < limit.min(frames) {
+        checkpoint(cancel)?;
+        let take = QUIET_STEP.min(frames - quiet);
+        let start = if tail { frames - quiet - take } else { quiet };
+        source.seek(SeekFrom::Start(start * 2))?;
+        source.read_exact(&mut buffer[..take as usize * 2])?;
+        let power: u64 = buffer[..take as usize * 2]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| {
+                let sample = i64::from(i16::from_le_bytes([pair[0], pair[1]]));
+                (sample * sample) as u64
+            })
+            .sum();
+        if power as f64 >= take as f64 * quiet_power {
+            break;
+        }
+        quiet += take;
+    }
+    Ok(quiet)
+}
+
+pub(crate) fn copy_pcm(path: &Path, output: &mut impl Write, cancel: &AtomicBool) -> Result<()> {
+    let mut reader = File::open(path)?;
+    let mut buffer = vec![0; CHUNK];
+    loop {
+        checkpoint(cancel)?;
+        let n = reader
+            .read(&mut buffer)
+            .with_context(|| format!("read {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        output.write_all(&buffer[..n])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn silence(frames: u64, output: &mut impl Write, cancel: &AtomicBool) -> Result<()> {
+    let mut bytes = frames.checked_mul(2).context("pause length overflow")?;
+    let buffer = [0; CHUNK];
+    while bytes > 0 {
+        checkpoint(cancel)?;
+        let n = bytes.min(CHUNK as u64) as usize;
+        output.write_all(&buffer[..n])?;
+        bytes -= n as u64;
+    }
+    Ok(())
+}

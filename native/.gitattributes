@@ -1,0 +1,15 @@
+# Embedded text participates in AI request digests and audio offsets.
+ui/samples/*.txt text eol=lf
+ui/samples/*.mp3 binary
+test-support/*.mp3 binary
+crates/script/src/*.tsv text eol=lf
+Cargo.lock text eol=lf
+# Preserve the model activation digest across Windows checkouts.
+worker/tts_worker.py -text whitespace=cr-at-eol
+worker/omni_presets.py -text whitespace=cr-at-eol
+worker/supertonic_spec.py -text whitespace=cr-at-eol
+worker/espeak_spec.py -text
+crates/app/tts/*.toml text eol=lf
+# Upstream notices are SHA-256 pinned to their original Git blob bytes.
+packaging/notices/*.txt -text -whitespace
+ui/fonts/*.OFL.txt -text -whitespace

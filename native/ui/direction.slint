@@ -1,0 +1,185 @@
+import { ScrollView } from "std-widgets.slint";
+import { Sk } from "sakuga.slint";
+import { Action } from "action.slint";
+import { ComboBox, CheckBox, TextEdit, LineEdit } from "controls.slint";
+import { Info } from "info.slint";
+
+export struct AddressValues { scope: int, first: string, second: string, note: string, approved: bool, present: bool, remove: bool, start: int, end: int, from: int, to: int }
+export struct DirectionValues { actor: int, listener: int, emotion: int, pause: int, changed-pauses: int, chapter: bool }
+export struct PauseItem { offset: int, level: int, label: string }
+component Label inherits Text {
+    color: Sk.line; font-size: 14px; font-weight: 700; vertical-alignment: center;
+}
+export component DirectionEditor inherits FocusScope {
+    in property <bool> en;
+    in property <bool> busy;
+    in property <bool> failed;
+    in property <string> status;
+    in property <string> chapter-name;
+    in property <string> passage;
+    in property <int> number;
+    in property <bool> dialogue;
+    in property <[string]> actors;
+    in property <[string]> listeners;
+    in property <DirectionValues> saved;
+    in-out property <DirectionValues> draft;
+    in property <bool> can-address;
+    in property <AddressValues> saved-address;
+    in-out property <AddressValues> address;
+    in property <[string]> passage-names;
+    in property <[int]> passage-starts;
+    in property <[int]> passage-ends;
+    in property <[PauseItem]> saved-pauses;
+    in-out property <[PauseItem]> pauses;
+    private property <bool> rules: root.saved-address.scope >= 0 && root.can-address;
+    out property <bool> dirty: root.rules ? root.address != root.saved-address : root.draft != root.saved;
+    callback operation(string);
+    private property <bool> short: self.height < 540px;
+    private property <bool> ready: !root.busy && root.actors.length > 0;
+    function save() { if root.ready && root.dirty {root.operation(root.rules ? "save-address" : "save-direction");} }
+    key-pressed(e) => {
+        if e.text == Key.Escape && !root.busy && !root.dirty {root.operation("cancel-direction"); return accept;}
+        if e.modifiers.control && (e.text == "s" || e.text == "S") {root.save(); return accept;}
+        return reject;
+    }
+    Rectangle { background: #f6f6fb; }
+    Rectangle {
+        width: min(810px, root.width - 36px); height: min(!root.rules && root.pauses.length > 0 ? 620px : 550px, root.height - 30px);
+        background: white; border-color: Sk.line; border-width: 2px; border-radius: 14px;
+        drop-shadow-offset-x: 4px; drop-shadow-offset-y: 5px; drop-shadow-color: Sk.soft;
+        VerticalLayout {
+            x: 0px; y: 0px; width: parent.width; height: parent.height;
+            padding: root.short ? 10px : 24px; spacing: root.short ? 4px : 14px;
+            HorizontalLayout { height: 34px; spacing: 8px;
+                Label { text: (root.en ? "Passage " : "Đoạn ") + root.number; font-size: 21px; }
+                Info { subject: root.en ? "Passage settings" : "Thiết lập đoạn";
+                    detail: root.en ? "Changes to speaker and listener apply to every edition. Affected machine translations need review. Saving creates a backup and keeps manual text." : "Thay đổi người nói và người nghe áp dụng cho mọi bản đọc. Bản dịch máy liên quan cần được duyệt lại. Khi lưu, Studio sao lưu và giữ nguyên lời đã sửa tay."; }
+                if root.can-address: Action { width: 135px; enabled: root.ready && !root.dirty;
+                    label: root.rules ? (root.en ? "Direction" : "Lời thoại") : (root.en ? "Address terms" : "Xưng hô");
+                    clicked => { root.operation(root.rules ? "address-close" : "address-passage"); }
+                }
+                Text { horizontal-stretch: 1; min-width: 0px; text: root.chapter-name; color: Sk.muted; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+            }
+            TextEdit { description: root.en ? "Passage text" : "Nội dung đoạn"; text: root.passage; read-only: true; font-size: 16px; wrap: word-wrap; }
+            if root.rules: VerticalLayout { spacing: root.short ? 4px : 10px;
+                HorizontalLayout { height: 36px; spacing: 8px;
+                    Label { min-width: 0px; horizontal-stretch: 1; overflow: elide;
+                        text: root.actors[root.saved.actor] + " → " + root.listeners[root.saved.listener]; }
+                    ComboBox { width: min(200px, root.width * 0.36); label: root.en ? "Rule scope" : "Phạm vi xưng hô";
+                        model: root.en ? ["Default", "From here on", "Scene"] : ["Mặc định", "Từ đây trở đi", "Cảnh"];
+                        enabled: root.ready && !root.dirty; controlled: true; current-index: root.saved-address.scope;
+                        picked(i) => {root.operation(i == 0 ? "address-default" : i == 1 ? "address-marker" : "address-passage");} }
+                    Info { subject: root.en ? "Address terms" : "Xưng hô";
+                        detail: root.en ? "Edit this speaker’s terms for this listener in the current translation. Approved scene rules take priority over the latest marker, then the default; narrower overlapping scenes win. Changes flag affected machine translations for review and keep manual text." : "Quy tắc chỉ áp dụng theo chiều mũi tên trong bản dịch này. Studio ưu tiên quy tắc đã duyệt cho cảnh, rồi đến mốc gần nhất và mặc định; cảnh hẹp hơn thắng khi chồng nhau. Khi đổi quy tắc, bản dịch máy liên quan cần duyệt lại. Lời sửa tay được giữ nguyên."; }
+                }
+                if root.address.scope == 2: HorizontalLayout { height: 36px; spacing: 8px;
+                    Label { min-width: 0px; text: root.en ? "Scene range" : "Phạm vi cảnh"; }
+                    ComboBox { width: min(190px, root.width * 0.28); label: root.en ? "From passage" : "Từ đoạn";
+                        placeholder: root.en ? "Custom range" : "Phạm vi tùy chỉnh";
+                        model: root.passage-names; enabled: root.ready && !root.address.remove && root.passage-names.length > 0;
+                        controlled: true; current-index: root.address.from;
+                        picked(i) => {
+                            root.address.from = i;
+                            root.address.start = root.passage-starts[i];
+                            if root.address.to <= i || root.address.end <= root.address.start {
+                                root.address.to = i;
+                                root.address.end = root.passage-ends[i];
+                            }
+                        } }
+                    Text { text: "→"; color: Sk.muted; vertical-alignment: center; }
+                    ComboBox { width: min(190px, root.width * 0.28); label: root.en ? "To passage" : "Đến đoạn";
+                        placeholder: root.en ? "Custom range" : "Phạm vi tùy chỉnh";
+                        model: root.passage-names; enabled: root.ready && !root.address.remove && root.passage-names.length > 0;
+                        controlled: true; current-index: root.address.to;
+                        picked(i) => {
+                            root.address.to = i;
+                            root.address.end = root.passage-ends[i];
+                            if root.address.from < 0 || root.address.start >= root.address.end {
+                                root.address.from = i;
+                                root.address.start = root.passage-starts[i];
+                            }
+                        } }
+                }
+                HorizontalLayout { height: 58px; spacing: 12px;
+                    VerticalLayout { Label { text: root.en ? "Self-reference" : "Từ xưng"; }
+                        LineEdit { enabled: root.ready && !root.address.remove; description: root.en ? "Self-reference" : "Từ xưng";
+                            text: root.address.first; edited(s) => {root.address.first = s;} } }
+                    VerticalLayout { Label { text: root.en ? "Address listener as" : "Từ gọi"; }
+                        LineEdit { enabled: root.ready && !root.address.remove; description: root.en ? "Address listener as" : "Từ gọi";
+                            text: root.address.second; edited(s) => {root.address.second = s;} } }
+                }
+                HorizontalLayout { height: 36px; spacing: 10px;
+                    Label { text: root.en ? "Note" : "Ghi chú"; }
+                    LineEdit { enabled: root.ready && !root.address.remove; description: root.en ? "Note" : "Ghi chú";
+                        text: root.address.note; edited(s) => {root.address.note = s;} }
+                }
+                HorizontalLayout { height: 30px; spacing: 16px; alignment: start;
+                    CheckBox { enabled: root.ready && !root.address.remove; text: root.en ? "Approved" : "Đã duyệt";
+                        controlled: true; checked: root.address.approved; toggled => { root.address.approved = !root.address.approved; } }
+                    if root.saved-address.present: CheckBox { enabled: root.ready && root.address.start == root.saved-address.start && root.address.end == root.saved-address.end; text: root.en ? "Delete this rule" : "Xóa quy tắc này";
+                        controlled: true; checked: root.address.remove; toggled => { root.address.remove = !root.address.remove; } }
+                }
+            }
+            if !root.rules: HorizontalLayout { spacing: 16px; height: root.short ? 61px : 69px;
+                VerticalLayout { spacing: 4px;
+                    Label { text: actor.label; }
+                    actor := ComboBox { enabled: root.ready; label: root.dialogue ? (root.en ? "Speaker" : "Người nói") : (root.en ? "Narrator" : "Người kể");
+                        model: root.actors; controlled: true; current-index: root.draft.actor; picked(i) => {root.draft.actor = i;} }
+                }
+                if root.dialogue: VerticalLayout { spacing: 4px;
+                    Label { text: root.en ? "Listener" : "Người nghe"; }
+                    ComboBox { enabled: root.ready; label: root.en ? "Listener" : "Người nghe"; model: root.listeners;
+                        controlled: true; current-index: root.draft.listener; picked(i) => {root.draft.listener = i;} }
+                }
+            }
+            if !root.rules: HorizontalLayout { height: root.short ? 62px : 69px; spacing: 16px;
+                if root.dialogue: VerticalLayout { spacing: 4px;
+                    HorizontalLayout { spacing: 6px; alignment: start;
+                        Label { text: root.en ? "Emotion" : "Cảm xúc"; }
+                        Info { subject: root.en ? "Emotion" : "Cảm xúc"; detail: root.en ? "OmniVoice uses a matching voice sample if available, then neutral or the base voice. An explicit emotion tag takes priority." : "OmniVoice ưu tiên mẫu cùng cảm xúc. Nếu thiếu, Studio dùng mẫu trung tính hoặc giọng gốc. Thẻ cảm xúc trong văn bản được ưu tiên."; }
+                    }
+                    ComboBox { enabled: root.ready; label: root.en ? "Emotion" : "Cảm xúc"; model: root.en ? ["Neutral","Happy","Sad","Angry"] : ["Trung tính","Vui","Buồn","Giận"];
+                        controlled: true; current-index: root.draft.emotion; picked(i) => {root.draft.emotion = i;} }
+                }
+                if !root.dialogue: HorizontalLayout { spacing: 4px; alignment: start;
+                    CheckBox { width: 156px; enabled: root.ready; text: root.en ? "Whole chapter" : "Cả chương"; checked: root.draft.chapter; controlled: true; toggled => {root.draft.chapter = !root.draft.chapter;} }
+                    Info { subject: root.en ? "Narrator scope" : "Phạm vi người kể"; detail: root.en ? "Set the narrator for narration and inner thoughts in this chapter. Dialogue and manual overrides keep their speakers." : "Áp dụng cho lời kể và độc thoại nội tâm trong chương. Lời thoại và các đoạn đã chỉnh vai thủ công được giữ nguyên."; }
+                }
+                VerticalLayout { spacing: 4px;
+                    HorizontalLayout { spacing: 6px; alignment: start;
+                        Label { text: root.en ? "Pause after passage" : "Nghỉ sau đoạn"; }
+                        Info { subject: root.en ? "Reading pause" : "Khoảng nghỉ"; detail: root.en ? "Adjust the gap before the next spoken passage in this edition. The minimum pause in Production still applies." : "Điều chỉnh khoảng nghỉ trước đoạn tiếp theo ở bản đọc này. Mức nghỉ tối thiểu trong Sản xuất vẫn áp dụng."; }
+                    }
+                    ComboBox { enabled: root.ready; label: root.en ? "Pause" : "Khoảng nghỉ"; model: root.en ? ["Automatic","Shorter","Longer"] : ["Tự động","Ngắn hơn","Dài hơn"];
+                        controlled: true; current-index: root.draft.pause; picked(i) => {root.draft.pause = i;} }
+                }
+            }
+            if !root.rules && root.pauses.length > 0: VerticalLayout { spacing: 4px;
+                HorizontalLayout { spacing: 6px; alignment: start;
+                    Label { text: root.en ? "Pauses inside passage" : "Nghỉ trong đoạn"; }
+                    Info { subject: root.en ? "Interior pauses" : "Nghỉ trong đoạn"; detail: root.en ? "Choose a gap between spoken phrases in this edition. The marker shows the break. Automatic removes the custom gap. The minimum pause in Production still applies." : "Chọn nhịp nghỉ giữa các cụm lời đọc trong bản này. Dấu ▸ cho biết vị trí. Tự động sẽ bỏ khoảng nghỉ tùy chỉnh. Mức nghỉ tối thiểu trong Sản xuất vẫn áp dụng."; }
+                }
+                ScrollView { height: min(root.short ? 42px : 88px, root.pauses.length * 42px); horizontal-scrollbar-policy: always-off;
+                    VerticalLayout { width: parent.width; spacing: 4px;
+                        for p[i] in root.pauses: HorizontalLayout { height: 40px; spacing: 8px;
+                            Text { min-width: 0px; horizontal-stretch: 1; text: p.label; color: Sk.muted; font-size: 13px; vertical-alignment: center; overflow: elide; }
+                            ComboBox { width: 124px; label: (root.en ? "Interior pause " : "Nghỉ trong đoạn ") + (i + 1);
+                                model: root.en ? ["Automatic", "Shorter", "Longer"] : ["Tự động", "Ngắn hơn", "Dài hơn"];
+                                enabled: root.ready; controlled: true; current-index: p.level;
+                                picked(level) => {
+                                    root.draft.changed-pauses += (level != root.saved-pauses[i].level ? 1 : 0) - (root.pauses[i].level != root.saved-pauses[i].level ? 1 : 0);
+                                    root.pauses[i].level = level;
+                                } }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout { height: 40px; spacing: 10px;
+                Text { min-width: 0px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; wrap: word-wrap; color: root.failed ? #a32145 : Sk.violet;
+                    text: root.busy || root.failed ? root.status : root.dirty ? (root.en ? "Unsaved changes" : "Chưa lưu") : ""; }
+                Action { width: 102px; enabled: !root.busy; label: root.dirty ? (root.en ? "Discard" : "Bỏ sửa") : (root.en ? "Back" : "Quay lại"); clicked => {root.operation("cancel-direction");} }
+                Action { width: 110px; primary: true; enabled: root.ready && root.dirty; label: root.en ? "Save" : "Lưu"; clicked => {root.save();} }
+            }
+        }
+    }
+}

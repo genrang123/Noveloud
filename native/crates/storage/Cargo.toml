@@ -1,0 +1,18 @@
+[package]
+name = "reader-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+reader-core.workspace = true
+reader-script = { path = "../script" }
+rusqlite = { workspace = true, features = ["backup"] }
+serde_json = "1"
+sha2 = "0.10"
+url = "2"
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

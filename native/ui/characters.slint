@@ -1,0 +1,141 @@
+import { Sk } from "sakuga.slint";
+import { Action } from "action.slint";
+import { Info, Hint } from "info.slint";
+import { ComboBox, LineEdit, TextEdit, CheckBox } from "controls.slint";
+
+export struct CharacterCard {
+    name: string, aliases: string, gender: int, traits: string, role: string, passages: int,
+}
+
+component Label inherits Text {
+    color: Sk.line; font-weight: 700; font-size: 14px; vertical-alignment: center;
+}
+
+export component Characters inherits FocusScope {
+    in property <bool> en;
+    in property <bool> busy;
+    in property <bool> editable;
+    in property <bool> failed;
+    in property <string> status;
+    in-out property <bool> saved;
+    in-out property <bool> merging;
+    in-out property <int> destination: -1;
+    in-out property <bool> confirmed;
+    private property <bool> valid-target: root.destination >= 0 && root.destination < root.names.length && root.destination != root.index;
+    function cancel-merge(){root.merging=false; root.confirmed=false; root.destination=-1; root.operation("clear-profile-error");}
+    in property <string> book;
+    in property <[string]> names;
+    in property <[CharacterCard]> cards;
+    in-out property <int> index: -1;
+    in-out property <string> name;
+    in-out property <string> aliases;
+    in-out property <int> gender;
+    in-out property <string> traits;
+    private property <bool> ready: index >= 0 && index < cards.length;
+    private property <bool> writable: ready && editable && !busy && !merging;
+    private property <CharacterCard> current: ready ? cards[index] : {name:"", aliases:"", gender:0, traits:"", role:"", passages:0};
+    out property <bool> dirty: ready && editable && (name != current.name || gender != current.gender || aliases != current.aliases || traits != current.traits);
+    private property <bool> short: self.height < 520px;
+    callback operation(string);
+    public function select-person(i:int) {
+        root.saved = false;
+        root.index = i;
+        root.name = root.current.name;
+        root.aliases = root.current.aliases;
+        root.traits = root.current.traits;
+        root.gender = root.current.gender;
+    }
+    function save() {
+        if root.writable && root.dirty { root.operation("save-person"); }
+    }
+    key-pressed(event) => {
+        if event.text == Key.Escape && root.merging && !root.busy {root.cancel-merge();return accept;}
+        if event.text == Key.Escape && !root.dirty && !root.busy { root.operation("close-directory"); return accept; }
+        if event.modifiers.control && (event.text == "s" || event.text == "S") { root.save(); return accept; }
+        return reject;
+    }
+    Rectangle { background: #f6f6fb; }
+    Rectangle {
+        width: min(860px, root.width - 36px); height: min(580px, root.height - 28px);
+        background: white; border-color: Sk.line; border-width: 2px; border-radius: 14px;
+        drop-shadow-offset-x: 4px; drop-shadow-offset-y: 5px; drop-shadow-color: Sk.soft;
+        VerticalLayout {
+            x: 0px; y: 0px; width: parent.width; height: parent.height;
+            padding: root.short ? 14px : 24px; spacing: root.short ? 7px : 12px;
+            HorizontalLayout { spacing: 10px; height: 38px;
+                Action { width: 100px; enabled: !root.busy && !root.dirty && !root.merging; label: root.en ? "‹ Reader" : "‹ Đọc sách"; clicked => {root.operation("close-directory");} }
+                Label { font-size: 21px; text: (root.en ? "Characters" : "Nhân vật") + "  ·  " + root.names.length; }
+                Info { subject: root.en ? "Character profiles" : "Hồ sơ nhân vật";
+                    detail: root.en ? "Changes apply to this book version. Saving creates a backup. The previous name becomes an alias. Manual casting keeps the original role key. No text or recordings are regenerated." : "Thay đổi áp dụng cho bản sách này. Khi lưu, ứng dụng tạo bản sao lưu và giữ tên cũ làm bí danh. Phân vai thủ công vẫn dùng khóa vai ban đầu. Văn bản và bản ghi âm được giữ nguyên."; }
+                Text { horizontal-stretch: 1; min-width: 0px; text: root.book; overflow: elide; color: Sk.muted; vertical-alignment: center; horizontal-alignment: right; }
+            }
+            Rectangle { height: 1px; background: Sk.border; }
+            if root.merging: VerticalLayout { spacing: root.short ? 8px : 14px;
+                HorizontalLayout { spacing: 6px; height: 28px; alignment: start;
+                    Label { text: root.en ? "Merge characters" : "Gộp nhân vật"; font-size: 18px; }
+                    Info { subject: root.en ? "Merge characters" : "Gộp nhân vật"; detail: root.en ? "The destination keeps its ID, name and cast key. The other name becomes an alias. Speaker, listener and narrator references move together. Conflicting voices block the merge. A backup is created before saving." : "Hồ sơ giữ lại sẽ giữ ID, tên và khóa vai. Tên còn lại trở thành bí danh. Người nói, người nghe và người kể được chuyển cùng nhau. Giọng xung đột sẽ chặn thao tác. Studio sao lưu trước khi gộp."; }
+                }
+                Label { text: (root.en ? "From · " : "Gộp từ · ") + root.current.name + "   ·   " + root.current.passages + (root.en ? " passages" : " đoạn"); overflow: elide; }
+                Label { text: root.en ? "Keep profile" : "Giữ hồ sơ"; }
+                ComboBox { label: root.en ? "Merge destination" : "Nhân vật giữ lại"; model: root.names; enabled: !root.busy; controlled: true; current-index: root.destination;
+                    picked(i) => {root.destination=i; root.confirmed=false; root.operation("clear-profile-error");} }
+                CheckBox { text: root.en ? "Confirm permanent merge" : "Xác nhận gộp vĩnh viễn"; checked <=> root.confirmed; enabled: !root.busy && root.valid-target; }
+                Text { vertical-stretch: 1; color: #a32145; wrap: word-wrap; overflow: elide; text: root.busy || root.failed ? root.status : root.index==root.destination ? (root.en ? "Choose two different characters" : "Hai nhân vật phải khác nhau") : ""; }
+                HorizontalLayout { height: 38px; spacing: 10px;
+                    Action { enabled: !root.busy; label: root.en ? "Cancel" : "Hủy"; clicked => {root.cancel-merge();} }
+                    Action { primary: true; enabled: !root.busy && root.confirmed && root.valid-target; label: root.en ? "Confirm merge" : "Xác nhận gộp"; clicked => {root.operation("merge-person");} }
+                }
+            }
+            if !root.merging: HorizontalLayout { spacing: 10px; height: 40px;
+                ComboBox { label: root.en ? "Character" : "Nhân vật"; enabled: !root.busy && !root.dirty;
+                    controlled: true; model: root.names; current-index: root.index; picked(i) => {root.select-person(i);} }
+                Label { text: root.current.passages + (root.en ? root.current.passages == 1 ? " passage" : " passages" : " đoạn"); color: Sk.violet; }
+                Action { width: 108px; enabled: !root.busy && !root.dirty; label: root.en ? "Reload" : "Tải lại"; clicked => { root.operation("directory"); } }
+            }
+            if !root.merging: HorizontalLayout { spacing: 16px; height: root.short ? 68px : 76px;
+                VerticalLayout { spacing: 4px; horizontal-stretch: 1;
+                    HorizontalLayout { spacing: 10px;
+                        Label { text: root.en ? "Name" : "Tên"; }
+                        Text { min-width: 0px; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; color: Sk.muted; font-size: 13px;
+                            text: root.current.name == root.current.role ? "" : (root.en ? "Cast key · " : "Khóa vai · ") + root.current.role; }
+                    }
+                    LineEdit { description: root.en ? "Character name" : "Tên nhân vật"; text <=> root.name; enabled: root.writable; }
+                }
+                VerticalLayout { width: 192px; spacing: 4px;
+                    Label { text: root.en ? "Gender" : "Giới tính"; }
+                    ComboBox { label: root.en ? "Gender" : "Giới tính"; current-index <=> root.gender; enabled: root.writable;
+                        model: root.en ? ["Unknown", "Male", "Female", "Other", "Nonbinary"] : ["Chưa rõ", "Nam", "Nữ", "Khác", "Phi nhị nguyên"]; }
+                }
+            }
+            if !root.merging: HorizontalLayout { spacing: 16px;
+                VerticalLayout { spacing: 5px; width: parent.width * 0.4;
+                    HorizontalLayout { height: 26px; spacing: 6px;
+                        Label { text: root.en ? "Aliases" : "Bí danh"; }
+                        Info { subject: root.en ? "Aliases" : "Bí danh";
+                            detail: root.en ? "Enter one alias per line. A name or alias belonging to a different character cannot be reused." : "Mỗi dòng một bí danh. Không dùng tên hoặc bí danh của nhân vật khác."; }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    TextEdit { description: root.en ? "Aliases" : "Bí danh"; text <=> root.aliases; read-only: !root.writable; wrap: word-wrap; }
+                }
+                VerticalLayout { spacing: 5px;
+                    Label { height: 26px; text: root.en ? "Traits" : "Đặc điểm"; }
+                    TextEdit { description: root.en ? "Traits" : "Đặc điểm"; text <=> root.traits; read-only: !root.writable; wrap: word-wrap; }
+                }
+            }
+            if !root.merging: HorizontalLayout { height: 40px; spacing: 10px;
+                if root.editable && root.names.length>1 && !root.dirty: Action { width: 112px; enabled: root.writable; label: root.en ? "Merge…" : "Gộp…"; clicked => {root.confirmed=false;root.destination=-1;root.merging=true;root.operation("clear-profile-error");} }
+                feedback := Text { min-width: 0px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide;
+                    color: root.failed ? #a32145 : root.dirty ? Sk.violet : Sk.muted;
+                    text: root.busy || (root.failed && (root.dirty || !root.ready)) ? root.status
+                        : root.dirty ? (root.en ? "Unsaved changes" : "Chưa lưu")
+                        : !root.editable ? (root.en ? "Read only" : "Chỉ đọc")
+                        : root.saved ? (root.en ? "Profile saved" : "Đã lưu hồ sơ") : "";
+                    over-status := TouchArea { }
+                    Hint { hovered: over-status.has-hover; detail: feedback.text; }
+                }
+                if root.editable: Action { width: 108px; enabled: root.dirty && !root.busy; label: root.en ? "Discard" : "Bỏ sửa"; clicked => {root.select-person(root.index); root.operation("clear-profile-error");} }
+                if root.editable: Action { width: 135px; primary: true; enabled: root.writable && root.dirty; label: root.en ? "Save profile" : "Lưu hồ sơ"; clicked => {root.save();} }
+            }
+        }
+    }
+}

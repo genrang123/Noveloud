@@ -1,0 +1,646 @@
+import { ScrollView } from "std-widgets.slint";
+import { Sk } from "sakuga.slint";
+import { ComboBox, LineEdit, TextEdit, CheckBox, ProgressIndicator, Status } from "controls.slint";
+import { Action } from "action.slint";
+import { Info } from "info.slint";
+
+component Label inherits Text {
+    color: #282241; font-size: 14px; font-weight: 600;
+    vertical-alignment: center; overflow: elide; min-width: 0px;
+}
+component Hint inherits Text {
+    color: #626078; font-size: 13px; wrap: word-wrap;
+    vertical-alignment: center; min-width: 0px;
+}
+component Pick inherits HorizontalLayout {
+    in property <string> value;
+    in property <string> label;
+    in property <bool> active;
+    callback clicked;
+    spacing: 12px; height: 40px;
+    Rectangle {
+        background: #f7f6fb; border-radius: 6px; horizontal-stretch: 1;
+        Text { x: 12px; width: parent.width - 24px; text: root.value; color: #423d60; overflow: elide; vertical-alignment: center; }
+    }
+    Action { width: 132px; enabled: root.active; label: root.label; clicked => {root.clicked();} }
+}
+
+component SpeechOptions inherits VerticalLayout {
+    in property <bool> en;
+    in property <bool> active;
+    in property <bool> synth;
+    in-out property <bool> stereo;
+    in-out property <bool> markup;
+    spacing: 6px;
+    HorizontalLayout { spacing: 16px;
+        CheckBox { enabled: root.active; switch: true; checked <=> root.stereo; text: "Stereo"; }
+        Info { subject: "Stereo"; detail: root.en ? "Duplicates the narration on both channels." : "Hai kênh phát cùng một lời đọc."; }
+        if root.synth: CheckBox { enabled: root.active; switch: true; checked <=> root.markup; text: root.en ? "Read SML tags" : "Dùng thẻ SML"; }
+        if root.synth: Info { subject: "SML"; detail: root.en ? "[break] adds 0.45 s, [pause] adds 1.3 s. Use [pause:2.5] for 2.5 s or [voice:ID]text[/voice] for a local voice. OmniVoice can use saved variants with [emotion:sadness]text[/emotion]." : "[break] nghỉ 0,45 giây, [pause] nghỉ 1,3 giây. Dùng [pause:2.5] để nghỉ 2,5 giây hoặc [voice:ID]lời đọc[/voice] để đổi giọng cục bộ. OmniVoice dùng mẫu cảm xúc đã lưu với [emotion:sadness]lời đọc[/emotion]."; }
+        Rectangle { horizontal-stretch: 1; }
+    }
+}
+
+export component Production inherits FocusScope {
+    in property <int> page;
+    changed busy => { if root.visible && !root.busy && !root.failed && root.progress >= 1 { Sk.hit("done", root.width - 105px, root.height - 44px, 72px); } }
+    in-out property <bool> en;
+    in property <bool> sample;
+    in property <bool> native-book;
+    in property <[string]> versions;
+    in-out property <bool> volume-mode;
+    in-out property <int> run-index;
+    in property <string> book;
+    in property <string> chapter;
+    in property <string> edition;
+    in property <[string]> language-list;
+    in-out property <int> source-index;
+    in-out property <int> target-index;
+    in property <[string]> engines;
+    in property <[string]> voices;
+    in property <[string]> history;
+    in-out property <int> append-language;
+    in property <string> sample-text;
+    in-out property <string> ai-url;
+    in-out property <string> ai-model;
+    in property <string> ai-file;
+    in property <string> edit-source;
+    in-out property <bool> copy-edits;
+    in-out property <bool> copy-directions;
+    in-out property <bool> send-address;
+    changed send-address => { root.reset-consent(); }
+    changed copy-directions => { root.send-address = false; root.reset-consent(); }
+    changed edit-source => {root.copy-directions = false; root.copy-edits = false; root.reset-consent();}
+    changed copy-edits => {root.ai-consent = false; root.confirm-rerun = false;}
+    in-out property <bool> current-library;
+    in property <bool> migrated;
+    in property <string> active-library;
+    in property <string> migration-summary;
+    in property <[string]> migration-libraries;
+    in-out property <int> migration-index;
+    in-out property <bool> migration-consent;
+    in-out property <bool> upgrade-copy;
+    changed source-index => {root.copy-directions = false; root.copy-edits = false; root.reset-consent();}
+    changed ai-file => {root.copy-directions = false; root.copy-edits = false; root.reset-consent();}
+    in-out property <bool> ai-schema;
+    in-out property <bool> ai-stream;
+    in-out property <bool> ai-credential;
+    in-out property <string> key-input;
+    in-out property <bool> confirm-key;
+    in-out property <bool> confirm-probe;
+    in-out property <string> tail-summary;
+    in-out property <bool> tail-consent;
+    in property <bool> tail-ready;
+    in property <bool> tail-retry;
+    in property <bool> tail-new;
+    function clear-tail() { root.tail-consent = false; root.tail-summary = ""; }
+    private property <bool> provider-open;
+    function clear-provider() { root.key-input = ""; root.confirm-key = false; root.confirm-probe = false; }
+    changed provider-open => { root.clear-provider(); }
+    changed key-input => {root.confirm-key = false;}
+    in-out property <bool> ai-consent;
+    in-out property <int> start-mode;
+    in-out property <bool> confirm-rerun;
+    in-out property <bool> analysis-only;
+    changed analysis-only => {root.reset-consent(); if root.analysis-only {root.auto-audio = false; root.copy-directions = false; root.copy-edits = false;} }
+    changed start-mode => {root.reset-consent(); if root.start-mode != 0 {root.analysis-only = false;} }
+    in-out property <bool> auto-audio;
+    in-out property <bool> retry-once;
+    in-out property <string> retry-label;
+    in property <bool> repair-request;
+    in property <bool> ai-series;
+    in-out property <bool> parallel-translation;
+    in-out property <bool> cast-consent;
+    in-out property <string> cast-retry;
+    function reset-cast() {root.cast-consent=false;root.cast-retry="";}
+    changed casting => {root.reset-cast();}
+    changed engine-index => {root.reset-cast();}
+    changed voice-id => {root.reset-cast();}
+    changed voices => {root.reset-cast();}
+    changed lock-cast => {root.reset-cast();}
+    changed reuse => {root.reset-cast();}
+    changed parallel-translation => {root.reset-consent();}
+    in-out property <bool> use-cover: true;
+    in-out property <int> pause-index;
+    in-out property <bool> lock-cast;
+    function reset-consent() {root.reset-cast(); root.clear-tail(); root.confirm-probe = false; root.confirm-rerun = false; root.ai-consent = false; root.retry-once = false; root.retry-label = "";}
+    changed ai-url => { root.reset-consent(); root.clear-provider(); root.ai-credential = false; }
+    changed ai-model => { root.reset-consent(); }
+    changed ai-schema => { root.reset-consent(); }
+    changed ai-stream => { root.reset-consent(); }
+    changed ai-credential => { root.reset-consent(); }
+    changed target-index => { root.copy-directions = false; root.copy-edits = false; root.reset-consent(); }
+    in-out property <bool> focus-casting;
+    changed page => { root.migration-consent = false; root.send-address = false; root.reset-cast(); root.clear-tail(); root.provider-open = false; root.clear-provider(); body.content-y = 0px; if root.page != 2 { root.focus-casting = false; } }
+    in property <bool> interruptible;
+    in-out property <bool> cuda;
+    in property <bool> bridge-enabled;
+    in-out property <bool> allow-text;
+    in-out property <bool> allow-controls;
+    in property <string> mcp-request;
+    in-out property <int> engine-index;
+    in-out property <string> voice-id;
+    in-out property <string> archive-label;
+    in-out property <string> voice-label;
+    in-out property <string> voice-text;
+    in-out property <string> voice-prompt;
+    in-out property <string> voice-reference;
+    in-out property <int> emotion-index;
+    private property <bool> local-omni: root.engine-index >= 0 && root.engine-index < root.engines.length && root.engines[root.engine-index] == "OmniVoice · Native";
+    private property <bool> designing;
+    in-out property <string> casting;
+    in-out property <int> scope-index;
+    in-out property <int> preview-row;
+    in-out property <int> format-index;
+    in-out property <bool> reuse;
+    in property <bool> busy;
+    in property <bool> paused;
+    in property <float> progress;
+    in property <string> progress-text;
+    in property <bool> failed;
+    in-out property <bool> stereo;
+    in-out property <bool> markup;
+    in-out property <bool> quick-markup;
+    in-out property <bool> quick-audio;
+    in-out property <int> quick-format;
+    in-out property <string> quick-voice;
+    in-out property <bool> pasting;
+    in-out property <string> pasted-text;
+    in property <[string]> import-errors;
+    in property <bool> has-pdf;
+    in-out property <bool> ocr-pdf;
+    in property <[string]> import-names;
+    in property <string> import-path;
+    in property <string> output-path;
+    in property <string> library-path;
+    in property <string> summary;
+    callback operation(string);
+    callback show-page(int);
+    status-width := Text {visible: false; font-weight: 700; font-size: 12px; text: root.progress-text;}
+    private property <bool> ready: !busy && chapter != "";
+    private property <bool> audio: format-index != 2 && format-index != 3;
+    private property <bool> can-cover: format-index == 0 || format-index == 1 || format-index == 5 || format-index == 6 || format-index == 9;
+    private property <length> gap: root.width < 860px ? 16px : 32px;
+    capture-key-pressed(e) => {
+        if e.text == Key.Escape && !root.busy { root.show-page(0); return accept; }
+        return reject;
+    }
+    Rectangle {
+        background: white;
+        VerticalLayout {
+            Rectangle {
+                height: 68px; background: #1e193b;
+                HorizontalLayout { padding-left: root.gap; padding-right: root.gap; spacing: 12px; alignment: center;
+                    VerticalLayout { alignment: center;
+                        Action { width: 106px; height: 36px; dark: true; enabled: !root.busy; label: root.en ? "‹  Reader" : "‹  Đọc sách"; clicked => {root.show-page(0);} }
+                    }
+                    if !root.sample: VerticalLayout { alignment: center;
+                        Action { width: 114px; height: 36px; dark: true; primary: root.page == 1; enabled: !root.busy; label: root.en ? "Import" : "Nhập sách"; clicked => {root.show-page(1);} }
+                    }
+                    VerticalLayout { alignment: center;
+                        Action { width: 130px; height: 36px; dark: true; primary: root.page == 2; enabled: !root.busy && root.book != ""; label: root.en ? "Production" : "Sản xuất"; clicked => {root.show-page(2);} }
+                    }
+                    VerticalLayout { alignment: center;
+                        Action { width: 112px; height: 36px; dark: true; primary: root.page == 3; enabled: !root.busy; label: root.en ? "Settings" : "Cài đặt"; clicked => {root.show-page(3);} }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    VerticalLayout { alignment: center;
+                        Action { width: 44px; height: 36px; dark: true; enabled: !root.busy; label: root.en ? "VI" : "EN"; clicked => {root.en = !root.en;} }
+                    }
+                }
+            }
+            body := ScrollView {
+                horizontal-scrollbar-policy: always-off; vertical-stretch: 1;
+                content-height: content.preferred-height;
+                content := VerticalLayout {
+                    width: min(body.visible-width, 850px); x: (body.visible-width - self.width)/2;
+                    height: self.preferred-height; padding: root.gap; spacing: 16px;
+                    Label { height: 36px; font-size: 23px; font-weight: 700;
+                        text: root.page == 7 ? (root.en ? "Welcome to Noveloud" : "Bắt đầu với Noveloud") : root.page == 1 ? (root.en ? "Import a book" : "Nhập sách mới") : root.page == 2 ? root.book : root.page == 4 ? (root.en ? "Analyze and translate" : "Phân tích và dịch") : (root.en ? "Studio settings" : "Cài đặt Studio");
+                    }
+                    if root.page == 7: VerticalLayout {
+                        spacing: 14px;
+                        Label { text: root.en ? "Interface language" : "Ngôn ngữ giao diện"; }
+                        HorizontalLayout { height: 38px; spacing: 12px;
+                            Action { primary: !root.en; enabled: !root.busy; label: "Tiếng Việt"; clicked => {root.en=false;} }
+                            Action { primary: root.en; enabled: !root.busy; label: "English"; clicked => {root.en=true;} }
+                        }
+                        Label { font-size: 18px; text: root.en ? "Listen to your first chapter" : "Nghe thử chương đầu tiên"; }
+                        Hint { text: root.en ? "Open the sample in English and press Play in the reader. The recording is included and works offline." : "Mở sách mẫu tiếng Việt rồi nhấn Phát trong trang đọc. Bản thu có sẵn và nghe được khi ngoại tuyến."; }
+                        Action { height: 42px; enabled: !root.busy; primary: true; label: root.en ? "Open the sample book" : "Mở sách mẫu"; clicked => {root.operation("welcome-sample");} }
+                        Label { font-size: 18px; text: root.en ? "Prepare your own audiobook" : "Chuẩn bị sách nói của bạn"; }
+                        Hint { text: root.en ? "Install a voice for the reading language. You can import and read books without installing a voice." : "Cài giọng cho ngôn ngữ bạn muốn nghe. Bạn vẫn có thể nhập và đọc sách khi chưa cài giọng."; }
+                        Action { height: 38px; enabled: !root.busy; label: root.en ? "Choose voices to install…" : "Chọn bộ giọng để cài…"; clicked => {root.operation("install-models");} }
+                        Hint { text: root.en ? "For character analysis or translation, choose an AI provider. You can set this up later in Settings." : "Nếu cần phân tích nhân vật hoặc dịch, hãy chọn nhà cung cấp AI. Bạn cũng có thể thiết lập sau trong Cài đặt."; }
+                        Action { height: 38px; enabled: !root.busy; label: root.en ? "Configure AI…" : "Cấu hình AI…"; clicked => {root.operation("welcome-ai");} }
+                    }
+                    if root.page == 1: VerticalLayout {
+                        spacing: 12px;
+                        HorizontalLayout { height: 40px;
+                            Action { tab: true; enabled: !root.busy; primary: !root.pasting; label: root.en ? "Book files" : "Tệp sách"; clicked => {root.pasting = false;} }
+                            Action { tab: true; enabled: !root.busy; primary: root.pasting; label: root.en ? "Paste text" : "Dán văn bản"; clicked => {root.pasting = true;} }
+                            if root.pasting: Info { subject: root.en ? "Paste text" : "Dán văn bản"; detail: root.en ? "Paste up to 1 MiB of text." : "Dán văn bản tối đa 1 MiB."; }
+                        }
+                        if root.pasting: TextEdit { height: 130px; enabled: !root.busy; text <=> root.pasted-text; placeholder-text: root.en ? "Text" : "Văn bản"; }
+                        if !root.pasting: VerticalLayout {spacing: 6px;
+                            HorizontalLayout {spacing: 10px; height: 40px;
+                                Pick { horizontal-stretch: 1; label: root.en ? "Choose files…" : "Chọn tệp…"; active: !root.busy; value: root.import-path == "" ? (root.en ? "Book files" : "Tệp sách") : root.import-path; clicked => {root.operation("source");} }
+                                Action {width: 150px; enabled: !root.busy; label: root.en ? "Choose folder…" : "Chọn thư mục…"; clicked => {root.operation("source-folder");}}
+                                Info { subject: root.en ? "File formats" : "Định dạng tệp"; detail: root.en ? "EPUB, PDF, TXT, RTF, DOCX, ODT, FB2, HTML, XHTML, unencrypted MOBI 6 (.mobi, .azw), ZIP and CBZ. One ZIP per book, with either chapters or images. Subfolders are skipped." : "EPUB, PDF, TXT, RTF, DOCX, ODT, FB2, HTML, XHTML, MOBI 6 không mã hóa (.mobi, .azw), ZIP và CBZ. Mỗi ZIP chứa chương hoặc ảnh của một sách. Bỏ qua thư mục con."; }
+                            }
+                            if root.import-names.length > 1: HorizontalLayout {spacing: 10px;
+                                Label {text: root.en ? "Review files" : "Xem danh sách";}
+                                ComboBox { label: root.en ? "Review files" : "Xem danh sách"; model: root.import-names;}
+                            }
+                            if root.has-pdf: HorizontalLayout { spacing: 6px; alignment: start;
+                                CheckBox { enabled: !root.busy; switch: true; checked <=> root.ocr-pdf; text: root.en ? "OCR all PDF pages" : "OCR tất cả trang PDF"; }
+                                Info { subject: "PDF OCR"; detail: root.en ? "Enable for scans or mixed pages. Leave off to use the embedded text." : "Bật cho bản quét hoặc sách xen kẽ trang ảnh và chữ. Tắt để lấy lớp chữ có sẵn."; }
+                            }
+                        }
+                        HorizontalLayout { spacing: 6px; alignment: start;
+                            CheckBox { enabled: !root.busy; switch: true; checked <=> root.quick-audio; text: root.en ? "Create audio directly" : "Tạo audio trực tiếp"; }
+                            Info { subject: root.en ? "Direct audio" : "Tạo audio trực tiếp"; detail: root.en ? "Reads the original without adding it to your library. Creates one file per book and keeps existing files. Speech clips stay cached locally." : "Đọc nguyên tác mà không thêm vào thư viện. Mỗi sách tạo một tệp mới. Studio giữ tệp cũ và lưu các đoạn giọng trong bộ nhớ đệm."; }
+                        }
+                        HorizontalLayout { spacing: 16px;
+                            VerticalLayout { spacing: 8px; horizontal-stretch: 1;
+                                HorizontalLayout { spacing: 6px; alignment: start;
+                                    Label { text: root.en ? "Source language" : "Ngôn ngữ gốc"; }
+                                    Info { subject: "Windows OCR"; detail: root.en ? "For scans and PNG, JPEG, BMP or TIFF images, choose a source language installed for Windows OCR." : "Với bản quét và ảnh PNG, JPEG, BMP, TIFF, chọn ngôn ngữ gốc đã có gói OCR trên Windows."; }
+                                }
+                                ComboBox { label: root.en ? "Source language" : "Ngôn ngữ gốc"; model: root.language-list; current-index <=> root.source-index; enabled: !root.busy; }
+                            }
+                            if root.quick-audio: VerticalLayout { spacing: 8px; horizontal-stretch: 1;
+                                Label { text: root.en ? "Output" : "Định dạng xuất"; }
+                                ComboBox { label: root.en ? "Output" : "Định dạng xuất"; enabled: !root.busy; model: ["MP3", "M4B", "WAV", "FLAC", "M4A", "OGG", "AAC", "MP4", "MOV", "WebM"]; current-index <=> root.quick-format; }
+                            }
+                            if !root.quick-audio: VerticalLayout { spacing: 8px; horizontal-stretch: 1;
+                                Label { text: root.en ? "Reading language" : "Ngôn ngữ bản đọc"; }
+                                ComboBox { label: root.en ? "Reading language" : "Ngôn ngữ bản đọc"; model: root.language-list; current-index <=> root.target-index; enabled: !root.busy; }
+                            }
+                        }
+                        if root.quick-audio: VerticalLayout { spacing: 8px;
+                            HorizontalLayout { spacing: 16px;
+                                VerticalLayout { spacing: 6px;
+                                    Label {text: root.en ? "Local speech engine · CPU" : "Bộ đọc cục bộ · CPU";}
+                                    ComboBox { label: root.en ? "Local speech engine" : "Bộ đọc cục bộ"; model: root.engines; enabled: !root.busy && root.engines.length > 0; current-index <=> root.engine-index;}
+                                }
+                                VerticalLayout { spacing: 6px;
+                                    Label {text: root.en ? "Voice ID" : "Mã giọng";}
+                                    LineEdit { description: root.en ? "Voice ID" : "Mã giọng"; enabled: !root.busy; text <=> root.quick-voice; placeholder-text: root.en ? "Automatic" : "Tự chọn";}
+                                }
+                            }
+                            SpeechOptions {en: root.en; active: !root.busy; synth: true; stereo <=> root.stereo; markup <=> root.quick-markup;}
+                            if root.engines.length == 0: HorizontalLayout {spacing: 6px; height: 36px;
+                                Action { enabled: !root.busy; label: root.en ? "Install TTS models…" : "Cài model TTS…"; clicked => {root.operation("install-models");} }
+                                Info { subject: "TTS"; detail: root.en ? "Install a TTS model in Settings first." : "Hãy cài model TTS trong Cài đặt trước."; }
+                            }
+                            Action {height: 34px;enabled: !root.busy;label: root.en ? "Open output folder" : "Mở thư mục kết quả";clicked => {root.operation("results");}}
+                        }
+                        for error in root.import-errors: Hint {text: error; color: #9b361c;}
+                        HorizontalLayout { spacing: 6px; alignment: start;
+                            Label { text: root.en ? "Separate native library" : "Thư viện riêng của bản Native"; }
+                            Info { subject: root.en ? "Native library" : "Thư viện Native"; detail: root.en ? "Import runs locally. A different reading language is saved as a preference. It does not send the book for translation." : "Nhập sách diễn ra trên máy. Nếu chọn ngôn ngữ khác, Studio chỉ lưu lựa chọn và chưa gửi sách đi dịch."; }
+                        }
+                        Hint { text: root.library-path; }
+                        HorizontalLayout { height: 40px; spacing: 12px;
+                            Action { label: root.en ? "Open native library" : "Mở thư viện Native"; enabled: !root.busy; clicked => {root.operation("library");} }
+                            Action { label: root.en ? "Create sample book" : "Tạo sách mẫu"; enabled: !root.busy; clicked => {root.operation("sample");} }
+                            Info { subject: root.en ? "Sample book" : "Sách mẫu"; detail: root.en ? "Create a sample in the interface language and press Play in the reader. The recording is included." : "Tạo sách mẫu theo ngôn ngữ giao diện rồi bấm Phát trong trang đọc sách. Mẫu đã có sẵn audio."; }
+                        }
+                    }
+                    if root.page == 2: VerticalLayout {
+                        spacing: 12px;
+                        Hint { text: root.edition + "   ·   " + root.chapter; overflow: elide; max-height: 44px; }
+                        HorizontalLayout { spacing: 16px;
+                            VerticalLayout { spacing: 8px;
+                                Label { text: root.en ? "Scope" : "Phạm vi"; }
+                                ComboBox { label: root.en ? "Scope" : "Phạm vi"; enabled: !root.busy; model: root.en ? ["This chapter", "This volume", "All included chapters"] : ["Chương hiện tại", "Tập hiện tại", "Tất cả chương đã chọn"]; current-index <=> root.scope-index; }
+                            }
+                            VerticalLayout { spacing: 8px;
+                                Label { text: root.en ? "Output" : "Định dạng xuất"; }
+                                ComboBox { label: root.en ? "Output" : "Định dạng xuất"; enabled: !root.busy; model: ["MP3", "M4B", "TXT", "TXT · " + (root.en ? "Bilingual" : "Song ngữ"), "WAV", "FLAC", "M4A", "OGG", "AAC", "MP4", "MOV", "WebM"]; current-index <=> root.format-index; }
+                            }
+                        }
+                        if root.audio: VerticalLayout { spacing: 10px;
+                            HorizontalLayout { spacing: 16px;
+                                VerticalLayout { spacing: 8px;
+                                    Label { text: root.en ? "Local speech engine" : "Bộ đọc cục bộ"; }
+                                    ComboBox { label: root.en ? "Local speech engine" : "Bộ đọc cục bộ"; model: root.engines; enabled: !root.busy && root.engines.length > 0; current-index <=> root.engine-index; }
+                                }
+                                VerticalLayout { spacing: 8px;
+                                    Label { text: root.en ? "Default voice ID" : "Mã giọng mặc định"; }
+                                    LineEdit { description: root.en ? "Default voice ID" : "Mã giọng mặc định"; enabled: !root.busy; placeholder-text: root.en ? "Automatic" : "Tự chọn"; text <=> root.voice-id; }
+                                }
+                            }
+                            if !root.reuse && root.engine-index >= 0 && root.engine-index < root.engines.length && (root.engines[root.engine-index] == "vieneu" || root.engines[root.engine-index] == "omnivoice" || root.local-omni): CheckBox { checked <=> root.cuda; enabled: !root.busy; text: root.en ? "Use NVIDIA GPU (CUDA)" : "Dùng GPU NVIDIA (CUDA)"; }
+                            if root.engines.length == 0: HorizontalLayout {spacing: 6px; height: 36px;
+                                Action { enabled: !root.busy; label: root.en ? "Install TTS models…" : "Cài model TTS…"; clicked => {root.operation("install-models");} }
+                                Info { subject: "TTS"; detail: root.en ? "Install a voice engine in Settings → Install more TTS models. You can still export text or merge existing audio." : "Vào Cài đặt → Cài thêm model TTS để chọn bộ đọc. Bạn vẫn có thể xuất văn bản hoặc ghép audio có sẵn."; }
+                            }
+                            if !root.reuse: HorizontalLayout { spacing: 12px;
+                                Action { width: 148px; height: 34px; enabled: root.ready && root.engines.length > 0; label: root.en ? "Load voices" : "Danh sách giọng"; clicked => { root.operation("voices"); } }
+                                ComboBox { label: root.en ? "Voices" : "Giọng đọc"; enabled: !root.busy && root.voices.length > 0; model: root.voices; current-index: -1; selected(v) => {root.voice-id = v;} }
+                            }
+                            HorizontalLayout { spacing: 6px; alignment: start;
+                                Label { text: root.en ? "Voice overrides" : "Phân vai"; }
+                                Info { subject: root.en ? "Cast" : "Phân vai"; detail: root.en ? "One speaker = voice ID per line. For renamed characters, use the cast key shown in Characters. Leave empty for a single voice." : "Mỗi dòng ghi Tên nhân vật = mã giọng. Nếu đã đổi tên, dùng khóa vai trong hồ sơ nhân vật. Để trống để dùng một giọng."; }
+                            }
+                            if !root.reuse && root.local-omni: VerticalLayout { spacing: 10px;
+                                if root.voice-id != "" && root.archive-label == "": Action { height: 34px; enabled: root.ready && !root.lock-cast; label: root.en ? "Archive selected voice…" : "Lưu trữ giọng đã chọn…"; clicked => {root.operation("archive-review");} }
+                                if root.archive-label != "": VerticalLayout {spacing: 6px;
+                                    Hint {color: #934c1b; text: root.archive-label + (root.en ? " · Remove this voice and its variants from the list?" : " · Đưa giọng này và các biến thể ra khỏi danh sách?");}
+                                    HorizontalLayout { spacing: 12px; height: 36px;
+                                        Action { enabled: root.ready && !root.lock-cast; label: root.en ? "Move to archive" : "Đưa vào lưu trữ"; clicked => {root.operation("archive-voice");} }
+                                        Action { enabled: !root.busy; label: root.en ? "Cancel" : "Hủy"; clicked => {root.archive-label = "";} }
+                                    }
+                                }
+                                HorizontalLayout { spacing: 6px; alignment: start;
+                                    CheckBox { enabled: !root.busy; switch: true; checked <=> root.designing; text: root.en ? "Create a local voice" : "Tạo giọng cục bộ"; }
+                                    Info { subject: root.en ? "Create voice" : "Tạo giọng"; detail: (root.en ? "Use a voice description or a 1–20 second WAV you have permission to use. Enter the exact transcript for a recording." : "Nhập mô tả giọng hoặc chọn WAV dài 1–20 giây mà bạn có quyền sử dụng. Với bản thu, nhập đúng lời trong mẫu.") + (root.en ? " Example — female, young adult, british accent." : " Ví dụ — female, young adult, british accent."); }
+                                }
+                                if root.designing: VerticalLayout { spacing: 10px;
+                                    LineEdit { enabled: !root.busy; text <=> root.voice-label; placeholder-text: root.en ? "Voice name" : "Tên giọng"; }
+                                    LineEdit { enabled: !root.busy; text <=> root.voice-text; placeholder-text: root.en ? "Sample text or transcript" : "Câu mẫu hoặc lời bản thu"; }
+                                    if root.voice-reference == "": LineEdit { enabled: !root.busy; text <=> root.voice-prompt; placeholder-text: root.en ? "Voice description" : "Mô tả giọng"; }
+                                    Pick { active: !root.busy; label: root.voice-reference == "" ? (root.en ? "Choose WAV…" : "Chọn WAV…") : (root.en ? "Clear WAV" : "Bỏ WAV"); value: root.voice-reference; clicked => {root.emotion-index = 0;root.operation(root.voice-reference == "" ? "reference" : "clear-reference");} }
+                                    if root.voice-reference != "": ComboBox { label: root.en ? "Voice variant" : "Biến thể giọng"; enabled: !root.busy; current-index <=> root.emotion-index; model: root.en ? ["New voice", "Add happy to selected voice", "Add sad to selected voice", "Add angry to selected voice"] : ["Giọng mới", "Thêm mẫu vui cho giọng đã chọn", "Thêm mẫu buồn cho giọng đã chọn", "Thêm mẫu giận cho giọng đã chọn"]; }
+                                    Action { height: 38px; enabled: root.ready && root.voice-label != "" && root.voice-text != "" && (root.voice-reference != "" || root.voice-prompt != "") && (root.emotion-index == 0 || root.voice-id != ""); label: root.en ? "Create and save voice" : "Tạo và lưu giọng"; clicked => { root.operation("create-voice"); } }
+                                }
+                            }
+                            TextEdit {
+                                enabled: !root.busy; height: 72px; text <=> root.casting;
+                                placeholder-text: root.en ? "Voice assignments" : "Danh sách phân vai";
+                                description: self.placeholder-text;
+                                init => { if root.focus-casting { self.focus(); root.focus-casting = false; } }
+                            }
+                            if !root.reuse: Action { height: 36px; enabled: root.ready && root.voices.length > 0 && !root.lock-cast; label: root.en ? "Fill missing roles from this chapter" : "Tự gán giọng cho vai còn trống trong chương"; clicked => {root.operation("auto-cast");} }
+                            if !root.sample && !root.reuse && root.voices.length > 0 && !root.lock-cast && root.ai-url != "" && root.ai-model != "": VerticalLayout { spacing: 6px;
+                                Hint { text: root.ai-model + " · " + root.ai-url + (root.en ? " · Sends missing role names and compatible voice labels only. Review the draft before saving." : " · Gửi tên vai còn trống và nhãn giọng tương thích. Kiểm tra bản nháp trước khi lưu."); }
+                                CheckBox { enabled: !root.busy; checked <=> root.cast-consent; text: root.cast-retry != "" ? root.cast-retry + (root.en ? " · Resend once and accept a possible duplicate charge" : " · Gửi lại một lần và chấp nhận có thể tính phí trùng") : (root.en ? "I approve an AI cast suggestion and possible API charges" : "Đồng ý gửi yêu cầu gợi ý giọng và trả phí API nếu có"); }
+                                Action { height: 36px; enabled: root.ready && root.cast-consent; label: root.en ? "Suggest voices with AI" : "Gợi ý giọng bằng AI"; clicked => {root.operation("suggest-cast");} }
+                            }
+                            if !root.reuse: HorizontalLayout { spacing: 8px; height: 36px;
+                                CheckBox { enabled: !root.busy; checked <=> root.lock-cast; text: root.en ? "Lock on save" : "Khóa khi lưu"; }
+                                Action { enabled: root.ready; label: root.en ? "Save cast" : "Lưu phân vai"; clicked => {root.operation("save-cast");} }
+                                Action { enabled: root.ready; label: root.en ? "Load cast" : "Mở phân vai"; clicked => {root.operation("load-cast");} }
+                                Action { enabled: root.ready; label: root.en ? "Unlock" : "Mở khóa"; clicked => {root.operation("unlock-cast");} }
+                            }
+                            HorizontalLayout { spacing: 10px;
+                                if root.can-cover: CheckBox { enabled: !root.busy; checked <=> root.use-cover; text: root.en ? "Embed cover if available" : "Kèm bìa nếu có"; }
+                                if !root.reuse: Label { text: root.en ? "Minimum pause" : "Nghỉ tối thiểu"; }
+                                if !root.reuse: ComboBox { label: root.en ? "Minimum pause" : "Nghỉ tối thiểu"; enabled: !root.busy; model: ["0 ms", "250 ms", "500 ms", "750 ms", "1000 ms"]; current-index <=> root.pause-index; }
+                            }
+                            SpeechOptions {en: root.en; active: !root.busy; synth: !root.reuse; stereo <=> root.stereo; markup <=> root.markup;}
+                            CheckBox { enabled: !root.busy; switch: true; checked <=> root.reuse; text: root.en ? "Merge existing chapter MP3s" : "Ghép MP3 chương có sẵn"; }
+                            if !root.reuse: HorizontalLayout { height: 34px; spacing: 12px;
+                                Action { width: 146px; label: root.en ? "Listen to sample" : "Nghe thử"; enabled: root.ready && root.engines.length > 0; clicked => {root.operation("preview");} }
+                                if root.preview-row >= 0: Hint {text: (root.en ? "Passage " : "Đoạn ") + (root.preview-row + 1);}
+                                Info { subject: root.en ? "Preview" : "Nghe thử"; detail: root.en ? "Plays the selected passage or the first one. Completed clips can be reused." : "Phát đoạn đã chọn hoặc đoạn đầu. Có thể dùng lại đoạn giọng đã tạo."; }
+                                Rectangle {horizontal-stretch: 1;}
+                                if root.preview-row >= 0: Action { width: 128px; enabled: !root.busy; label: root.en ? "First passage" : "Về đoạn đầu"; clicked => {root.preview-row = -1;} }
+                            }
+                        }
+                        HorizontalLayout { alignment: start; spacing: 6px;
+                            Label { text: root.en ? "Destination" : "Tệp đích"; }
+                            Info {subject: root.en ? "Export" : "Xuất tệp"; detail: root.en ? "Use a new file outside the library. Merging requires verified MP3s. To synthesize missing audio, turn off merging and choose a complete edition." : "Chọn tên mới ngoài thư viện. Chỉ ghép được MP3 đã xác minh. Để tạo audio còn thiếu, tắt ghép và chọn nguyên tác hoặc bản dịch đầy đủ.";}
+                        }
+                        Pick { label: root.en ? "Save as…" : "Lưu thành…"; active: !root.busy; value: root.output-path == "" ? (root.en ? "Output file" : "Tệp đầu ra") : root.output-path; clicked => {root.operation("destination");} }
+                    }
+                    if root.page == 4: VerticalLayout {
+                        spacing: 12px;
+                        HorizontalLayout { spacing: 12px; height: 38px;
+                            Action { enabled: !root.busy; label: root.en ? "Choose one or more volumes…" : "Chọn một hoặc nhiều tập…"; clicked => {root.operation("ai-file");} }
+                            Action { enabled: !root.busy; label: root.en ? "Use English sample" : "Dùng mẫu tiếng Anh"; clicked => {root.operation("ai-sample");} }
+                            Info { subject: root.en ? "API data" : "Dữ liệu gửi API"; detail: root.ai-file == "" ? (root.en ? "Only this English sample is sent for analysis and translation. Your open book stays on this computer." : "Studio chỉ gửi đoạn mẫu tiếng Anh dưới đây để phân tích và dịch. Sách bạn đang mở vẫn ở trên máy.") : (root.en ? "All included chapters, their titles and the character registry will be sent to this API. Studio creates a new book when all chapters finish." : "Studio sẽ gửi toàn bộ chương được chọn khi nhập, tiêu đề chương và danh sách nhân vật tới API này. Sách mới chỉ xuất hiện khi hoàn tất."); }
+                        }
+                        if root.native-book: Action { height: 36px; enabled: !root.busy; label: (root.en ? "Load original volumes · " : "Nạp các tập gốc · ") + root.book; clicked => {root.operation("ai-project");} }
+                        if root.ai-file != "": VerticalLayout { spacing: 8px;
+                            Label { text: root.en ? "Reading order · File · Chapters · Characters · Fingerprint" : "Thứ tự đọc · Tệp · Số chương · Số ký tự · Mã băm"; }
+                            Hint { text: root.ai-file; }
+                            if root.ai-series: Hint { color: #934c1b; text: root.en ? "These files form one new book, in the order shown. Separate runs for individual volumes are billed independently." : "Các tệp tạo thành một sách mới theo thứ tự trên. Phí phân tích từng tập trước đây được tính riêng."; }
+                            Label { text: root.en ? "Source language" : "Ngôn ngữ nguồn"; }
+                            ComboBox { label: root.en ? "Source language" : "Ngôn ngữ nguồn"; enabled: !root.busy; model: root.language-list; current-index <=> root.source-index; }
+                        }
+                        if root.ai-file == "": Label { height: 64px; wrap: word-wrap; text: root.sample-text; }
+                        if root.edit-source != "" && !root.analysis-only: VerticalLayout { spacing: 4px;
+                            HorizontalLayout { spacing: 6px; alignment: start;
+                                CheckBox { enabled: !root.busy; checked <=> root.copy-edits; text: root.en ? "Copy manual translations" : "Chép bản dịch sửa tay"; }
+                                Info { subject: root.en ? "Manual translations" : "Bản dịch sửa tay"; detail: root.en ? "Use the same file and languages. Edits stay on this computer and are copied after translation. API charges still apply. If passage boundaries change, the new book is not saved." : "Chọn đúng tệp và cặp ngôn ngữ. Bản sửa chỉ được chép trên máy sau khi dịch. API vẫn tính phí dịch. Nếu ranh giới đoạn đã sửa thay đổi, Studio dừng trước khi lưu sách mới."; }
+                            }
+                            if root.migrated: Hint { text: root.en ? "A new production keeps the WebApp copy separate. Only matching manual translations can transfer. Voices and directions stay in the copy." : "Lần chạy mới giữ riêng bản sao WebApp. Chỉ chuyển bản dịch sửa tay khớp nguồn. Giọng và chỉ dẫn vẫn ở bản sao."; }
+                            if !root.migrated: CheckBox { enabled: !root.busy; checked <=> root.copy-directions; text: root.en ? "Copy saved voices, role corrections and address rules" : "Chép giọng đã lưu, vai đã sửa và quy tắc xưng hô"; }
+                            if root.copy-directions: VerticalLayout { spacing: 4px;
+                                CheckBox { enabled: !root.busy; checked <=> root.send-address; text: root.en ? "Send approved address terms to the translation API" : "Gửi từ xưng hô đã duyệt cho API dịch"; }
+                                Hint { text: root.send-address ? (root.en ? "Only matching dialogue receives these terms. Notes stay local. Use Rerun translation for a finished book, or Continue with the same rules after an interruption." : "Chỉ gửi từ xưng và từ gọi cho lời thoại khớp vai. Ghi chú ở lại máy. Chọn Dịch lại nếu sách đã xong, hoặc Tiếp tục với cùng quy tắc sau khi gián đoạn.") : (root.en ? "Copied locally after translation. Check flagged lines before creating audio." : "Chép trên máy sau khi dịch. Kiểm tra các đoạn được đánh dấu trước khi tạo audio."); }
+                            }
+                            if root.copy-edits || root.copy-directions: Hint { text: (root.en ? "From · " : "Từ · ") + root.edit-source; }
+                        }
+                        HorizontalLayout { alignment: start; spacing: 6px;
+                            Label { text: root.en ? "API base URL" : "Địa chỉ API"; }
+                            Info {subject: "API"; detail: "https://api.example.org/v1";}
+                        }
+                        LineEdit { description: root.en ? "API base URL" : "Địa chỉ API"; enabled: !root.busy; text <=> root.ai-url; }
+                        HorizontalLayout { spacing: 12px;
+                            VerticalLayout { spacing: 6px;
+                                Label { text: root.en ? "Model ID" : "Mã mô hình"; }
+                                LineEdit { description: root.en ? "Model ID" : "Mã mô hình"; enabled: !root.busy; text <=> root.ai-model; }
+                            }
+                            VerticalLayout { spacing: 6px;
+                                Label { text: root.en ? "Reading language" : "Ngôn ngữ bản đọc"; }
+                                ComboBox { label: root.en ? "Reading language" : "Ngôn ngữ bản đọc"; enabled: !root.busy; model: root.language-list; current-index <=> root.target-index; }
+                            }
+                        }
+                        HorizontalLayout { spacing: 14px;
+                            CheckBox { enabled: !root.busy; checked <=> root.ai-schema; text: "JSON Schema"; }
+                            CheckBox { enabled: !root.busy; switch: true; checked <=> root.ai-stream; text: "Streaming (SSE)"; }
+                        }
+                        if root.book != "" && root.ai-file == "": VerticalLayout { spacing: 6px;
+                            Action { height: 36px; enabled: !root.busy && root.ai-url!="" && root.ai-model!=""; label: root.en ? "Check Python receipts offline" : "Kiểm tra biên nhận Python ngoại tuyến"; clicked => {root.operation("check-python");} }
+                            Hint { text: root.book + " · " + root.chapter; }
+                            if root.tail-summary == "": Action { height: 36px; enabled: !root.busy && root.ai-url!="" && root.ai-model!=""; label: root.en ? "Review missing translations on a Python copy" : "Xem nhóm dịch còn thiếu trên bản sao Python"; clicked => {root.operation("prepare-copy");} }
+                            if root.tail-summary != "": VerticalLayout { spacing: 8px;
+                                Action { height: 32px; enabled: !root.busy; label: root.en ? "Close Python continuation" : "Đóng phần tiếp tục bản sao Python"; clicked => {root.clear-tail(); root.ai-consent=false;} }
+                                Label { text: root.tail-summary; }
+                                if root.tail-ready && root.migrated: Action { height: 36px; primary: true; enabled: !root.busy; label: root.en ? "Fill missing translations in Native copy" : "Điền bản dịch còn thiếu vào bản sao Native"; clicked => {root.operation("apply-copy");} }
+                                if !root.tail-ready: Hint { text: root.en ? "Use a closed copy. The API receives one group and its context, including character details, glossary and manual translations. Keep the Native journal." : "Dùng bản sao đã đóng. API nhận một nhóm kèm ngữ cảnh, gồm thông tin nhân vật, thuật ngữ và bản dịch sửa tay. Hãy giữ nhật ký Native."; }
+                                if root.tail-new: Hint { color: #934c1b; text: root.en ? "New journal. Check for previous charges and missing receipts before sending." : "Nhật ký mới. Đối soát chi phí và biên nhận còn thiếu trước khi gửi."; }
+                                if !root.tail-ready: CheckBox { enabled: !root.busy; checked <=> root.tail-consent; text: root.tail-retry ? (root.en ? "Resend once and accept a possible duplicate charge" : "Gửi lại một lần và chấp nhận có thể tính phí trùng") : (root.en ? "I verified this copy and approve one paid request" : "Đã kiểm tra bản sao và đồng ý gửi một yêu cầu có phí"); }
+                                Action { height: 36px; enabled: !root.busy && (root.tail-ready || root.tail-consent); label: root.tail-ready ? (root.en ? "Save translated chapter as TXT…" : "Lưu chương dịch thành TXT…") : (root.en ? "Translate this group" : "Dịch nhóm này"); clicked => {root.operation("continue-copy");} }
+                            }
+                        }
+                        CheckBox { enabled: !root.busy; checked <=> root.ai-credential; text: root.en ? "Use the saved Windows key for this HTTPS address" : "Dùng khóa đã lưu trong Windows cho địa chỉ HTTPS này"; }
+                        HorizontalLayout { spacing: 12px; height: 36px;
+                            Action { enabled: !root.busy; label: root.provider-open ? (root.en ? "Close API settings" : "Đóng cài đặt API") : (root.en ? "API key and connection test" : "Khóa API và thử kết nối"); clicked => { root.provider-open = !root.provider-open; } }
+                            Action { enabled: !root.busy && root.ai-url != "" && root.ai-model != ""; label: root.en ? "Save provider settings" : "Lưu cấu hình API"; clicked => { root.operation("save-provider"); } }
+                        }
+                        if root.provider-open: VerticalLayout { spacing: 10px;
+                            Hint { text: root.en ? "Windows shares the key for this HTTPS address with Studio Web. Changing or deleting it affects both apps." : "Khóa của địa chỉ HTTPS này dùng chung với Studio Web. Thay hoặc xóa khóa sẽ ảnh hưởng cả hai ứng dụng."; }
+                            LineEdit { password: true; enabled: !root.busy; description: "API key"; placeholder-text: root.en ? "New API key" : "Khóa API mới"; text <=> root.key-input; }
+                            CheckBox { enabled: !root.busy; checked <=> root.confirm-key; text: root.key-input == "" ? (root.en ? "Delete the Windows key for this address" : "Xóa khóa Windows của địa chỉ này") : (root.en ? "Save or replace the Windows key for this address" : "Lưu hoặc thay khóa Windows của địa chỉ này"); }
+                            Action { height: 36px; enabled: !root.busy && root.confirm-key && root.ai-url != ""; label: root.key-input == "" ? (root.en ? "Delete key" : "Xóa khóa") : (root.en ? "Save key" : "Lưu khóa"); clicked => { root.operation(root.key-input == "" ? "delete-key" : "save-key"); } }
+                            CheckBox { enabled: !root.busy; checked <=> root.confirm-probe; text: root.en ? "Send one test without book text. API charges may apply." : "Gửi một yêu cầu thử không kèm nội dung sách. API có thể tính phí."; }
+                            Action { height: 36px; enabled: !root.busy && root.confirm-probe && root.ai-url != "" && root.ai-model != "" && root.key-input == ""; label: root.en ? "Test connection" : "Thử kết nối"; clicked => { root.operation("probe-ai"); } }
+                        }
+                        if root.start-mode == 0: HorizontalLayout { spacing: 6px; alignment: start;
+                            CheckBox {enabled: !root.busy; checked <=> root.analysis-only; text: root.en ? "Analysis only" : "Chỉ phân tích";}
+                            Info { subject: root.en ? "Analysis" : "Phân tích"; detail: root.en ? "Saves the script for later translation." : "Lưu kịch bản để dịch sau."; }
+                        }
+                        if !root.analysis-only && root.ai-file != "" && root.target-index != root.source-index: CheckBox { enabled: !root.busy; checked <=> root.parallel-translation; text: root.en ? "After analysis, translate up to two chapters at once" : "Sau khi phân tích, dịch đồng thời tối đa hai chương"; }
+                        if !root.analysis-only: CheckBox { enabled: !root.busy && root.engines.length > 0; switch: true; checked <=> root.auto-audio; text: root.en ? "Create a single-voice M4B after analysis and translation" : "Tạo M4B một giọng sau khi phân tích và dịch"; }
+                        if root.auto-audio: HorizontalLayout { spacing: 12px;
+                            ComboBox { label: root.en ? "Local speech engine" : "Bộ đọc cục bộ"; model: root.engines; enabled: !root.busy; current-index <=> root.engine-index; }
+                            if root.engine-index >= 0 && root.engine-index < root.engines.length && (root.engines[root.engine-index] == "vieneu" || root.engines[root.engine-index] == "omnivoice" || root.local-omni): CheckBox { checked <=> root.cuda; enabled: !root.busy; text: "NVIDIA CUDA"; }
+                        }
+                        HorizontalLayout { spacing: 6px; alignment: start;
+                            Label {text: root.en ? "Production" : "Lần sản xuất";}
+                            Info { subject: root.en ? "Production" : "Lần sản xuất"; detail: root.start-mode == 0 ? (root.en ? "Continue reuses completed steps. A request with an unknown outcome stops the trial. Changing endpoints or models cannot bypass this check." : "Tiếp tục dùng lại các bước đã xong. Nếu chưa rõ kết quả, Studio dừng. Đổi địa chỉ hoặc mô hình cũng không tự gửi lại.") : (root.en ? "Requires a finished run. Creates a separate book from the original file. Manual edits stay in the previous book." : "Cần một lần chạy đã hoàn tất. Studio tạo sách riêng từ tệp gốc. Bản sửa tay vẫn ở sách trước."); }
+                        }
+                        ComboBox { label: root.en ? "Production" : "Sản xuất"; enabled: !root.busy; current-index <=> root.start-mode; model: root.en ? ["Start or continue", "Translate again", "Analyze and translate again", "Run all steps again"] : ["Bắt đầu hoặc tiếp tục", "Dịch lại", "Phân tích và dịch lại", "Chạy lại từ đầu"]; }
+                        if root.start-mode != 0: CheckBox {enabled: !root.busy; checked <=> root.confirm-rerun; text: root.en ? "I approve repeat charges for the selected steps" : "Tôi đồng ý trả phí lại cho các bước đã chọn";}
+                        if root.retry-label != "": VerticalLayout { spacing: 8px;
+                            Hint { color: #934c1b; text: root.retry-label + (root.repair-request ? (root.en ? " · Repair roles or evidence using up to six source sentences, or resolve up to four boundaries with three sentences each." : " · Sửa vai hoặc bằng chứng với tối đa sáu câu gốc, hoặc xác định tối đa bốn ranh giới với ba câu mỗi chỗ.") : ""); }
+                            CheckBox { enabled: !root.busy; checked <=> root.retry-once;
+                                text: root.repair-request ? (root.en ? "Approve one AI repair and possible extra charges" : "Đồng ý sửa kịch bản bằng AI một lần và trả phí nếu có")
+                                    : (root.en ? "Approve one resend and possible duplicate charge" : "Đồng ý gửi lại một lần và có thể bị tính phí lần nữa");
+                            }
+                        }
+                        if root.tail-summary == "": CheckBox { enabled: !root.busy; checked <=> root.ai-consent; text: root.ai-file != "" ? (root.en ? "Send chapters, titles and cast. I accept possible API charges." : "Đồng ý gửi chương, tiêu đề, nhân vật và trả phí API nếu có.") : root.en ? "I agree to send the sample and accept possible API charges." : "Tôi đồng ý gửi mẫu và chấp nhận chi phí API có thể phát sinh."; }
+                    }
+                    if root.page == 3: VerticalLayout { spacing: 14px;
+                        if !root.sample: VerticalLayout { spacing: 8px;
+                            Label { text: root.en ? "Library" : "Thư viện"; }
+                            if root.active-library != "" && root.migration-summary == "": Hint { text: root.active-library; }
+                            if root.migrated: Hint { text: root.en ? "Editable Native copy. The original WebApp library and its backup stay separate." : "Bản sao Native có thể chỉnh sửa. Thư viện WebApp và bản sao lưu được giữ riêng."; }
+                            if !root.native-book && root.book != "" && root.migration-summary == "": Action { height: 38px; enabled: !root.busy; label: root.en ? "Review WebApp library for copying" : "Kiểm tra thư viện WebApp để chuyển"; clicked => {root.operation("review-library");} }
+                            if root.migration-summary != "": VerticalLayout { spacing: 8px;
+                                Hint { text: root.migration-summary; }
+                                Hint { text: root.en ? "Studio copies every file in this folder, including private data. It keeps a verified backup and upgrades a separate copy. No AI requests. Check voices and audio before switching." : "Studio chép toàn bộ thư mục, gồm cả dữ liệu riêng tư. Bản sao lưu đã xác minh được giữ riêng, chỉ bản làm việc được nâng cấp. Không gọi AI. Hãy kiểm tra giọng và audio trước khi chuyển hẳn."; }
+                                CheckBox { enabled: !root.busy; checked <=> root.migration-consent; text: root.en ? "WebApp is closed. Copy this library to Native." : "Tôi đã đóng WebApp và muốn sao chép thư viện này."; }
+                                HorizontalLayout { height: 38px; spacing: 10px;
+                                    Action { enabled: !root.busy; label: root.en ? "Cancel" : "Hủy"; clicked => { root.operation("cancel-migration"); } }
+                                    Action { primary: true; enabled: !root.busy && root.migration-consent; label: root.en ? "Create Native copy" : "Tạo bản sao Native"; clicked => { root.operation("migrate-library"); } }
+                                }
+                            }
+                            if root.migration-libraries.length > 0: HorizontalLayout { height: 38px; spacing: 10px;
+                                ComboBox { enabled: !root.busy; model: root.migration-libraries; label: root.en ? "Migrated libraries" : "Thư viện đã chuyển"; current-index <=> root.migration-index; }
+                                Action { width: 174px; enabled: !root.busy; label: root.en ? "Open Native copy" : "Mở bản đã chuyển"; clicked => { root.operation("open-migration"); } }
+                            }
+                            if root.native-book: Action { height: 36px; enabled: !root.busy; label: root.en ? "Open this library on startup" : "Mở thư viện này khi khởi động"; clicked => { root.operation("startup-library"); } }
+                        }
+                        if root.sample || root.native-book: VerticalLayout { spacing: 10px;
+                            HorizontalLayout { spacing: 6px; alignment: start;
+                                Label { text: (root.en ? "Versions · " : "Phiên bản · ") + root.book; }
+                                Info { subject: (root.en ? "Versions · " : "Phiên bản · ") + root.book; detail: root.en ? "A new version starts with source text. Switch back to the previous version to see its translations and audio." : "Bản mới bắt đầu từ nguyên tác. Chuyển về bản trước để xem bản dịch và audio đã lưu."; }
+                            }
+                            HorizontalLayout { spacing: 12px;
+                                CheckBox { enabled: !root.busy; checked <=> root.volume-mode; text: root.en ? "Current volume only" : "Chỉ tập hiện tại"; toggled => {root.operation("version-list");} }
+                                Action { enabled: !root.busy; width: 132px; label: root.en ? "List versions" : "Xem các bản"; clicked => {root.operation("version-list");} }
+                                ComboBox { label: root.en ? "Version" : "Phiên bản"; enabled: !root.busy && root.versions.length > 0; model: root.versions; current-index <=> root.run-index; }
+                            }
+                            if root.sample || root.migrated: Action { height: 36px; enabled: root.ready; label: root.en ? "Archive current MP3 export" : "Lưu trữ bản MP3 ghép hiện tại"; clicked => {root.operation("archive-demo");} }
+                            HorizontalLayout { spacing: 12px;
+                                Action { enabled: !root.busy && root.versions.length > 0; label: root.en ? "Switch" : "Chuyển bản"; clicked => {root.operation("version-switch");} }
+                                Action { enabled: !root.busy && root.versions.length > 0; label: root.en ? "Make main" : "Đặt làm bản chính"; clicked => {root.operation("version-main");} }
+                                Action { enabled: !root.busy && root.versions.length > 0; label: root.en ? "Create version" : "Tạo bản mới"; clicked => {root.operation("version-create");} }
+                            }
+                        }
+                        HorizontalLayout { alignment: start; spacing: 6px;
+                            Label { text: root.en ? "Local workspace" : "Không gian làm việc cục bộ"; }
+                            Info { subject: "TTS"; detail: root.en ? "The hardware check estimates model downloads only. Python and dependencies are separate." : "Khi kiểm tra máy, dung lượng ước tính chỉ gồm model, chưa gồm Python và thư viện."; }
+                        }
+                        Hint { text: root.library-path; }
+                        Hint { text: root.summary; }
+                        Action { height: 38px; primary: true; enabled: !root.busy; label: root.en ? "Install more TTS models" : "Cài thêm model TTS"; clicked => { root.operation("install-models"); } }
+                        if root.native-book && !root.sample: HorizontalLayout { spacing: 10px; height: 38px;
+                            Label { text: root.en ? "New volume language" : "Ngôn ngữ tập mới"; }
+                            Info { subject: root.en ? "Append volume" : "Thêm tập"; detail: root.en ? "EPUB, text PDF, TXT, MOBI 6, AZW, RTF, DOCX, ODT, FB2, HTML and XHTML. Automatic uses EPUB metadata when available. Other files keep an unknown language until set." : "EPUB, PDF có chữ, TXT, MOBI 6, AZW, RTF, DOCX, ODT, FB2, HTML và XHTML. Tự động lấy ngôn ngữ từ thông tin EPUB nếu có. Tệp khác sẽ lưu ngôn ngữ chưa xác định."; }
+                            ComboBox { enabled: root.ready; label: root.en ? "New volume language" : "Ngôn ngữ tập mới"; model: [root.en ? "Automatic" : "Tự động", "VI", "EN", "ZH", "JA", "KO", "FR", "DE", "ES", "IT", "PT", "RU", "HI", "TH", "ID"]; current-index <=> root.append-language; }
+                        }
+                        HorizontalLayout { spacing: 10px; height: 38px;
+                            Action { enabled: !root.busy; label: root.en ? "Check hardware and models" : "Kiểm tra máy và bộ đọc"; clicked => {root.operation("hardware");} }
+                            if root.sample || root.native-book: Action { enabled: root.ready; label: root.sample ? (root.en ? "Append TXT volume…" : "Thêm tập TXT…") : (root.en ? "Append volume…" : "Thêm tập…"); clicked => {root.operation("append-demo");} }
+                            if root.sample || root.native-book: Action { enabled: root.ready; label: root.en ? "Recover append" : "Khôi phục thêm tập"; clicked => {root.operation("recover-append");} }
+                        }
+                        if root.engines.length > 0: Action { height: 36px; enabled: !root.busy; label: root.en ? "Verify installed model files locally" : "Xác minh tệp model đã cài trên máy"; clicked => {root.operation("verify-models");} }
+                        HorizontalLayout { spacing: 6px; alignment: start;
+                            Label { text: root.en ? "Reading preferences" : "Tùy chọn đọc"; }
+                            Info { subject: root.en ? "Reading preferences" : "Tùy chọn đọc"; detail: root.en ? "Save the interface language, text size, auto-scroll and production defaults on this computer." : "Lưu ngôn ngữ giao diện, cỡ chữ, tự cuộn và lựa chọn sản xuất trên máy này."; }
+                        }
+                        CheckBox {switch: true; controlled: true; enabled: !Sk.system-reduced; checked: Sk.reduced; toggled => { Sk.quiet = !Sk.quiet; } text: root.en ? "Reduce motion" : "Giảm chuyển động"; }
+                        if !root.sample: Action { width: 196px; height: 38px; label: root.en ? "Getting started" : "Hướng dẫn ban đầu"; enabled: !root.busy; clicked => {root.show-page(7);} }
+                        Action { width: 196px; height: 38px; label: root.en ? "Save preferences" : "Lưu tùy chọn"; clicked => {root.operation("preferences");} }
+                        HorizontalLayout { spacing: 6px; alignment: start;
+                            Label { text: root.en ? "Backup and restore" : "Sao lưu và khôi phục"; }
+                            Info { subject: root.en ? "Backup and restore" : "Sao lưu và khôi phục"; detail: root.en ? "Default backup covers Native Books. Restore always creates a new folder." : "Mặc định sao lưu thư mục Books của Native. Khôi phục luôn tạo thư mục mới."; }
+                        }
+                        CheckBox { enabled: !root.busy; checked <=> root.current-library; text: root.en ? "Back up the currently open library instead" : "Sao lưu thư viện đang mở thay cho Books"; }
+                        if !root.sample: CheckBox { enabled: !root.busy; checked <=> root.upgrade-copy; text: root.en ? "Upgrade the restored copy to v12" : "Nâng cấp bản khôi phục lên v12"; }
+                        HorizontalLayout { spacing: 12px;
+                            Action { height: 38px; enabled: !root.busy; label: root.en ? "Back up…" : "Sao lưu…"; clicked => {root.operation("backup");} }
+                            Action { height: 38px; enabled: !root.busy && !root.sample; label: root.en ? "Restore…" : "Khôi phục…"; clicked => {root.operation("restore");} }
+                        }
+                        if !root.sample: HorizontalLayout { spacing: 6px; alignment: start;
+                            Action { height: 38px; enabled: !root.busy && root.ai-file == ""; label: root.en ? "Back up entire Native workspace…" : "Sao lưu toàn bộ dữ liệu Native…"; clicked => {root.operation("backup-workspace");} }
+                            Info { subject: root.en ? "Full backup" : "Sao lưu toàn bộ"; detail: root.ai-file == "" ? (root.en ? "A full workspace copy also contains private voice samples, AI replies, checkpoints, and cached audio. Keep it safe. Restoring creates a separate copy." : "Bản sao toàn bộ có cả mẫu giọng riêng tư, phản hồi AI, điểm tiếp tục và audio đã tạo. Hãy lưu ở nơi an toàn. Khôi phục sẽ tạo thư mục riêng.") : (root.en ? "Clear the selected AI file before making a full copy." : "Bỏ chọn tệp AI trước khi sao lưu toàn bộ."); }
+                        }
+                        if !root.sample: Action { width: 226px; height: 38px; enabled: !root.busy; label: root.en ? "Analyze and translate" : "Phân tích và dịch"; clicked => {root.show-page(4);} }
+                        HorizontalLayout { spacing: 6px; alignment: start;
+                            Label { text: root.en ? "AI usage" : "Lịch sử sử dụng AI"; }
+                            Info { subject: root.en ? "AI usage" : "Lịch sử sử dụng AI"; detail: root.en ? "A + marks a partial count. — means unreported. Cache and reasoning are already included in input and output." : "Dấu + chỉ số liệu chưa đủ. Dấu — là chưa có số liệu. Cache đã tính trong đầu vào, suy luận đã tính trong đầu ra."; }
+                        }
+                        Action { height: 36px; enabled: !root.busy; label: root.en ? "Native totals by production" : "Tổng token theo lần sản xuất Native"; clicked => {root.operation("native-productions");} }
+                        HorizontalLayout { spacing: 12px; height: 38px;
+                            Action { enabled: !root.busy; label: root.en ? "Library usage" : "Token của thư viện"; clicked => {root.operation("history");} }
+                            Action { enabled: !root.busy; label: root.en ? "Native AI requests" : "Lần gửi AI của Native"; clicked => {root.operation("native-history");} }
+                        }
+                        for line in root.history: Hint { text: line; }
+                        HorizontalLayout { spacing: 6px; alignment: start;
+                            Label { text: "MCP"; }
+                            Info { subject: "MCP"; detail: root.en ? "Allow tools on this Windows account to read titles, job status and library token usage until Studio closes or the library changes. Text and job controls need separate opt-ins here and in the MCP adapter." : "Cho công cụ cùng tài khoản Windows đọc tiêu đề, trạng thái tác vụ và lịch sử token đến khi đổi thư viện hoặc đóng Studio. Quyền đọc sách và điều khiển tác vụ cần bật riêng tại đây và trong adapter MCP."; }
+                        }
+                        HorizontalLayout { spacing: 6px; alignment: start;
+                            CheckBox { enabled: root.ready && !root.bridge-enabled; checked <=> root.allow-text; text: root.en ? "Also allow reading this book’s text" : "Cho phép đọc cả nội dung sách này"; }
+                            Info { subject: root.en ? "Text permission" : "Quyền đọc sách"; detail: root.en ? "Includes all selected chapters and original text. Switching book or edition turns off MCP." : "Phạm vi gồm toàn bộ chương đã chọn và nguyên tác. Đổi sách hoặc bản đọc sẽ tắt MCP."; }
+                        }
+                        HorizontalLayout { spacing: 6px; alignment: start;
+                            CheckBox { enabled: root.ready && !root.bridge-enabled; checked <=> root.allow-controls; text: root.en ? "Also allow pausing, resuming and local audio jobs" : "Cho phép tạm dừng, tiếp tục và tạo audio cục bộ"; }
+                            Info { subject: root.en ? "Control permission" : "Quyền điều khiển"; detail: root.en ? "Only this book and edition. Pauses and resumes the same live job; local synthesis or merge runs only after you approve it here. Never sends books to AI or authorizes paid API calls." : "Chỉ sách và bản đọc này. Tạm dừng và tiếp tục đúng tác vụ đang chạy; tạo hoặc ghép audio cục bộ chỉ chạy sau khi bạn duyệt tại đây. Không gửi sách tới AI và không duyệt chi phí API."; }
+                        }
+                        if root.allow-text || root.allow-controls: Hint {color: #934c1b; text: root.book + " · " + root.edition;}
+                        if root.mcp-request != "": VerticalLayout { spacing: 8px;
+                            Hint { color: #934c1b; text: root.mcp-request; }
+                            HorizontalLayout { spacing: 12px; height: 36px;
+                                Action { enabled: !root.busy; label: root.en ? "Approve once" : "Duyệt một lần"; clicked => {root.operation("mcp-approve");} }
+                                Action { width: 100px; label: root.en ? "Deny" : "Từ chối"; clicked => {root.operation("mcp-deny");} }
+                            }
+                        }
+                        Action { width: 196px; height: 38px; enabled: !root.busy; label: root.bridge-enabled ? (root.en ? "Disable MCP" : "Tắt MCP") : (root.en ? "Enable MCP" : "Bật MCP"); clicked => {root.operation("bridge");} }
+                        Action { width: 196px; height: 38px; label: root.en ? "Open output folder" : "Mở thư mục kết quả"; clicked => {root.operation("results");} }
+                    }
+                }
+            }
+            Rectangle { height: 1px; background: #dedce9; }
+            Rectangle {
+                height: 94px; background: #f8f8fc;
+                VerticalLayout { padding: 12px; padding-left: root.gap; padding-right: root.gap; spacing: 8px;
+                    if root.busy: ProgressIndicator { progress: root.progress; indeterminate: root.progress <= 0; }
+                    HorizontalLayout { spacing: 10px;
+                        if root.failed || root.busy || status-width.preferred-width > root.width - 320px: Hint { color: root.failed ? #9b361c : #423d60; text: root.progress-text; overflow: elide; }
+                        if !root.failed && !root.busy && root.progress-text != "" && status-width.preferred-width <= root.width - 320px: Status { text: root.progress-text; }
+                        if !root.busy && !root.failed && status-width.preferred-width <= root.width - 320px: Rectangle {horizontal-stretch: 1;}
+                        if root.busy && root.interruptible: Action { width: 116px; height: 40px; label: root.paused ? (root.en ? "Resume" : "Tiếp tục") : (root.en ? "Pause" : "Tạm dừng"); clicked => {root.operation("pause");} }
+                        if root.busy && root.interruptible: Action { width: 80px; height: 40px; label: root.en ? "Cancel" : "Hủy"; clicked => {root.operation("cancel");} }
+                        if !root.busy && root.page == 4: Action { width: 182px; height: 42px; primary: true; enabled: root.tail-summary == "" && root.ai-consent && (root.start-mode == 0 || root.confirm-rerun) && (root.retry-label == "" || root.retry-once) && root.ai-url != "" && root.ai-model != ""; label: root.start-mode == 0 ? (root.en ? "Start / Continue" : "Chạy / Tiếp tục") : (root.en ? "Run again" : "Chạy lại"); clicked => {root.operation("ai");} }
+                        if !root.busy && root.page == 7: Action { width: 184px; height: 42px; label: root.en ? "Go to import" : "Đến trang nhập sách"; clicked => {root.operation("welcome-import");} }
+                        if !root.busy && root.page <= 2: Action {
+                            width: 184px; height: 42px; primary: true;
+                            enabled: root.page == 1 ? (root.pasting ? root.pasted-text != "" : root.import-path != "") && (!root.quick-audio || root.engines.length > 0) : root.ready && (!root.audio || root.reuse || root.engines.length > 0);
+                            label: root.page == 1 ? (root.quick-audio ? (root.en ? "Create audio…" : "Tạo audio…") : (root.en ? "Import" : "Nhập sách")) : root.audio && !root.reuse ? (root.en ? "Create audio" : "Tạo audio") : (root.en ? "Export" : "Xuất tệp");
+                            clicked => {root.operation(root.page == 1 ? "import" : "export");}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

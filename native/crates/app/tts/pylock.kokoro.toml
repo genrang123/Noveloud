@@ -1,0 +1,18 @@
+lock-version = "1.0"
+created-by = "uv"
+requires-python = ">=3.12.10"
+
+[[packages]]
+name = "numpy"
+version = "2.5.5"
+wheels = [{ url = "https://files.pythonhosted.org/packages/d1/71/b1ce51834c21020d189332979d38ba7350eb6cd7ca8c8ec424a663b0ca6f/numpy-2.5.5-cp312-cp312-win_amd64.whl", upload-time = 2026-11-15T21:30:30Z, size = 12580189, hashes = { sha256 = "919eb420662b0b4ba34889df503f3d5329775b0c1d5f7e5f5af4fba8315b1e30" } }]
+
+[[packages]]
+name = "sherpa-onnx"
+version = "2.0.3"
+wheels = [{ url = "https://files.pythonhosted.org/packages/fa/ce/98bf6f1defe9aab41776f8d1c76ccae650d1e0ab89264933c49e7a54976c/sherpa_onnx-2.0.3-cp312-cp312-win_amd64.whl", upload-time = 2026-11-22T12:02:12Z, size = 2474655, hashes = { sha256 = "3bb7862b9e02c78deda2d201d56e1dacc203a1519d4b800782a471e1f0a9a18e" } }]
+
+[[packages]]
+name = "sherpa-onnx-core"
+version = "2.0.3"
+wheels = [{ url = "https://files.pythonhosted.org/packages/86/60/267823e104a5856b38601784ae6ca388cd00f219b49c8e78de380ceb63b0/sherpa_onnx_core-2.0.3-py3-none-win_amd64.whl", upload-time = 2026-11-22T11:08:33Z, size = 17216593, hashes = { sha256 = "798ba3803b6461bac9eca5a7f3927f04e7a54173155e3f0479e6abd89bb4bc59" } }]

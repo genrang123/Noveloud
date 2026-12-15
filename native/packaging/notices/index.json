@@ -1,0 +1,206 @@
+{
+  "clipboard-win-5.5.0": {
+    "files": [
+      {
+        "file": "LICENSE",
+        "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566"
+      }
+    ],
+    "revision": "a71229f8eab05000491982a0e6b4b3e66b3e0c6c"
+  },
+  "dasp_sample-0.11.0": {
+    "files": [
+      {
+        "file": "LICENSE-APACHE",
+        "sha256": "756c8d2ab2dc24f256e1455b5f03937f4933d83d7bc9f2d55009fc962377d512"
+      },
+      {
+        "file": "LICENSE-MIT",
+        "sha256": "b1d6df41ed3aa96806e74c729444d7c121d90e6660a6aed01d298e03fde475a0"
+      }
+    ],
+    "revision": "97c3bb9b2363c0b46ac1633858bf1054fd02a980"
+  },
+  "gl_generator-0.14.0": {
+    "files": [
+      {
+        "file": "LICENSE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      }
+    ],
+    "revision": "ea503e8d5fb6d73c6030e6191ce738cd3bf3433e"
+  },
+  "khronos_api-3.1.0": {
+    "files": [
+      {
+        "file": "LICENSE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      }
+    ],
+    "revision": "f150967b1c44ae888e6676f93f639ebc82771bdc"
+  },
+  "lyon_algorithms-1.0.22": {
+    "files": [
+      {
+        "file": "LICENSE-APACHE",
+        "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06"
+      },
+      {
+        "file": "LICENSE-MIT",
+        "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e"
+      }
+    ],
+    "revision": "db98d26a1a90076a7a894262dcb51117eef643c8"
+  },
+  "lyon_extra-1.1.0": {
+    "files": [
+      {
+        "file": "LICENSE-APACHE",
+        "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06"
+      },
+      {
+        "file": "LICENSE-MIT",
+        "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e"
+      }
+    ],
+    "revision": "56219c95c658d4f39de7b190d98e57d5773ba241"
+  },
+  "lyon_geom-1.0.20": {
+    "files": [
+      {
+        "file": "LICENSE-APACHE",
+        "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06"
+      },
+      {
+        "file": "LICENSE-MIT",
+        "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e"
+      }
+    ],
+    "revision": "db98d26a1a90076a7a894262dcb51117eef643c8"
+  },
+  "lyon_path-1.0.19": {
+    "files": [
+      {
+        "file": "LICENSE-APACHE",
+        "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06"
+      },
+      {
+        "file": "LICENSE-MIT",
+        "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e"
+      }
+    ],
+    "revision": "56219c95c658d4f39de7b190d98e57d5773ba241"
+  },
+  "profiling-1.0.18": {
+    "files": [
+      {
+        "file": "LICENSE-APACHE",
+        "sha256": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551"
+      },
+      {
+        "file": "LICENSE-MIT",
+        "sha256": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333"
+      }
+    ],
+    "revision": "8271551172eb6fa4cba47369aedd93790c623df9"
+  },
+  "rspolib-0.1.2": {
+    "files": [
+      {
+        "file": "LICENSE",
+        "sha256": "4fe9b5fce8fd028261959d039d19ef66182be088ab48ffa97dbeaef7b35e39c3"
+      }
+    ],
+    "revision": "8170d99ebad29d894712ccb3dc6d0be2198d3055"
+  },
+  "skia-bindings-0.157.0": {
+    "files": [
+      {
+        "file": "LICENSE",
+        "sha256": "4b33ed5b329a3a79eb1243fd91373c68b0ae0b9df7503bfc50d0c5253adf1b9a"
+      }
+    ],
+    "revision": "30669978c3f39a73e8a7ac74eead8d414eb1891d"
+  },
+  "skia-safe-0.157.0": {
+    "files": [
+      {
+        "file": "LICENSE",
+        "sha256": "4b33ed5b329a3a79eb1243fd91373c68b0ae0b9df7503bfc50d0c5253adf1b9a"
+      }
+    ],
+    "revision": "30669978c3f39a73e8a7ac74eead8d414eb1891d"
+  },
+  "spirv-0.4.0+sdk-1.4.341.0": {
+    "files": [
+      {
+        "file": "LICENSE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      }
+    ],
+    "revision": "8afc3d0ac8e158128cd1410bb2e4b4c26ab11bb4"
+  },
+  "symphonia-0.5.5": {
+    "files": [
+      {
+        "file": "LICENSE",
+        "sha256": "c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30"
+      }
+    ],
+    "revision": "6d533f26150953a882a6a111ebd13f0abf7129d5"
+  },
+  "symphonia-bundle-mp3-0.5.5": {
+    "files": [
+      {
+        "file": "LICENSE",
+        "sha256": "c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30"
+      }
+    ],
+    "revision": "6d533f26150953a882a6a111ebd13f0abf7129d5"
+  },
+  "symphonia-codec-pcm-0.5.5": {
+    "files": [
+      {
+        "file": "LICENSE",
+        "sha256": "c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30"
+      }
+    ],
+    "revision": "6d533f26150953a882a6a111ebd13f0abf7129d5"
+  },
+  "symphonia-core-0.5.5": {
+    "files": [
+      {
+        "file": "LICENSE",
+        "sha256": "c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30"
+      }
+    ],
+    "revision": "6d533f26150953a882a6a111ebd13f0abf7129d5"
+  },
+  "symphonia-format-riff-0.5.5": {
+    "files": [
+      {
+        "file": "LICENSE",
+        "sha256": "c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30"
+      }
+    ],
+    "revision": "6d533f26150953a882a6a111ebd13f0abf7129d5"
+  },
+  "symphonia-metadata-0.5.5": {
+    "files": [
+      {
+        "file": "LICENSE",
+        "sha256": "c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30"
+      }
+    ],
+    "revision": "6d533f26150953a882a6a111ebd13f0abf7129d5"
+  },
+  "taffy-0.15.1": {
+    "files": [
+      {
+        "file": "LICENSE",
+        "sha256": "f97daf1a0124413dccf399a4e6626b4b74acd05282f80b6d64ac82225650b77a"
+      }
+    ],
+    "revision": "0064bd54cbe38bf1d8bcd6ec6ab0704d45fb048a"
+  }
+}

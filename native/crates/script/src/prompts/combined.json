@@ -1,0 +1,233 @@
+{
+  "type": "object",
+  "properties": {
+    "pov_type": {
+      "type": "string",
+      "enum": [
+        "first_person",
+        "third_person"
+      ]
+    },
+    "pov_character_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "segments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "first": {
+            "type": "integer"
+          },
+          "last": {
+            "type": "integer"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "narration",
+              "inner_thought",
+              "dialogue"
+            ]
+          },
+          "speaker_id": {
+            "type": "string"
+          },
+          "emotion": {
+            "type": "string"
+          },
+          "text_vi": {
+            "type": "string"
+          },
+          "pov_type": {
+            "type": "string",
+            "enum": [
+              "first_person",
+              "third_person"
+            ]
+          },
+          "pov_character_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "addressee_kind": {
+            "type": "string",
+            "enum": [
+              "unknown",
+              "character",
+              "self",
+              "group"
+            ]
+          },
+          "addressee_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "first",
+          "last",
+          "type",
+          "speaker_id",
+          "emotion",
+          "text_vi",
+          "pov_type",
+          "pov_character_id",
+          "addressee_kind",
+          "addressee_id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "temp_entities": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "temp_id": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "sample_context": {
+            "type": "string"
+          },
+          "gender": {
+            "type": "string",
+            "enum": [
+              "unknown",
+              "male",
+              "female"
+            ]
+          },
+          "canonical_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "temp_id",
+          "description",
+          "sample_context",
+          "gender",
+          "canonical_name"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "facts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "sentence": {
+            "type": "integer"
+          },
+          "quote": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "bối cảnh",
+              "diễn biến",
+              "quan hệ",
+              "xưng hô",
+              "văn phong",
+              "nhân vật"
+            ]
+          },
+          "claim": {
+            "type": "string"
+          },
+          "provenance": {
+            "type": "string",
+            "enum": [
+              "stated",
+              "inferred"
+            ]
+          }
+        },
+        "required": [
+          "sentence",
+          "quote",
+          "kind",
+          "claim",
+          "provenance"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "aliases": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "sentence": {
+            "type": "integer"
+          },
+          "quote": {
+            "type": "string"
+          },
+          "alias": {
+            "type": "string"
+          },
+          "canonical_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "sentence",
+          "quote",
+          "alias",
+          "canonical_id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "pauses": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "sentence": {
+            "type": "integer"
+          },
+          "after_quote": {
+            "type": "string"
+          },
+          "level": {
+            "type": "string",
+            "enum": [
+              "shorter",
+              "longer"
+            ]
+          }
+        },
+        "required": [
+          "sentence",
+          "after_quote",
+          "level"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "pov_type",
+    "pov_character_id",
+    "segments",
+    "temp_entities",
+    "facts",
+    "aliases",
+    "pauses"
+  ],
+  "additionalProperties": false
+}

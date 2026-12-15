@@ -1,0 +1,38 @@
+import { Sk } from "sakuga.slint";
+import { CheckBox } from "controls.slint";
+import { Info } from "info.slint";
+
+export struct TtsChoice {
+    title: string,
+    detail: string,
+    preview: string,
+    badge: string,
+    selected: bool,
+    installed: bool,
+    repair: bool,
+}
+
+export component ModelRow inherits Rectangle {
+    in property <TtsChoice> item;
+    in property <bool> busy;
+    callback toggle();
+    height: 59px;
+    border-width: 1px; border-radius: 10px;
+    drop-shadow-color: item.selected ? Sk.soft : transparent; drop-shadow-blur: 0px;
+    drop-shadow-offset-x: 3px; drop-shadow-offset-y: 4px;
+    border-color: item.selected ? Sk.line : item.repair ? #e7c5a1 : #e6e3f4;
+    background: item.selected ? Sk.paper : item.repair ? #fffaf3 : white;
+    HorizontalLayout {
+        padding-left: 12px; padding-right: 14px; padding-top: 8px; padding-bottom: 8px; spacing: 10px;
+        CheckBox {
+            controlled: true; text: item.title; hint: item.preview;
+            width: 184px;
+            enabled: !root.busy && !item.installed;
+            checked: item.selected || item.installed;
+            toggled => { root.toggle(); }
+        }
+        Info { subject: item.title; heading: item.title; preview: item.preview; detail: item.detail; }
+        Rectangle { horizontal-stretch: 1; }
+        Text { min-width: 0px; wrap: word-wrap; text: item.badge; color: item.installed ? #216b50 : item.repair ? #9a3412 : #30235e; font-weight: 600; font-size: 13px; vertical-alignment: center; }
+    }
+}

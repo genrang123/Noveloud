@@ -1,0 +1,552 @@
+use crate::{Prompt, prepare_prompt, schema};
+use reqwest::{
+    blocking::{Client, Response},
+    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    io::{BufRead, BufReader, Read},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    time::{Duration, Instant},
+};
+use url::{Host, Url};
+
+pub type Result<T> = std::result::Result<T, AiError>;
+#[derive(Debug, thiserror::Error)]
+pub enum AiError {
+    #[error("invalid input: {0}")]
+    Input(&'static str),
+    #[error("the endpoint, book and target language require consent")]
+    Consent,
+    #[error("provider returned HTTP {0}")]
+    Http(u16),
+    #[error("request outcome uncertain: {0}")]
+    Uncertain(&'static str),
+    #[error("invalid completion: {0}")]
+    Invalid(&'static str),
+    #[error("attempt {0} requires an explicit one-use resend decision")]
+    NeedsConfirmation(i64),
+    #[error("attempt {0} requires approval for one script repair request")]
+    NeedsRepair(i64),
+    #[error("checkpoint inputs changed, select a distinct run or reconcile the existing unit")]
+    Changed,
+    #[error("checkpoint is in use")]
+    Busy,
+    #[error("checkpoint database: {0}")]
+    Storage(#[from] rusqlite::Error),
+    #[error("checkpoint file: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Endpoint(Url);
+impl Endpoint {
+    pub fn parse(base: &str) -> Result<Self> {
+        let raw = base.trim();
+        let authority = raw
+            .split_once("://")
+            .and_then(|(_, rest)| rest.split('/').next())
+            .unwrap_or("");
+        if authority.is_empty()
+            || authority.contains('@')
+            || raw
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+        {
+            return Err(AiError::Input("invalid base URL"));
+        }
+        let raw = raw.trim_end_matches('/');
+        let url = Url::parse(&format!("{raw}/chat/completions"))
+            .map_err(|_| AiError::Input("invalid base URL"))?;
+        if url.host().is_none()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.port() == Some(0)
+        {
+            return Err(AiError::Input("invalid base URL"));
+        }
+        let loopback = match url.host() {
+            Some(Host::Ipv4(v)) => v.is_loopback(),
+            Some(Host::Ipv6(v)) => v.is_loopback(),
+            Some(Host::Domain("localhost")) => true,
+            _ => false,
+        };
+        if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
+            return Err(AiError::Input("HTTPS required outside loopback"));
+        }
+        Ok(Self(url))
+    }
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+/// Construct after the user confirms this book, destination URL and language edition.
+#[derive(Clone)]
+pub struct Consent {
+    pub(crate) endpoint: Endpoint,
+    pub(crate) book: String,
+    pub(crate) language: String,
+}
+impl Consent {
+    pub fn confirmed(endpoint: Endpoint, book: &str, language: &str) -> Result<Self> {
+        if book.trim().is_empty() || language.trim().is_empty() {
+            return Err(AiError::Input("empty book or target language"));
+        }
+        Ok(Self {
+            endpoint,
+            book: book.into(),
+            language: language.into(),
+        })
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum ResponseMode {
+    Prompt,
+    JsonSchema,
+}
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+}
+
+pub struct ChatConfig {
+    pub endpoint: Endpoint,
+    pub model: String,
+    pub mode: ResponseMode,
+    pub streaming: bool,
+    pub reasoning_effort: ReasoningEffort,
+    pub timeout: Duration,
+    /// Called after a definite pre-send failure, before another connect attempt.
+    /// The owner decides whether to wait, pause or cancel. None disables retries.
+    pub reconnect: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+}
+impl ChatConfig {
+    pub fn new(endpoint: Endpoint, model: impl Into<String>) -> Self {
+        let streaming = endpoint.0.host_str() == Some("9router.sondoan.dev");
+        Self {
+            endpoint,
+            model: model.into(),
+            mode: ResponseMode::Prompt,
+            streaming,
+            reasoning_effort: ReasoningEffort::Medium,
+            timeout: Duration::from_secs(300),
+            reconnect: None,
+        }
+    }
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    pub input: Option<u64>,
+    pub output: Option<u64>,
+    pub cached: Option<u64>,
+    pub reasoning: Option<u64>,
+    pub total: Option<u64>,
+}
+impl Usage {
+    fn parse(v: &Value) -> Self {
+        let count = |v: &Value| v.as_u64().filter(|n| *n < (1 << 53));
+        Self {
+            input: count(&v["prompt_tokens"]).or_else(|| count(&v["input_tokens"])),
+            output: count(&v["completion_tokens"]).or_else(|| count(&v["output_tokens"])),
+            cached: count(&v["prompt_tokens_details"]["cached_tokens"])
+                .or_else(|| count(&v["input_tokens_details"]["cached_tokens"])),
+            reasoning: count(&v["completion_tokens_details"]["reasoning_tokens"])
+                .or_else(|| count(&v["output_tokens_details"]["reasoning_tokens"])),
+            total: count(&v["total_tokens"]),
+        }
+    }
+}
+
+/// Monotonic milliseconds for one request. Missing stages remain unknown.
+/// `headers` is elapsed time from dispatch through response headers, including
+/// connection establishment and upload. Reqwest does not expose separate connect
+/// timing here, so `connect` remains None instead of duplicating `headers`.
+#[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Timings {
+    pub connect: Option<f64>,
+    pub headers: Option<f64>,
+    pub first_token: Option<f64>,
+    pub receive: Option<f64>,
+    pub decode: Option<f64>,
+    pub total: Option<f64>,
+    pub connection_attempts: Option<u8>,
+}
+
+/// Fixed diagnostic categories; provider messages, payloads and credentials are
+/// never used as failure metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureCode {
+    Connect,
+    ConnectTimeout,
+    ResponseTimeout,
+    Disconnected,
+    Http,
+    GatewayTimeout,
+    Schema,
+    Validation,
+}
+
+/// Additive metadata API, separate from Completion/Attempt to preserve callers
+/// constructing those public structs. None means unknown, including legacy rows
+/// and a process interruption between recording intent and recording the reply.
+#[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AttemptMetadata {
+    pub sent: Option<bool>,
+    pub http_status: Option<u16>,
+    pub failure_code: Option<FailureCode>,
+    pub timings: Timings,
+}
+
+pub(crate) fn elapsed_ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
+pub struct ChatClient {
+    pub(crate) config: ChatConfig,
+    http: Client,
+    auth: Option<HeaderValue>,
+}
+impl ChatClient {
+    /// Blocking HTTP client. Run complete/translation operations on a background thread.
+    /// Pass the key retrieved for this exact normalized endpoint, or None for a local fake.
+    pub fn new(config: ChatConfig, key: Option<&str>) -> Result<Self> {
+        if config.model.trim().is_empty()
+            || config.model.chars().any(char::is_control)
+            || config.timeout.is_zero()
+        {
+            return Err(AiError::Input("invalid model or timeout"));
+        }
+        let mut builder = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .no_proxy()
+            .connect_timeout(config.timeout.min(Duration::from_secs(20)))
+            .timeout(config.timeout);
+        if config.endpoint.0.scheme() == "http" && config.endpoint.0.host_str() == Some("localhost")
+        {
+            builder = builder.resolve(
+                "localhost",
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            );
+        }
+        let auth = key
+            .filter(|k| !k.is_empty())
+            .map(|k| {
+                let mut value = HeaderValue::from_str(&format!("Bearer {k}"))
+                    .map_err(|_| AiError::Input("invalid authorization header"))?;
+                value.set_sensitive(true);
+                Ok::<_, AiError>(value)
+            })
+            .transpose()?;
+        let http = builder
+            .build()
+            .map_err(|_| AiError::Input("failed to initialize HTTP client"))?;
+        Ok(Self { config, http, auth })
+    }
+    fn prompt_schema(&self) -> bool {
+        self.config.mode == ResponseMode::Prompt
+            || self.config.endpoint.0.host_str() == Some("9router.sondoan.dev")
+    }
+    pub(crate) fn body(&self, prompt: &Prompt) -> Result<String> {
+        schema::check(&prompt.schema)?;
+        let (mut instruction, payload) = prepare_prompt(prompt)?;
+        let compact = |v: &Value| {
+            reader_script::prompt::compact_json(v)
+                .map_err(|_| AiError::Input("invalid JSON number"))
+        };
+        if self.prompt_schema() {
+            instruction.push_str("\n\nReturn exactly one valid JSON object with no markdown or extra text.\nRequired JSON schema:\n");
+            instruction.push_str(&compact(&prompt.schema)?);
+        }
+        let mut body = json!({"model":self.config.model.trim(),"reasoning_effort":self.config.reasoning_effort,"max_tokens":131072,"messages":[{"role":"system","content":instruction},{"role":"user","content":compact(&payload)?}],"stream":self.config.streaming});
+        if self.config.streaming {
+            body["stream_options"] = json!({"include_usage":true});
+        }
+        if self.config.mode == ResponseMode::JsonSchema {
+            body["response_format"] = json!({"type":"json_schema","json_schema":{"name":"response","strict":!schema::optional(&prompt.schema),"schema":prompt.schema}});
+        }
+        compact(&body)
+    }
+    pub(crate) fn send(
+        &self,
+        body: String,
+        prompt: &Prompt,
+        usage: &mut Usage,
+        metadata: &mut AttemptMetadata,
+        started: Instant,
+    ) -> Result<Value> {
+        let mut req = self
+            .http
+            .post(self.config.endpoint.0.clone())
+            .header(CONTENT_TYPE, "application/json")
+            .header(
+                ACCEPT,
+                if self.config.streaming {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+            )
+            .body(body);
+        if let Some(auth) = &self.auth {
+            req = req.header(AUTHORIZATION, auth);
+        }
+        // Keep the same durable intent. Only DNS/TCP/TLS failures before a
+        // request was sent qualify. A timeout reading headers is ambiguous.
+        let mut attempt = 1;
+        let r = loop {
+            metadata.timings.connection_attempts = Some(attempt);
+            let request = req
+                .try_clone()
+                .ok_or(AiError::Input("non-replayable request body"))?;
+            match request.send() {
+                Ok(response) => break Ok(response),
+                Err(e)
+                    if attempt < 4
+                        && e.is_connect()
+                        && self.config.reconnect.as_ref().is_some_and(|wait| wait()) =>
+                {
+                    attempt += 1;
+                }
+                Err(e) => break Err(e),
+            }
+        }
+        .map_err(|e| {
+            // A response proves a send. A connect error proves no request reached
+            // the server; other transport errors cannot establish that fact.
+            metadata.sent = e.is_connect().then_some(false);
+            metadata.failure_code = Some(match (e.is_connect(), e.is_timeout()) {
+                (true, true) => FailureCode::ConnectTimeout,
+                (true, false) => FailureCode::Connect,
+                (false, true) => FailureCode::ResponseTimeout,
+                (false, false) => FailureCode::Disconnected,
+            });
+            AiError::Uncertain("transport interrupted")
+        })?;
+        metadata.sent = Some(true);
+        metadata.http_status = Some(r.status().as_u16());
+        metadata.timings.headers = Some(elapsed_ms(started));
+        if !r.status().is_success() {
+            metadata.failure_code = Some(if r.status().as_u16() == 504 {
+                FailureCode::GatewayTimeout
+            } else {
+                FailureCode::Http
+            });
+            return if r.status().as_u16() == 504 {
+                Err(AiError::Uncertain("HTTP 504"))
+            } else {
+                Err(AiError::Http(r.status().as_u16()))
+            };
+        }
+        let sse = r
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("text/event-stream")
+            });
+        let receiving = Instant::now();
+        let content = if sse {
+            stream(r, usage, metadata, started)
+        } else {
+            ordinary(r, usage, metadata, started)
+        };
+        metadata.timings.receive = Some(elapsed_ms(receiving));
+        let content = content?;
+        let decoding = Instant::now();
+        let result = self.decode(&content, prompt);
+        metadata.timings.decode = Some(elapsed_ms(decoding));
+        result
+    }
+    fn decode(&self, content: &str, prompt: &Prompt) -> Result<Value> {
+        let mut text = content.trim();
+        if self.prompt_schema()
+            && text.starts_with("```")
+            && let Some((_, tail)) = text.split_once('\n')
+            && let Some(inner) = tail.strip_suffix("```")
+        {
+            text = inner.trim();
+        }
+        let mut value = crate::syntax::decode(
+            text,
+            matches!(
+                prompt.kind.as_str(),
+                "script" | "script_translation" | "reconcile"
+            ),
+        )?;
+        if !value.is_object() {
+            return Err(AiError::Invalid("expected a JSON object"));
+        }
+        if prompt.kind == "script_translation" {
+            crate::translation::normalize(&mut value);
+        }
+        // The journal checks the schema and domain together before committing.
+        Ok(value)
+    }
+}
+const MAX_CONTENT: usize = 16 * 1024 * 1024;
+fn check_finish(reason: &Value) -> Result<()> {
+    match reason {
+        Value::Null => Ok(()),
+        v if v == "stop" => Ok(()),
+        v if v == "length" => Err(AiError::Invalid("output token limit")),
+        _ => Err(AiError::Invalid("abnormal finish reason")),
+    }
+}
+fn ordinary(
+    r: Response,
+    usage: &mut Usage,
+    metadata: &mut AttemptMetadata,
+    started: Instant,
+) -> Result<String> {
+    let mut bytes = Vec::new();
+    r.take(MAX_CONTENT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| receive_error(&e, metadata, "incomplete HTTP body"))?;
+    if bytes.len() > MAX_CONTENT {
+        return Err(AiError::Invalid("response size limit"));
+    }
+    let env: Value = serde_json::from_slice(&bytes)
+        .map_err(|_| AiError::Uncertain("malformed HTTP envelope"))?;
+    *usage = Usage::parse(&env["usage"]);
+    let c = &env["choices"][0];
+    check_finish(&c["finish_reason"])?;
+    if !env["error"].is_null()
+        || !c["message"]["refusal"].is_null() && c["message"]["refusal"] != ""
+    {
+        return Err(AiError::Invalid("provider error or refusal"));
+    }
+    let content = c["message"]["content"]
+        .as_str()
+        .ok_or(AiError::Invalid("missing message content"))?;
+    if !content.is_empty() {
+        // Nonstreaming only exposes content once the envelope has arrived.
+        metadata.timings.first_token = Some(elapsed_ms(started));
+    }
+    Ok(content.to_owned())
+}
+fn receive_error(
+    error: &std::io::Error,
+    metadata: &mut AttemptMetadata,
+    message: &'static str,
+) -> AiError {
+    use std::error::Error;
+    // io::Error::source can skip its boxed reqwest error. Inspect get_ref
+    // explicitly so reqwest's blocking body timeout retains its category.
+    let mut cause = error.get_ref().map(|e| e as &(dyn Error + 'static));
+    let mut timeout = error.kind() == std::io::ErrorKind::TimedOut;
+    while let Some(e) = cause {
+        timeout |= e
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| e.is_timeout());
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            timeout |= io.kind() == std::io::ErrorKind::TimedOut;
+            cause = io.get_ref().map(|e| e as &(dyn Error + 'static));
+        } else {
+            cause = e.source();
+        }
+    }
+    metadata.failure_code = Some(if timeout {
+        FailureCode::ResponseTimeout
+    } else {
+        FailureCode::Disconnected
+    });
+    AiError::Uncertain(message)
+}
+fn stream(
+    r: impl Read,
+    usage: &mut Usage,
+    metadata: &mut AttemptMetadata,
+    started: Instant,
+) -> Result<String> {
+    let mut reader = BufReader::new(r);
+    let mut line = Vec::new();
+    let mut total = 0;
+    let mut content = String::new();
+    let mut finished = false;
+    loop {
+        line.clear();
+        let n = (&mut reader)
+            .take(MAX_CONTENT as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .map_err(|e| receive_error(&e, metadata, "incomplete stream"))?;
+        if n == 0 {
+            if finished {
+                break;
+            }
+            return Err(AiError::Uncertain("stream ended before completion"));
+        }
+        total += n;
+        if n > MAX_CONTENT || total > 128 * 1024 * 1024 {
+            return Err(AiError::Invalid("stream size limit"));
+        }
+        let Some(data) = line.strip_prefix(b"data:").map(<[u8]>::trim_ascii) else {
+            continue;
+        };
+        if data.is_empty() {
+            continue;
+        }
+        if data == b"[DONE]" {
+            break;
+        }
+        let chunk: Value =
+            serde_json::from_slice(data).map_err(|_| AiError::Uncertain("invalid stream event"))?;
+        if !chunk.is_object() || !chunk["error"].is_null() {
+            return Err(AiError::Uncertain("provider stream error"));
+        }
+        if !chunk["usage"].is_null() {
+            *usage = Usage::parse(&chunk["usage"]);
+        }
+        let Some(choices) = chunk.get("choices").filter(|c| !c.is_null()) else {
+            continue;
+        };
+        for c in choices
+            .as_array()
+            .ok_or(AiError::Uncertain("invalid choices"))?
+        {
+            if !c.is_object() {
+                return Err(AiError::Uncertain("invalid stream choice"));
+            }
+            if c.get("index").is_some_and(|i| i.as_u64() != Some(0)) {
+                continue;
+            }
+            let d = &c["delta"];
+            if !d.is_null() && !d.is_object() {
+                return Err(AiError::Uncertain("invalid delta"));
+            }
+            if !d["refusal"].is_null() && d["refusal"] != "" {
+                return Err(AiError::Invalid("provider refused completion"));
+            }
+            check_finish(&c["finish_reason"])?;
+            finished |= c["finish_reason"] == "stop";
+            if let Some(v) = d.get("content").filter(|v| !v.is_null()) {
+                let s = v
+                    .as_str()
+                    .ok_or(AiError::Uncertain("invalid content delta"))?;
+                if content.len() + s.len() > MAX_CONTENT {
+                    return Err(AiError::Invalid("content size limit"));
+                }
+                if !s.is_empty() && metadata.timings.first_token.is_none() {
+                    metadata.timings.first_token = Some(elapsed_ms(started));
+                }
+                content.push_str(s);
+            }
+        }
+    }
+    Ok(content)
+}

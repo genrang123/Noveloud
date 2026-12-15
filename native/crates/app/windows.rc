@@ -1,0 +1,23 @@
+1 ICON "studio.ico"
+1 VERSIONINFO
+FILEVERSION APP_VERSION
+PRODUCTVERSION APP_VERSION
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "APP_DESCRIPTION"
+            VALUE "FileVersion", "APP_VERSION_TEXT"
+            VALUE "ProductName", "Noveloud"
+            VALUE "ProductVersion", "APP_VERSION_TEXT"
+            VALUE "OriginalFilename", "APP_BINARY"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

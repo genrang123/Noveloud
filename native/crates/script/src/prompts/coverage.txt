@@ -1,0 +1,4 @@
+
+Check inclusive ranges before returning: start at 1, each next first = previous last + 1,
+end at the final sentence ID. A quoted line belongs only to its speaker. Keep a separate
+narration segment for a reporting clause between two quoted lines, even for the same speaker.

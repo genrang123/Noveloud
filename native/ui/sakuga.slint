@@ -1,0 +1,133 @@
+import "fonts/Nunito-Regular.ttf";
+import "fonts/Nunito-Bold.ttf";
+import "fonts/IBM-Plex-Mono.ttf";
+
+// Same palette and spring constants as the local Studio Sakuga controls.
+export global Sk {
+    in-out property <length> window-width: 1360px;
+    in-out property <length> window-height: 790px;
+    in-out property <bool> english;
+    pure callback filter([string], string) -> [int];
+    out property <color> ink: #111827;
+    out property <color> line: #2a2454;
+    out property <color> muted: #58557a;
+    out property <color> rail: #1e193b;
+    out property <color> violet: #5d36fe;
+    out property <color> hover: #4b28e0;
+    out property <color> soft: #c4b5fd;
+    out property <color> paper: #faf9ff;
+    out property <color> accent: #ff5fa8;
+    out property <color> border: #d1d5db;
+    in-out property <bool> system-reduced;
+    in-out property <bool> quiet;
+    out property <bool> reduced: system-reduced || quiet;
+    in-out property <length> cx;
+    in-out property <length> cy;
+    in-out property <length> radius;
+    in-out property <string> effect;
+    in-out property <duration> start;
+    in-out property <bool> active;
+    changed reduced => { if self.reduced { self.active = false; } }
+    public function hit(kind: string, x: length, y: length, radius: length) {
+        if self.reduced { return; }
+        self.cx = x;
+        self.cy = y;
+        self.radius = radius;
+        self.effect = kind;
+        self.start = animation-tick();
+        self.active = true;
+    }
+    public pure function response(ms: float) -> float {
+        // Closed form for a damped unit spring (k=520, d=15).
+        return 1 - Math.pow(2.71828, -0.0075 * ms) * (Math.cos(ms * 1.234deg) + 0.348 * Math.sin(ms * 1.234deg));
+    }
+}
+
+// Only moving controls depend on the animation clock.
+export component Spring inherits Rectangle {
+    width: 0px; height: 0px;
+    in property <float> target: 1;
+    out property <float> value: !moving || Sk.reduced ? target : from + (target - from) * Sk.response(age);
+    private property <float> from: 1;
+    private property <float> previous: 1;
+    private property <bool> moving;
+    private property <duration> started;
+    private property <float> age: moving ? (animation-tick() - started) / 1ms : 0;
+    changed age => { if self.age >= 580 { self.moving = false; } }
+    init => { self.previous = self.target; }
+    changed target => {
+        self.from = self.moving ? self.from + (self.previous - self.from) * Sk.response(self.age) : self.previous;
+        self.previous = self.target;
+        self.started = animation-tick();
+        self.moving = !Sk.reduced;
+    }
+    public function kick(amount: float) {
+        self.from = self.target + amount;
+        self.previous = self.target;
+        self.started = animation-tick();
+        self.moving = !Sk.reduced;
+    }
+}
+
+// One transparent, input-free overlay per window, outside all scrolling/clipping panels.
+export component Effects inherits Rectangle {
+    x: 0px; y: 0px;
+    private property <float> age: Sk.active ? (animation-tick() - Sk.start) / 1ms : 0;
+    changed age => { if root.age >= 480 { Sk.active = false; } }
+    if Sk.active && !Sk.reduced: Rectangle {
+        x: Sk.cx; y: Sk.cy; width: 0px; height: 0px;
+        property <float> t: clamp(root.age / 400, 0, 1);
+        property <float> travel: 1 - (1 - self.t) * (1 - self.t);
+        property <bool> big: Sk.effect == "don" || Sk.effect == "done";
+        property <bool> smoke: Sk.effect == "puff";
+        property <bool> cut: Sk.effect == "slash";
+        property <float> scale: (1 - self.t * self.t) * (self.big ? 1 : 0.75);
+        for i in (self.big ? 10 : 4): Rectangle {
+            property <angle> angle: parent.big ? i * 36deg + 14deg : -118deg + i * 21deg;
+            property <float> k: parent.scale * (mod(i, 2) == 0 ? 1 : 0.75);
+            property <length> travel: 7px + parent.travel * (parent.big ? 34px : 23px);
+            x: Math.cos(self.angle) * (Sk.radius + self.travel);
+            y: Math.sin(self.angle) * ((parent.big ? 17px : 10px) + self.travel * 0.82);
+            width: 0px; height: 0px;
+            // Rotate a container so the software renderer transforms the path as a unit.
+            if !parent.smoke && self.k > 0.04: Rectangle {
+                x: -self.width / 2; y: -self.height / 2;
+                width: 9px * parent.k; height: 21px * parent.k;
+                transform-rotation: parent.angle + 90deg;
+                Path {
+                    viewbox-width: 9; viewbox-height: 21;
+                    commands: "M0 2 L5 0 L9 2 L4 21 Z";
+                    fill: mod(i, 3) == 0 ? Sk.soft : Sk.accent; stroke: Sk.line; stroke-width: self.width * 0.16;
+                }
+            }
+            if parent.smoke && self.k > 0.08: Rectangle {
+                x: -self.width / 2; y: -self.height / 2;
+                width: 23px * parent.k; height: 18px * parent.k;
+                Path { viewbox-width: 23; viewbox-height: 18;
+                    commands: "M5 14 Q0 13 1 8 Q1 4 6 4 Q10 -2 16 4 Q23 3 22 10 Q22 15 16 15 Q9 20 5 14Z";
+                    fill: Sk.soft; stroke: Sk.line; stroke-width: self.width * 0.065;
+                }
+                Path { viewbox-width: 23; viewbox-height: 18;
+                    commands: "M4 11 Q1 6 7 5 Q11 0 15 5 Q21 5 20 10 Q17 7 14 10 Q10 7 8 11Z";
+                    fill: white;
+                }
+            }
+        }
+        if self.cut && self.t < 0.75: Path {
+            x: -16px + parent.t * 28px; y: -18px - parent.t * 17px;
+            width: 46px; height: max(1px, 27px * parent.scale); viewbox-width: 46; viewbox-height: 27;
+            commands: "M0 27 Q17 9 46 0 Q22 13 16 20 Z";
+            fill: Sk.accent; stroke: Sk.line; stroke-width: 1px;
+        }
+        if self.big && self.scale > 0.06: Rectangle {
+            x: clamp(Sk.radius * 0.35, 0px, root.width - Sk.cx - 65px);
+            y: Sk.cy > 82px ? -47px - parent.travel * 26px : 26px + parent.travel * 16px;
+            width: 53px * parent.scale; height: 27px * parent.scale;
+            transform-rotation: -12deg + 5deg * parent.t;
+            Path { viewbox-width: 53; viewbox-height: 27;
+                commands: "M5 0 L12 1 L11 9 L23 14 L19 21 L10 16 L9 27 L1 26 Z M16 1 L19 0 L22 7 L18 8 Z M22 1 L26 0 L28 6 L24 7 Z M30 2 L40 6 L36 13 L27 8 Z M28 19 Q41 18 47 6 L53 11 Q47 24 29 27 Z";
+                fill: Sk.accent; stroke: Sk.line; stroke-width: 2.8px * (parent.width / 53px);
+            }
+        }
+    }
+}

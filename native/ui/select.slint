@@ -1,0 +1,182 @@
+import { ListView, LineEdit } from "std-widgets.slint";
+import { Sk, Spring } from "sakuga.slint";
+
+// Keep the committed index separate from the cursor. Moving through a list must
+// never change a book, edition, voice, or billing mode until it is accepted.
+export component ComboBox inherits FocusScope {
+    in property <[string]> model;
+    in-out property <int> current-index: 0;
+    in property <string> label;
+    in property <string> placeholder;
+    in property <bool> controlled;
+    callback selected(string);
+    callback picked(int);
+    min-width: 80px; preferred-width: 168px; horizontal-stretch: 1;
+    height: 39px;
+    private property <bool> available: self.enabled && model.length > 0;
+    private property <bool> expanded;
+    private property <bool> searchable: model.length > 8;
+    private property <string> value: current-index >= 0 && current-index < model.length ? model[current-index] : placeholder;
+    private property <length> below: Sk.window-height - root.absolute-position.y - root.height;
+    private property <length> above: root.absolute-position.y;
+    private property <length> inset: searchable ? 56px : 16px;
+    private property <int> visible-rows: max(1, floor((min(288px, max(above, below) - 14px) - inset) / 34px));
+    private property <length> menu-height: min(visible-rows, model.length) * 34px + inset;
+    accessible-role: combobox;
+    accessible-label: root.label;
+    accessible-value: root.value;
+    accessible-enabled: root.available;
+    accessible-expandable: true;
+    accessible-expanded: root.expanded;
+    accessible-action-expand => { root.open(); }
+    accessible-action-default => { root.open(); }
+    opacity: root.available ? 1 : 0.55;
+    function open() {
+        if root.available && !root.expanded {
+            root.focus();
+            popup.show();
+        }
+    }
+    function close() {
+        popup.close();
+        root.expanded = false;
+        root.focus();
+    }
+    function commit(index: int) {
+        if !root.available || index < 0 || index >= root.model.length { return; }
+        let choice = root.model[index];
+        if !root.controlled { root.current-index = index; }
+        spring.kick(0.15);
+        Sk.hit("ticks", root.absolute-position.x + root.width - 20px, root.absolute-position.y + 17px, 6px);
+        root.picked(index);
+        root.selected(choice);
+    }
+    changed model => { if root.expanded { root.close(); } }
+    changed available => { if !root.available && root.expanded { root.close(); } }
+    key-pressed(event) => {
+        if !root.available { return reject; }
+        if event.text == Key.Return || event.text == " " || event.text == Key.DownArrow || event.text == Key.UpArrow {
+            root.open(); return accept;
+        }
+        return reject;
+    }
+    spring := Spring { target: hit.pressed ? 0.8 : 1; }
+    Rectangle {
+        x: 0; y: hit.pressed ? 2px : 0px;
+        width: root.width - 3px; height: root.height - 4px;
+        drop-shadow-color: root.expanded || hit.has-hover ? Sk.soft : #ded9fa;
+        drop-shadow-offset-x: hit.pressed ? 1px : 3px;
+        drop-shadow-offset-y: hit.pressed ? 1px : 3px;
+        border-color: root.has-focus || root.expanded ? Sk.violet : Sk.line;
+        border-radius: 8px; border-width: root.has-focus || root.expanded ? 2px : 1px;
+        background: root.expanded ? #f5f3ff : hit.has-hover ? Sk.paper : white;
+        Text { text: root.value; color: Sk.ink; font-size: 13.5px; font-weight: 600;
+            x: 11px; width: max(0px, parent.width - 40px); vertical-alignment: center; overflow: elide; }
+        Path { x: parent.width - 25px; width: 13px; height: 9px * spring.value; y: (parent.height - self.height) / 2;
+            viewbox-width: 14; viewbox-height: 9; commands: root.expanded ? "M1 7 L7 1 L13 7" : "M1 1 L7 7 L13 1"; stroke: Sk.muted; stroke-width: 2px; }
+    }
+    hit := TouchArea { enabled: root.available; mouse-cursor: pointer; clicked => { root.open(); } }
+    popup := PopupWindow {
+        width: min(364px, max(root.width, 210px)); height: root.menu-height;
+        x: min(0px, Sk.window-width - root.absolute-position.x - self.width - 6px);
+        y: root.below >= self.height + 5px || root.below >= root.above ? root.height + 2px : -self.height - 4px;
+        close-policy: close-on-click-outside;
+        forward-focus: menu;
+        menu := FocusScope {
+            property <int> cursor;
+            property <string> hover-text;
+            property <length> hover-y;
+            property <[int]> matches: query.text == "" ? [] : Sk.filter(root.model, query.text);
+            property <int> count: query.text == "" ? root.model.length : self.matches.length;
+            pure function original(row: int) -> int {
+                return row < 0 || row >= self.count ? -1 : query.text == "" ? row : self.matches[row];
+            }
+            function move(row: int) {
+                self.cursor = self.count == 0 ? -1 : clamp(row, 0, self.count - 1);
+                if self.cursor >= 0 { list.ensure-row-visible(self.cursor, instant); }
+            }
+            function choose(row: int) {
+                let index = self.original(row);
+                if index >= 0 { root.close(); root.commit(index); }
+            }
+            init => { self.move(root.current-index); if root.searchable { query.focus(); } }
+            focus-changed-event => { root.expanded = self.has-focus || query.has-focus; }
+            capture-key-pressed(event) => {
+                if event.text == Key.Escape { root.close(); return accept; }
+                if event.text == Key.Tab { root.close(); return reject; }
+                if event.text == Key.Return || (event.text == " " && !root.searchable) { self.choose(self.cursor); return accept; }
+                if event.text == Key.UpArrow { self.move(self.cursor - 1); return accept; }
+                if event.text == Key.DownArrow { self.move(self.cursor + 1); return accept; }
+                if event.text == Key.PageUp { self.move(self.cursor - 6); return accept; }
+                if event.text == Key.PageDown { self.move(self.cursor + 6); return accept; }
+                if event.text == Key.Home && query.text == "" { self.move(0); return accept; }
+                if event.text == Key.End && query.text == "" { self.move(self.count - 1); return accept; }
+                return reject;
+            }
+            Rectangle {
+                x: 0; y: 0; width: parent.width - 4px; height: parent.height - 5px;
+                background: white; border-color: Sk.line; border-width: 1.5px; border-radius: 10px;
+                drop-shadow-color: Sk.soft; drop-shadow-offset-x: 3px; drop-shadow-offset-y: 4px;
+                query := LineEdit {
+                    visible: root.searchable; enabled: root.searchable;
+                    x: 7px; y: 6px; width: parent.width - 14px; height: 34px;
+                    placeholder-text: Sk.english ? "Search" : "Tìm kiếm";
+                    accessible-label: self.placeholder-text + " · " + root.label;
+                    changed has-focus => { root.expanded = menu.has-focus || self.has-focus; }
+                    edited(s) => { menu.move(0); }
+                }
+                list := ListView {
+                    x: 6px; y: root.searchable ? 46px : 6px;
+                    width: parent.width - 12px; height: parent.height - self.y - 5px;
+                    horizontal-scrollbar-policy: always-off;
+                    accessible-item-count: menu.count;
+                    accessible-delegate-focus: menu.cursor;
+                    for _[row] in menu.count: Rectangle {
+                        property <int> index: menu.original(row);
+                        property <bool> chosen: self.index == root.current-index;
+                        height: 34px; border-radius: 7px;
+                        background: self.chosen || menu.cursor == row ? #f5f3ff : touch.has-hover ? Sk.paper : white;
+                        border-width: 1.5px; border-color: menu.cursor == row ? Sk.violet : transparent;
+                        accessible-role: list-item; accessible-label: caption.text;
+                        accessible-item-selectable: true; accessible-item-selected: self.chosen;
+                        accessible-item-index: row;
+                        accessible-action-default => { menu.choose(row); }
+                        caption := Text {
+                            x: 10px; width: max(0px, parent.width - 38px);
+                            text: parent.index < 0 ? "" : root.model[parent.index];
+                            font-size: 13.5px; font-weight: parent.chosen ? 700 : 500;
+                            color: parent.chosen ? Sk.violet : Sk.ink; vertical-alignment: center; overflow: elide;
+                        }
+                        if self.chosen: Path {
+                            x: parent.width - 29px; width: 14px; height: 12px; viewbox-width: 14; viewbox-height: 12;
+                            commands: "M1 6 L5 10 L13 1"; stroke: Sk.violet; stroke-width: 2px;
+                        }
+                        touch := TouchArea { mouse-cursor: pointer; clicked => { menu.choose(row); } }
+                        property <bool> truncated-hover: touch.has-hover && caption.preferred-width > caption.width;
+                        changed truncated-hover => { if !self.truncated-hover { menu.hover-text = ""; } }
+                        Timer {
+                            running: touch.has-hover && caption.preferred-width > caption.width && menu.hover-text == "";
+                            interval: 420ms;
+                            triggered => {
+                                menu.hover-y = caption.absolute-position.y - menu.absolute-position.y;
+                                menu.hover-text = caption.text;
+                            }
+                        }
+                    }
+                }
+                if menu.hover-text != "": Rectangle {
+                    x: 6px; width: parent.width - 12px;
+                    height: min(menu.height - 12px, full.preferred-height + 16px);
+                    y: clamp(menu.hover-y + 38px + self.height < menu.height ? menu.hover-y + 35px : menu.hover-y - self.height - 2px, 5px, menu.height - self.height - 6px);
+                    background: Sk.rail; border-radius: 7px; clip: true;
+                    full := Text { x: 9px; y: 8px; width: parent.width - 18px; height: parent.height - 16px; text: menu.hover-text; color: white; wrap: word-wrap; overflow: elide; }
+                }
+                if menu.count == 0: Text {
+                    x: list.x; y: list.y; width: list.width; height: list.height; color: Sk.muted;
+                    horizontal-alignment: center; vertical-alignment: center;
+                    text: Sk.english ? "No matches" : "Không tìm thấy";
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,207 @@
+export { ComboBox } from "select.slint";
+import { LineEdit as NativeInput, TextEdit as NativeArea } from "std-widgets.slint";
+import { Hint } from "info.slint";
+import { Sk, Spring } from "sakuga.slint";
+
+export component CheckBox inherits FocusScope {
+    in property <string> text;
+    in-out property <bool> checked;
+    in property <bool> switch;
+    in property <string> hint;
+    Hint { hovered: touch.has-hover && !touch.pressed; heading: root.text; detail: root.hint; }
+    in property <bool> controlled;
+    callback toggled;
+    accessible-role: checkbox;
+    accessible-label: text;
+    accessible-enabled: self.enabled;
+    accessible-checked: checked;
+    accessible-checkable: true;
+    accessible-action-default => { root.toggle(); }
+    min-height: max(28px, label.preferred-height + 4px); preferred-height: max(30px, label.preferred-height + 4px);
+    preferred-width: label.preferred-width + track.width + 9px;
+    min-width: 0px;
+    opacity: self.enabled ? 1 : 0.55;
+    function toggle() {
+        if !root.enabled { return; }
+        if !root.controlled { root.checked = !root.checked; } else { root.toggled(); }
+        pop.kick(root.checked ? 0.14 : -0.1);
+        Sk.hit(root.checked ? (root.switch ? "ticks" : "slash") : "puff", root.absolute-position.x + (root.switch && root.checked ? 30px : 10px), root.absolute-position.y + root.height / 2, 4px);
+        if !root.controlled { root.toggled(); }
+    }
+    key-pressed(e) => {
+        if e.text == " " || e.text == Key.Return { if !e.repeat { root.toggle(); } return accept; }
+        return reject;
+    }
+    pop := Spring { target: touch.pressed ? 0.82 : 1; }
+    slide := Spring { target: root.checked ? 1 : 0; }
+    track := Rectangle {
+        x: 1px; y: (root.height - self.height) / 2;
+        width: root.switch ? 42px : 18px; height: (root.switch ? 24px : 18px) * pop.value;
+        background: root.checked ? Sk.violet : root.switch ? #e5e7eb : white;
+        border-color: root.checked || touch.has-hover ? Sk.violet : #b5b1c9;
+        border-width: 1.5px; border-radius: root.switch ? 12px : 5px;
+        if root.has-focus: Rectangle {
+            x: -3px; y: -3px; width: parent.width + 6px; height: parent.height + 6px;
+            border-radius: parent.border-radius + 3px; border-width: 2px; border-color: Sk.violet;
+        }
+        if root.switch: Rectangle {
+            x: 3px + clamp(slide.value, -0.1, 1.1) * 18px - (self.width - 18px) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 18px * (1 + min(0.32, Math.abs(slide.value - slide.target) * 0.4));
+            height: 18px * pop.value * 18px / self.width;
+            border-radius: 10px; background: white; border-width: 1px; border-color: #11182724;
+        }
+        if !root.switch && root.checked: Path {
+            x: 3px; y: (parent.height - self.height) / 2; width: 12px; height: 10px;
+            viewbox-width: 12; viewbox-height: 10; commands: "M1 5 L5 9 L11 1";
+            stroke: white; stroke-width: 2px;
+        }
+    }
+    label := Text {
+        x: track.width + 9px; width: max(0px, parent.width - self.x);
+        text: root.text; font-size: 13.5px; font-weight: 600; color: Sk.ink;
+        vertical-alignment: center; wrap: word-wrap; overflow: elide;
+    }
+    touch := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.focus(); root.toggle(); } }
+}
+
+component FieldBorder inherits Rectangle {
+    in property <bool> focused;
+    in property <bool> available;
+    border-radius: 6px;
+    border-width: focused ? 2px : 1px;
+    border-color: focused ? Sk.violet : Sk.border;
+    if root.focused && root.available: Rectangle {
+        x: -3px; y: -3px; width: root.width + 6px; height: root.height + 6px;
+        border-radius: 9px; border-width: 2px; border-color: Sk.soft;
+    }
+}
+
+export component LineEdit inherits Rectangle {
+    in property <string> description: placeholder-text;
+    in-out property <string> text <=> input.text;
+    in property <bool> password;
+    in property <string> placeholder-text <=> input.placeholder-text;
+    in property <bool> enabled <=> input.enabled;
+    out property <bool> has-focus: input.has-focus;
+    callback edited(string);
+    nudge := Spring { }
+    changed has-focus => { if self.has-focus { nudge.kick(0.055); } }
+    callback accepted <=> input.accepted;
+    callback key-pressed <=> input.key-pressed;
+    public function select-all() { input.select-all(); }
+    min-width: 84px; horizontal-stretch: 1; height: 36px;
+    forward-focus: input;
+    input := NativeInput {
+        input-type: root.password ? InputType.password : InputType.text;
+        accessible-label: root.description;
+        width: parent.width; height: parent.height;
+        edited(text) => {
+            if text == "" { Sk.hit("puff", root.absolute-position.x + 13px, root.absolute-position.y + 15px, 2px); }
+            root.edited(text);
+        }
+    }
+    FieldBorder { height: parent.height * nudge.value; focused: input.has-focus; available: root.enabled; }
+}
+export component TextEdit inherits Rectangle {
+    in-out property <string> text <=> area.text;
+    in property <string> placeholder-text <=> area.placeholder-text;
+    in property <bool> enabled <=> area.enabled;
+    in property <bool> read-only <=> area.read-only;
+    in property <TextWrap> wrap <=> area.wrap;
+    in property <length> font-size <=> area.font-size;
+    in property <string> description: placeholder-text;
+    callback edited <=> area.edited;
+    forward-focus: area;
+    horizontal-stretch: 1; vertical-stretch: 1; min-width: 0px;
+    area := NativeArea { width: parent.width; height: parent.height; accessible-label: root.description; }
+    FieldBorder { focused: area.has-focus; available: root.enabled; }
+}
+
+export component ProgressIndicator inherits Rectangle {
+    in property <float> progress;
+    in property <bool> indeterminate;
+    height: 15px;
+    border-radius: 8px; background: #f2effe; border-width: 2px; border-color: Sk.line;
+    accessible-role: progress-indicator;
+    accessible-value: root.indeterminate ? "" : round(root.progress * 100) + "%";
+    fill := Spring { target: clamp(root.progress, 0, 1); }
+    private property <float> phase: indeterminate && !Sk.reduced ? 0.5 - 0.5 * Math.cos((animation-tick() / 1ms) * 0.24deg) : 0;
+    Rectangle {
+        x: 2px + (parent.width - 4px - self.width) * root.phase; y: 2px;
+        width: (parent.width - 4px) * (root.indeterminate ? 0.32 : clamp(fill.value, 0, 1));
+        height: parent.height - 4px; background: Sk.accent; border-radius: 6px; clip: true;
+        for i in 2: Path { x: 24px + i * 12px; width: 12px; height: 11px; viewbox-width: 12; viewbox-height: 11;
+            commands: "M6 0 H12 L6 11 H0 Z"; fill: #fff5fb; }
+    }
+}
+
+// The waveform is the slider track. Preview locally while dragging and seek once on release.
+export component WaveSlider inherits FocusScope {
+    in property <[int]> peaks;
+    in property <float> position;
+    callback seek(float);
+    private property <float> preview: touch.pressed ? clamp(touch.mouse-x / max(1px, root.width), 0, 1) : root.position;
+    accessible-role: slider;
+    accessible-value: round(root.preview * 100);
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 100;
+    accessible-value-step: 1;
+    accessible-action-increment => { root.seek(min(root.position + 0.01, 1)); }
+    accessible-action-decrement => { root.seek(max(root.position - 0.01, 0)); }
+    accessible-action-set-value(v) => { if v.is-float() { root.seek(clamp(v.to-float() / 100, 0, 1)); } }
+    key-pressed(e) => {
+        if e.modifiers.alt || e.modifiers.control { return reject; }
+        if e.text == Key.LeftArrow { root.seek(max(0, root.position - 0.01)); return accept; }
+        if e.text == Key.RightArrow { root.seek(min(1, root.position + 0.01)); return accept; }
+        if e.text == Key.Home { root.seek(0); return accept; }
+        if e.text == Key.End { root.seek(1); return accept; }
+        return reject;
+    }
+    for peak[k] in root.peaks: Rectangle {
+        x: k * root.width / max(1, root.peaks.length);
+        width: max(1px, root.width / max(1, root.peaks.length) - 1.5px);
+        height: max(3px, peak * root.height / 255); y: root.height - self.height;
+        border-radius: 1.5px; background: self.x <= root.width * root.preview ? #7964df : #cdc9e7;
+    }
+    handle := Spring { target: touch.pressed ? 1.32 : 1; }
+    if touch.has-hover || root.has-focus || touch.pressed: Rectangle {
+        x: clamp(root.preview * root.width, 1px, root.width - 1px); width: 2px; background: Sk.line;
+        Rectangle {
+            width: 12px * handle.value; height: 12px / handle.value;
+            y: -2px; border-width: 2px; border-radius: self.height / 2; border-color: Sk.line;
+            background: touch.pressed ? Sk.accent : white;
+        }
+        if touch.pressed: Rectangle {
+            y: -36px; x: clamp(-23px, -parent.x, root.width - parent.x - 46px);
+            width: 46px; height: 25px; border-radius: 7px; background: Sk.line;
+            Text { color: white; font-family: "IBM Plex Mono"; font-size: 12px; text: round(root.preview * 100) + "%"; horizontal-alignment: center; vertical-alignment: center; }
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if event.button == PointerEventButton.left && event.kind == PointerEventKind.down { root.focus(); }
+            if event.button == PointerEventButton.left && event.kind == PointerEventKind.up {
+                let value = clamp(self.mouse-x / max(1px,root.width), 0, 1);
+                if Math.abs(self.mouse-x - self.pressed-x) > 60px {
+                    Sk.hit("slash", root.absolute-position.x + value * root.width, root.absolute-position.y + 8px, 4px);
+                }
+                root.seek(value);
+            }
+        }
+    }
+}
+
+export component Status inherits Rectangle {
+    in property <string> text;
+    in property <bool> failed;
+    height: 26px; min-width: 0px; horizontal-stretch: 0; preferred-width: label.preferred-width + 32px;
+    background: failed ? #fef2f2 : #e9f7f2; border-radius: 13px;
+    arrival := Spring { }
+    changed text => { if root.text != "" { arrival.kick(0.1); } }
+    Rectangle { x: 10px; y: 10px; width: 6px; height: 6px; border-radius: 3px; background: label.color; transform-scale: 1 + (arrival.value - 1) * 5; }
+    label := Text { x: 22px; width: max(0px, parent.width - 30px); text: root.text; color: root.failed ? #992929 : #406756; font-size: 12px; font-weight: 700; vertical-alignment: center; overflow: elide; }
+    over := TouchArea { }
+    Hint { hovered: over.has-hover; detail: root.text; }
+}

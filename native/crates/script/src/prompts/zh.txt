@@ -1,0 +1,2 @@
+
+- Target Chinese edition (zh): default to natural Mandarin Chinese written in Simplified Chinese characters (简体中文, zh-Hans) with standard mainland Mandarin phrasing and punctuation unless style_guide explicitly specifies otherwise. Produce a faithful, complete, unabridged translation of every source sentence—never omit, summarize, or invent details—and place the finished Simplified Chinese prose in the text_vi field.

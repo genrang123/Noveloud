@@ -1,0 +1,41 @@
+[package]
+name = "story-audiobook-native"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+reader-core.workspace = true
+reader-storage.workspace = true
+reader-ai = { path = "../ai" }
+reader-pipeline = { path = "../pipeline" }
+reader-script = { path = "../script" }
+reader-runtime = { path = "../runtime" }
+reader-versions = { path = "../versions" }
+reader-history = { path = "../history" }
+reader-recovery = { path = "../recovery" }
+reader-bridge = { path = "../bridge" }
+reader-export = { path = "../export" }
+reader-tray = { path = "../tray" }
+reader-importer = { path = "../importer" }
+reader-speech = { path = "../speech" }
+rusqlite.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+dirs = "6"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+rodio = { version = "0.21.1", default-features = false, features = ["playback", "mp3", "wav"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "software-renderer-systemfonts"] }
+
+[target.'cfg(windows)'.dependencies]
+rfd = { version = "0.16", default-features = false }
+
+[dev-dependencies]
+i-slint-backend-testing = { version = "=1.19.1", features = ["renderer-software"] }
+i-slint-core = { version = "=1.19.1", default-features = false }
+
+[build-dependencies]
+slint-build = "=1.19.1"

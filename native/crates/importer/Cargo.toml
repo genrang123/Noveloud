@@ -1,0 +1,26 @@
+[package]
+name = "reader-importer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+crc32fast = "1"
+encoding_rs = "0.8"
+flate2 = "1"
+getrandom = "0.4"
+percent-encoding = "2"
+regex = "1"
+roxmltree = "0.21"
+rusqlite = { workspace = true, features = ["backup"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Data_Pdf", "Globalization", "Graphics_Imaging", "Media_Ocr", "Storage_Streams", "Win32_System_WinRT"] }
+
+[dev-dependencies]
+reader-core.workspace = true
+reader-storage.workspace = true

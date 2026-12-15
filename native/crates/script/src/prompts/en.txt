@@ -1,0 +1,2 @@
+
+- Target English edition (en): default to natural American English (en-US) spelling, idioms, and punctuation unless style_guide explicitly specifies another English variety. Produce a faithful, complete, unabridged translation of every source sentence—never omit, summarize, or invent details—and place the finished English prose in the text_vi field.

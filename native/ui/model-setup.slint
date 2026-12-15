@@ -1,0 +1,131 @@
+import { Sk, Effects } from "sakuga.slint";
+import { ScrollView } from "std-widgets.slint";
+import { ProgressIndicator } from "controls.slint";
+import { Action } from "action.slint";
+import { Info, HoverLayer } from "info.slint";
+
+import { ModelRow, TtsChoice } from "model-row.slint";
+export { TtsChoice }
+
+export component ModelSetup inherits Window {
+    init => { Sk.window-width = root.width; Sk.window-height = root.height; }
+    changed width => { Sk.window-width = root.width; }
+    changed height => { Sk.window-height = root.height; }
+    out property <bool> showing-tip: hints.shown;
+    in property <bool> guided;
+    in property <string> locale;
+    pure callback message(string) -> string;
+    title: guided ? "Noveloud · " + message("models") : en ? "Noveloud · TTS models" : "Noveloud · Model TTS";
+    icon: @image-url("../packaging/art/studio.png");
+    preferred-width: 650px;
+    preferred-height: 555px;
+    min-width: 490px;
+    min-height: 420px;
+    background: #ffffff;
+    in property <string> locale-font: "Nunito";
+    default-font-family: root.locale-font;
+    hints := HoverLayer { z: 2100; }
+    Effects { z: 2000; }
+    in-out property <bool> system-reduced <=> Sk.system-reduced;
+    in property <bool> en;
+    in property <[TtsChoice]> choices;
+    in property <int> selected-count;
+    in property <bool> busy;
+    in property <bool> stopping;
+    in property <bool> problem;
+    in property <bool> disclosure;
+    in property <bool> repair-selected;
+    in property <string> status;
+    callback toggle(int);
+    callback inspect();
+    callback start();
+    callback cancel();
+    if root.guided: VerticalLayout {
+        Rectangle {
+            background: Sk.rail; height: 68px;
+            Text { x: 24px; width: parent.width - 48px; text: root.message("models"); color: white; font-size: 21px; font-weight: 700; vertical-alignment: center; }
+        }
+        ScrollView {
+            horizontal-scrollbar-policy: always-off;
+            VerticalLayout {
+                padding: 24px; spacing: 10px;
+                Rectangle { vertical-stretch: 1; }
+                if root.busy: Text { text: root.message("installing_tts"); wrap: word-wrap; color: Sk.line; font-size: 20px; font-weight: 700; }
+                Text { text: root.status; color: root.problem ? #a13430 : Sk.ink; wrap: word-wrap; font-size: 16px; }
+                if root.busy: ProgressIndicator { indeterminate: true; }
+                for row in root.choices: HorizontalLayout {
+                    if row.selected: Text { text: row.title; color: Sk.muted; font-size: 14px; }
+                }
+                if root.disclosure: Text { text: root.message("license"); wrap: word-wrap; color: #794813; font-size: 13px; }
+                Rectangle { vertical-stretch: 1; }
+            }
+        }
+        Rectangle { height: 76px; background: #f6f5fb;
+            HorizontalLayout { padding: 18px; spacing: 12px;
+                Rectangle { horizontal-stretch: 1; }
+                Action { width: 134px; primary: !root.problem && !root.busy; enabled: !root.stopping;
+                    label: root.message(root.busy || root.problem ? "cancel" : "finish"); clicked => { root.cancel(); } }
+                if !root.busy && root.problem: Action { width: 172px; primary: true; label: root.message("retry"); clicked => { root.start(); } }
+            }
+        }
+    }
+    if !root.guided: VerticalLayout {
+        Rectangle {
+            height: 66px;
+            background: #201b3a;
+            HorizontalLayout {
+                padding-left: 24px; padding-right: 20px; padding-top: 11px; padding-bottom: 11px; spacing: 10px;
+                Text { text: root.en ? "Install TTS models" : "Cài model TTS"; color: white; font-weight: 700; font-size: 22px; vertical-alignment: center; }
+                Info {
+                    dark: true;
+                    subject: "TTS";
+                    detail: root.en
+                        ? "Select one or more models to install or repair. You can add or repair others later in Settings. Valid installs stay untouched; Inspect checks local model assets and CPU Python environments offline without downloading. The first install uses about 40 MB more for Python and tools."
+                        : "Chọn một hoặc nhiều model để cài hoặc sửa. Bạn có thể cài thêm hoặc sửa sau trong Cài đặt. Các bản đã cài hợp lệ được giữ nguyên; Kiểm tra chỉ rà soát tệp model và môi trường Python CPU cục bộ, không tự tải. Lần đầu cần thêm khoảng 40 MB cho Python và công cụ dùng chung.";
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Action {
+                    dark: true;
+                    width: 112px;
+                    horizontal-stretch: 0;
+                    enabled: !root.busy;
+                    label: root.en ? "Inspect" : "Kiểm tra";
+                    description: root.en
+                        ? "Verify local model files (SHA-256) and CPU Python environments without downloading"
+                        : "Kiểm tra sâu tệp model (SHA-256) và môi trường Python CPU cục bộ, không tải mạng";
+                    clicked => { root.inspect(); }
+                }
+            }
+        }
+        ScrollView {
+            horizontal-scrollbar-policy: always-off;
+            VerticalLayout {
+                padding: 20px; spacing: 8px;
+                for item[i] in root.choices: ModelRow {
+                    item: item;
+                    busy: root.busy;
+                    toggle => { root.toggle(i); }
+                }
+                if root.disclosure: Text { text: root.en ? "Supertonic · Required disclosure of machine-generated audio (Open RAIL-M)" : "Supertonic · Bắt buộc ghi rõ âm thanh do máy tạo (Open RAIL-M)"; color: #794813; font-size: 13px; wrap: word-wrap; }
+                Rectangle { vertical-stretch: 1; }
+            }
+        }
+        Rectangle {
+            height: root.busy ? 118px : root.status == "" ? 66px : 98px; background: #f6f5fb;
+            VerticalLayout {
+                padding-left: 20px; padding-right: 20px; padding-top: 9px; padding-bottom: 14px; spacing: 7px;
+                if root.status != "": HorizontalLayout { spacing: 6px;
+                    Text { text: root.status; wrap: word-wrap; overflow: elide; vertical-alignment: center; color: root.problem ? #a13430 : #373051; font-size: 14px; }
+                    if root.problem: Info {subject: root.en ? "Retry" : "Thử lại"; detail: root.en ? "Completed models and valid files stay available. Close other installers, check your connection and disk space, or select items marked for repair." : "Các model và tệp hợp lệ vẫn được giữ nguyên. Đóng cửa sổ cài khác, kiểm tra kết nối và dung lượng trống, hoặc chọn các mục cần sửa.";}
+                }
+                if root.busy: ProgressIndicator { indeterminate: true; }
+                HorizontalLayout {
+                    height: 36px; spacing: 12px;
+                    Text { text: root.en ? root.selected-count + " selected" : "Đã chọn " + root.selected-count + " model"; color: #5b5671; vertical-alignment: center; horizontal-stretch: 1; }
+                    Action { width: 114px; enabled: !root.stopping; label: root.busy ? (root.en ? "Cancel" : "Dừng") : (root.en ? "Close" : "Đóng"); clicked => { root.cancel(); } }
+                    if !root.busy: Action { width: 164px; primary: true; enabled: root.selected-count > 0; label: root.repair-selected ? (root.en ? "Repair & install" : "Sửa và cài đặt") : (root.en ? "Download & install" : "Tải và cài đặt"); clicked => { root.start(); } }
+                }
+            }
+        }
+    }
+}

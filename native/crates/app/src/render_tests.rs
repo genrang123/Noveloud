@@ -1,0 +1,471 @@
+use super::{jobs::*, *};
+use std::fs;
+
+fn context(root: &std::path::Path) -> ContextJob {
+    ContextJob {
+        control: Arc::default(),
+        tx: None,
+        en: true,
+        workspace: root.into(),
+    }
+}
+fn job(book: Book, destination: PathBuf) -> Render {
+    Render {
+        book: Arc::new(book),
+        chapter: 0,
+        edition: 0,
+        scope: 0,
+        format: 2,
+        stereo: false,
+        markup: false,
+        reuse: true,
+        preview: false,
+        preview_row: None,
+        engine: "espeak".into(),
+        cuda: false,
+        voice: String::new(),
+        pause_ms: 0,
+        cover: true,
+        roles: Default::default(),
+        destination,
+    }
+}
+#[test]
+fn folder_scan_orders_books_and_skips_unrelated_files() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let ctx = context(root);
+    fs::create_dir(root.join("private"))?;
+    for name in [
+        "Tập 10.PDF",
+        "Tập 2.txt",
+        "Tập 1.zip",
+        "private/test.txt",
+        "~$Tập 3.docx",
+        ".hidden.txt",
+        "audio.wav",
+        "project.db",
+    ] {
+        fs::write(root.join(name), "test")?;
+    }
+    assert_eq!(
+        incoming::sources(root, &ctx)?,
+        ["Tập 1.zip", "Tập 2.txt", "Tập 10.PDF"].map(|n| root.join(n))
+    );
+    ctx.control.cancel.store(true, Ordering::Release);
+    assert!(incoming::sources(root, &ctx).is_err());
+    Ok(())
+}
+
+#[test]
+fn import_queue_retains_only_failed_or_cancelled_inputs() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let ctx = context(tmp.path());
+    let one = tmp.path().join("Một.html");
+    let bad = tmp.path().join("bad.docx");
+    let two = tmp.path().join("Hai.txt");
+    fs::write(&one, "<h1>Chương 1</h1><p>Đèn biển.</p>")?;
+    fs::write(&two, "Chương 1\nXin chào.")?;
+    fs::write(&bad, "broken zip")?;
+    let import = |files, text| incoming::run(&ctx, files, text, "vi", "en", None, false);
+    let report = import(vec![one.clone(), bad.clone(), two.clone()], None)?;
+    assert_eq!(report.completed, 2);
+    assert_eq!(report.remaining, vec![bad]);
+    assert_eq!(report.errors.len(), 1);
+    let books = tmp.path().join("Books");
+    let html = library(&books)?
+        .books
+        .into_iter()
+        .find(|b| b.belongs_to(report.first.as_ref().unwrap()))
+        .unwrap();
+    assert_eq!(
+        local::versions(tmp.path(), &html, false)?
+            .create_project_run(1)?
+            .value,
+        2
+    );
+    let text = "Đêm trên biển. [pause:2] Xin chào!";
+    let pasted = import(vec![], Some(text.into()))?;
+    assert_eq!(
+        fs::read_to_string(pasted.first.unwrap().join("source/original.txt"))?,
+        text
+    );
+    assert!(import(vec![], Some(" ".into())).is_err());
+    ctx.control.cancel.store(true, Ordering::Release);
+    let cancelled = import(vec![one, two], None)?;
+    assert!(cancelled.cancelled);
+    assert_eq!(cancelled.remaining.len(), 2);
+    assert_eq!(library(&books)?.books.len(), 3);
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires offline eSpeak NG, FFmpeg and FFprobe"]
+fn direct_audio_paste_and_multi_file_conversion() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let ctx = context(tmp.path());
+    let root = tmp.path();
+    let config = |destination| {
+        Some(incoming::Audio {
+            destination,
+            format: 5,
+            engine: "espeak".into(),
+            voice: String::new(),
+            stereo: true,
+            markup: true,
+        })
+    };
+    let w = worker("espeak", false, &ctx.control.cancel, root)?;
+    let catalog = w.voices_for_language("en");
+    let voice = &catalog.last().unwrap().id;
+    let text = format!("The ship is here.[pause:1.25][voice:{voice}]The sea is calm.[/voice]");
+    drop(w);
+    let dest = root.join("Pasted.flac");
+    let report = incoming::run(
+        &ctx,
+        vec![],
+        Some(text.clone()),
+        "en",
+        "vi",
+        config(dest.clone()),
+        false,
+    )?;
+    assert_eq!(report.completed, 1, "{:?}", report.errors);
+    let tools = reader_export::AudioTools::default();
+    let sample = tools.verify(&dest, root, &ctx.control.cancel)?;
+    assert_eq!(sample.channels, 2);
+    let a = root.join("Bờ biển.txt");
+    let b = root.join("Moon.html");
+    let c = root.join("Moon.txt");
+    fs::write(&a, text.replace("[pause:1.25]", "[pause:2.5]"))?;
+    fs::write(&b, "<p>Good night.</p>")?;
+    fs::write(&c, "No overwrite.")?;
+    let report = incoming::run(
+        &ctx,
+        vec![b, c.clone(), a.clone()],
+        None,
+        "en",
+        "en",
+        config(root.into()),
+        false,
+    )?;
+    assert_eq!(report.completed, 2, "{:?}", report.errors);
+    assert_eq!(report.remaining, vec![c]);
+    let longer = tools.verify(&a.with_extension("flac"), root, &ctx.control.cancel)?;
+    assert!((longer.duration_seconds - sample.duration_seconds - 1.25).abs() < 0.001);
+    assert!(!root.join("Books").exists() && !root.join("recordings").exists());
+    Ok(())
+}
+
+#[test]
+fn native_version_switch_append_and_restore_preserve_original_versions() -> Result<()> {
+    use reader_recovery::{RestoreMode, backup_library, restore_library};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("Native");
+    let books = root.join("Books");
+    let source = temp.path().join("Harbor.txt");
+    fs::write(&source, "Chapter 1\nLight on the water.")?;
+    let path = local::import(&root, &source, "en", "vi", &Default::default())?;
+    let load = || -> Result<Book> { Ok(library(&books)?.books.remove(0)) };
+    let book = load()?;
+    assert!(local::versions(temp.path(), &book, false).is_err());
+    assert!(
+        reader_versions::DemoVersions::open_native(
+            &root,
+            &path,
+            "novel_00000000000000000000000000000000"
+        )
+        .is_err()
+    );
+    let versions = local::versions(&root, &book, false)?;
+    assert_eq!(versions.project_runs()?.len(), 1);
+    let dirty = path.join("project.db-wal");
+    fs::write(&dirty, b"do not recover")?;
+    assert!(versions.create_project_run(1).is_err());
+    assert_eq!(fs::read(&dirty)?, b"do not recover");
+    fs::remove_file(dirty)?;
+    assert_eq!(versions.create_volume_run(1, 1)?.value, 2);
+    versions.switch_volume_run(1, 1, 1)?;
+    versions.set_main_volume_run(1, 1, 2)?;
+    let second = temp.path().join("Tập hai.txt");
+    fs::write(&second, "Chapter 2\nA returning ship.")?;
+    local::append_txt(&versions, 1, &second)?;
+    assert!(local::append_txt(&versions, 1, &second).is_err());
+    assert_eq!(versions.recover_appends(1)?, 0);
+    assert_eq!(load()?.chapters.len(), 2);
+    assert_eq!(versions.create_project_run(1)?.value, 2);
+    assert_eq!(load()?.run, 2);
+    assert!(versions.create_project_run(1).is_err());
+    versions.set_main_project_run(2, 2)?;
+    versions.switch_project_run(2, 1)?;
+    assert_eq!(load()?.run, 1);
+    assert_eq!(versions.volume_runs(1, 1)?.len(), 2);
+    let backup = temp.path().join("backup");
+    let restored = temp.path().join("copy");
+    backup_library(&books, &backup)?;
+    restore_library(&backup, &restored, RestoreMode::Exact)?;
+    let restored_book = library(&restored)?.books.remove(0);
+    assert_eq!(restored_book.chapters, load()?.chapters);
+    assert!(local::versions(&root, &restored_book, false).is_err());
+    Ok(())
+}
+
+#[test]
+fn import_restore_and_export_text_in_each_language() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ctx = context(root.path());
+    let books = root.path().join("Thư viện");
+    fs::create_dir(&books)?;
+    let source = root.path().join("灯台.txt");
+    let value = "The sea speaks. Ha\u{309}i đăng 🌊. 海辺の灯台。";
+    fs::write(&source, value)?;
+    for language in [
+        "vi", "en", "zh", "ja", "ko", "fr", "de", "es", "it", "pt", "ru", "hi", "th", "id",
+    ] {
+        let project = reader_importer::import_book(&source, &books, language, language)?;
+        let book = library(&books)?
+            .books
+            .into_iter()
+            .find(|b| b.belongs_to(&project))
+            .unwrap();
+        assert_eq!(book.chapters[0].source_language, language);
+        let render = job(book, root.path().join(format!("{language}.txt")));
+        render.run(&ctx)?;
+        assert!(fs::read_to_string(&render.destination)?.contains(value));
+        assert!(render.run(&ctx).is_err());
+    }
+    let backup = root.path().join("backup");
+    let restored = root.path().join("restored");
+    reader_recovery::backup_library(&books, &backup)?;
+    reader_recovery::restore_library(&backup, &restored, reader_recovery::RestoreMode::Exact)?;
+    assert_eq!(library(&restored)?.books.len(), 14);
+    Ok(())
+}
+#[test]
+#[ignore = "Requires the local OmniVoice CUDA runtime and an NVIDIA GPU"]
+fn offline_omni_design_and_synthesis() -> Result<()> {
+    omni_design_and_synthesis(true)
+}
+
+#[test]
+#[ignore = "Requires a local OmniVoice runtime with CPU inference support"]
+fn offline_omni_cpu_design_and_synthesis() -> Result<()> {
+    omni_design_and_synthesis(false)
+}
+
+fn omni_design_and_synthesis(cuda: bool) -> Result<()> {
+    use reader_speech::CreateVoiceRequest;
+    let root = tempfile::tempdir()?;
+    let cancel = AtomicBool::new(false);
+    let mut omni = worker(OMNI_LOCAL, cuda, &cancel, root.path())?;
+    assert!(omni.voices().is_empty());
+    let req = CreateVoiceRequest::from_instruct(
+        "Mira",
+        "en",
+        "The harbor was quiet and the moon was bright.",
+        "female, young adult, british accent",
+    );
+    let result = omni.create_voice(req, &cancel)?;
+    assert!(
+        result
+            .preview
+            .canonicalize()?
+            .starts_with(root.path().canonicalize()?)
+    );
+    let audio = omni.synthesize(
+        "en",
+        &result.voice.id,
+        "The lantern shone across the water.",
+        &root.path().join("new.wav"),
+        &cancel,
+    )?;
+    eprintln!(
+        "OmniVoice {} frames {}",
+        if cuda { "CUDA" } else { "CPU" },
+        audio.wav_info.frame_count
+    );
+    assert!(audio.wav_info.frame_count > 0);
+    omni.close()?;
+    let id = &result.voice.id;
+    let (_, rev) = voices::inspect(root.path(), id)?;
+    let archive = || voices::archive(root.path(), id, &rev, "");
+    let lease = voices::lease(root.path(), false)?;
+    assert!(archive().is_err());
+    drop(lease);
+    assert!(voices::archive(root.path(), id, &rev, &format!("Mira = {id}")).is_err());
+    let sample = sample::create(root.path(), true)?;
+    let db = sample.join("project.db");
+    rusqlite::Connection::open(&db)?.execute(
+        "INSERT INTO voices VALUES ('omnivoice','en','Mira','test',?,1)",
+        [id],
+    )?;
+    assert!(archive().is_err());
+    rusqlite::Connection::open(&db)?.execute("DELETE FROM voices WHERE voice=?", [id])?;
+    let book = library(&root.path().join("Books"))?.books.remove(0);
+    let mut cast = local::Casting {
+        voice: id.clone(),
+        speakers: String::new(),
+        locked: false,
+    };
+    local::save_cast(root.path(), &book, 0, OMNI_LOCAL, &cast, None, false)?;
+    assert!(archive().is_err());
+    let saved = cast.clone();
+    cast.voice.clear();
+    local::save_cast(
+        root.path(),
+        &book,
+        0,
+        OMNI_LOCAL,
+        &cast,
+        Some(&saved),
+        false,
+    )?;
+    assert!(archive()?.is_dir());
+    assert!(voices::inspect(root.path(), id).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires the local VieNeu CUDA runtime and an NVIDIA GPU"]
+fn offline_cuda_worker() -> Result<()> {
+    let mut cfg =
+        reader_speech::discover_engine_config_in(&runtime()?, reader_speech::Engine::VieNeu)?;
+    cfg.device = reader_speech::Device::Cuda;
+    let cancel = AtomicBool::new(false);
+    let tmp = tempfile::tempdir()?;
+    let mut worker = reader_speech::TtsWorker::spawn(cfg, &cancel)?;
+    assert_eq!(worker.device(), reader_speech::Device::Cuda);
+    let audio = worker.synthesize(
+        "vi",
+        "",
+        "Khi đêm xuống, bến đò vắng lặng.",
+        &tmp.path().join("cuda.wav"),
+        &cancel,
+    )?;
+    assert!(audio.wav_info.frame_count > 0);
+    Ok(())
+}
+
+#[test]
+fn roles_reject_ambiguous_assignment_and_pause_can_cancel() {
+    assert!(roles("Nora = a\n Nora = b").is_err());
+    assert_eq!(roles("Nora = vi:001\n").unwrap()["Nora"], "vi:001");
+    let control = Arc::new(Control::default());
+    control.pause.store(true, Ordering::Release);
+    let child = control.clone();
+    let wait = thread::spawn(move || child.checkpoint());
+    thread::sleep(Duration::from_millis(80));
+    assert!(!wait.is_finished());
+    control.cancel.store(true, Ordering::Release);
+    assert!(wait.join().unwrap().is_err());
+}
+
+#[test]
+#[ignore = "Requires demo, FFmpeg, FFprobe and offline eSpeak NG"]
+fn real_production_journey() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ctx = context(root.path());
+    let Outcome::Hardware(report) = super::local::verify_models(&ctx)? else {
+        panic!()
+    };
+    assert!(report.contains("espeak"));
+    eprintln!("{report}");
+    let sample = PathBuf::from(std::env::var_os("READER_DEMO").unwrap());
+    let book = library(&sample)?
+        .books
+        .into_iter()
+        .find(|b| b.run == 2)
+        .unwrap();
+    let mut render = job(book, root.path().join("merged.m4b"));
+    render.edition = render
+        .book
+        .languages
+        .iter()
+        .position(|s| s == "en")
+        .unwrap();
+    render.format = 1;
+    render.run(&ctx)?;
+    let required = |dest: &PathBuf| -> Result<()> {
+        let info = reader_export::AudioTools::default().probe(dest, &ctx.control.cancel)?;
+        assert!(info.duration_seconds > 1.);
+        eprintln!(
+            "{}: {:.2}s",
+            dest.file_name().unwrap().to_string_lossy(),
+            info.duration_seconds
+        );
+        Ok(())
+    };
+    required(&render.destination)?;
+    render.reuse = false;
+    render.format = 0;
+    render.destination = root.path().join("new.mp3");
+    render.preview = true;
+    render.preview_row = Some(2);
+    render.scope = 2;
+    assert!(render.run(&ctx).is_err());
+    render.scope = 0;
+    assert!(matches!(render.run(&ctx)?, Outcome::Preview));
+    assert!(!render.destination.exists());
+    let cache = rusqlite::Connection::open(root.path().join("clips/receipts.sqlite3"))?;
+    assert_eq!(
+        cache.query_row("SELECT count(*) FROM clips", [], |r| r.get::<_, i64>(0))?,
+        1
+    );
+    drop(cache);
+    render.preview_row = Some(usize::MAX);
+    assert!(
+        render
+            .run(&ctx)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("No readable sample")
+    );
+    render.preview = false;
+    assert!(render.run(&ctx).is_err());
+    render.preview_row = None;
+    render.run(&ctx)?;
+    required(&render.destination)?;
+    let id = render.book.chapters[0].id;
+    let rows = render.book.read_parts(id, "en")?.0;
+    let cache_key = renders::key(&render.book.cache_id(id), "en", &rows);
+    assert_eq!(
+        renders::load(root.path(), &cache_key, &ctx.control.cancel)?
+            .unwrap()
+            .timeline
+            .cues
+            .len(),
+        5
+    );
+    render.edition = render
+        .book
+        .languages
+        .iter()
+        .position(|s| s == "vi")
+        .unwrap();
+    render.engine = "vieneu".into();
+    render.format = 1;
+    render.destination = root.path().join("tiếng Việt.m4b");
+    render.run(&ctx)?;
+    required(&render.destination)?;
+    let clips = || {
+        fs::read_dir(root.path().join("clips"))
+            .unwrap()
+            .flatten()
+            .map(|e| (e.file_name(), e.metadata().unwrap().modified().unwrap()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let prior = clips();
+    assert!(prior.len() > 5);
+    render.destination = root.path().join("continue.m4b");
+    render.run(&ctx)?;
+    assert_eq!(prior, clips());
+    render.destination = root.path().join("incomplete.txt");
+    render.scope = 1;
+    render.format = 3;
+    assert!(render.run(&ctx).is_err());
+    assert!(!render.destination.exists());
+    ctx.control.cancel.store(true, Ordering::Release);
+    assert!(render.run(&ctx).is_err());
+    Ok(())
+}

@@ -1,0 +1,58 @@
+{
+  "payload": {
+    "sentences": [
+      {
+        "id": 1,
+        "text": "\u79c1\u306f\u3000"
+      },
+      {
+        "id": 2,
+        "text": "\u884c\u304f\u3002"
+      }
+    ],
+    "segments": [
+      {
+        "id": 1,
+        "last": 2,
+        "first": 1,
+        "type": "narration",
+        "speaker_id": "c1",
+        "emotion": "neutral",
+        "addressee_kind": "unknown",
+        "addressee_id": null
+      }
+    ],
+    "chapter": "\u4e00",
+    "source_language": "ja",
+    "target_language": "vi",
+    "system_roles": {
+      "n": "Narrator"
+    },
+    "registry": [
+      {
+        "id": "c1",
+        "canonical_name": "Uno",
+        "aliases": []
+      },
+      {
+        "id": "c2",
+        "canonical_name": "Deux",
+        "aliases": []
+      }
+    ],
+    "volume_context": {},
+    "glossary": [],
+    "previous_context": "",
+    "following_context": [],
+    "preceding_translations": [],
+    "chapter_context": {
+      "source_excerpts": [
+        "\u884c\u304f\u3002",
+        "\u5225\u3002"
+      ]
+    },
+    "protected_boundaries": []
+  },
+  "instruction": "Translate.\nTranslate only segments[].text, one complete passage per id. Missing emotion means neutral, omitted listener means unknown, omitted POV inherits chapter POV.",
+  "wire": "{\"source_language\":\"ja\",\"target_language\":\"vi\",\"system_roles\":{\"n\":\"Narrator\"},\"glossary\":[],\"volume_context\":{},\"chapter\":\"\u4e00\",\"chapter_context\":{\"source_excerpts\":[\"\u5225\u3002\"]},\"registry\":[{\"id\":\"c1\",\"canonical_name\":\"Uno\",\"aliases\":[]}],\"previous_context\":\"\",\"following_context\":[],\"preceding_translations\":[],\"segments\":[{\"id\":1,\"type\":\"narration\",\"speaker_id\":\"c1\",\"text\":\"\u79c1\u306f\u3000\u884c\u304f\u3002\"}]}"
+}

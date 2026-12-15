@@ -1,0 +1,131 @@
+import { ScrollView } from "std-widgets.slint";
+import { Sk } from "sakuga.slint";
+
+// Slint's built-in hover tooltip starts at the pointer and can extend outside
+// a software window. Position this non-interactive layer in window coordinates.
+global Hover {
+    in-out property <string> detail;
+    in-out property <string> heading;
+    in-out property <length> center;
+    in-out property <length> top;
+    in-out property <length> bottom;
+    in-out property <int> owner;
+}
+
+export component Hint inherits Rectangle {
+    in property <bool> hovered;
+    in property <string> detail;
+    in property <string> heading;
+    private property <int> token: -1;
+    private property <bool> active: hovered && !detail.is-empty;
+    public function dismiss() {
+        if self.token == Hover.owner { Hover.detail = ""; }
+    }
+    changed active => {
+        if !self.active { self.dismiss(); self.token = -1; }
+    }
+    changed detail => { self.dismiss(); self.token = -1; }
+    Timer {
+        interval: 420ms;
+        running: root.active && root.token != Hover.owner;
+        triggered => {
+            if !root.active { return; }
+            Hover.owner += 1;
+            root.token = Hover.owner;
+            Hover.heading = root.heading;
+            Hover.center = root.absolute-position.x + root.width / 2;
+            Hover.top = root.absolute-position.y;
+            Hover.bottom = Hover.top + root.height;
+            Hover.detail = root.detail;
+        }
+    }
+}
+
+component Copy inherits VerticalLayout {
+    in property <string> heading;
+    in property <string> detail;
+    spacing: 5px;
+    if !root.heading.is-empty: Text { text: root.heading; color: #d8ccff; font-weight: 750; font-size: 15px; wrap: word-wrap; }
+    Text { text: root.detail; color: white; font-size: 14px; wrap: word-wrap; }
+}
+
+export component HoverLayer inherits Rectangle {
+    out property <bool> shown: !Hover.detail.is-empty;
+    public function dismiss() { Hover.detail = ""; }
+    changed width => { self.dismiss(); }
+    changed height => { self.dismiss(); }
+    if root.shown: Rectangle {
+        width: min(380px, root.width - 24px);
+        height: min(root.height - 24px, copy.preferred-height + 26px);
+        x: clamp(Hover.center - self.width / 2, 12px, root.width - self.width - 12px);
+        y: clamp(Hover.bottom + self.height + 16px <= root.height ? Hover.bottom + 4px : Hover.top - self.height - 4px, 12px, root.height - self.height - 12px);
+        background: #272146; border-radius: 9px; clip: true;
+        copy := Copy {
+            x: 14px; y: 13px; width: parent.width - 28px; height: self.preferred-height;
+            heading: Hover.heading; detail: Hover.detail;
+        }
+    }
+}
+
+export component Info inherits FocusScope {
+    in property <string> detail;
+    in property <string> subject;
+    in property <string> preview: detail;
+    in property <bool> dark;
+    width: 26px;
+    min-height: 26px;
+    preferred-height: 26px;
+    max-height: 44px;
+    accessible-role: button;
+    accessible-label: subject;
+    accessible-description: detail;
+    accessible-action-default => { root.pin(); }
+    key-pressed(event) => {
+        if event.text == Key.Return || event.text == " " {
+            root.pin();
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        width: 18px; height: 18px; border-radius: 9px;
+        background: root.has-focus || hit.has-hover ? #5d36fe : root.dark ? #484268 : #efedff;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? #967fff : root.dark ? #aaa4d0 : #b4a9ea;
+        Text {
+            text: "i"; color: root.dark || root.has-focus || hit.has-hover ? white : #5037ab;
+            horizontal-alignment: center; vertical-alignment: center; font-size: 13px; font-weight: 700;
+        }
+    }
+    private property <bool> suppressed;
+    in property <string> heading;
+    function pin() {
+        hint.dismiss();
+        // Keyboard activation away from the pointer must not suppress the next hover.
+        self.suppressed = hit.has-hover;
+        self.focus();
+        pinned.show();
+    }
+    hit := TouchArea {
+        mouse-cursor: pointer;
+        changed has-hover => { if !self.has-hover { root.suppressed = false; } }
+        clicked => { root.pin(); }
+    }
+    hint := Hint { hovered: hit.has-hover && !root.suppressed; heading: root.heading; detail: root.preview; }
+    pinned := PopupWindow {
+        width: min(380px, Sk.window-width - 24px);
+        height: min(Sk.window-height - 24px, content.preferred-height + 26px);
+        x: clamp(root.width / 2 - self.width / 2, 12px - root.absolute-position.x, Sk.window-width - root.absolute-position.x - self.width - 12px);
+        y: clamp(root.absolute-position.y + root.height + self.height + 16px <= Sk.window-height ? root.height + 4px : -self.height - 4px, 12px - root.absolute-position.y, Sk.window-height - root.absolute-position.y - self.height - 12px);
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: #272146; border-radius: 9px;
+            ScrollView {
+                x: 14px; y: 13px; width: parent.width - 28px; height: parent.height - 26px;
+                horizontal-scrollbar-policy: always-off;
+                content := Copy { heading: root.heading; detail: root.detail; }
+            }
+        }
+    }
+}

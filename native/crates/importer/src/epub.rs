@@ -1,0 +1,1919 @@
+//! Bounded EPUB parser: spine order, NCX/EPUB3 navigation, metadata, and cover discovery.
+
+use crate::txt::{collapse_whitespace, decode_text_bytes};
+use crate::zip::{BudgetedZipReader, normalize_posix_path};
+use crate::{CoverFormat, CoverImage, DraftChapter, EpubMetadata, ParsedBook};
+use anyhow::{Context, Result, bail, ensure};
+use encoding_rs::Encoding;
+use percent_encoding::percent_decode_str;
+use regex::Regex;
+use roxmltree::{Document, Node, ParsingOptions};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::LazyLock;
+
+pub const MAX_META_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_DOC_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_TOTAL_EPUB_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_COVER_BYTES: usize = 5 * 1024 * 1024;
+pub const MAX_METADATA_EPUB_BYTES: usize = 32 * 1024 * 1024;
+
+const MAX_COVER_WRAPPER_ATTEMPTS: usize = 4;
+const MAX_COVER_IMAGE_ATTEMPTS: usize = 8;
+const MAX_DISPLAY_SEQ_DIGITS: usize = 9;
+const DEFAULT_DISPLAY_SEQ: u64 = 1_000_000_000;
+
+const IDPF_OBFUSCATION: &str = "http://www.idpf.org/2008/embedding";
+const ADOBE_OBFUSCATION: &str = "http://ns.adobe.com/pdf/enc#RC";
+const DC_NAMESPACE: &str = "http://purl.org/dc/elements/1.1/";
+
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+const JPEG_SIGNATURE: &[u8] = b"\xff\xd8\xff";
+
+static LANG_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z]{2,3}(?:-[a-z0-9]{1,8})*$").expect("valid lang regex"));
+static HIDDEN_STYLE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b")
+        .expect("valid hidden style regex")
+});
+static DISPLAY_NONE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|;)\s*display\s*:\s*none\b").expect("valid display none regex")
+});
+static ENTITY_DECL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<!ENTITY\b").expect("valid entity regex"));
+static XML_ENCODING_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)<\?xml[^>]*encoding\s*=\s*["']([^"']+)["']"#).expect("valid xml enc regex")
+});
+
+fn is_non_reading_type(tok: &str) -> bool {
+    matches!(
+        tok,
+        "cover"
+            | "doc-cover"
+            | "toc"
+            | "doc-toc"
+            | "nav"
+            | "landmarks"
+            | "page-list"
+            | "loi"
+            | "lot"
+            | "copyright"
+            | "copyright-page"
+            | "doc-copyright"
+            | "colophon"
+            | "doc-colophon"
+    )
+}
+
+fn is_ignored_language(lang: &str) -> bool {
+    matches!(
+        lang,
+        "und" | "zxx" | "mul" | "mis" | "na" | "nil" | "xx" | "xxx" | "zz"
+    )
+}
+
+#[derive(Debug, Clone)]
+struct ManifestItem {
+    href: String,
+    media_type: String,
+    properties: Vec<String>,
+}
+
+impl ManifestItem {
+    fn has_property(&self, prop: &str) -> bool {
+        self.properties.iter().any(|p| p == prop)
+    }
+
+    fn has_non_reading_property(&self) -> bool {
+        self.properties.iter().any(|p| is_non_reading_type(p))
+    }
+
+    fn is_html(&self) -> bool {
+        if matches!(
+            self.media_type.as_str(),
+            "application/xhtml+xml" | "text/html"
+        ) {
+            return true;
+        }
+        if self.media_type.is_empty() {
+            return is_html_extension(&self.href);
+        }
+        false
+    }
+}
+
+fn is_html_extension(href: &str) -> bool {
+    let lower = href.to_ascii_lowercase();
+    lower.ends_with(".xhtml") || lower.ends_with(".html") || lower.ends_with(".htm")
+}
+
+struct ParsedOpf {
+    manifest: HashMap<String, ManifestItem>,
+    manifest_items: Vec<ManifestItem>,
+    manifest_by_href: HashMap<String, ManifestItem>,
+    spine_items: Vec<(String, bool)>,
+    ncx_id: Option<String>,
+    guide_non_reading: HashSet<String>,
+    guide_cover_hrefs: Vec<String>,
+    meta_cover_refs: Vec<String>,
+    book_title: Option<String>,
+    source_language: Option<String>,
+}
+
+pub fn parse_epub(path: &Path) -> Result<ParsedBook> {
+    ensure!(path.is_file(), "Story file not found: {}", path.display());
+    ensure!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("epub")),
+        "Expected an .epub file: {}",
+        path.display()
+    );
+
+    let mut reader =
+        BudgetedZipReader::open(path, MAX_TOTAL_EPUB_BYTES as u64, MAX_TOTAL_EPUB_BYTES)?;
+    let (obfuscated_paths, opf_path, opf_bytes) = read_epub_package_header(&mut reader)?;
+    let opf_dir = posix_dirname(&opf_path);
+    let parsed = parse_opf_document(&opf_bytes, opf_dir, true)?;
+    ensure!(!parsed.spine_items.is_empty(), "Invalid EPUB: empty spine");
+
+    let mut nav_titles: HashMap<String, String> = HashMap::new();
+    let mut nav_non_reading: HashSet<String> = HashSet::new();
+    let mut seen_nav: HashSet<String> = HashSet::new();
+
+    for item in &parsed.manifest_items {
+        if !item.has_property("nav") || !seen_nav.insert(item.href.clone()) {
+            continue;
+        }
+        if obfuscated_paths.contains(&item.href) || !reader.contains(&item.href) {
+            bail!(
+                "EPUB navigation document unavailable or encrypted: {}",
+                item.href
+            );
+        }
+        let nav_bytes = reader.read(&item.href, MAX_META_BYTES)?;
+        let nav_doc = parse_nav_document(&nav_bytes, posix_dirname(&item.href), false)?;
+        for (href, title) in nav_doc.titles {
+            nav_titles.entry(href).or_insert(title);
+        }
+        nav_non_reading.extend(nav_doc.non_reading_paths);
+    }
+
+    let mut ncx_titles: HashMap<String, String> = HashMap::new();
+    let ncx_item = parsed
+        .ncx_id
+        .as_deref()
+        .and_then(|id| parsed.manifest.get(id))
+        .or_else(|| {
+            parsed
+                .manifest_items
+                .iter()
+                .find(|item| item.media_type == "application/x-dtbncx+xml")
+        });
+    if let Some(ncx) = ncx_item
+        && reader.contains(&ncx.href)
+    {
+        if obfuscated_paths.contains(&ncx.href) {
+            bail!("EPUB NCX document is encrypted: {}", ncx.href);
+        }
+        let ncx_bytes = reader.read(&ncx.href, MAX_META_BYTES)?;
+        ncx_titles = parse_ncx_xml(&ncx_bytes, posix_dirname(&ncx.href))?;
+    }
+
+    let mut non_reading_paths = parsed.guide_non_reading.clone();
+    non_reading_paths.extend(nav_non_reading);
+
+    let mut chapters: Vec<DraftChapter> = Vec::new();
+    for (idref, nonlinear) in &parsed.spine_items {
+        let item = parsed
+            .manifest
+            .get(idref)
+            .with_context(|| format!("EPUB spine references missing manifest item: {idref}"))?;
+        if obfuscated_paths.contains(&item.href) {
+            bail!("EPUB content file is encrypted/obfuscated: {}", item.href);
+        }
+        if item.has_non_reading_property() || non_reading_paths.contains(&item.href) {
+            continue;
+        }
+        if !item.is_html() {
+            continue;
+        }
+        if !reader.contains(&item.href) {
+            bail!("EPUB spine item missing from archive: {}", item.href);
+        }
+
+        let doc_bytes = reader.read(&item.href, MAX_DOC_BYTES)?;
+        let doc_text = decode_text_bytes(&doc_bytes, None)?;
+        let extracted = extract_html_content(&doc_text, false);
+        if extracted.is_non_reading || extracted.text.is_empty() {
+            continue;
+        }
+
+        let title = nav_titles
+            .get(&item.href)
+            .cloned()
+            .or_else(|| ncx_titles.get(&item.href).cloned())
+            .or(extracted.first_heading)
+            .or(extracted.head_title)
+            .unwrap_or_else(|| format!("Section {}", chapters.len() + 1));
+
+        chapters.push(DraftChapter {
+            title,
+            text: extracted.text,
+            included: !nonlinear,
+        });
+    }
+
+    ensure!(!chapters.is_empty(), "EPUB contains no readable chapters");
+    if !chapters.iter().any(|c| c.included) {
+        for chapter in &mut chapters {
+            chapter.included = true;
+        }
+    }
+
+    let cover = discover_epub_cover(&mut reader, &obfuscated_paths, opf_dir, &parsed);
+
+    Ok(ParsedBook {
+        chapters,
+        title: parsed.book_title,
+        source_language: parsed.source_language,
+        cover,
+    })
+}
+
+pub fn read_epub_metadata(path: &Path, include_cover: bool) -> Result<EpubMetadata> {
+    ensure!(path.is_file(), "Story file not found: {}", path.display());
+    ensure!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("epub")),
+        "Expected an .epub file: {}",
+        path.display()
+    );
+    let total_budget = MAX_TOTAL_EPUB_BYTES.min(MAX_METADATA_EPUB_BYTES);
+    let mut reader = BudgetedZipReader::open(path, MAX_TOTAL_EPUB_BYTES as u64, total_budget)?;
+    let (obfuscated_paths, opf_path, opf_bytes) = read_epub_package_header(&mut reader)?;
+    let opf_dir = posix_dirname(&opf_path);
+    let parsed = parse_opf_document(&opf_bytes, opf_dir, false)?;
+    let cover = if include_cover {
+        discover_epub_cover(&mut reader, &obfuscated_paths, opf_dir, &parsed)
+    } else {
+        None
+    };
+    Ok(EpubMetadata {
+        title: parsed.book_title,
+        source_language: parsed.source_language,
+        cover,
+    })
+}
+
+fn read_epub_package_header(
+    reader: &mut BudgetedZipReader,
+) -> Result<(HashSet<String>, String, Vec<u8>)> {
+    for drm_marker in [
+        "META-INF/rights.xml",
+        "META-INF/sinf.xml",
+        "META-INF/license.lcpl",
+    ] {
+        if reader.contains(drm_marker) {
+            bail!("DRM-protected EPUB is not supported ({drm_marker})");
+        }
+    }
+
+    let mut obfuscated_paths = HashSet::new();
+    if reader.contains("META-INF/encryption.xml") {
+        let enc_bytes = reader.read("META-INF/encryption.xml", MAX_META_BYTES)?;
+        obfuscated_paths = parse_encryption_xml(&enc_bytes)?;
+    }
+
+    if !reader.contains("META-INF/container.xml") {
+        bail!("Invalid EPUB: missing META-INF/container.xml");
+    }
+    let container_bytes = reader.read("META-INF/container.xml", MAX_META_BYTES)?;
+    let opf_path = parse_container_xml(&container_bytes)?;
+
+    if obfuscated_paths.contains(&opf_path) || !reader.contains(&opf_path) {
+        bail!("EPUB package document unavailable or encrypted: {opf_path}");
+    }
+    let opf_bytes = reader.read(&opf_path, MAX_META_BYTES)?;
+    Ok((obfuscated_paths, opf_path, opf_bytes))
+}
+
+fn has_entity_declaration(data: &[u8]) -> bool {
+    if data.windows(8).any(|w| w.eq_ignore_ascii_case(b"<!ENTITY")) {
+        return true;
+    }
+    if !data.contains(&0) {
+        return false;
+    }
+    for little in [true, false] {
+        let rest = if little {
+            data.strip_prefix(&[0xFF, 0xFE]).unwrap_or(data)
+        } else {
+            data.strip_prefix(&[0xFE, 0xFF]).unwrap_or(data)
+        };
+        if let Ok(text) = crate::txt::decode_utf16(rest, little)
+            && ENTITY_DECL_RE.is_match(&text)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn decode_xml_utf8(data: &[u8], label: &str) -> Result<String> {
+    if has_entity_declaration(data) {
+        bail!("Unsafe XML entity declaration in {label}");
+    }
+    let decoded = if data.starts_with(&[0xFF, 0xFE])
+        || data.starts_with(&[0xFE, 0xFF])
+        || data.starts_with(&[0xEF, 0xBB, 0xBF])
+        || data.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
+        || data.starts_with(&[0xFF, 0xFE, 0x00, 0x00])
+    {
+        decode_text_bytes(data, None)
+            .with_context(|| format!("Malformed XML encoding in {label}"))?
+    } else if let Ok(s) = std::str::from_utf8(data) {
+        s.to_owned()
+    } else {
+        let head_len = data.len().min(512);
+        let head = String::from_utf8_lossy(&data[..head_len]);
+        if let Some(caps) = XML_ENCODING_RE.captures(&head) {
+            let enc_label = caps[1].trim();
+            let enc = Encoding::for_label(enc_label.as_bytes())
+                .with_context(|| format!("Unsupported XML encoding {enc_label:?} in {label}"))?;
+            let (text, _, had_errors) = enc.decode(data);
+            ensure!(!had_errors, "Malformed XML encoding in {label}");
+            text.into_owned()
+        } else {
+            bail!("Malformed UTF-8 XML in {label}");
+        }
+    };
+    Ok(strip_xml_encoding_attr(&decoded))
+}
+
+fn strip_xml_encoding_attr(xml: &str) -> String {
+    // roxmltree parses UTF-8 strings; if a transcoded doc still says encoding="UTF-16", normalize it.
+    if let Some(end) = xml.find("?>")
+        && xml.trim_start().starts_with("<?xml")
+    {
+        let decl = &xml[..end + 2];
+        if decl.contains("encoding") {
+            let cleaned = XML_ENCODING_RE.replace(decl, |caps: &regex::Captures<'_>| {
+                caps[0].replace(&caps[1], "UTF-8")
+            });
+            return format!("{cleaned}{}", &xml[end + 2..]);
+        }
+    }
+    xml.to_owned()
+}
+
+fn parse_xml_doc<'a>(text: &'a str, label: &str) -> Result<Document<'a>> {
+    let opts = ParsingOptions {
+        allow_dtd: false,
+        ..ParsingOptions::default()
+    };
+    Document::parse_with_options(text, opts).with_context(|| format!("Malformed XML in {label}"))
+}
+
+fn parse_encryption_xml(data: &[u8]) -> Result<HashSet<String>> {
+    let text = decode_xml_utf8(data, "META-INF/encryption.xml")?;
+    let doc = parse_xml_doc(&text, "META-INF/encryption.xml")?;
+    let mut obfuscated = HashSet::new();
+
+    for node in doc.descendants() {
+        if node.tag_name().name() != "EncryptedData" {
+            continue;
+        }
+        let mut algorithm = "";
+        let mut uri = "";
+        for child in node.descendants() {
+            match child.tag_name().name() {
+                "EncryptionMethod" => {
+                    algorithm = child.attribute("Algorithm").unwrap_or("").trim();
+                }
+                "CipherReference" => {
+                    uri = child.attribute("URI").unwrap_or("").trim();
+                }
+                _ => {}
+            }
+        }
+        if algorithm != IDPF_OBFUSCATION && algorithm != ADOBE_OBFUSCATION {
+            let alg_label = if algorithm.is_empty() {
+                "unknown"
+            } else {
+                algorithm
+            };
+            bail!("Encrypted EPUB content is not supported ({alg_label})");
+        }
+        if let Some(resolved) = resolve_archive_path("", uri, false)? {
+            obfuscated.insert(resolved);
+        }
+    }
+
+    Ok(obfuscated)
+}
+
+fn parse_container_xml(data: &[u8]) -> Result<String> {
+    let text = decode_xml_utf8(data, "META-INF/container.xml")?;
+    let doc = parse_xml_doc(&text, "META-INF/container.xml")?;
+    let mut fallback: Option<String> = None;
+
+    for node in doc.descendants() {
+        if node.tag_name().name() != "rootfile" {
+            continue;
+        }
+        let full_path = node.attribute("full-path").unwrap_or("").trim();
+        if full_path.is_empty() {
+            continue;
+        }
+        let media_type = node
+            .attribute("media-type")
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if let Some(resolved) = resolve_archive_path("", full_path, false)? {
+            if media_type == "application/oebps-package+xml" {
+                return Ok(resolved);
+            }
+            if fallback.is_none() {
+                fallback = Some(resolved);
+            }
+        }
+    }
+
+    fallback.context("Invalid EPUB container.xml: missing OPF rootfile")
+}
+
+fn resolve_archive_path(
+    base_dir: &str,
+    raw_href: &str,
+    allow_external: bool,
+) -> Result<Option<String>> {
+    let stripped = raw_href.trim();
+    if stripped.is_empty() {
+        return Ok(None);
+    }
+
+    if has_uri_scheme_or_netloc(stripped) {
+        if allow_external {
+            return Ok(None);
+        }
+        bail!("Remote or external EPUB URI is not allowed: {raw_href:?}");
+    }
+
+    let before_fragment = stripped.split('#').next().unwrap_or("");
+    let before_query = before_fragment.split('?').next().unwrap_or("");
+    let decoded = percent_decode_str(before_query)
+        .decode_utf8()
+        .with_context(|| format!("Invalid UTF-8 in EPUB path reference: {raw_href:?}"))?;
+
+    if decoded.is_empty() {
+        return Ok(None);
+    }
+    if decoded.contains('\\') || decoded.contains('\0') || decoded.starts_with('/') {
+        bail!("Unsafe EPUB path reference: {raw_href:?}");
+    }
+
+    let joined = if base_dir.is_empty() {
+        decoded.into_owned()
+    } else {
+        format!("{base_dir}/{decoded}")
+    };
+    let normalized = normalize_posix_path(&joined)
+        .with_context(|| format!("Path escapes EPUB archive root: {raw_href:?}"))?;
+    Ok(Some(normalized))
+}
+
+fn safe_resolve_optional_path(base_dir: &str, raw_href: &str) -> Option<String> {
+    resolve_archive_path(base_dir, raw_href, true)
+        .ok()
+        .flatten()
+}
+
+fn has_uri_scheme_or_netloc(s: &str) -> bool {
+    if s.starts_with("//") {
+        return true;
+    }
+    if let Some(colon) = s.find(':') {
+        let prefix = &s[..colon];
+        if !prefix.is_empty()
+            && !prefix.contains('/')
+            && !prefix.contains('?')
+            && !prefix.contains('#')
+            && prefix
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic())
+            && prefix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn posix_dirname(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(idx) => &path[..idx],
+        None => "",
+    }
+}
+
+fn posix_ext_lower(path: &str) -> String {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    match file.rfind('.') {
+        Some(idx) if idx > 0 => file[idx..].to_ascii_lowercase(),
+        _ => String::new(),
+    }
+}
+
+fn clean_epub_metadata_text(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| {
+            let code = ch as u32;
+            if code >= 32 && code != 127 { ch } else { ' ' }
+        })
+        .collect();
+    collapse_whitespace(&cleaned).trim().to_owned()
+}
+
+fn parse_optional_display_seq(raw: &str) -> Option<u64> {
+    if raw.is_empty() || !raw.is_ascii() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let normalized = raw.trim_start_matches('0');
+    let normalized = if normalized.is_empty() {
+        "0"
+    } else {
+        normalized
+    };
+    if normalized.len() > MAX_DISPLAY_SEQ_DIGITS {
+        return None;
+    }
+    normalized.parse::<u64>().ok()
+}
+
+fn title_type_priority(title_type: &str) -> u8 {
+    match title_type {
+        "main" => 0,
+        "" => 1,
+        "extended" => 2,
+        "short" => 3,
+        "edition" => 5,
+        "collection" => 6,
+        "subtitle" => 7,
+        _ => 4,
+    }
+}
+
+fn select_book_title(
+    raw_titles: &[(String, String, usize)],
+    title_types: &HashMap<String, String>,
+    display_seqs: &HashMap<String, u64>,
+) -> Option<String> {
+    raw_titles
+        .iter()
+        .min_by_key(|(title_id, _, doc_idx)| {
+            let ttype = if title_id.is_empty() {
+                ""
+            } else {
+                title_types.get(title_id).map(String::as_str).unwrap_or("")
+            };
+            let seq = if title_id.is_empty() {
+                DEFAULT_DISPLAY_SEQ
+            } else {
+                display_seqs
+                    .get(title_id)
+                    .copied()
+                    .unwrap_or(DEFAULT_DISPLAY_SEQ)
+            };
+            (title_type_priority(ttype), seq, *doc_idx)
+        })
+        .map(|(_, text, _)| text.clone())
+}
+
+fn node_iter_text(node: Node<'_, '_>) -> String {
+    let mut out = String::new();
+    for desc in node.descendants() {
+        if desc.is_text()
+            && let Some(t) = desc.text()
+        {
+            out.push_str(t);
+        }
+    }
+    out
+}
+
+fn parse_opf_document(data: &[u8], opf_dir: &str, strict_paths: bool) -> Result<ParsedOpf> {
+    let text = decode_xml_utf8(data, "OPF package")?;
+    let doc = parse_xml_doc(&text, "OPF package")?;
+    let root = doc.root_element();
+
+    let mut manifest: HashMap<String, ManifestItem> = HashMap::new();
+    let mut manifest_items: Vec<ManifestItem> = Vec::new();
+    let mut manifest_by_href: HashMap<String, ManifestItem> = HashMap::new();
+    let mut spine_items: Vec<(String, bool)> = Vec::new();
+    let mut ncx_id: Option<String> = None;
+    let mut guide_non_reading: HashSet<String> = HashSet::new();
+    let mut guide_cover_hrefs: Vec<String> = Vec::new();
+    let mut meta_cover_refs: Vec<String> = Vec::new();
+    let mut languages: Vec<String> = Vec::new();
+    let mut raw_titles: Vec<(String, String, usize)> = Vec::new();
+    let mut title_types: HashMap<String, String> = HashMap::new();
+    let mut display_seqs: HashMap<String, u64> = HashMap::new();
+
+    for elem in root.children().filter(|n| n.is_element()) {
+        match elem.tag_name().name() {
+            "manifest" => {
+                for child in elem.children().filter(|n| n.is_element()) {
+                    if child.tag_name().name() != "item" {
+                        continue;
+                    }
+                    let item_id = child.attribute("id").unwrap_or("").trim();
+                    let raw_href = child.attribute("href").unwrap_or("").trim();
+                    if raw_href.is_empty() {
+                        continue;
+                    }
+                    let resolved = if strict_paths {
+                        if item_id.is_empty() {
+                            continue;
+                        }
+                        resolve_archive_path(opf_dir, raw_href, false)?
+                    } else {
+                        safe_resolve_optional_path(opf_dir, raw_href)
+                    };
+                    let Some(resolved) = resolved else {
+                        continue;
+                    };
+                    let media_type = child
+                        .attribute("media-type")
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let properties: Vec<String> = child
+                        .attribute("properties")
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .map(str::to_ascii_lowercase)
+                        .collect();
+                    let item = ManifestItem {
+                        href: resolved.clone(),
+                        media_type: media_type.clone(),
+                        properties,
+                    };
+                    manifest_items.push(item.clone());
+                    if !item_id.is_empty() {
+                        manifest.insert(item_id.to_owned(), item.clone());
+                    }
+                    match manifest_by_href.get(&resolved) {
+                        Some(existing)
+                            if !existing.media_type.is_empty() || media_type.is_empty() => {}
+                        _ => {
+                            manifest_by_href.insert(resolved, item);
+                        }
+                    }
+                }
+            }
+            "spine" => {
+                let raw_toc = elem.attribute("toc").unwrap_or("").trim();
+                ncx_id = (!raw_toc.is_empty()).then(|| raw_toc.to_owned());
+                for child in elem.children().filter(|n| n.is_element()) {
+                    if child.tag_name().name() != "itemref" {
+                        continue;
+                    }
+                    let idref = child.attribute("idref").unwrap_or("").trim();
+                    if !idref.is_empty() {
+                        let linear = child
+                            .attribute("linear")
+                            .unwrap_or("")
+                            .trim()
+                            .eq_ignore_ascii_case("no");
+                        spine_items.push((idref.to_owned(), linear));
+                    }
+                }
+            }
+            "guide" => {
+                for child in elem.children().filter(|n| n.is_element()) {
+                    if child.tag_name().name() != "reference" {
+                        continue;
+                    }
+                    let ref_type = child
+                        .attribute("type")
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let raw_href = child.attribute("href").unwrap_or("").trim();
+                    if is_non_reading_type(&ref_type) && !raw_href.is_empty() {
+                        let resolved = if strict_paths {
+                            resolve_archive_path(opf_dir, raw_href, true)?
+                        } else {
+                            safe_resolve_optional_path(opf_dir, raw_href)
+                        };
+                        if let Some(resolved) = resolved {
+                            guide_non_reading.insert(resolved.clone());
+                            if matches!(ref_type.as_str(), "cover" | "doc-cover")
+                                && !guide_cover_hrefs.contains(&resolved)
+                            {
+                                guide_cover_hrefs.push(resolved);
+                            }
+                        }
+                    }
+                }
+            }
+            "metadata" => {
+                let mut meta_nodes: Vec<Node<'_, '_>> = Vec::new();
+                for child in elem.children().filter(|n| n.is_element()) {
+                    if matches!(child.tag_name().name(), "dc-metadata" | "x-metadata") {
+                        meta_nodes.extend(child.children().filter(|n| n.is_element()));
+                    } else {
+                        meta_nodes.push(child);
+                    }
+                }
+                for child in meta_nodes {
+                    let name = child.tag_name().name();
+                    let ns = child.tag_name().namespace();
+                    match name {
+                        "language" => {
+                            if ns.is_some_and(|n| n != DC_NAMESPACE) {
+                                continue;
+                            }
+                            let cleaned = node_iter_text(child)
+                                .replace('_', "-")
+                                .trim()
+                                .to_ascii_lowercase();
+                            if cleaned.is_empty() || !LANG_TAG_RE.is_match(&cleaned) {
+                                continue;
+                            }
+                            let primary = cleaned.split('-').next().unwrap_or("");
+                            if is_ignored_language(&cleaned) || is_ignored_language(primary) {
+                                continue;
+                            }
+                            if !languages.contains(&cleaned) {
+                                languages.push(cleaned);
+                            }
+                        }
+                        "title" => {
+                            if ns.is_some_and(|n| n != DC_NAMESPACE) {
+                                continue;
+                            }
+                            let cleaned = clean_epub_metadata_text(&node_iter_text(child));
+                            if !cleaned.is_empty() {
+                                let title_id = child
+                                    .attribute("id")
+                                    .or_else(|| child.attribute((roxmltree::NS_XML_URI, "id")))
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_owned();
+                                let idx = raw_titles.len();
+                                raw_titles.push((title_id, cleaned, idx));
+                            }
+                        }
+                        "meta" => {
+                            let meta_name = child
+                                .attribute("name")
+                                .unwrap_or("")
+                                .trim()
+                                .to_ascii_lowercase();
+                            if meta_name == "cover" {
+                                let content = child.attribute("content").unwrap_or("").trim();
+                                if !content.is_empty()
+                                    && !meta_cover_refs.iter().any(|c| c == content)
+                                {
+                                    meta_cover_refs.push(content.to_owned());
+                                }
+                            }
+                            let refines = child.attribute("refines").unwrap_or("").trim();
+                            let prop = child
+                                .attribute("property")
+                                .unwrap_or("")
+                                .trim()
+                                .to_ascii_lowercase();
+                            if let Some(rest) = refines.strip_prefix('#') {
+                                let ref_id = rest.trim();
+                                if !ref_id.is_empty() && !prop.is_empty() {
+                                    let val = clean_epub_metadata_text(&node_iter_text(child))
+                                        .to_ascii_lowercase();
+                                    if prop == "title-type" && !val.is_empty() {
+                                        title_types.entry(ref_id.to_owned()).or_insert(val);
+                                    } else if prop == "display-seq"
+                                        && let Some(seq) = parse_optional_display_seq(&val)
+                                    {
+                                        display_seqs.entry(ref_id.to_owned()).or_insert(seq);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let source_language = if !languages.is_empty() {
+        let primaries: HashSet<&str> = languages
+            .iter()
+            .map(|l| l.split('-').next().unwrap_or(""))
+            .collect();
+        if primaries.len() == 1 {
+            Some(languages[0].clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(ParsedOpf {
+        manifest,
+        manifest_items,
+        manifest_by_href,
+        spine_items,
+        ncx_id,
+        guide_non_reading,
+        guide_cover_hrefs,
+        meta_cover_refs,
+        book_title: select_book_title(&raw_titles, &title_types, &display_seqs),
+        source_language,
+    })
+}
+
+fn parse_ncx_xml(data: &[u8], base_dir: &str) -> Result<HashMap<String, String>> {
+    let text = decode_xml_utf8(data, "NCX")?;
+    let doc = parse_xml_doc(&text, "NCX")?;
+    let mut exact_titles: HashMap<String, String> = HashMap::new();
+    let mut first_titles: HashMap<String, String> = HashMap::new();
+
+    for node in doc.descendants() {
+        if node.tag_name().name() != "navPoint" {
+            continue;
+        }
+        let mut label = String::new();
+        let mut src = String::new();
+        for child in node.children().filter(|n| n.is_element()) {
+            match child.tag_name().name() {
+                "navLabel" => {
+                    for text_el in child.children().filter(|n| n.is_element()) {
+                        if text_el.tag_name().name() == "text" {
+                            label = collapse_whitespace(&node_iter_text(text_el))
+                                .trim()
+                                .to_owned();
+                            break;
+                        }
+                    }
+                }
+                "content" => {
+                    src = child.attribute("src").unwrap_or("").trim().to_owned();
+                }
+                _ => {}
+            }
+        }
+        if label.is_empty() || src.is_empty() {
+            continue;
+        }
+        let Some(resolved) = resolve_archive_path(base_dir, &src, true)? else {
+            continue;
+        };
+        first_titles
+            .entry(resolved.clone())
+            .or_insert_with(|| label.clone());
+        if !src.contains('#') {
+            exact_titles.entry(resolved).or_insert(label);
+        }
+    }
+
+    let mut merged = first_titles;
+    merged.extend(exact_titles);
+    Ok(merged)
+}
+
+#[derive(Debug)]
+enum HtmlToken {
+    Start {
+        name: String,
+        attrs: Vec<(String, String)>,
+        self_closing: bool,
+    },
+    End {
+        name: String,
+    },
+    Text(String),
+}
+
+fn tokenize_html(input: &str) -> Vec<HtmlToken> {
+    let mut tokens = Vec::new();
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        if bytes[i] != b'<' {
+            let start = i;
+            while i < len && bytes[i] != b'<' {
+                i += 1;
+            }
+            let raw = &input[start..i];
+            if !raw.is_empty() {
+                tokens.push(HtmlToken::Text(decode_html_entities(raw)));
+            }
+            continue;
+        }
+
+        if input[i..].starts_with("<!--") {
+            if let Some(rel_end) = input[i + 4..].find("-->") {
+                i += 4 + rel_end + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+
+        if input[i..].starts_with("<![CDATA[") {
+            if let Some(rel_end) = input[i + 9..].find("]]>") {
+                let cdata = &input[i + 9..i + 9 + rel_end];
+                if !cdata.is_empty() {
+                    tokens.push(HtmlToken::Text(cdata.to_owned()));
+                }
+                i += 9 + rel_end + 3;
+            } else {
+                let cdata = &input[i + 9..];
+                if !cdata.is_empty() {
+                    tokens.push(HtmlToken::Text(cdata.to_owned()));
+                }
+                break;
+            }
+            continue;
+        }
+
+        if input[i..].starts_with("<!") || input[i..].starts_with("<?") {
+            if let Some(rel_end) = input[i..].find('>') {
+                i += rel_end + 1;
+            } else {
+                break;
+            }
+            continue;
+        }
+
+        // Parse tag <...>
+        let tag_start = i + 1;
+        let mut cursor = tag_start;
+        let mut quote: Option<u8> = None;
+        while cursor < len {
+            let b = bytes[cursor];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                break;
+            }
+            cursor += 1;
+        }
+        if cursor >= len {
+            // Unclosed '<'
+            tokens.push(HtmlToken::Text(input[i..].to_owned()));
+            break;
+        }
+
+        let inner = input[tag_start..cursor].trim();
+        i = cursor + 1;
+
+        if inner.is_empty() {
+            continue;
+        }
+        if let Some(rest) = inner.strip_prefix('/') {
+            let name = rest
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !name.is_empty() {
+                tokens.push(HtmlToken::End { name });
+            }
+            continue;
+        }
+
+        let (raw_body, self_closing) = if let Some(stripped) = inner.strip_suffix('/') {
+            (stripped.trim_end(), true)
+        } else {
+            (inner, false)
+        };
+        let (name, attrs) = parse_tag_name_and_attrs(raw_body);
+        if name.is_empty() {
+            continue;
+        }
+
+        let is_raw_text = matches!(name.as_str(), "script" | "style");
+        tokens.push(HtmlToken::Start {
+            name: name.clone(),
+            attrs,
+            self_closing,
+        });
+
+        if is_raw_text && !self_closing {
+            let close_pat = format!("</{name}");
+            let mut search = i;
+            while search < len {
+                if let Some(rel) = input[search..].to_ascii_lowercase().find(&close_pat) {
+                    let abs = search + rel;
+                    let after = abs + close_pat.len();
+                    if let Some(gt) = input[after..].find('>') {
+                        i = after + gt + 1;
+                        tokens.push(HtmlToken::End { name });
+                        break;
+                    }
+                    search = abs + 1;
+                } else {
+                    i = len;
+                    break;
+                }
+            }
+        }
+    }
+
+    tokens
+}
+
+fn parse_tag_name_and_attrs(raw: &str) -> (String, Vec<(String, String)>) {
+    let mut idx = 0;
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    while idx < len && !bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    let name = raw[..idx].to_ascii_lowercase();
+    let mut attrs = Vec::new();
+
+    while idx < len {
+        while idx < len && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= len {
+            break;
+        }
+        let key_start = idx;
+        while idx < len && !bytes[idx].is_ascii_whitespace() && bytes[idx] != b'=' {
+            idx += 1;
+        }
+        let key = raw[key_start..idx].to_ascii_lowercase();
+        while idx < len && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        let mut value = String::new();
+        if idx < len && bytes[idx] == b'=' {
+            idx += 1;
+            while idx < len && bytes[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if idx < len && (bytes[idx] == b'"' || bytes[idx] == b'\'') {
+                let q = bytes[idx];
+                idx += 1;
+                let val_start = idx;
+                while idx < len && bytes[idx] != q {
+                    idx += 1;
+                }
+                value = decode_html_entities(&raw[val_start..idx]);
+                if idx < len {
+                    idx += 1;
+                }
+            } else {
+                let val_start = idx;
+                while idx < len && !bytes[idx].is_ascii_whitespace() {
+                    idx += 1;
+                }
+                value = decode_html_entities(&raw[val_start..idx]);
+            }
+        }
+        if !key.is_empty() {
+            attrs.push((key, value));
+        }
+    }
+
+    (name, attrs)
+}
+
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        if let Some(semi) = after_amp.find(';')
+            && semi <= 32
+        {
+            let entity = &after_amp[..semi];
+            if let Some(decoded) = resolve_entity(entity) {
+                out.push_str(&decoded);
+                rest = &after_amp[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn resolve_entity(entity: &str) -> Option<String> {
+    if let Some(hex) = entity
+        .strip_prefix("#x")
+        .or_else(|| entity.strip_prefix("#X"))
+    {
+        let code = u32::from_str_radix(hex, 16).ok()?;
+        let ch = char::from_u32(code)?;
+        return Some(ch.to_string());
+    }
+    if let Some(dec) = entity.strip_prefix('#') {
+        let code = dec.parse::<u32>().ok()?;
+        let ch = char::from_u32(code)?;
+        return Some(ch.to_string());
+    }
+    let s = match entity {
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "quot" => "\"",
+        "apos" => "'",
+        "nbsp" => "\u{00A0}",
+        "ndash" => "\u{2013}",
+        "mdash" => "\u{2014}",
+        "lsquo" => "\u{2018}",
+        "rsquo" => "\u{2019}",
+        "ldquo" => "\u{201C}",
+        "rdquo" => "\u{201D}",
+        "hellip" => "\u{2026}",
+        "laquo" => "\u{00AB}",
+        "raquo" => "\u{00BB}",
+        "copy" => "\u{00A9}",
+        "reg" => "\u{00AE}",
+        "trade" => "\u{2122}",
+        "bull" => "\u{2022}",
+        "middot" => "\u{00B7}",
+        "ensp" => "\u{2002}",
+        "emsp" => "\u{2003}",
+        "thinsp" => "\u{2009}",
+        "shy" => "\u{00AD}",
+        _ => return None,
+    };
+    Some(s.to_owned())
+}
+
+fn attr_value<'a>(attrs: &'a [(String, String)], key: &str) -> &'a str {
+    attrs
+        .iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("")
+}
+
+fn has_attr(attrs: &[(String, String)], key: &str) -> bool {
+    attrs.iter().any(|(k, _)| k == key)
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum NavKind {
+    Toc,
+    Landmarks,
+    Other,
+    FallbackToc,
+}
+
+struct NavDocument {
+    titles: HashMap<String, String>,
+    non_reading_paths: HashSet<String>,
+    cover_paths: Vec<String>,
+}
+
+fn parse_nav_document(data: &[u8], base_dir: &str, skip_invalid_refs: bool) -> Result<NavDocument> {
+    let text = decode_text_bytes(data, None)?;
+    let tokens = tokenize_html(&text);
+
+    let mut nav_stack: Vec<NavKind> = Vec::new();
+    let mut in_link = false;
+    let mut link_href = String::new();
+    let mut link_types: Vec<String> = Vec::new();
+    let mut link_text = String::new();
+    let mut toc_links: Vec<(String, String, NavKind, bool)> = Vec::new();
+    let mut non_reading_paths: HashSet<String> = HashSet::new();
+    let mut cover_paths: Vec<String> = Vec::new();
+
+    for token in tokens {
+        match token {
+            HtmlToken::Start {
+                name,
+                attrs,
+                self_closing,
+            } => {
+                if name == "nav" && !self_closing {
+                    let mut types: Vec<String> = Vec::new();
+                    for attr_name in ["epub:type", "type", "role"] {
+                        for tok in attr_value(&attrs, attr_name).split_whitespace() {
+                            types.push(tok.to_ascii_lowercase());
+                        }
+                    }
+                    let kind = if types.iter().any(|t| t == "toc" || t == "doc-toc") {
+                        NavKind::Toc
+                    } else if types.iter().any(|t| t == "landmarks") {
+                        NavKind::Landmarks
+                    } else if types.iter().any(|t| is_non_reading_type(t)) {
+                        NavKind::Other
+                    } else {
+                        NavKind::FallbackToc
+                    };
+                    nav_stack.push(kind);
+                } else if name == "a" && !nav_stack.is_empty() && !self_closing {
+                    in_link = true;
+                    link_href = attr_value(&attrs, "href").trim().to_owned();
+                    link_types.clear();
+                    for attr_name in ["epub:type", "role"] {
+                        for tok in attr_value(&attrs, attr_name).split_whitespace() {
+                            link_types.push(tok.to_ascii_lowercase());
+                        }
+                    }
+                    link_text.clear();
+                }
+            }
+            HtmlToken::Text(t) => {
+                if in_link {
+                    link_text.push_str(&t);
+                }
+            }
+            HtmlToken::End { name } => {
+                if name == "a" && in_link {
+                    in_link = false;
+                    let nav_kind = nav_stack.last().copied();
+                    if !link_href.is_empty() {
+                        let resolved = if skip_invalid_refs {
+                            safe_resolve_optional_path(base_dir, &link_href)
+                        } else {
+                            resolve_archive_path(base_dir, &link_href, true)?
+                        };
+                        if let Some(resolved) = resolved {
+                            match nav_kind {
+                                Some(NavKind::Landmarks) => {
+                                    if link_types.iter().any(|t| is_non_reading_type(t)) {
+                                        non_reading_paths.insert(resolved.clone());
+                                    }
+                                    if link_types
+                                        .iter()
+                                        .any(|t| matches!(t.as_str(), "cover" | "doc-cover"))
+                                        && !cover_paths.contains(&resolved)
+                                    {
+                                        cover_paths.push(resolved);
+                                    }
+                                }
+                                Some(NavKind::Toc | NavKind::FallbackToc) => {
+                                    let label = collapse_whitespace(&link_text).trim().to_owned();
+                                    if !label.is_empty() {
+                                        let has_fragment = link_href.contains('#');
+                                        toc_links.push((
+                                            resolved,
+                                            label,
+                                            nav_kind.unwrap(),
+                                            has_fragment,
+                                        ));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                } else if name == "nav" && !nav_stack.is_empty() {
+                    nav_stack.pop();
+                }
+            }
+        }
+    }
+
+    let has_explicit_toc = toc_links.iter().any(|item| item.2 == NavKind::Toc);
+    let mut exact_titles: HashMap<String, String> = HashMap::new();
+    let mut first_titles: HashMap<String, String> = HashMap::new();
+    for (resolved, label, kind, has_fragment) in toc_links {
+        if has_explicit_toc && kind != NavKind::Toc {
+            continue;
+        }
+        first_titles
+            .entry(resolved.clone())
+            .or_insert_with(|| label.clone());
+        if !has_fragment {
+            exact_titles.entry(resolved).or_insert(label);
+        }
+    }
+
+    let mut merged = first_titles;
+    merged.extend(exact_titles);
+    Ok(NavDocument {
+        titles: merged,
+        non_reading_paths,
+        cover_paths,
+    })
+}
+
+fn is_void_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn is_skip_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "script" | "style" | "noscript" | "template" | "head" | "rt" | "rp"
+    )
+}
+
+fn is_heading_tag(tag: &str) -> bool {
+    matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+}
+
+fn is_block_tag(tag: &str) -> bool {
+    is_heading_tag(tag)
+        || matches!(
+            tag,
+            "address"
+                | "article"
+                | "aside"
+                | "blockquote"
+                | "dd"
+                | "div"
+                | "dl"
+                | "dt"
+                | "figcaption"
+                | "figure"
+                | "footer"
+                | "header"
+                | "hr"
+                | "li"
+                | "main"
+                | "nav"
+                | "ol"
+                | "p"
+                | "pre"
+                | "section"
+                | "table"
+                | "tr"
+                | "ul"
+        )
+}
+
+struct ExtractedHtml {
+    text: String,
+    first_heading: Option<String>,
+    head_title: Option<String>,
+    is_non_reading: bool,
+}
+
+pub(crate) fn standalone_html(text: &str) -> Result<ParsedBook> {
+    standalone_text(text, false)
+}
+
+pub(crate) fn standalone_text(text: &str, mobi: bool) -> Result<ParsedBook> {
+    let page = extract_html_content(text, mobi);
+    let title = page
+        .head_title
+        .or(page.first_heading)
+        .filter(|s| !s.trim().is_empty());
+    Ok(ParsedBook {
+        title,
+        chapters: crate::split_txt(&page.text)?,
+        source_language: None,
+        cover: None,
+    })
+}
+
+fn extract_html_content(html_text: &str, mobi: bool) -> ExtractedHtml {
+    let tokens = tokenize_html(html_text);
+    let mut stack: Vec<(String, bool, bool)> = Vec::new();
+    let mut skip_depth = 0usize;
+    let mut pre_depth = 0usize;
+    let mut in_title = false;
+    let mut title_parts = String::new();
+    let mut heading_tag: Option<String> = None;
+    let mut heading_parts = String::new();
+    let mut current_lines: Vec<String> = Vec::new();
+    let mut current_line_parts = String::new();
+    let mut blocks: Vec<String> = Vec::new();
+    let mut first_heading: Option<String> = None;
+    let mut head_title: Option<String> = None;
+    let mut is_non_reading = false;
+
+    let flush_line = |current_line_parts: &mut String,
+                      current_lines: &mut Vec<String>,
+                      preserve_empty: bool,
+                      preformatted: bool,
+                      pre_depth: usize| {
+        let raw_line = std::mem::take(current_line_parts);
+        let line = if preformatted || pre_depth > 0 {
+            raw_line.trim_end().to_owned()
+        } else {
+            collapse_whitespace(&raw_line).trim().to_owned()
+        };
+        if !line.is_empty() || preserve_empty {
+            current_lines.push(line);
+        }
+    };
+
+    let flush_block = |current_line_parts: &mut String,
+                       current_lines: &mut Vec<String>,
+                       blocks: &mut Vec<String>,
+                       pre_depth: usize| {
+        flush_line(current_line_parts, current_lines, false, false, pre_depth);
+        while current_lines.first().is_some_and(String::is_empty) {
+            current_lines.remove(0);
+        }
+        while current_lines.last().is_some_and(String::is_empty) {
+            current_lines.pop();
+        }
+        if !current_lines.is_empty() {
+            blocks.push(current_lines.join("\n"));
+            current_lines.clear();
+        }
+    };
+
+    for token in tokens {
+        match token {
+            HtmlToken::Start {
+                name,
+                attrs,
+                self_closing,
+            } => {
+                if name == "html" || name == "body" {
+                    for attr_name in ["epub:type", "role"] {
+                        for tok in attr_value(&attrs, attr_name).split_whitespace() {
+                            if is_non_reading_type(&tok.to_ascii_lowercase()) {
+                                is_non_reading = true;
+                            }
+                        }
+                    }
+                }
+
+                if name == "br" {
+                    if skip_depth == 0 {
+                        flush_line(
+                            &mut current_line_parts,
+                            &mut current_lines,
+                            true,
+                            false,
+                            pre_depth,
+                        );
+                    }
+                    continue;
+                }
+
+                if is_void_tag(&name) {
+                    if name == "hr" && skip_depth == 0 {
+                        flush_block(
+                            &mut current_line_parts,
+                            &mut current_lines,
+                            &mut blocks,
+                            pre_depth,
+                        );
+                    }
+                    continue;
+                }
+
+                if name == "title" && stack.last().is_some_and(|(t, _, _)| t == "head") {
+                    in_title = true;
+                    title_parts.clear();
+                }
+
+                let is_hidden = has_attr(&attrs, "hidden")
+                    || DISPLAY_NONE_RE.is_match(attr_value(&attrs, "style"));
+                let skipped = is_skip_tag(&name) || is_hidden;
+                let is_pre = name == "pre";
+
+                if self_closing {
+                    if skip_depth == 0 && !skipped && is_block_tag(&name) {
+                        flush_block(
+                            &mut current_line_parts,
+                            &mut current_lines,
+                            &mut blocks,
+                            pre_depth,
+                        );
+                    }
+                    continue;
+                }
+
+                stack.push((name.clone(), skipped, is_pre));
+                if skipped {
+                    skip_depth += 1;
+                }
+                if is_pre {
+                    pre_depth += 1;
+                }
+
+                if skip_depth > 0 {
+                    continue;
+                }
+
+                if is_block_tag(&name) {
+                    flush_block(
+                        &mut current_line_parts,
+                        &mut current_lines,
+                        &mut blocks,
+                        pre_depth,
+                    );
+                }
+                // MOBI tables of contents link to byte offsets. Preserve the list as
+                // visible text without treating its entries as new chapter boundaries.
+                if mobi
+                    && name == "a"
+                    && has_attr(&attrs, "filepos")
+                    && current_line_parts.trim().is_empty()
+                {
+                    current_line_parts.push_str("• ");
+                }
+                if mobi && name == "td" && !current_line_parts.is_empty() {
+                    current_line_parts.push(' ');
+                }
+                if is_heading_tag(&name) && heading_tag.is_none() && first_heading.is_none() {
+                    heading_tag = Some(name);
+                    heading_parts.clear();
+                }
+            }
+            HtmlToken::Text(data) => {
+                if in_title {
+                    title_parts.push_str(&data);
+                }
+                if skip_depth > 0 {
+                    continue;
+                }
+                if heading_tag.is_some() {
+                    heading_parts.push_str(&data);
+                }
+
+                if pre_depth > 0 {
+                    let normalized = data.replace("\r\n", "\n").replace('\r', "\n");
+                    let pieces: Vec<&str> = normalized.split('\n').collect();
+                    for (idx, piece) in pieces.iter().enumerate() {
+                        current_line_parts.push_str(piece);
+                        if idx + 1 < pieces.len() {
+                            flush_line(
+                                &mut current_line_parts,
+                                &mut current_lines,
+                                true,
+                                true,
+                                pre_depth,
+                            );
+                        }
+                    }
+                } else {
+                    current_line_parts.push_str(&collapse_whitespace(&data));
+                }
+            }
+            HtmlToken::End { name } => {
+                if name == "title" && in_title {
+                    in_title = false;
+                    let title = collapse_whitespace(&title_parts).trim().to_owned();
+                    if !title.is_empty() && head_title.is_none() {
+                        head_title = Some(title);
+                    }
+                }
+
+                let Some(match_idx) = stack.iter().rposition(|(t, _, _)| t == &name) else {
+                    continue;
+                };
+
+                if heading_tag.as_deref() == Some(name.as_str()) && first_heading.is_none() {
+                    let heading = collapse_whitespace(&heading_parts).trim().to_owned();
+                    if !heading.is_empty() {
+                        first_heading = Some(heading);
+                    }
+                    heading_tag = None;
+                    heading_parts.clear();
+                }
+
+                let was_active = skip_depth == 0;
+                while stack.len() > match_idx {
+                    let (popped_tag, popped_skipped, popped_pre) = stack.pop().unwrap();
+                    if was_active && !popped_skipped && is_block_tag(&popped_tag) {
+                        flush_block(
+                            &mut current_line_parts,
+                            &mut current_lines,
+                            &mut blocks,
+                            pre_depth,
+                        );
+                    }
+                    if popped_skipped {
+                        skip_depth -= 1;
+                    }
+                    if popped_pre {
+                        pre_depth -= 1;
+                    }
+                }
+            }
+        }
+    }
+
+    flush_block(
+        &mut current_line_parts,
+        &mut current_lines,
+        &mut blocks,
+        pre_depth,
+    );
+
+    ExtractedHtml {
+        text: blocks.join("\n\n").trim().to_owned(),
+        first_heading,
+        head_title,
+        is_non_reading,
+    }
+}
+
+fn extract_wrapper_cover_images(html_text: &str, base_dir: &str) -> Vec<String> {
+    let tokens = tokenize_html(html_text);
+    let mut stack: Vec<(String, bool)> = Vec::new();
+    let mut skip_depth = 0usize;
+    let mut image_paths: Vec<String> = Vec::new();
+
+    let mut record = |raw_ref: &str| {
+        if raw_ref.is_empty() {
+            return;
+        }
+        if let Some(resolved) = safe_resolve_optional_path(base_dir, raw_ref)
+            && !image_paths.contains(&resolved)
+        {
+            image_paths.push(resolved);
+        }
+    };
+
+    for token in tokens {
+        match token {
+            HtmlToken::Start {
+                name,
+                attrs,
+                self_closing,
+            } => {
+                let is_hidden = has_attr(&attrs, "hidden")
+                    || HIDDEN_STYLE_RE.is_match(attr_value(&attrs, "style"));
+                if name == "img" {
+                    if skip_depth == 0 && !is_hidden {
+                        let mut raw_src = attr_value(&attrs, "src").trim();
+                        if raw_src.is_empty() {
+                            let srcset = attr_value(&attrs, "srcset").trim();
+                            if !srcset.is_empty() {
+                                let first = srcset.split(',').next().unwrap_or("").trim();
+                                raw_src = first.split_whitespace().next().unwrap_or("");
+                            }
+                        }
+                        record(raw_src);
+                    }
+                    continue;
+                }
+                if name == "image" {
+                    if skip_depth == 0 && !is_hidden {
+                        let raw_href = {
+                            let xlink = attr_value(&attrs, "xlink:href").trim();
+                            if !xlink.is_empty() {
+                                xlink
+                            } else {
+                                let href = attr_value(&attrs, "href").trim();
+                                if !href.is_empty() {
+                                    href
+                                } else {
+                                    attrs
+                                        .iter()
+                                        .find(|(k, v)| k.ends_with(":href") && !v.trim().is_empty())
+                                        .map(|(_, v)| v.trim())
+                                        .unwrap_or("")
+                                }
+                            }
+                        };
+                        record(raw_href);
+                    }
+                    continue;
+                }
+                if is_void_tag(&name) || self_closing {
+                    continue;
+                }
+                let skipped = is_skip_tag(&name) || is_hidden;
+                stack.push((name, skipped));
+                if skipped {
+                    skip_depth += 1;
+                }
+            }
+            HtmlToken::End { name } => {
+                if let Some(idx) = stack.iter().rposition(|(t, _)| t == &name) {
+                    while stack.len() > idx {
+                        if stack.pop().unwrap().1 {
+                            skip_depth -= 1;
+                        }
+                    }
+                }
+            }
+            HtmlToken::Text(_) => {}
+        }
+    }
+
+    image_paths
+}
+
+fn expected_cover_format(href: &str, media_type: &str) -> Option<CoverFormat> {
+    let mt = media_type.trim().to_ascii_lowercase();
+    match mt.as_str() {
+        "image/png" => Some(CoverFormat::Png),
+        "image/jpeg" | "image/jpg" | "image/pjpeg" => Some(CoverFormat::Jpeg),
+        "" | "application/octet-stream" => match posix_ext_lower(href).as_str() {
+            ".png" => Some(CoverFormat::Png),
+            ".jpg" | ".jpeg" => Some(CoverFormat::Jpeg),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn matches_cover_signature(data: &[u8], expected: CoverFormat) -> bool {
+    match expected {
+        CoverFormat::Png => data.starts_with(PNG_SIGNATURE) && data.len() > PNG_SIGNATURE.len(),
+        CoverFormat::Jpeg => data.starts_with(JPEG_SIGNATURE) && data.len() >= 4,
+    }
+}
+
+fn is_html_path(href: &str, item: Option<&ManifestItem>) -> bool {
+    if let Some(item) = item {
+        return item.is_html();
+    }
+    is_html_extension(href)
+}
+
+fn discover_epub_cover(
+    reader: &mut BudgetedZipReader,
+    obfuscated_paths: &HashSet<String>,
+    opf_dir: &str,
+    parsed: &ParsedOpf,
+) -> Option<CoverImage> {
+    struct State<'a> {
+        reader: &'a mut BudgetedZipReader,
+        obfuscated: &'a HashSet<String>,
+        parsed: &'a ParsedOpf,
+        seen_wrappers: HashSet<String>,
+        seen_images: HashSet<String>,
+        wrapper_attempts: usize,
+        image_attempts: usize,
+    }
+
+    impl State<'_> {
+        fn try_image(&mut self, href: &str, media_type: &str) -> Option<CoverImage> {
+            if self.seen_images.contains(href)
+                || self.obfuscated.contains(href)
+                || !self.reader.contains(href)
+            {
+                return None;
+            }
+            self.seen_images.insert(href.to_owned());
+            let mt = if media_type.is_empty() {
+                self.parsed
+                    .manifest_by_href
+                    .get(href)
+                    .map(|i| i.media_type.as_str())
+                    .unwrap_or("")
+            } else {
+                media_type
+            };
+            let format = expected_cover_format(href, mt)?;
+            if self.image_attempts >= MAX_COVER_IMAGE_ATTEMPTS {
+                return None;
+            }
+            self.image_attempts += 1;
+            let data = self.reader.read(href, MAX_COVER_BYTES).ok()?;
+            if matches_cover_signature(&data, format) {
+                Some(CoverImage {
+                    format,
+                    bytes: data,
+                })
+            } else {
+                None
+            }
+        }
+
+        fn try_wrapper(&mut self, wrapper_href: &str) -> Option<CoverImage> {
+            if self.seen_wrappers.contains(wrapper_href)
+                || self.obfuscated.contains(wrapper_href)
+                || !self.reader.contains(wrapper_href)
+                || self.wrapper_attempts >= MAX_COVER_WRAPPER_ATTEMPTS
+            {
+                return None;
+            }
+            self.seen_wrappers.insert(wrapper_href.to_owned());
+            self.wrapper_attempts += 1;
+            let wrapper_bytes = self.reader.read(wrapper_href, MAX_META_BYTES).ok()?;
+            if has_entity_declaration(&wrapper_bytes) {
+                return None;
+            }
+            let wrapper_text = decode_text_bytes(&wrapper_bytes, None).ok()?;
+            let img_hrefs =
+                extract_wrapper_cover_images(&wrapper_text, posix_dirname(wrapper_href));
+            for img_href in img_hrefs {
+                if let Some(cover) = self.try_image(&img_href, "") {
+                    return Some(cover);
+                }
+            }
+            None
+        }
+
+        fn try_target(&mut self, href: &str, item: Option<&ManifestItem>) -> Option<CoverImage> {
+            let resolved_item = item.or_else(|| self.parsed.manifest_by_href.get(href));
+            if is_html_path(href, resolved_item) {
+                self.try_wrapper(href)
+            } else {
+                let mt = resolved_item.map(|i| i.media_type.as_str()).unwrap_or("");
+                self.try_image(href, mt)
+            }
+        }
+    }
+
+    let mut state = State {
+        reader,
+        obfuscated: obfuscated_paths,
+        parsed,
+        seen_wrappers: HashSet::new(),
+        seen_images: HashSet::new(),
+        wrapper_attempts: 0,
+        image_attempts: 0,
+    };
+
+    // 1. EPUB 3 manifest cover-image
+    for item in &parsed.manifest_items {
+        if item.has_property("cover-image")
+            && let Some(cover) = state.try_image(&item.href, &item.media_type)
+        {
+            return Some(cover);
+        }
+    }
+
+    // 2. EPUB 2 <meta name="cover" content="..."/>
+    for cover_ref in &parsed.meta_cover_refs {
+        if let Some(item) = parsed.manifest.get(cover_ref) {
+            if let Some(cover) = state.try_target(&item.href, Some(item)) {
+                return Some(cover);
+            }
+            continue;
+        }
+        if let Some(resolved) = safe_resolve_optional_path(opf_dir, cover_ref)
+            && let Some(cover) = state.try_target(&resolved, None)
+        {
+            return Some(cover);
+        }
+    }
+
+    // 3. OPF <guide> cover reference
+    for guide_href in &parsed.guide_cover_hrefs {
+        if let Some(cover) = state.try_target(guide_href, None) {
+            return Some(cover);
+        }
+    }
+
+    // 4. EPUB 3 nav landmarks cover link
+    let mut seen_nav = HashSet::new();
+    for nav_item in &parsed.manifest_items {
+        if !nav_item.has_property("nav") || !seen_nav.insert(nav_item.href.clone()) {
+            continue;
+        }
+        if obfuscated_paths.contains(&nav_item.href) || !state.reader.contains(&nav_item.href) {
+            continue;
+        }
+        let Ok(nav_bytes) = state.reader.read(&nav_item.href, MAX_META_BYTES) else {
+            continue;
+        };
+        if has_entity_declaration(&nav_bytes) {
+            continue;
+        }
+        let Ok(nav_doc) = parse_nav_document(&nav_bytes, posix_dirname(&nav_item.href), true)
+        else {
+            continue;
+        };
+        for landmark_href in nav_doc.cover_paths {
+            if let Some(cover) = state.try_target(&landmark_href, None) {
+                return Some(cover);
+            }
+        }
+    }
+
+    None
+}

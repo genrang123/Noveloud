@@ -1,0 +1,968 @@
+[
+  {
+    "text": "",
+    "sentences": [],
+    "dialogue": [],
+    "protected": [],
+    "chunks": []
+  },
+  {
+    "text": " \r\n\t ",
+    "sentences": [
+      {
+        "id": 1,
+        "text": " \r\n\t "
+      }
+    ],
+    "dialogue": [],
+    "protected": [],
+    "chunks": [
+      {
+        "start": 0,
+        "end": 5,
+        "sentences": [
+          {
+            "id": 1,
+            "text": " \r\n\t ",
+            "start": 0,
+            "end": 5
+          }
+        ],
+        "protected_ranges": [],
+        "protected_boundaries": []
+      }
+    ]
+  },
+  {
+    "text": "  A.  Đây là câu.  \n \t\n  Cây 🪻!  ",
+    "sentences": [
+      {
+        "id": 1,
+        "text": "  A.  "
+      },
+      {
+        "id": 2,
+        "text": "Đây là câu.  \n \t\n  "
+      },
+      {
+        "id": 3,
+        "text": "Cây 🪻!  "
+      }
+    ],
+    "dialogue": [],
+    "protected": [
+      [
+        2,
+        3
+      ],
+      [
+        7,
+        9
+      ]
+    ],
+    "chunks": [
+      {
+        "start": 0,
+        "end": 34,
+        "sentences": [
+          {
+            "id": 1,
+            "text": "  ",
+            "start": 0,
+            "end": 2
+          },
+          {
+            "id": 2,
+            "text": "A",
+            "start": 2,
+            "end": 3
+          },
+          {
+            "id": 3,
+            "text": ".  ",
+            "start": 3,
+            "end": 6
+          },
+          {
+            "id": 4,
+            "text": "Đ",
+            "start": 6,
+            "end": 7
+          },
+          {
+            "id": 5,
+            "text": "ây",
+            "start": 7,
+            "end": 9
+          },
+          {
+            "id": 6,
+            "text": " là câu.  \n \t\n  ",
+            "start": 9,
+            "end": 25
+          },
+          {
+            "id": 7,
+            "text": "Cây 🪻!  ",
+            "start": 25,
+            "end": 34
+          }
+        ],
+        "protected_ranges": [
+          [
+            2,
+            3
+          ],
+          [
+            7,
+            9
+          ]
+        ],
+        "protected_boundaries": [
+          2,
+          3,
+          5,
+          6
+        ]
+      }
+    ]
+  },
+  {
+    "text": "Dr. Smith writes e.g. this. Mr. D. Jones listens.\n1. In 3.14 seconds.\n2. Exit.",
+    "sentences": [
+      {
+        "id": 1,
+        "text": "Dr. Smith writes e.g. this. "
+      },
+      {
+        "id": 2,
+        "text": "Mr. D. "
+      },
+      {
+        "id": 3,
+        "text": "Jones listens.\n"
+      },
+      {
+        "id": 4,
+        "text": "1. In 3.14 seconds.\n"
+      },
+      {
+        "id": 5,
+        "text": "2. Exit."
+      }
+    ],
+    "dialogue": [],
+    "protected": [
+      [
+        2,
+        3
+      ],
+      [
+        7,
+        9
+      ]
+    ],
+    "chunks": [
+      {
+        "start": 0,
+        "end": 78,
+        "sentences": [
+          {
+            "id": 1,
+            "text": "Dr",
+            "start": 0,
+            "end": 2
+          },
+          {
+            "id": 2,
+            "text": ".",
+            "start": 2,
+            "end": 3
+          },
+          {
+            "id": 3,
+            "text": " Smi",
+            "start": 3,
+            "end": 7
+          },
+          {
+            "id": 4,
+            "text": "th",
+            "start": 7,
+            "end": 9
+          },
+          {
+            "id": 5,
+            "text": " writes e.g. this. ",
+            "start": 9,
+            "end": 28
+          },
+          {
+            "id": 6,
+            "text": "Mr. D. ",
+            "start": 28,
+            "end": 35
+          },
+          {
+            "id": 7,
+            "text": "Jones listens.\n",
+            "start": 35,
+            "end": 50
+          },
+          {
+            "id": 8,
+            "text": "1. In 3.14 seconds.\n",
+            "start": 50,
+            "end": 70
+          },
+          {
+            "id": 9,
+            "text": "2. Exit.",
+            "start": 70,
+            "end": 78
+          }
+        ],
+        "protected_ranges": [
+          [
+            2,
+            3
+          ],
+          [
+            7,
+            9
+          ]
+        ],
+        "protected_boundaries": [
+          2,
+          3,
+          4,
+          5
+        ]
+      }
+    ]
+  },
+  {
+    "text": "雨です。次です！「本当？」と言った。『はい。そうです』 それで？",
+    "sentences": [
+      {
+        "id": 1,
+        "text": "雨です。"
+      },
+      {
+        "id": 2,
+        "text": "次です！"
+      },
+      {
+        "id": 3,
+        "text": "「本当？」"
+      },
+      {
+        "id": 4,
+        "text": "と言った。"
+      },
+      {
+        "id": 5,
+        "text": "『はい。"
+      },
+      {
+        "id": 6,
+        "text": "そうです』 "
+      },
+      {
+        "id": 7,
+        "text": "それで？"
+      }
+    ],
+    "dialogue": [
+      [
+        8,
+        13
+      ],
+      [
+        18,
+        27
+      ]
+    ],
+    "protected": [
+      [
+        2,
+        3
+      ],
+      [
+        7,
+        9
+      ]
+    ],
+    "chunks": [
+      {
+        "start": 0,
+        "end": 32,
+        "sentences": [
+          {
+            "id": 1,
+            "text": "雨で",
+            "start": 0,
+            "end": 2
+          },
+          {
+            "id": 2,
+            "text": "す",
+            "start": 2,
+            "end": 3
+          },
+          {
+            "id": 3,
+            "text": "。",
+            "start": 3,
+            "end": 4
+          },
+          {
+            "id": 4,
+            "text": "次です",
+            "start": 4,
+            "end": 7
+          },
+          {
+            "id": 5,
+            "text": "！",
+            "start": 7,
+            "end": 8
+          },
+          {
+            "id": 6,
+            "text": "「",
+            "start": 8,
+            "end": 9
+          },
+          {
+            "id": 7,
+            "text": "本当？」",
+            "start": 9,
+            "end": 13
+          },
+          {
+            "id": 8,
+            "text": "と言った。",
+            "start": 13,
+            "end": 18
+          },
+          {
+            "id": 9,
+            "text": "『はい。",
+            "start": 18,
+            "end": 22
+          },
+          {
+            "id": 10,
+            "text": "そうです』 ",
+            "start": 22,
+            "end": 28
+          },
+          {
+            "id": 11,
+            "text": "それで？",
+            "start": 28,
+            "end": 32
+          }
+        ],
+        "protected_ranges": [
+          [
+            2,
+            3
+          ],
+          [
+            7,
+            9
+          ]
+        ],
+        "protected_boundaries": [
+          2,
+          3,
+          5,
+          7
+        ]
+      }
+    ]
+  },
+  {
+    "text": "Then “Listen!”, she said, “Come here.” That was all.",
+    "sentences": [
+      {
+        "id": 1,
+        "text": "Then "
+      },
+      {
+        "id": 2,
+        "text": "“Listen!”, "
+      },
+      {
+        "id": 3,
+        "text": "she said, "
+      },
+      {
+        "id": 4,
+        "text": "“Come here.” "
+      },
+      {
+        "id": 5,
+        "text": "That was all."
+      }
+    ],
+    "dialogue": [
+      [
+        5,
+        15
+      ],
+      [
+        26,
+        38
+      ]
+    ],
+    "protected": [
+      [
+        2,
+        3
+      ],
+      [
+        7,
+        9
+      ]
+    ],
+    "chunks": [
+      {
+        "start": 0,
+        "end": 52,
+        "sentences": [
+          {
+            "id": 1,
+            "text": "Th",
+            "start": 0,
+            "end": 2
+          },
+          {
+            "id": 2,
+            "text": "e",
+            "start": 2,
+            "end": 3
+          },
+          {
+            "id": 3,
+            "text": "n ",
+            "start": 3,
+            "end": 5
+          },
+          {
+            "id": 4,
+            "text": "“L",
+            "start": 5,
+            "end": 7
+          },
+          {
+            "id": 5,
+            "text": "is",
+            "start": 7,
+            "end": 9
+          },
+          {
+            "id": 6,
+            "text": "ten!”, ",
+            "start": 9,
+            "end": 16
+          },
+          {
+            "id": 7,
+            "text": "she said, ",
+            "start": 16,
+            "end": 26
+          },
+          {
+            "id": 8,
+            "text": "“Come here.” ",
+            "start": 26,
+            "end": 39
+          },
+          {
+            "id": 9,
+            "text": "That was all.",
+            "start": 39,
+            "end": 52
+          }
+        ],
+        "protected_ranges": [
+          [
+            2,
+            3
+          ],
+          [
+            7,
+            9
+          ]
+        ],
+        "protected_boundaries": [
+          2,
+          3,
+          5,
+          6
+        ]
+      }
+    ]
+  },
+  {
+    "text": "(Parenthetical. Still inside!) Then. “A whisper…” she murmured.",
+    "sentences": [
+      {
+        "id": 1,
+        "text": "(Parenthetical. Still inside!) "
+      },
+      {
+        "id": 2,
+        "text": "Then. "
+      },
+      {
+        "id": 3,
+        "text": "“A whisper…” "
+      },
+      {
+        "id": 4,
+        "text": "she murmured."
+      }
+    ],
+    "dialogue": [
+      [
+        37,
+        49
+      ]
+    ],
+    "protected": [
+      [
+        2,
+        3
+      ],
+      [
+        7,
+        9
+      ]
+    ],
+    "chunks": [
+      {
+        "start": 0,
+        "end": 63,
+        "sentences": [
+          {
+            "id": 1,
+            "text": "(P",
+            "start": 0,
+            "end": 2
+          },
+          {
+            "id": 2,
+            "text": "a",
+            "start": 2,
+            "end": 3
+          },
+          {
+            "id": 3,
+            "text": "rent",
+            "start": 3,
+            "end": 7
+          },
+          {
+            "id": 4,
+            "text": "he",
+            "start": 7,
+            "end": 9
+          },
+          {
+            "id": 5,
+            "text": "tical. Still inside!) ",
+            "start": 9,
+            "end": 31
+          },
+          {
+            "id": 6,
+            "text": "Then. ",
+            "start": 31,
+            "end": 37
+          },
+          {
+            "id": 7,
+            "text": "“A whisper…” ",
+            "start": 37,
+            "end": 50
+          },
+          {
+            "id": 8,
+            "text": "she murmured.",
+            "start": 50,
+            "end": 63
+          }
+        ],
+        "protected_ranges": [
+          [
+            2,
+            3
+          ],
+          [
+            7,
+            9
+          ]
+        ],
+        "protected_boundaries": [
+          2,
+          3,
+          4,
+          5
+        ]
+      }
+    ]
+  },
+  {
+    "text": "„Wie geht es dir?“ « Bien ! » ‘What?’ It’s fine. “Nested «voice!» inside.”",
+    "sentences": [
+      {
+        "id": 1,
+        "text": "„Wie geht es dir?“ "
+      },
+      {
+        "id": 2,
+        "text": "« Bien ! » "
+      },
+      {
+        "id": 3,
+        "text": "‘What?’ "
+      },
+      {
+        "id": 4,
+        "text": "It’s fine. "
+      },
+      {
+        "id": 5,
+        "text": "“Nested «voice!» inside.”"
+      }
+    ],
+    "dialogue": [
+      [
+        0,
+        18
+      ],
+      [
+        19,
+        29
+      ],
+      [
+        30,
+        37
+      ],
+      [
+        49,
+        74
+      ]
+    ],
+    "protected": [
+      [
+        2,
+        3
+      ],
+      [
+        7,
+        9
+      ]
+    ],
+    "chunks": [
+      {
+        "start": 0,
+        "end": 74,
+        "sentences": [
+          {
+            "id": 1,
+            "text": "„W",
+            "start": 0,
+            "end": 2
+          },
+          {
+            "id": 2,
+            "text": "i",
+            "start": 2,
+            "end": 3
+          },
+          {
+            "id": 3,
+            "text": "e ge",
+            "start": 3,
+            "end": 7
+          },
+          {
+            "id": 4,
+            "text": "ht",
+            "start": 7,
+            "end": 9
+          },
+          {
+            "id": 5,
+            "text": " es dir?“ ",
+            "start": 9,
+            "end": 19
+          },
+          {
+            "id": 6,
+            "text": "« Bien ! » ",
+            "start": 19,
+            "end": 30
+          },
+          {
+            "id": 7,
+            "text": "‘What?’ ",
+            "start": 30,
+            "end": 38
+          },
+          {
+            "id": 8,
+            "text": "It’s fine. ",
+            "start": 38,
+            "end": 49
+          },
+          {
+            "id": 9,
+            "text": "“Nested «voice!» inside.”",
+            "start": 49,
+            "end": 74
+          }
+        ],
+        "protected_ranges": [
+          [
+            2,
+            3
+          ],
+          [
+            7,
+            9
+          ]
+        ],
+        "protected_boundaries": [
+          2,
+          3,
+          4,
+          5
+        ]
+      }
+    ]
+  },
+  {
+    "text": "https://example.test/path?a=1&b=2. End! Next.\n\nไทย «คนไทย»",
+    "sentences": [
+      {
+        "id": 1,
+        "text": "https://example.test/path?a=1&b=2. "
+      },
+      {
+        "id": 2,
+        "text": "End! "
+      },
+      {
+        "id": 3,
+        "text": "Next.\n\n"
+      },
+      {
+        "id": 4,
+        "text": "ไทย «คนไทย»"
+      }
+    ],
+    "dialogue": [],
+    "protected": [
+      [
+        2,
+        3
+      ],
+      [
+        7,
+        9
+      ]
+    ],
+    "chunks": [
+      {
+        "start": 0,
+        "end": 58,
+        "sentences": [
+          {
+            "id": 1,
+            "text": "ht",
+            "start": 0,
+            "end": 2
+          },
+          {
+            "id": 2,
+            "text": "t",
+            "start": 2,
+            "end": 3
+          },
+          {
+            "id": 3,
+            "text": "ps:/",
+            "start": 3,
+            "end": 7
+          },
+          {
+            "id": 4,
+            "text": "/e",
+            "start": 7,
+            "end": 9
+          },
+          {
+            "id": 5,
+            "text": "xample.test/path?a=1&b=2. ",
+            "start": 9,
+            "end": 35
+          },
+          {
+            "id": 6,
+            "text": "End! ",
+            "start": 35,
+            "end": 40
+          },
+          {
+            "id": 7,
+            "text": "Next.\n\n",
+            "start": 40,
+            "end": 47
+          },
+          {
+            "id": 8,
+            "text": "ไทย «คนไทย»",
+            "start": 47,
+            "end": 58
+          }
+        ],
+        "protected_ranges": [
+          [
+            2,
+            3
+          ],
+          [
+            7,
+            9
+          ]
+        ],
+        "protected_boundaries": [
+          2,
+          3,
+          4,
+          5
+        ]
+      }
+    ]
+  },
+  {
+    "text": "یہ ٹھیک ہے؟ بالکل۔ यह ठीक है। हाँ! 汗…しかし。",
+    "sentences": [
+      {
+        "id": 1,
+        "text": "یہ ٹھیک ہے؟ "
+      },
+      {
+        "id": 2,
+        "text": "بالکل۔ "
+      },
+      {
+        "id": 3,
+        "text": "यह ठीक है। "
+      },
+      {
+        "id": 4,
+        "text": "हाँ! "
+      },
+      {
+        "id": 5,
+        "text": "汗…しかし。"
+      }
+    ],
+    "dialogue": [],
+    "protected": [
+      [
+        2,
+        3
+      ],
+      [
+        7,
+        9
+      ]
+    ],
+    "chunks": [
+      {
+        "start": 0,
+        "end": 41,
+        "sentences": [
+          {
+            "id": 1,
+            "text": "یہ",
+            "start": 0,
+            "end": 2
+          },
+          {
+            "id": 2,
+            "text": " ",
+            "start": 2,
+            "end": 3
+          },
+          {
+            "id": 3,
+            "text": "ٹھیک",
+            "start": 3,
+            "end": 7
+          },
+          {
+            "id": 4,
+            "text": " ہ",
+            "start": 7,
+            "end": 9
+          },
+          {
+            "id": 5,
+            "text": "ے؟ ",
+            "start": 9,
+            "end": 12
+          },
+          {
+            "id": 6,
+            "text": "بالکل۔ ",
+            "start": 12,
+            "end": 19
+          },
+          {
+            "id": 7,
+            "text": "यह ठीक है। ",
+            "start": 19,
+            "end": 30
+          },
+          {
+            "id": 8,
+            "text": "हाँ! ",
+            "start": 30,
+            "end": 35
+          },
+          {
+            "id": 9,
+            "text": "汗…しかし。",
+            "start": 35,
+            "end": 41
+          }
+        ],
+        "protected_ranges": [
+          [
+            2,
+            3
+          ],
+          [
+            7,
+            9
+          ]
+        ],
+        "protected_boundaries": [
+          2,
+          3,
+          4,
+          5
+        ]
+      }
+    ]
+  }
+]

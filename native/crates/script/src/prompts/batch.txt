@@ -1,0 +1,3 @@
+
+Translate only sentences in the current batch. Each numbered item contains ONE complete pre-segmented passage, possibly several sentences. Its ID is also its segment ID. Never split, merge, shift, or continue a passage under another ID.
+volume_context, chapter_context, preceding_translations and following_context are read-only references. Use them for continuity, pronouns and register. Do not include their text in the output. Check every ID against its own source before returning translations.

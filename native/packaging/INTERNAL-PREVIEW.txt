@@ -1,0 +1,144 @@
+Noveloud - internal preview only
+
+This unsigned application is for local evaluation on copied test libraries.
+The application version and exact bundled files are in package-manifest.json.
+Do not publish this package or use it to migrate a production library.
+
+Launch Noveloud.exe. A library path can be passed as an argument.
+Extract the portable ZIP into a new folder before launching. The word portable
+refers to packaging only: application preferences may still use per-user Windows
+locations. Libraries, audio and credentials are not part of the application.
+Use Import > Create sample book to try a local English or Vietnamese recording.
+If .project-runs exists, Reader requires a valid catalog.sqlite3. Broken links
+and directory junctions are rejected. Keep the entire project together when
+copying a library. Backup, verification and restore also reject a missing
+catalog in that directory. Use an earlier complete backup if needed.
+On wide windows, choose an engine in Reader and use Load voices. An empty
+cast draft picks up saved assignments for this book, edition and engine.
+Select a voice per speaker, or Default to remove one override. Use Save cast
+before switching books, editions or engines. Manage opens the same draft in
+Production. If another window saved changes, copy your edits before reloading.
+Long lists support search. Press Enter to select or Escape to cancel.
+On books with characters, open Characters on the Reader rail. Profiles on
+existing WebApp books are read only. On eligible Native analyses, Save profile
+backs up the database and keeps the character ID and original cast key. Use
+that key in manual voice assignments after a rename. One alias goes on each
+line. Save or discard changes before switching characters or closing Studio.
+To merge characters, open the source profile, choose Merge, pick the profile
+that will remain, and confirm. A merge keeps the destination ID and cast key.
+Conflicting voices block the operation. Back up your workspace first.
+Choose a passage's role to edit the speaker, listener, narration, emotion or
+pause on eligible Native analyses. Review affected machine translations before
+exporting again. The triangle button plays just the indexed passage. The time
+button continues playback from that passage.
+In translated dialogue with a named speaker, open Address terms. Check the
+speaker and listener, select Scene, From here on or Default, and save.
+For a scene, choose the first and last passages. Approved rules flag affected
+machine translations for review. You can also adjust existing interior pauses.
+Drag the waveform to seek, or focus it and use the arrow keys, Home or End.
+Settings > Reduce motion turns off Sakuga animation. Save preferences to keep
+this choice. Windows animation settings are checked when each window starts.
+The optional reader-mcp.exe adapter requires explicit activation within Studio.
+It can read library metadata, job status and usage. Leave text access disabled
+unless you intend to share all included chapters in the selected book and edition.
+Local controls require --allow-controls and a separate grant in Studio. You can
+pause and resume the same live job. Local speech or MP3 merging requires
+approval in Studio within 30 seconds. This adapter cannot approve AI charges.
+Choose one local folder in Setup. The default is LocalAppData/Programs/Noveloud.
+New installs put the program in App and books, settings, recordings and TTS in Data.
+Upgrading in place preserves previously registered application and data paths.
+Changing folders leaves existing books and models at their previous location.
+Portable Studio uses the same saved location for this Windows account.
+Analyze and translate can send the sample or all included chapters from your
+chosen files or a Native book's original volumes to your API. Check the order,
+source and reading languages, provider, model and cost before approving.
+Large prescans may send multiple requests. With parallel translation, two
+chapters can be in flight at once. Uncertain requests, script repairs and
+voice suggestions require separate consent. Check the destination before
+saving a key in Windows Credential Manager. A connection test may incur fees.
+Keep ai-trial/checkpoint.sqlite3 and python-continuations in the workspace.
+Use the full workspace backup in Settings. Reruns create separate books and
+may incur repeat charges. To copy edits, open the original Native analysis,
+choose the same files in the same order and select the same languages. Choose
+manual translations and/or saved voices and role corrections. Copying is local.
+Sending approved address terms for matching dialogue requires a separate opt-in.
+Keep the same terms and settings when continuing. Changed passage boundaries or
+conflicting identities block publication. The old book remains available.
+Check Python receipts offline only on a closed, restored test copy. Continuing
+an eligible translation sends one group per approval. Context can include your
+manual wording, character names and glossary. Save the verified result to a new
+TXT file outside the copy. Never delete a journal to bypass an uncertain request.
+To test migration, open an offline WebApp test library, then choose Settings >
+Review WebApp library for copying. Close WebApp and check the selected folder,
+free space and consent before choosing Create Native copy. Every file in this
+folder is copied. Studio keeps Backup and editable Books under a separate
+Migrations folder. Check the versions, voices and audio before choosing Open
+this library on startup. The original library stays read-only. Keep the full
+workspace, including all journals. Do not mix changes from the two apps.
+For a verified, completed continuation, select the matching edition and use
+Fill missing translations in Native copy to keep manual edits and add only
+missing lines. The action has no network request. A separate approval is
+required for paid repair, including an ambiguous dialogue boundary.
+Restore always creates a separate directory. It does not replace the active journal.
+
+Setup opens in English. Use the Language dropdown to choose from 14 languages.
+Click Continue to apply the selection. Choose the installation folder,
+then select at least one TTS model. You can select several.
+Hover over a model name or open its information button to see supported
+Studio languages, voice options, RAM, VRAM and free disk estimates. Original
+models may cover additional languages. Setup installs CPU packages. GPU use
+requires a separate environment. Allow extra RAM for Windows and other apps.
+Add more later in Settings > Install more TTS models or from the Start menu
+via Noveloud - TTS Models. The portable ZIP uses the same Settings page.
+The displayed download estimates are for CPU models and dependencies. Allow
+extra space for unpacking, caches and private Python. Internet is required.
+Model downloads, progress and retry stay in the Setup window. If you cancel
+or a model fails, choose Retry or Install later. Completed models are kept.
+The model picker checks managed CPU environments and model files locally.
+Select the affected engines to repair them. Downloads may be needed.
+Silent application installation skips model downloads.
+
+The per-user installer creates Start menu shortcuts. The desktop shortcut is
+selected by default in interactive Setup. Change it on the folder or review
+page before installing. It requires no administrator privileges.
+Open Uninstall in the installation folder, Uninstall Noveloud in Start,
+or use Windows Settings. The removal wizard uses the language selected during
+installation. Keep the Maintenance directory and any older hidden Inno files.
+The default and silent options remove only the app. Optional TTS removal needs
+explicit confirmation. It also removes Native's private Python, environments
+and download caches shared with portable Studio. Both options keep libraries,
+recordings, settings, custom voices, WebApp data and API credentials.
+Keep personal files out of the App subfolder. Back up Data before moving it.
+
+Close the application and finish/cancel all work before upgrading. Do not install
+an older preview over a newer preview. Back up test data separately before changing
+versions; replacing the application does not reverse database changes. A previous
+version can be tested in a different portable folder against a compatible copy.
+
+Studio embeds worker source and CPU dependency locks. Model setup fetches uv,
+Python, wheels and selected models under TTS/v1 in the selected data folder.
+Workspace backups omit this managed subtree. With no saved selection, an
+existing legacy runtime at LocalAppData/StoryAudiobookNativeTTS/v1 takes priority.
+It leaves system Python and PATH unchanged. Audio export requires separate
+FFmpeg and FFprobe. For OGG and WebM the FFmpeg build needs libvorbis.
+
+Hover over an information icon, click it, or use Tab and Enter or Space.
+Escape dismisses an open tip.
+
+Import accepts files, a single folder (no subfolders), or pasted text.
+ZIP chapters or ZIP/CBZ images form one book. RTF and unencrypted MOBI 6
+(.mobi or .azw, plain or PalmDOC) are text only. KF8 and DRM are unsupported.
+Choose direct audio to read originals on CPU without saving library projects.
+Speech clips stay cached. Images and optional whole-document PDF OCR need
+Windows OCR for the selected source language. Review OCR before narration. Use SML
+only with trusted text. Voice tags take installed voice IDs, never file paths.
+Use [pause:1.5] after a phrase to add 1.5 seconds of silence.
+
+Review the relevant model and voice terms before use. Supertonic requires
+disclosure that generated audio is machine-made.
+
+The licenses directory records Cargo declarations and available license texts.
+It is an inventory, not redistribution clearance or a complete compliance review.
+Slint, the project's own distribution grant, embedded dependencies and runtime
+licenses need review before external release. No signing keys are included.
+Automatic application update and publication are not enabled.

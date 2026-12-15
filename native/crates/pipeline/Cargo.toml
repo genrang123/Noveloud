@@ -1,0 +1,16 @@
+[package]
+name = "reader-pipeline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+reader-ai = { path = "../ai" }
+reader-script = { path = "../script" }
+rusqlite.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
