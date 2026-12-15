@@ -11,26 +11,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
-fn find_test_python() -> PathBuf {
-    if let Ok(root) = discover_workspace_root() {
-        let candidates = [
-            root.join(".venv/Scripts/python.exe"),
-            root.join(".venv/bin/python"),
-            root.join("runtime/venv/Scripts/python.exe"),
-            root.join("runtime/venv/bin/python"),
-        ];
-        for c in candidates {
-            if c.is_file() {
-                return c;
-            }
-        }
-    }
-    PathBuf::from(if cfg!(windows) {
-        "python.exe"
-    } else {
-        "python3"
-    })
-}
+mod support;
+use support::find_test_python;
 
 fn pid_alive(pid: u32) -> bool {
     #[cfg(windows)]

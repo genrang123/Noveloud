@@ -33,6 +33,30 @@
 3. Ký EXE, adapter, bộ cài và metadata cập nhật. Thử cài, sửa, nâng, hạ, gỡ, khóa khi ứng dụng chạy và quay lui trên máy Windows sạch. Bản thử cập nhật chỉ phục hồi thư mục ứng dụng. Thư viện và nhật ký cần bản sao riêng.
 4. Trên bản sao có quyền thử nghiệm, đối chiếu hai chiều ID, bản sửa, phân vai, công việc đã trả phí, audio, token và API chưa rõ kết quả. Không dùng bản sao lưu cũ để gửi lại nếu chưa đối soát công việc phát sinh sau đó.
 
+## Studio · m6-internal-30
+
+**Tách mã nguồn** · Từ commit `41560ec`, Git theo dõi 343 tệp dưới `native/`. Đã xuất riêng thư mục này sang thư mục tạm bên ngoài dự án và dùng Cargo với `--release --locked --offline --workspace --bins --examples`. Bản đóng gói dưới đây lấy từ lần build tách biệt. Máy thử có sẵn Rust GNU, bộ nhớ đệm Cargo, GCC, FFmpeg và Inno Setup. Chưa thử cài đặt trên Windows sạch.
+
+| Tệp trong `target/packaging/m6-internal-30/` | Byte | SHA-256 |
+|---|---:|---|
+| `Noveloud-0.1.0-alpha.1-internal-setup.exe` | 49055232 | `252e6e55615d604369747e186bff33e29dfc36a5b471feb54ba043a03b815f69` |
+| `Noveloud-0.1.0-alpha.1-internal-portable.zip` | 88621919 | `ac6fd787f2a8ec140103f93acd239e947a041549aec20c8ca22f3bb1accc5728` |
+| `payload/Noveloud.exe` | 80790840 | `edc7d29a1094a9cad202c242a53a3bdc01c1fc489c0a017553ca68cb9902bff0` |
+| `payload/reader-mcp.exe` | 3031885 | `12e3caee156b696d4d931bf66e6be4acc666811d0ebdae4c4a7400f84c3c6353` |
+| `engine.private/wizard.exe` | 21744640 | `b0ce853a1db50dd00f54dc5097f2a28e5284acbfb5b397f327fc13512e0767ae` |
+| `engine.private/install.exe` | 25983830 | `32f887408bfb5474389db6bd51fd64bfd0539725269e3a1b276ff856e1fcd39d` |
+
+- Thư mục build không có `src/`, `frontend/`, `docs/` hay `.venv/`. Các bộ công cụ được cấp qua đường dẫn bên ngoài. Cả 725 mục của ZIP đã được đối chiếu với manifest và payload. Hai EXE khớp bản build tách biệt. Đã đối chiếu từng byte của Inno trong Setup. Dùng `-ExpectedZipSha256` với mã trên khi chạy `Test-PortableLaunch.ps1` từ một cây build khác. Chưa ký số.
+- [Worker](worker/) và ba mô-đun trợ giúp trong EXE khớp từng byte bản đã dùng ở 29b. [Kiểm thử độc lập](worker/test_standalone.py) dùng Python với `-I -S -B`, thư mục tạm và không có gói WebApp. Đã chạy eSpeak NG từ model cục bộ, tạo WAV mono 22.050 Hz, 41.883 mẫu với đỉnh PCM 20.826. Mẫu audio đối chiếu `test-support/the-letter.mp3` không được nhúng trong EXE.
+- [Bộ tham chiếu Python](README.md#kiểm-thử-khi-đã-tách-webapp) gồm 56 tệp Python từ nhánh lưu trữ, loại phần giao diện web, máy chủ MCP và launcher. Lượt riêng với môi trường Python 3.12 tạo bằng `venv --without-pip` đạt 119 bài Rust ở các crate AI, nhập sách, phiên bản, lưu trữ và pipeline. 30 tài nguyên kịch bản khớp khi dùng thêm pytest. Nhật ký kiểm tra cục bộ nằm dưới `target/ed30/`.
+
+### Kiểm tra độc lập và hồi quy
+
+- Cây Native riêng đạt 294 bài Rust, 27 bài có điều kiện được bỏ qua theo mặc định. Ba bài worker Python đạt với thư viện chuẩn. Trong cây phát triển, lượt có model cục bộ và Python tham chiếu tách rời đạt 317 bài Rust, lọc bốn trường hợp gồm tiến trình trợ giúp, cài trực tuyến, đọc CPU dài và tạo credential thử nghiệm. Hai lượt có nhiều bài trùng nhau. Rustfmt, Clippy toàn workspace, Ruff và Slint Viewer đạt. Viewer báo chưa đặt edition.
+- 67 kiểm tra đóng gói và 65 kiểm tra cập nhật portable đạt. Hai lượt chạy lại sau khi sửa phép đo đạt 10/10 lần mở, 25,45–77,06 ms tới lúc có cửa sổ, 36,06–36,29 MiB khi lấy mẫu. Không phát hiện tiến trình con hoặc cổng TCP lắng nghe ở các lần lấy mẫu. 14 tệp mẫu không đổi. Đã mở và đóng cửa sổ chọn model tiếng Việt và tiếng Anh. Đây là thời gian tới lúc có handle cửa sổ, chưa đo lúc thư viện sẵn sàng thao tác.
+- Lượt đầu ở cây tách biệt đạt 5/5. Một lượt khác cảnh báo tiến trình con ở cửa sổ model. Bộ kiểm tra cũ chỉ dựa vào PID cha. Đã tái hiện cảnh báo bằng bản ghi cũ hơn tiến trình cha và kiểm tra bộ lọc mới vẫn từ chối tiến trình con mới. Log cũ thiếu tên và thời điểm tạo nên chưa xác định được nguyên nhân riêng của lượt đó. Giữ lại kết quả ở `launch.log`, `stale-red.log`, `stale-green.log`, `real-red.log`, `launch2.log` và `launch3.log`.
+- Xem [đối chiếu từng luồng và cách phục hồi WebApp](WEBAPP-CUTOVER.md). Đã nhập bundle vào một kho Git trống và kiểm tra `git fsck --full`, mã cây thư mục WebApp trùng bản lưu. Chưa chuyển dữ liệu sản xuất.
+
 ## Studio · m6-internal-29b
 
 | Tệp trong `target/packaging/m6-internal-29b/` | Byte | SHA-256 |

@@ -16,6 +16,16 @@ function Reject([scriptblock]$Action, [string]$Message) {
     Check $rejected $Message
 }
 
+$started = [datetime]::Now
+$candidates = @(
+    [pscustomobject]@{Name='previous'; CreationDate=$started.AddSeconds(-1)}
+    [pscustomobject]@{Name='simultaneous'; CreationDate=$started}
+    [pscustomobject]@{Name='worker'; CreationDate=$started.AddSeconds(1)}
+    [pscustomobject]@{Name='unknown'; CreationDate=$null}
+)
+$children = @(Select-ProcessChildren $started $candidates)
+Check (($children.Name -join ',') -eq 'simultaneous,worker,unknown') 'Ignore only children older than the process using the parent PID'
+
 # Inventory fixture: verifies traversal, dev exclusion, license copying and no
 # private absolute source paths in the bundled inventory. It is not a real SBOM.
 $crate = Join-Path $root 'fixture-crate'

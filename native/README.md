@@ -1,8 +1,10 @@
 # Noveloud Native · Studio cho Windows x64
 
-**0.1.0-alpha.1 · m6-internal-29b · Bản thử nội bộ, chưa ký.** Giữ WebApp cho công việc sản xuất. [Bảng nghiệm thu M0–M6](ACCEPTANCE.md) ghi riêng những chức năng đã chạy và điều kiện còn thiếu. Studio dùng Rust, Slint, SQLite và Rodio. Đọc sách và phát MP3 không cần trình duyệt, Python, FFmpeg hay kết nối AI.
+**0.1.0-alpha.1 · m6-internal-30 · Bản thử nội bộ, chưa ký.** Giữ WebApp cho công việc sản xuất. [Bảng nghiệm thu M0–M6](ACCEPTANCE.md) ghi riêng những chức năng đã chạy và điều kiện còn thiếu. Studio dùng Rust, Slint, SQLite và Rodio. Đọc sách và phát MP3 không cần trình duyệt, Python, FFmpeg hay kết nối AI.
 
-Trên máy phát triển, dùng gói trong `target/packaging/m6-internal-29b/`. [Đối chiếu mã SHA-256](ACCEPTANCE.md#studio--m6-internal-29b) trước khi dùng.
+Trên máy phát triển, dùng gói trong `target/packaging/m6-internal-30/`. [Đối chiếu mã SHA-256](ACCEPTANCE.md#studio--m6-internal-30) trước khi dùng.
+
+Xem [đối chiếu WebApp và cách quay lại bản cũ](WEBAPP-CUTOVER.md) trước khi chuyển thư viện.
 
 ## Nâng cấp lên Noveloud
 

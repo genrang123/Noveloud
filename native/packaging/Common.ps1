@@ -1,6 +1,16 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+# ParentProcessId can outlive the parent and match a new process with a reused PID.
+function Select-ProcessChildren([datetime]$Started, [object[]]$Candidates) {
+    foreach ($child in $Candidates) {
+        # Keep unknown timestamps and allow for CIM's lower precision.
+        if ($null -eq $child.CreationDate -or $child.CreationDate -ge $Started.AddMilliseconds(-1)) {
+            $child
+        }
+    }
+}
+
 function Write-Utf8([string]$Path, [string]$Text) {
     [IO.File]::WriteAllText($Path, $Text.Replace("`r`n", "`n"), [Text.UTF8Encoding]::new($false))
 }

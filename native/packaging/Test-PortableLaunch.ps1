@@ -5,7 +5,11 @@ param(
     [ValidateRange(1,20)][int]$Runs = 5,
     [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedZipSha256
 )
-$ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/Common.ps1"
+function Get-LaunchChildren([Diagnostics.Process]$Parent) {
+    $candidates = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($Parent.Id)")
+    Select-ProcessChildren $Parent.StartTime $candidates
+}
 $root = (Resolve-Path -LiteralPath $PackageDirectory).Path
 $library = (Resolve-Path -LiteralPath $Demo).Path
 if (!(Test-Path -LiteralPath (Join-Path $library 'expected.json')) -or
@@ -105,7 +109,7 @@ for ($i=1; $i -le $Runs; $i++) {
         }
         Start-Sleep -Milliseconds 700
         $app.Refresh()
-        $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($app.Id)")
+        $children = @(Get-LaunchChildren $app)
         $listeners = @(Get-NetTCPConnection -State Listen | Where-Object OwningProcess -eq $app.Id)
         if ($children.Count -or $listeners.Count) {
             $childNames = ($children | ForEach-Object { $_.Name }) -join ','
@@ -133,7 +137,8 @@ foreach ($modelArgs in @('--tts-models', '--tts-models --en')) {
             $picker.Refresh()
             if ($picker.HasExited -or $watch.ElapsedMilliseconds -gt 15000) {throw 'Model picker did not open.'}
         } while ($picker.MainWindowTitle -notlike '*TTS*')
-        if (@(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($picker.Id)").Count) {throw 'Opening model picker started a worker without consent.'}
+        $children = @(Get-LaunchChildren $picker)
+        if ($children.Count) {throw "Model picker started a child process: $($children.Name -join ',')."}
         if (!$picker.CloseMainWindow() -or !$picker.WaitForExit(10000) -or $picker.ExitCode -ne 0) {throw 'Model picker did not close cleanly.'}
     } finally {
         if (!$picker.HasExited) {Stop-Process -Id $picker.Id}
