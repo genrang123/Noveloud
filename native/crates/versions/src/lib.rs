@@ -763,7 +763,7 @@ fn sources_only(
             OR name GLOB 'omni_voice_design:*' OR name GLOB 'voice_work:*'
             OR name GLOB 'quick_voice_approved*' OR name GLOB 'audio_export:*'
             OR name GLOB 'chapter_audio_receipt:*' OR name GLOB 'native_cast_role:*' OR name GLOB 'native_merged_*'
-            OR name GLOB 'native_chapter_pov:*' OR name GLOB 'native_continuation:*'
+            OR name GLOB 'native_chapter_pov:*' OR name GLOB 'native_emotion:*' OR name GLOB 'native_continuation:*'
             OR name GLOB 'series_export_sha256*' OR name='quick_address_reviewed';",
     )?;
     tx.execute(

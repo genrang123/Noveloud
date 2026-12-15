@@ -1,4 +1,5 @@
 //! Read approved wording and directions for a fresh Native production.
+mod reading;
 use super::{Demo, directory::editable_identity, native_edition, read_db, setting};
 use crate::Book;
 use anyhow::{Context, Result, ensure};
@@ -931,6 +932,7 @@ pub struct DirectionEdits {
     chapter_povs: BTreeMap<i64, Option<CharacterRef>>,
     spans: BTreeMap<(i64, i64, i64), SpanEdit>,
     rules: BTreeMap<RuleKey, RuleTerms>,
+    reading: reading::ReadingEdits,
 }
 
 impl DirectionEdits {
@@ -1199,7 +1201,11 @@ impl DirectionEdits {
     /// translations on affected lines become stale; manual wording is untouched.
     pub fn apply(&self, db: &Transaction<'_>) -> Result<usize> {
         let plan = self.check_staged(db)?;
-        if plan.spans.is_empty() && plan.rules.is_empty() && plan.chapter_povs.is_empty() {
+        if plan.spans.is_empty()
+            && plan.rules.is_empty()
+            && plan.chapter_povs.is_empty()
+            && self.reading.is_empty()
+        {
             return Ok(0);
         }
         db.execute_batch("SAVEPOINT reader_direction_edits")?;
@@ -1350,6 +1356,7 @@ impl DirectionEdits {
                     pair.invalidate(db, &self.target)?;
                 }
             }
+            count += self.reading.apply(db, &self.target, &self.source)?;
             Ok(count)
         })();
         match result {
@@ -1440,6 +1447,7 @@ impl Book {
             let rules = read_old_rules(db, &people, &chapter_map, &boundaries, &target)?;
             let edits = DirectionEdits {
                 production,
+                reading: reading::ReadingEdits::read(db, &target)?,
                 target,
                 source,
                 sources: old_sources,

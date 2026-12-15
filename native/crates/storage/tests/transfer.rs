@@ -313,6 +313,108 @@ fn base(with_edits: bool) -> Result<Base> {
 }
 
 #[test]
+fn reading_edits_follow_unicode_text_and_span_identity() -> Result<()> {
+    let mut b = base(false)?;
+    let line = b.book.direction(&b.workspace, 1, 1, "vi")?;
+    let mut draft = line.draft();
+    draft.emotion = "happy".into();
+    draft.interior = vec![(3, "shorter".into())];
+    draft.pause = "longer".into();
+    line.save(&b.workspace, draft)?;
+    mutate_old(
+        &b.old_path,
+        "UPDATE spans SET emotion='angry' WHERE id=3;
+        INSERT INTO reading_pauses VALUES(1,'original',0,4,'longer'),(1,'vi',2,5,'shorter');",
+    )?;
+    b.staged.execute_batch("DELETE FROM reading_pauses; UPDATE translations SET edited='Tay 🌊' WHERE span=101 AND language='vi'")?;
+    let edits = b.book.direction_edits(&b.workspace, &b.staged)?;
+    let tx = b.staged.transaction()?;
+    tx.execute(
+        "UPDATE translations SET edited='Đổi 🌊' WHERE span=101 AND language='vi'",
+        [],
+    )?;
+    assert!(
+        edits.apply(&tx).is_err(),
+        "same length can mean different words"
+    );
+    assert!(
+        !tx.prepare("SELECT 1 FROM settings WHERE name GLOB 'native_emotion:*'")?
+            .exists([])?
+    );
+    tx.execute(
+        "UPDATE translations SET edited='Tay 🌊' WHERE span=101 AND language='vi'",
+        [],
+    )?;
+    tx.execute(
+        "INSERT INTO reading_pauses VALUES(1,'vi',101,3,'longer')",
+        [],
+    )?;
+    assert!(edits.apply(&tx).is_err());
+    tx.execute("DELETE FROM reading_pauses", [])?;
+    assert_eq!(edits.apply(&tx)?, 5);
+    assert!(
+        tx.prepare("SELECT 1 FROM spans WHERE id=101 AND emotion='happy' AND manual=0")?
+            .exists([])?
+    );
+    assert!(
+        tx.prepare("SELECT 1 FROM settings WHERE name='native_emotion:101' AND value='happy'")?
+            .exists([])?
+    );
+    assert!(
+        tx.prepare("SELECT 1 FROM spans WHERE id=103 AND emotion='neutral'")?
+            .exists([])?
+    );
+    assert_eq!(tx.query_row("SELECT count(*) FROM reading_pauses WHERE (version,unit,offset,level) IN
+         (('original',0,4,'longer'),('vi',101,3,'shorter'),('vi',101,5,'longer'),('vi',102,9,'shorter'))", [], |r| r.get::<_,i64>(0))?, 4);
+    assert!(
+        !tx.prepare("SELECT 1 FROM translations WHERE stale<>0")?
+            .exists([])?
+    );
+    assert!(
+        !tx.prepare("SELECT 1 FROM audio WHERE chapter=1 AND current=1")?
+            .exists([])?
+    );
+    assert!(
+        tx.prepare("SELECT 1 FROM audio WHERE chapter=2 AND current=1")?
+            .exists([])?
+    );
+    assert!(edits.apply(&tx).is_err());
+    Ok(())
+}
+
+#[test]
+fn pause_transfer_is_edition_specific_and_rejects_unbound_edits() -> Result<()> {
+    let mut b = base(false)?;
+    mutate_old(
+        &b.old_path,
+        "INSERT INTO reading_pauses VALUES(1,'vi',2,5,'longer'),(1,'fr',2,8,'shorter')",
+    )?;
+    let edits = b.book.direction_edits(&b.workspace, &b.staged)?;
+    let tx = b.staged.transaction()?;
+    assert_eq!(edits.apply(&tx)?, 1);
+    assert!(
+        !tx.prepare("SELECT 1 FROM audio WHERE chapter=1 AND version='vi' AND current=1")?
+            .exists([])?
+    );
+    assert!(
+        tx.prepare("SELECT 1 FROM audio WHERE chapter=1 AND version='fr' AND current=1")?
+            .exists([])?
+    );
+    tx.rollback()?;
+    mutate_old(
+        &b.old_path,
+        "UPDATE reading_pauses SET offset=6 WHERE version='vi'",
+    )?;
+    assert!(b.book.direction_edits(&b.workspace, &b.staged).is_err());
+    mutate_old(
+        &b.old_path,
+        "DELETE FROM reading_pauses; INSERT INTO settings VALUES('native_emotion:1','sad')",
+    )?;
+    assert!(b.book.direction_edits(&b.workspace, &b.staged).is_err());
+    Ok(())
+}
+
+#[test]
 fn explicit_chapter_narrator_transfers_only_after_identity_check() -> Result<()> {
     let mut b = base(false)?;
     let d = b.book.direction(&b.workspace, 2, 4, "vi")?;

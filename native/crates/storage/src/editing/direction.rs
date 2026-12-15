@@ -418,6 +418,13 @@ impl Direction {
             }
             backup
         };
+        if mood_changed {
+            db.execute(
+                "INSERT INTO settings(name,value) VALUES('native_emotion:'||?,?)
+                 ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+                params![t.span, draft.emotion],
+            )?;
+        }
         if speaker_changed || mood_changed || draft.chapter_pov {
             db.execute("UPDATE audio SET current=0 WHERE chapter=?", [t.chapter])?;
         } else if listener_changed {

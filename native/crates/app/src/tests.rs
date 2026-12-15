@@ -829,6 +829,9 @@ fn sakuga_controls_and_motion_preferences() -> Result<()> {
     click("Copy manual translations", "copy-edits");
     tick(30);
     assert!(ui.get_copy_edits() && !ui.get_ai_consent());
+    ui.set_copy_directions(true);
+    tick(30);
+    assert!(!ui.get_send_address());
     snapshot(&ui, "transfer-en");
     ui.set_en(false);
     tick(30);

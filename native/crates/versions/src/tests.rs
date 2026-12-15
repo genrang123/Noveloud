@@ -174,8 +174,24 @@ fn run_operations_preserve_histories_and_reopen_in_python() -> Result<()> {
         assert!(!audio_current);
     }
     assert!(demo.switch_volume_run(2, 1, 2)?.backup.is_none());
+    fixture.db(2).execute(
+        "INSERT INTO settings VALUES('native_emotion:1','happy')",
+        [],
+    )?;
     let new_run = demo.create_project_run(2)?;
     assert_eq!(new_run.value, 3);
+    assert!(
+        !fixture
+            .db(3)
+            .prepare("SELECT 1 FROM settings WHERE name GLOB 'native_emotion:*'")?
+            .exists([])?
+    );
+    assert!(
+        fixture
+            .db(2)
+            .prepare("SELECT 1 FROM settings WHERE name='native_emotion:1'")?
+            .exists([])?
+    );
     assert_eq!(
         markers(project_runs(&open_database(
             &new_run.backup.unwrap().join(CATALOG),

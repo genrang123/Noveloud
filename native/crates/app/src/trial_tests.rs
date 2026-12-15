@@ -302,7 +302,7 @@ fn explicit_reruns_inherit_only_completed_upstream_receipts() -> Result<()> {
         (StartMode::All, 0),
     ] {
         let jobs::Outcome::Analyzed(path, summary) =
-            options.run(&job, None, None, mode, previous.as_ref())?
+            options.produce(&job, None, None, mode, previous.as_ref(), previous.as_ref())?
         else {
             panic!()
         };
@@ -319,6 +319,10 @@ fn explicit_reruns_inherit_only_completed_upstream_receipts() -> Result<()> {
             let rows = next.read(next.chapters[0].id, "vi")?.rows;
             assert!(rows[1].edited && !rows[0].edited && !rows[2].edited);
             assert_eq!(rows[1].translation.as_deref(), Some("PRIVATE_EDIT 🌊"));
+            assert_eq!(
+                rows[1].pauses,
+                [(7, "shorter".into()), (14, "longer".into())]
+            );
             let expected = format!("Bản {} câu 2.", 3 - reused);
             assert_eq!(
                 rows[1].edit.as_ref().unwrap().generated(),
@@ -335,6 +339,12 @@ fn explicit_reruns_inherit_only_completed_upstream_receipts() -> Result<()> {
                 move |r| tx.send(r).unwrap(),
             );
             rx.recv_timeout(Duration::from_secs(5))??;
+            let line =
+                book.direction(root.path(), book.chapters[0].id, rows[1].id.unwrap(), "vi")?;
+            let mut draft = line.draft();
+            draft.interior = vec![(7, "shorter".into())];
+            draft.pause = "longer".into();
+            line.save(root.path(), draft)?;
             previous = Some(book);
             let first = path.join("project.db");
             prior = Some((first.clone(), std::fs::read(first)?));
@@ -350,7 +360,8 @@ fn explicit_reruns_inherit_only_completed_upstream_receipts() -> Result<()> {
         .into_iter()
         .find(|b| b.belongs_to(&clean))
         .unwrap();
-    assert!(!clean.read(1, "vi")?.rows[1].edited);
+    let clean_row = &clean.read(1, "vi")?.rows[1];
+    assert!(!clean_row.edited && clean_row.pauses.is_empty());
     assert_eq!(analysis::usage(root.path())?.len(), 9);
     let totals = analysis::productions(root.path(), true)?;
     assert_eq!(totals.len(), 4);
