@@ -5,7 +5,7 @@ fn context(root: &std::path::Path) -> ContextJob {
     ContextJob {
         control: Arc::default(),
         tx: None,
-        en: true,
+        language: "en",
         workspace: root.into(),
     }
 }
@@ -30,6 +30,120 @@ fn job(book: Book, destination: PathBuf) -> Render {
         destination,
     }
 }
+fn vietnamese_epub(path: &std::path::Path) -> Result<()> {
+    let script = r#"
+from zipfile import ZipFile
+from sys import argv
+with ZipFile(argv[1], 'w') as z:
+    z.writestr('mimetype','application/epub+zip')
+    z.writestr('META-INF/container.xml','<container><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+    z.writestr('book.opf','<package><metadata><title>Ngọn đèn</title><language>vi-VN</language></metadata><manifest><item id="c1" href="one.xhtml" media-type="application/xhtml+xml"/><item id="c2" href="two.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>')
+    z.writestr('one.xhtml','<html><body><p>Trời đã tối. Ngọn đèn vừa sáng.</p></body></html>')
+    z.writestr('two.xhtml','<html><body><p>Con thuyền đã về bến.</p></body></html>')
+"#;
+    assert!(
+        crate::reference::command()
+            .arg("-c")
+            .arg(script)
+            .arg(path)
+            .status()?
+            .success()
+    );
+    Ok(())
+}
+
+#[test]
+fn first_book_metadata_and_invalid_epub_are_local() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let ctx = context(tmp.path());
+    let file = tmp.path().join("demo.EPUB");
+    vietnamese_epub(&file)?;
+    let pick = incoming::Selection::inspect(vec![file.clone()], &ctx)?;
+    assert_eq!(pick.language, Some(0));
+    assert_eq!(pick.title, "Ngọn đèn");
+    assert_eq!(pick.chapters, 2);
+    let review = analysis::Prepared::series(pick.files, tmp.path())?;
+    assert!(review.label.contains(" · 2 · "));
+    fs::write(&file, "invalid")?;
+    let error = incoming::Selection::inspect(vec![file], &ctx)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("choose another file"));
+    assert!(!tmp.path().join("Books").exists());
+    assert!(!tmp.path().join("ai-trial").exists());
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires offline VieNeu, audio device, FFmpeg and FFprobe"]
+fn first_book_vietnamese_preview_and_mp3_without_ai() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let ctx = context(root);
+    let source = root.join("Book.epub");
+    vietnamese_epub(&source)?;
+    let before = fs::read(&source)?;
+    let pick = incoming::Selection::inspect(vec![source.clone()], &ctx)?;
+    let language = studio::LANGUAGES[pick.language.unwrap()];
+    let Outcome::QuickVoices(voices) = quick::voices(&ctx, "vieneu", language)? else {
+        panic!()
+    };
+    let voice = &voices.first().unwrap().0;
+    let destination = root.join("Ngọn đèn.mp3");
+    let options = || incoming::Audio {
+        destination: destination.clone(),
+        format: 0,
+        stereo: false,
+        engine: "vieneu".into(),
+        voice: voice.clone(),
+        markup: false,
+    };
+    assert!(matches!(
+        incoming::preview(&ctx, pick.files.clone(), None, language, options(), false)?,
+        Outcome::Preview
+    ));
+    assert!(!destination.exists());
+    let save = || {
+        incoming::run(
+            &ctx,
+            pick.files.clone(),
+            None,
+            language,
+            "en",
+            Some(options()),
+            false,
+        )
+    };
+    let report = save()?;
+    assert_eq!(
+        report.saved.as_ref(),
+        Some(&destination),
+        "{:?}",
+        report.errors
+    );
+    let media =
+        reader_export::AudioTools::default().verify(&destination, root, &ctx.control.cancel)?;
+    assert!(media.duration_seconds > 1.);
+    eprintln!(
+        "Vietnamese EPUB preview and MP3 · {:.2}s · {} voices",
+        media.duration_seconds,
+        voices.len()
+    );
+    let saved = fs::read(&destination)?;
+    let collision = save()?;
+    assert!(
+        collision.saved.is_none() && collision.completed == 0 && collision.remaining == pick.files
+    );
+    assert_eq!(fs::read(&destination)?, saved);
+    assert_eq!(fs::read(&source)?, before);
+    assert!(
+        !root.join("Books").exists()
+            && !root.join("ai-trial").exists()
+            && !root.join("recordings").exists()
+    );
+    Ok(())
+}
+
 #[test]
 fn folder_scan_orders_books_and_skips_unrelated_files() -> Result<()> {
     let tmp = tempfile::tempdir()?;

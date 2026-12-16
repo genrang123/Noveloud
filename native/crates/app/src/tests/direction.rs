@@ -238,7 +238,7 @@ fn oversized_terms_fail_before_reserving_a_run_or_sending_a_request() -> Result<
     };
     let ctx = jobs::ContextJob {
         workspace: root.to_owned(),
-        en: true,
+        language: "en",
         control: Arc::default(),
         tx: None,
     };
@@ -476,6 +476,8 @@ fn direction_editor_keyboard_and_dirty_guard() -> Result<()> {
     ui.set_lock_cast(true);
     let activate =
         |label: &str| info_button(window, label).accessible_action(&AccessibilityAction::Default);
+    ui.set_reader_mode(2);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
     activate("Passage settings · 1");
     wait(&|| ui.get_panel() == 6 && !ui.get_busy());
     assert_eq!(ui.get_direction().actor, 3, "{}", ui.get_progress_text());

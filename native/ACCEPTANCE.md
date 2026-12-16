@@ -1,6 +1,6 @@
-# Nghiệm thu Noveloud Native 0.1.0-alpha.1
+# Nghiệm thu Noveloud Native 0.1.0-alpha.38
 
-**Quyết định hiện tại** · Dùng bản Windows x64 để thử nội bộ trên dữ liệu riêng. Tiếp tục dùng WebApp cho thư viện sản xuất. Chưa đủ điều kiện chuyển mặc định, mở ghi cho dự án Python hoặc phát hành công khai.
+**Quyết định hiện tại** · Dùng bản Windows x64 để thử nội bộ trên dữ liệu riêng. Chưa phát hành công khai.
 
 [Hướng dẫn chạy](README.md) · [Kế hoạch gốc](../docs/KE_HOACH_CHUYEN_DOI_NATIVE.md) · [Mốc đo WebApp](WEB_BASELINE.md) · [Đóng gói](packaging/README.md)
 
@@ -13,7 +13,7 @@
 | M2 | Nhập EPUB, PDF lớp chữ và TXT, đọc lại bằng Python, lưu bìa EPUB, phiên bản dự án và tập, thêm tập từ 12 đuôi tệp văn bản và sách trên dữ liệu Native, từ chối ghi nhầm ID, khóa chéo, bản sửa cũ, liên kết cứng, rollback, phục hồi WAL trên bản sao. Sao lưu đầy đủ, khôi phục riêng, nâng v8/v11 lên v12. | Giới hạn ghi ở sách Native có dấu nhận diện, bản làm việc đã chuyển và Lighthouse. Giữ thư viện Python gốc chỉ đọc. Đã kiểm tra rollback khi SQLite trả `SQLITE_FULL`. Cần đối chiếu schema khác, tệp PDF phức tạp, mất điện và đầy ổ thật. Lighthouse chỉ thêm TXT. Đã thử OCR tiếng Anh cho ảnh và PDF quét. Chưa đối chiếu OCR tiếng Việt. |
 | M3 | Worker JSONL cục bộ, eSpeak NG và VieNeu CPU, VieNeu CUDA, OmniVoice CPU và CUDA, tạo và lưu trữ giọng trong kho tạm. Kiểm tra khóa worker, phân vai tạm, phân vai đã lưu và tham chiếu SQLite. Đã đối chiếu kana thật với pykakasi và mã giọng Unicode với Python. Có tái sử dụng WAV, ghép MP3/M4B có chương, bìa và khoảng nghỉ. Kiểm tra bằng FFprobe và giải mã. | Đã đọc 48 câu liên tiếp trên CPU với cả Kokoro và Supertonic. Cần nghe duyệt phát âm và cảm xúc, thử lỗi GPU thật, đo dung lượng và VRAM. Tự chọn biến thể cảm xúc hiện chỉ áp dụng cho OmniVoice khi có mẫu phù hợp. |
 | M4 | Máy chủ giả cục bộ cho HTTP/SSE, giới hạn 131072, ghi ý định trước gửi, mất kết nối, mở lại, phê duyệt gửi lại đúng một lần và nhóm dịch tối đa 50 đoạn. Quét chung nhiều chương, chia phần theo ngân sách 96 KiB, giữ POV, bí danh, vai và thứ tự. Phân biệt lần thử, lần chắc chắn đã gửi và tình trạng chưa xác định. Chạy riêng phân tích, tiếp tục, chạy lại từ dịch, phân tích hoặc từ đầu. Đã khôi phục nhật ký và dùng lại biên nhận khi máy chủ không còn chạy. Đã kiểm tra checkpoint Python v11/v12 ở chế độ chỉ đọc. Bản 27 sửa được lỗi dấu phẩy cục bộ và lỗi vai trên bản nháp Native sau xác nhận. | Đã kiểm tra sửa bằng chứng theo từng dòng, dịch song song hai chương, tiếp tục từng nhóm trên bản sao Python bằng máy chủ giả và vòng đời khóa Windows thử nghiệm. Đã thử chọn bên cho tối đa bốn ranh giới lời kể và lời thoại trên bản nháp Native. Bản 32 có thể kiểm tra lại bản nháp dịch Python đang chờ ngay sau các nhóm hợp lệ. Còn thiếu sửa bản nháp phân tích Python, đối chiếu lịch sử sản xuất đầy đủ, giới hạn token và mức cache thực của nhà cung cấp. |
-| M5 | Hai ngôn ngữ giao diện, nhập/khôi phục/xuất chữ với 14 mã. Có hành trình giả lập AI → VieNeu thật → M4B, hủy, tạm dừng, tiếp tục, sửa câu và trở lại phiên bản trước. Named pipe theo tài khoản, metadata mặc định và quyền đọc nội dung riêng. | Reader có bố cục bốn cột khi đủ rộng. Cột phải cho phép đổi giọng theo vai. Thông số sản xuất, khóa và mở khóa phân vai nằm ở trang Sản xuất. MCP có quyền riêng để tạm dừng, tiếp tục và yêu cầu tạo audio cục bộ sau xác nhận. Thiếu nghiệm thu khác tài khoản, từ máy khác, Explorer khởi động lại, menu khay thật, luồng đầy đủ trên máy sạch và kiểm duyệt chất lượng giọng. |
+| M5 | 14 ngôn ngữ giao diện, nhập/khôi phục/xuất chữ với 14 mã. Có hành trình giả lập AI → VieNeu thật → M4B, hủy, tạm dừng, tiếp tục, sửa câu và trở lại phiên bản trước. Named pipe theo tài khoản, metadata mặc định và quyền đọc nội dung riêng. | Reader có bố cục bốn cột khi đủ rộng. Cột phải cho phép đổi giọng theo vai. Thông số sản xuất, khóa và mở khóa phân vai nằm ở trang Sản xuất. MCP có quyền riêng để tạm dừng, tiếp tục và yêu cầu tạo audio cục bộ sau xác nhận. Thiếu nghiệm thu khác tài khoản, từ máy khác, Explorer khởi động lại, menu khay thật, luồng đầy đủ trên máy sạch và kiểm duyệt chất lượng giọng. |
 | M6 | Biên dịch Inno Setup theo người dùng, tạo ZIP, so khớp bản phát hành với ZIP, chặn bản chưa ký, kiểm thử thay thế và rollback có chữ ký giả lập. Có mẫu nghe kèm. Có lựa chọn nhiều model trong EXE, cửa sổ cài bổ sung và môi trường Python CPU riêng. Xác minh tệp cục bộ, thử tải thật và thử sửa gói hỏng với máy chủ giả. | Thiếu quyền phân phối, chữ ký thật, manifest runtime độc lập và máy sạch. Chưa chạy bộ cài trên máy chính, chưa phát hành beta, cập nhật trực tuyến, đưa lên GitHub Releases hay ngừng WebApp. |
 
 ## Khác biệt với Studio Web
@@ -32,6 +32,126 @@
 2. Chốt [manifest và nguồn runtime](crates/runtime/MANIFEST_AND_LICENSING_GAPS.md) cho Python x64, wheel CPU/CUDA, worker và FFmpeg/FFprobe. Tệp model khớp chưa xác nhận toàn bộ môi trường chạy. Studio đã bật cửa sổ cài model CPU. Cần rà soát nguồn tải phụ thuộc, cấp phép và thử trên máy sạch trước khi phát hành.
 3. Ký EXE, adapter, bộ cài và metadata cập nhật. Thử cài, sửa, nâng, hạ, gỡ, khóa khi ứng dụng chạy và quay lui trên máy Windows sạch. Bản thử cập nhật chỉ phục hồi thư mục ứng dụng. Thư viện và nhật ký cần bản sao riêng.
 4. Trên bản sao có quyền thử nghiệm, đối chiếu hai chiều ID, bản sửa, phân vai, công việc đã trả phí, audio, token và API chưa rõ kết quả. Không dùng bản sao lưu cũ để gửi lại nếu chưa đối soát công việc phát sinh sau đó.
+
+## Setup · m6-internal-38
+
+**Windows x64 GNU · 0.1.0-alpha.38 · 0.1.0.38**. Các bản 33 và 37b dùng cùng số Windows 0.1.0.1. Setup hiển thị số đã đăng ký, tự chuyển sang cập nhật tại chỗ và không chọn model nào. Cùng số mở bảo trì. Số mới hơn hoặc không xác minh được sẽ chặn cài. Chọn bản nâng cấp theo số, không so sánh chuỗi.
+
+| Tệp | Byte | SHA-256 |
+|---|---:|---|
+| `Noveloud-0.1.0-alpha.38-internal-setup.exe` | 53479424 | `4c3e44979dcaef144679daa163ff2611567b7612db997cff5d905c87ccca0400` |
+| `payload/Noveloud.exe` | 92977671 | `08ea77ce9b08a9425fd5041007e84764af0dfc3b9512f18ac0d47ae23b51dc3d` |
+| `payload/reader-mcp.exe` | 3029676 | `e757a0e4018a41f3f6be9167b9d107a45b769ce9f0bb9e232a70d579559504ea` |
+| `engine.private/install.exe` | 27145345 | `1e6d9b7b7bd4719d029b6de014bb64b3eab4994360d7b3ca785d92c37d85f773` |
+| `engine.private/wizard.exe` | 21756416 | `1e2f1420d89d66baaec6e01690c08481b88a56821fd208e5c420e0809db17c82` |
+| `Noveloud-0.1.0-alpha.38-internal-portable.zip` | 100809157 | `731e9403c9dc43c56fe55c7d35030080ea0159306f4510d8d942088f0d10094d` |
+
+- Kiểm tra đường dẫn, chế độ, thao tác và dự toán trong 12 bài thử Setup. Chạy riêng bài thử thứ 13 trên bản sao OmniVoice ngoại tuyến, kết quả 33 hồ sơ giọng, model sẵn sàng, 0 MB. Các ảnh cửa sổ thử nằm trong `Source/target/setup38` của môi trường dev.
+- `packaging/check_setup.py` chạy Slint và Inno với chương trình ghi tham số trong thư mục tạm. Đạt cài tự động, cài riêng ứng dụng không gọi TTS, thư mục có dữ liệu, chặn junction và chọn giọng qua giao diện tiếng Việt, Anh, Nhật. Đạt 69 kiểm tra đóng gói với `-CompileInstaller` và 65 kiểm tra cập nhật portable. Đạt 15 bài thử cục bộ về cài model, chọn giọng và tiến trình TTS cùng 3 bài thử môi trường dev và thư viện. Không bật bài tải model trực tuyến.
+- Xác minh 725 mục ZIP, SHA-256 và số phiên bản Windows của năm tệp EXE. Gói dùng thư mục build tách khỏi cấu hình dev. Các tệp riêng của Inno chỉ nằm tại nơi đóng gói. Chưa ký số, không tự cập nhật hoặc phát hành công khai.
+- Chưa chạy nâng cấp, hạ cấp hay gỡ bản cài thật. Cần thử trên máy Windows sạch và máy có bản cũ trước khi phát hành. Số MB của phần cần sửa là dự toán, có thể thay đổi khi dùng bộ nhớ đệm hoặc tải tiếp.
+
+## Studio · m6-internal-37b
+
+**Windows x64 GNU · 0.1.0-alpha.1 · bản thử nội bộ chưa ký.** Mốc 37b được lưu để đối chiếu. Bản 37 là gói trung gian, dùng cùng EXE nhưng còn mô tả cũ về phông chữ trong tài liệu đóng gói.
+
+| Tệp trong `target/packaging/m6-internal-37b/` | Byte | SHA-256 |
+|---|---:|---|
+| `Noveloud-0.1.0-alpha.1-internal-setup.exe` | 50.214.912 | `d5babf4ae8b12aa656bb49bb49e08b08bca8254e694cabca36fd2dcf6d25fd1e` |
+| `Noveloud-0.1.0-alpha.1-internal-portable.zip` | 100.513.572 | `2c01709b643a169826c345ff143b6a13362f8bf7f2fc2f6f9c91027493769b40` |
+| `payload/Noveloud.exe` | 92.680.312 | `74b4642ab5c1d58d991b2b19c81405bfafb7432ffad355cbc3f5850c52afe3df` |
+| `payload/reader-mcp.exe` | 3.031.715 | `cb24f2414366db22e70661056dd14e61fef93d95fb051fa61204b8b02088fdd2` |
+| `engine.private/wizard.exe` | 21.739.008 | `a44df0d2206ae224f4a82f01272c73810f1cb515f4699b4a569af829fe01e70f` |
+| `engine.private/install.exe` | 27.123.505 | `8317cb176a00aeea95a1175adef6ae3a606ffc830b64c3805fe7ace04421f89b` |
+
+- **Khởi động và thư viện** · Studio dùng đường dẫn được chỉ định, thư viện đã lưu hoặc thư mục `Books` của Noveloud. Nếu chưa có sách, ứng dụng không tự tìm trong Documents. Bỏ quy trình chuyển thư viện trong Cài đặt. Thư viện ngoài vẫn mở được ở chế độ chỉ đọc. Bản sao đã có vẫn mở được từ **Thư viện đã lưu**.
+- **Dịch và lịch sử** · Bỏ các nút kiểm tra biên nhận của dự án ngoài, dịch tiếp theo nhóm và điền lại bản dịch trên bản sao. Trong Cài đặt còn hai mục **Token theo lần sản xuất** và **Các lần gửi AI**. Vẫn đọc các nhật ký đã lưu để đối soát chi phí. Cảnh báo thay hoặc xóa khóa Windows áp dụng cho mọi ứng dụng dùng chung khóa. Không thay đổi cách lưu khóa, dữ liệu sách, quyền gửi hay cơ chế xác nhận trước khi tính phí.
+- **Tương thích** · Đã thử mở thư viện ngoài, kiểm tra lệnh chuyển cũ không tạo bản sao, mở lại một thư viện đã lưu, giữ khóa phân vai, sửa bản dịch, đóng mở lại, xuất TXT và MP3 rồi so sánh tệp dữ liệu gốc. Kiểm tra khởi động khi không có sách, có thư mục `Books` và khi cấu hình khởi động không hợp lệ. Các bài đối chiếu dự án cũ vẫn chạy trên dữ liệu tổng hợp.
+- **Kiểm chứng** · 357 bài Rust đạt trên toàn workspace. Bốn trường hợp lọc riêng gồm tiến trình phụ trợ, tải model qua mạng, bài CPU dài và vòng đời khóa Windows. Rustfmt, Clippy với -D warnings và Slint Viewer đều đạt. Đã kiểm tra 718 khóa dịch cho 14 ngôn ngữ giao diện và đối chiếu ảnh trước, sau thay đổi. Các API trong kiểm thử dùng máy chủ giả.
+- **Gói phát hành nội bộ** · Đã kiểm tra 41 trường hợp đóng gói và 65 trường hợp cập nhật mô phỏng. Biên dịch bộ cài riêng cho 37b. Đối chiếu 725 mục ZIP với manifest, hai EXE với bản release, các tệp hướng dẫn với nguồn và mã SHA-256 của gói. Kiểm tra 5 lần mở portable với 14 tệp mẫu giữ nguyên, trình chọn giọng ở 14 ngôn ngữ. Không cài hoặc gỡ trên máy thật. Xem nhật ký trong `target/studio37/`. Trong lần thử bản trung gian, một cửa sổ đã có handle nhưng tiêu đề vẫn trống. Sau khi chờ tiêu đề xuất hiện, kiểm tra tiếng Thái đạt 5/5 và bản 37b đạt cả 14 ngôn ngữ.
+
+## Studio · m6-internal-36c
+
+**Windows x64 GNU · 0.1.0-alpha.1 · nội bộ, chưa ký.** Bản 36 và 36b là kết quả trung gian. Dùng 36c để kiểm tra. Xem [kế hoạch và đánh giá giao diện](../docs/KE_HOACH_CAP_NHAT_GIAO_DIEN_NATIVE.md) và [phiếu thử](../docs/THU_NGHIEM_NGUOI_DUNG_NATIVE.md).
+
+| Tệp trong `target/packaging/m6-internal-36c/` | Byte | SHA-256 |
+|---|---:|---|
+| `Noveloud-0.1.0-alpha.1-internal-setup.exe` | 50.360.832 | `668e7d75aa83fd3aeb3bedcb8232ab4323c1233ac5db9ecd09375ab1fbeb1185` |
+| `Noveloud-0.1.0-alpha.1-internal-portable.zip` | 101.765.287 | `963f8dbd223f141dc43475dc7ffbb55d2fe42a854b65f4b9c98f18aab0305f4e` |
+| `payload/Noveloud.exe` | 93.931.018 | `9e39dc22e2c8f8b46cbd303f65f0dea0477a80296b415283d07e0689f3b5315b` |
+| `payload/reader-mcp.exe` | 3.031.715 | `cb24f2414366db22e70661056dd14e61fef93d95fb051fa61204b8b02088fdd2` |
+| `engine.private/wizard.exe` | 21.739.008 | `7105f671fee4d6e943f030bb23498ad66a2be61e73aa5958a22fea9421fc1d17` |
+| `engine.private/install.exe` | 27.269.136 | `1b345e01d9370542bb6ddb37712c8c1da17e6445f18386c616cb22169615d1bf` |
+
+- **Thư viện**. Giao diện rộng và hẹp có sáu khu vực. Xem gần đây, tìm tên hoặc tác giả theo Unicode, mở tùy chọn theo sách, lọc và chuyển lưới hoặc danh sách. EPUB nhập mới lấy tác giả đầu tiên và đọc bìa từ thư mục nguồn đã kiểm tra. Rust xác minh bản ghi trên luồng nền. Thống kê dựa trên các chương đã chọn của bản đọc, chỉ cộng thời lượng bản ghi đã xác minh. Dữ liệu thiếu và số chương bằng 0 có cách hiển thị riêng.
+- **Quay lại sách**. Cơ sở dữ liệu tiến độ `reading.sqlite3` thuộc workspace, tách khỏi tệp sách. Khóa dựa trên đường dẫn và phiên bản, mỗi phiên bản nhớ một bản đọc và chương gần nhất. Đổi đường dẫn hoặc mở bản sao ở nơi khác có thể không khôi phục vị trí cũ. Lưu tỷ lệ cuộn của danh sách đoạn và vị trí nghe theo mili giây. Mở lại ở trạng thái dừng. Nếu định danh bản ghi thay đổi thì bỏ mốc nghe cũ. Không tự phục hồi vị trí cuộn riêng của chế độ văn bản liền mạch. Kiểm tra sao lưu workspace khi trình đọc đang mở và khôi phục tiến độ trong thư mục mới.
+- **Dịch và chi phí**. Xem bốn bước, thông tin gửi ra ngoài, đơn giá có nguồn và ngày, VNĐ khi có tỷ giá có ngày. Trang tham chiếu đã kiểm tra ngày 16/12/2026 gồm [GPT-4o mini](https://developers.openai.com/api/docs/models/gpt-4o-mini), [GPT-4.1 mini](https://developers.openai.com/api/docs/models/gpt-4.1-mini), [GPT-4.1](https://developers.openai.com/api/docs/models/gpt-4.1) và [Gemini 2.5 Flash-Lite](https://ai.google.dev/gemini-api/docs/pricing#gemini-2.5-flash-lite). Giá văn bản tiêu chuẩn dùng để dự toán. Tài khoản, chiết khấu, thuế và phí thực tế do nhà cung cấp quyết định. Không dùng giá của dịch vụ chính thức cho proxy.
+- **Biên nhận**. Dự toán có thể trừ kết quả đã hoàn tất của lần chạy đầu, sau khi phân tích hoặc xuất bản thành công. Tệp dự toán chỉ chứa mã băm, chế độ và số token ước tính. Khi kiểm tra, đối chiếu nguồn, phiên bản chạy, cặp ngôn ngữ, endpoint, model, schema, streaming và dấu vết từng phản hồi. Không trừ khi thiếu thông tin, có lần lặp, lỗi, trạng thái chưa rõ hoặc từ xưng hô riêng. Tổng dung lượng phản hồi để đối chiếu trực tiếp giới hạn ở 4 triệu ký tự. Từ ba mẫu phù hợp, thời gian dự kiến dựa trên trung vị tốc độ token đầu ra. Dự toán không quyết định quyền gửi lại. Máy chủ giả kiểm tra hai tập, năm biên nhận, tắt máy chủ rồi xem lại, đổi model và phát lại ngoại tuyến. Không dùng API trả phí.
+- **Đọc và nghe**. Ba chế độ, màu giấy, mục lục, trình phát thu nhỏ và toàn màn hình, tốc độ từ 0,5× đến 3×, âm lượng, tự chuyển chương, dừng theo thời gian hoặc cuối chương. Tốc độ thay đổi cả cao độ. Kiểm tra waveform, tua, đoạn hiện tại, dừng cuối đoạn, hẹn giờ bằng đồng hồ mô phỏng và xử lý chương chưa có audio. Dữ liệu lời thoại nháp chỉ dùng để tổng hợp mẫu. Không ghi đè chỉ dẫn đã lưu khi nghe thử.
+- **An toàn dữ liệu**. Đã thử lưu trữ giọng trên dữ liệu mẫu, kiểm tra giọng đang dùng và các biến thể. Xác nhận gỡ được thử trên giao diện mô phỏng ở 14 ngôn ngữ, gồm nút Quay lại và chặn bấm đúp. Không gỡ ứng dụng, xóa bộ giọng hay thay đổi thư viện sản xuất. Bài kiểm tra portable dùng `--edit-demo` với Lighthouse để tránh ghi tiến độ vào workspace người dùng. Hai lần kiểm tra thủ công bằng SQLite đã tạo bốn tệp tạm WAL/SHM trên fixture. Đã tách chúng khỏi cây mẫu và chạy lại 7/7 ca chỉ đọc trước lượt toàn bộ cuối.
+- **Giao diện**. Catalog 755 khóa, 14 ngôn ngữ. Thử 0, 1, 100 sách, hai cuốn trùng tên, tác giả, tên dài, thiếu và có bìa, trạng thái lỗi, bàn phím, phím tắt và giảm chuyển động. Thử 12 tổ hợp kích thước và tỷ lệ bằng trình kết xuất phần mềm Slint ở 640 × 420, 920 × 720, 1360 × 790 và 100%, 125%, 150%, 200%. Đây là kiểm tra bố cục thư viện và vị trí nút mở sách trong môi trường mô phỏng. Chưa có dữ liệu Narrator, đa màn hình, IME thật hay tỷ lệ hoàn thành của năm người mới.
+- **Kết quả**. Lượt cuối trong `release-tests.log` đạt 355 kiểm thử Rust, không có lỗi. Lọc bốn trường hợp gồm tiến trình phụ trợ `process_child_helper`, cài model qua mạng `online_tts_install`, bài CPU dài `long_cpu_offline_synthesis` và vòng đời khóa Windows `isolated_windows_credential_lifecycle`. Đã thử tạo MP3 từ EPUB Việt bằng VieNeu, hành trình sản xuất, OmniVoice CPU và CUDA. Rustfmt, Clippy toàn workspace với `-D warnings`, Slint Viewer, biên dịch release, 67 kiểm tra đóng gói và 65 kiểm tra cập nhật bằng dữ liệu mô phỏng đều đạt.
+- **Gói Windows**. ZIP gồm 725 mục. Đã đối chiếu từng tệp với manifest, hai EXE với bản release, mã băm Cargo.lock, tệp SHA-256 và Inno nhúng trong Setup. Trình chọn bộ giọng mở và đóng ở cả 14 ngôn ngữ, kể cả khi có gợi ý tiếng Việt. Năm lần mở portable giữ nguyên 14 tệp mẫu. Xem `target/studio36/` với các tệp `buildc.log`, `packagec.log`, `verified-36c.log`, `launchc.log` và `pickerc.log`.
+- **Figma** · Phiên bản `2433374311208154466`. [Mục lục](https://www.figma.com/design/HLSnyIC42JdOPfxnnIawtk?node-id=13-125), [36 ảnh kết xuất](https://www.figma.com/design/HLSnyIC42JdOPfxnnIawtk?node-id=13-2), [bố cục điều hướng](https://www.figma.com/design/HLSnyIC42JdOPfxnnIawtk?node-id=10-2), [khung quyết định](https://www.figma.com/design/HLSnyIC42JdOPfxnnIawtk?node-id=12-2). Sáu khung thiết kế có lớp chỉnh sửa được. Nhóm ảnh Slint dùng dữ liệu minh họa, gồm trạng thái mô phỏng, và không thể tương tác trực tiếp.
+
+## Studio · m6-internal-35
+
+Bản thử Windows x64 chưa ký. [Giai đoạn 1 của kế hoạch giao diện](../docs/KE_HOACH_CAP_NHAT_GIAO_DIEN_NATIVE.md) tập trung vào một EPUB đến lần nghe thử và tệp MP3 đầu tiên. [Ảnh Slint trên Figma](https://www.figma.com/design/HLSnyIC42JdOPfxnnIawtk?node-id=9-2) sử dụng dữ liệu minh họa, gồm màn hình lưu tệp và tình trạng thiếu bộ giọng được mô phỏng.
+
+| Tệp trong `target/packaging/m6-internal-35/` | Byte | SHA-256 |
+|---|---:|---|
+| `Noveloud-0.1.0-alpha.1-internal-setup.exe` | 49.417.216 | `500ff9ab38c75d8a471dcf34f7c1207d8f5460b6cfc12c3166bd5a74a8387c8b` |
+| `Noveloud-0.1.0-alpha.1-internal-portable.zip` | 92.685.585 | `21d6f3c52a51d0da1ee945bbe7585a23b09382eaeecb0e370fe94874df221756` |
+| `payload/Noveloud.exe` | 84.853.417 | `eb84587fe950193e40780d0cf38887352dec6595cc17d25ad4a7cd9218ea0013` |
+| `payload/reader-mcp.exe` | 3.031.715 | `cb24f2414366db22e70661056dd14e61fef93d95fb051fa61204b8b02088fdd2` |
+| `engine.private/wizard.exe` | 21.743.616 | `0258b5cb7b1d66c41f91dd149488a02a172e75422139bdae67227ec4a3db10b8` |
+| `engine.private/install.exe` | 26.325.642 | `72b50ea47ca2f04ab411935da0c5f25805a286b2e075419e234f51adcacef515` |
+
+- Chọn **Mở sách của tôi** từ trang đầu hoặc **Chọn tệp** trong **Nhập sách**. Với một EPUB, đọc tên, số chương và ngôn ngữ trên luồng nền. Khi chọn dịch, chuyển qua bước xem lại tại máy, bỏ xác nhận cũ. Tạo nhanh dùng danh sách bộ đọc và giọng riêng, giữ nguyên phân vai biên tập.
+- Đề xuất bộ giọng dựa trên ngôn ngữ gốc, bộ đã cài và số luồng CPU khả dụng. Khi có tối đa hai luồng, ưu tiên eSpeak nếu hỗ trợ ngôn ngữ. Với tiếng Việt ưu tiên VieNeu. Khi không có bộ đọc phù hợp, trình cài tương tác gợi ý một lựa chọn, không tự cài. Chưa đo tốc độ và chất lượng để xếp hạng giọng.
+- Lượt cuối đạt 331 bài Rust. Bốn bài được lọc gồm tiến trình trợ giúp, credential Windows, cài model trực tuyến và đọc CPU dài. Rustfmt, Clippy toàn workspace với `-D warnings` và Slint Viewer cho Studio, Setup, quản lý giọng đều đạt. Viewer có thông báo chưa đặt edition.
+- EPUB tiếng Việt tổng hợp hai chương, 26 giọng VieNeu trên CPU. Nghe thử chạy với âm lượng bằng 0, không sinh MP3. Lượt xuất tạo MP3 4,05 giây đã kiểm tra bằng FFmpeg và FFprobe. Lần xuất trùng tên giữ nguyên từng byte của EPUB và MP3. Không sinh Books, recordings hoặc nhật ký ai-trial trong thư mục thử.
+- Kiểm tra chuột và bàn phím với lựa chọn tác vụ, đổi ngôn ngữ gốc, chọn giọng, giữ bản phân vai đang soạn, trường hợp thiếu bộ giọng, cửa sổ hẹp và yêu cầu chuyển đến bước xem lại. Kiểm tra 14 ngôn ngữ trang đầu và trợ giúp model. Không gọi AI trả phí.
+- Đã xác minh 725 mục ZIP, hai EXE so với bản release, Inno nhúng và mã băm. Đạt 67 kiểm tra đóng gói, 65 kiểm tra cập nhật portable trên dữ liệu giả và 5/5 lần mở Studio. 14 tệp thử không đổi. Cửa sổ quản lý giọng mở và đóng được ở 14 ngôn ngữ, kể cả khi truyền tiếng Việt làm ngôn ngữ gốc.
+- Nhật ký và ảnh tại `target/first35/`. Còn thử trực tiếp với người mới, cài và hủy tải trên máy sạch, đánh giá âm thanh bằng tai, hộp thoại tệp và trình phát mặc định của Windows.
+
+## Studio · m6-internal-34
+
+Bản thử Windows x64 chưa ký. Trong **Phân tích và dịch**, chọn EPUB để xem token đầu vào, đầu ra và tổng ước tính trước khi xác nhận phí. Bước ước tính không tạo biên nhận hay đọc khóa API.
+
+| Tệp trong `target/packaging/m6-internal-34/` | Byte | SHA-256 |
+|---|---:|---|
+| `Noveloud-0.1.0-alpha.1-internal-setup.exe` | 49.301.504 | `ece6420c79d778f4c4ed359d261b0ff961cb9ddddbcff1929ea864d1bd5e8763` |
+| `Noveloud-0.1.0-alpha.1-internal-portable.zip` | 91.368.985 | `7b4a002efa231e290185f28a4b0a495ee4ad649754648293da3bb8f72f8bdb33` |
+| `payload/Noveloud.exe` | 83.537.395 | `d92b9448f0132c0095d6e36417470303384c980c36744f1f6bb1a973618290e4` |
+| `payload/reader-mcp.exe` | 3.031.715 | `cb24f2414366db22e70661056dd14e61fef93d95fb051fa61204b8b02088fdd2` |
+| `engine.private/wizard.exe` | 21.744.640 | `411b23eec43ed6d00081432779f34ae78df6aa660caaf3131ee005c86215ddc2` |
+| `engine.private/install.exe` | 26.222.609 | `55c89d3594a68c27d333683e897f92f48ad9e247d092054e12ab534c1a5e9b17` |
+
+- EPUB tổng hợp hai chương, 8.498 ký tự, từ tiếng Anh sang tiếng Việt cho dự tính 31.510 token đầu vào và 23.050 đầu ra. Tổng khoảng 54.560, còn 26.640 nếu chỉ dịch lại. Chưa đối chiếu với hóa đơn thật. Số liệu cho cả sách theo các bước được chọn, chưa trừ biên nhận có thể dùng lại. Chi phí phát sinh do đối chiếu vai, sửa lỗi, suy luận, gửi lại và ảnh hưởng của từng bộ tách token chưa thể xác định trước.
+- Đã thử chế độ chỉ phân tích, cùng ngôn ngữ, thay tệp, xóa nguồn, nhiều chương và nhóm dịch, kiểm tra hủy xác nhận, không tạo thư viện hay nhật ký AI. Đã xem ảnh Slint tiếng Việt và Anh, gồm cửa sổ 640 × 760.
+- 327 bài Rust đạt, lọc bốn bài như bản 33. Rustfmt, Clippy toàn workspace với `-D warnings` và Slint Viewer đạt. Đã đối chiếu 725 mục ZIP, hai EXE với bản release, SHA-256 và Inno nhúng. Hai lượt thử portable cuối đạt 10/10 lần mở, giữ nguyên 14 tệp mẫu.
+- Lượt thử portable ban đầu gửi Close ngay khi cửa sổ model đang kiểm tra SHA-256 và chờ thoát quá hạn. Khi đang bận, lần đóng đầu dừng kiểm tra, cửa sổ vẫn mở. Đã cập nhật bài thử để đóng tiếp khi dừng và xác minh thoát thành công ở 14 ngôn ngữ, mặc định và `--en`. Không đổi xử lý đóng của sản phẩm.
+- Nhật ký thử tại `target/estimate34/`. Không gửi yêu cầu AI trả phí, không chạy cài đặt trên Windows sạch.
+
+## Studio · m6-internal-33
+
+Bản thử Windows x64 chưa ký. Studio dùng chung danh sách 14 ngôn ngữ với bộ cài. Lựa chọn được lưu trong `preferences.json` khi lưu tùy chọn. Nếu chưa có lựa chọn, Studio lấy `SetupLanguage` của tài khoản Windows, mặc định tiếng Việt khi không có giá trị hợp lệ. Tùy chọn tiếng Anh và tiếng Việt của bản cũ vẫn được nhận diện.
+
+| Tệp trong `target/packaging/m6-internal-33/` | Byte | SHA-256 |
+|---|---:|---|
+| `Noveloud-0.1.0-alpha.1-internal-setup.exe` | 49.288.192 | `88d3b788cc4210502dffcd0ff6d2ddd27e203f532fec1663bb0cb8931b5538e7` |
+| `Noveloud-0.1.0-alpha.1-internal-portable.zip` | 91.217.283 | `d4efac75fedab59bfd4a595c1d9cb22f2305faf59826451dc7b91ecb73965820` |
+| `payload/Noveloud.exe` | 83.385.713 | `786666907eeaa7a4403d8b89330bf31494a3d6a253a9da1ef7fa90800446fe5b` |
+| `payload/reader-mcp.exe` | 3.031.715 | `cb24f2414366db22e70661056dd14e61fef93d95fb051fa61204b8b02088fdd2` |
+| `engine.private/wizard.exe` | 21.744.640 | `d5174c5b674c93b3af5d04079a0db76f4f5acadfd767f013f35f864ed53d1caf` |
+| `engine.private/install.exe` | 26.209.389 | `558beed01f665be8e525313267cf83b4492fc574433e81888d2b8560d5365d79` |
+
+- Bộ cài và cửa sổ quản lý TTS chỉ hiện trợ giúp model khi rê chuột lên ⓘ. Bấm tên model vẫn đổi lựa chọn. Đã tái hiện lỗi trên tên OmniVoice trước khi sửa. Kiểm thử Slint kiểm tra năm model bằng 14 ngôn ngữ, rê chuột và ghim nội dung, cùng phím Enter, Space và Esc. Cửa sổ model độc lập được kiểm tra cả ở 490 × 420.
+- Đã dùng chuột và bàn phím mô phỏng để chuyển qua 14 ngôn ngữ, ghi và đọc lại tùy chọn, kiểm tra chỉ số ngôn ngữ nguồn và bản đọc không đổi. Đã xem ảnh trang hướng dẫn, Cài đặt và trợ giúp model. Danh mục Studio có 561 mục cho mỗi ngôn ngữ bổ sung. Chưa có người bản ngữ duyệt toàn bộ bản dịch. Một số thông tin lịch sử AI, chẩn đoán kỹ thuật và lỗi thư viện vẫn có thể hiện bằng tiếng Anh. Bản ghi mẫu có tiếng Anh và tiếng Việt.
+- Đã kiểm tra 725 mục ZIP, hai tệp EXE so với bản release, mã băm và bộ cài Inno nhúng trong Setup. Hai lượt thử ZIP đạt 10/10 lần mở, gồm năm lần với PATH không có Cargo, Node hay Python. 14 tệp mẫu không đổi. Đã mở cửa sổ model với từng mã ngôn ngữ, kiểm tra tiêu đề thực tế, chế độ mặc định và tham số cũ `--en`. Không cài model qua mạng hoặc cài lại ứng dụng trên máy người dùng.
+- Lượt cuối đạt 325 bài Rust, không lỗi, lọc bốn bài gồm tiến trình trợ giúp, credential Windows, cài model trực tuyến và đọc CPU dài. Sau khi đổi cách viết câu xác nhận MCP, bài thử kiểm tra đầy đủ nội dung xử lý cục bộ, không gọi AI hoặc API trả phí và phê duyệt một lần. Rustfmt và Clippy toàn workspace với `-D warnings` đạt. Slint Viewer kiểm tra ba giao diện thành công, có thông báo chưa đặt edition.
+- Nhật ký và ảnh thử cục bộ nằm trong `target/locale-work/`. Chưa kiểm tra cài mới trên Windows sạch hoặc thay đổi thiết lập người dùng đã có.
 
 ## Studio · m6-internal-32
 

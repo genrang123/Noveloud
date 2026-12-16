@@ -24,14 +24,8 @@ pub(crate) struct Continuation {
 }
 
 impl Continuation {
-    pub fn language(&self) -> &str {
-        &self.request.target_language
-    }
     pub fn complete(&self) -> bool {
         self.expected.batch.is_none()
-    }
-    pub fn retry(&self) -> bool {
-        self.expected.retry.is_some()
     }
     pub fn fresh(&self) -> bool {
         self.expected.new && !self.complete()
@@ -56,7 +50,7 @@ impl Continuation {
         plan: &PythonTranslationPlan,
         current: &Progress,
         new: bool,
-        en: bool,
+        ctx: &ContextJob,
     ) -> (Expected, String) {
         let (batch, retry) = match current {
             Progress::Pending(b) => (Some(b.clone()), None),
@@ -68,29 +62,34 @@ impl Continuation {
             let last = b.span_range.end;
             let n = b.batch;
             let total = plan.first_missing().batch + plan.missing_batches() - 1;
-            let action = match (retry, en) {
-                (Some(id), true) => format!("Resend #{id}"),
-                (Some(id), false) => format!("Gửi lại #{id}"),
-                (None, true) => "Next".into(),
-                (None, false) => "Tiếp theo".into(),
+            let action = match retry {
+                Some(id) => ctx
+                    .local("Gửi lại #{id}", "Resend #{id}")
+                    .replace("{id}", &id.to_string()),
+                None => ctx.local("Tiếp theo", "Next").to_owned(),
             };
-            if en {
-                format!("{action} · Batch {n}/{total} · Passages {first}–{last}")
-            } else {
-                format!("{action} · Nhóm {n}/{total} · Đoạn {first}–{last}")
-            }
-        } else if en {
-            "Translation verified. Save a new text file.".into()
+            let range = ctx
+                .local(
+                    "Nhóm {n}/{total} · Đoạn {first}–{last}",
+                    "Batch {n}/{total} · Passages {first}–{last}",
+                )
+                .replace("{n}", &n.to_string())
+                .replace("{total}", &total.to_string())
+                .replace("{first}", &first.to_string())
+                .replace("{last}", &last.to_string());
+            format!("{action} · {range}")
         } else {
-            "Đã xác minh bản dịch. Lưu thành tệp văn bản mới.".into()
+            ctx.local(
+                "Đã xác minh bản dịch. Lưu thành tệp văn bản mới.",
+                "Translation verified. Save a new text file.",
+            )
+            .to_owned()
         };
         let summary = if plan.recovered_draft() {
-            let n = plan.first_missing().batch;
-            if en {
-                format!("Draft {n} verified offline · {summary}")
-            } else {
-                format!("Đã kiểm tra nháp {n} tại máy · {summary}")
-            }
+            let draft = ctx
+                .local("Đã kiểm tra nháp {n} tại máy", "Draft {n} verified offline")
+                .replace("{n}", &plan.first_missing().batch.to_string());
+            format!("{draft} · {summary}")
         } else {
             summary
         };
@@ -122,23 +121,23 @@ impl Continuation {
         project: PathBuf,
         request: ContinueRequest,
         options: Options,
-    ) -> Result<Outcome> {
+    ) -> Result<Self> {
         let plan = PythonTranslationPlan::prepare(&project, request.clone())?;
         let folder = Self::folder(&plan, &ctx.workspace)?;
         let (current, new) = Self::preview(&plan, &options, &folder)?;
-        let (expected, summary) = Self::describe(&plan, &current, new, ctx.en);
-        Ok(Outcome::Continuation(Box::new(Self {
+        let (expected, summary) = Self::describe(&plan, &current, new, ctx);
+        Ok(Self {
             expected,
             summary,
             project,
             request,
             options,
-        })))
+        })
     }
-    pub fn advance(self, ctx: &ContextJob, destination: Option<PathBuf>) -> Result<Outcome> {
-        self.execute(ctx, destination, None)
+    pub fn advance(self, ctx: &ContextJob, destination: Option<PathBuf>) -> Result<()> {
+        self.execute(ctx, destination, None).map(|_| ())
     }
-    pub fn apply(self, ctx: &ContextJob, book: &reader_storage::Book) -> Result<Outcome> {
+    pub fn apply(self, ctx: &ContextJob, book: &reader_storage::Book) -> Result<usize> {
         ensure!(
             self.complete()
                 && book.migrated()
@@ -147,14 +146,15 @@ impl Continuation {
             "Verify a complete chapter in a Native copy first"
         );
         let revision = book.revision_digest()?;
-        self.execute(ctx, None, Some((book, revision)))
+        self.execute(ctx, None, Some((book, revision)))?
+            .context("Missing fill count")
     }
     fn execute(
-        mut self,
+        self,
         ctx: &ContextJob,
         destination: Option<PathBuf>,
         apply: Option<(&reader_storage::Book, String)>,
-    ) -> Result<Outcome> {
+    ) -> Result<Option<usize>> {
         let plan = PythonTranslationPlan::prepare(&self.project, self.request.clone())?;
         let folder = Self::folder(&plan, &ctx.workspace)?;
         let parent = folder.parent().context("Missing journal parent")?;
@@ -179,7 +179,7 @@ impl Continuation {
         lock.try_lock().context("Continuation busy")?;
         let (current, new) = Self::preview(&plan, &self.options, &folder)?;
         ensure!(
-            Self::describe(&plan, &current, new, ctx.en).0 == self.expected,
+            Self::describe(&plan, &current, new, ctx).0 == self.expected,
             "Progress changed. Check the copy again."
         );
         if let Progress::Complete(result) = current {
@@ -202,7 +202,7 @@ impl Continuation {
                     plan.input_fingerprint(),
                     &lines,
                 )?;
-                return Ok(Outcome::Filled(count));
+                return Ok(Some(count));
             }
             let output = destination.context("Select a new text file")?;
             let parent = output
@@ -218,7 +218,7 @@ impl Continuation {
             file.write_all(result.text().as_bytes())?;
             file.as_file().sync_all()?;
             file.persist_noclobber(&output)?;
-            return Ok(Outcome::Exported(output));
+            return Ok(None);
         }
         ensure!(
             destination.is_none() && apply.is_none(),
@@ -242,8 +242,7 @@ impl Continuation {
             None
         };
         ctx.control.checkpoint()?;
-        let next = plan.resume_one(&folder, &client, &consent, retry)?;
-        (self.expected, self.summary) = Self::describe(&plan, &next, false, ctx.en);
-        Ok(Outcome::Continuation(Box::new(self)))
+        plan.resume_one(&folder, &client, &consent, retry)?;
+        Ok(None)
     }
 }

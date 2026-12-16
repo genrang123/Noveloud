@@ -1,0 +1,13 @@
+import { Locale } from "locale.slint";
+import { ComboBox } from "select.slint";
+
+export component LanguagePicker inherits ComboBox {
+    in property <bool> compact;
+    label: Locale.t("Interface language", "Ngôn ngữ giao diện");
+    controlled: true;
+    model: Locale.names;
+    current-index: Locale.current;
+    short-label: compact ? Locale.abbreviation(Locale.current) : "";
+    horizontal-stretch: compact ? 0 : 1;
+    picked(index) => { Locale.choose(index); Locale.picked(); }
+}

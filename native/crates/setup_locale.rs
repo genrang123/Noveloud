@@ -93,6 +93,28 @@ pub const MODELS: [ModelGuide; 5] = [
 ];
 
 impl ModelGuide {
+    pub fn language_caption(&self, lang: &str) -> String {
+        let mut codes = Vec::new();
+        for tag in self.languages {
+            let base = tag.split('-').next().unwrap_or(tag);
+            if !codes.contains(&base) {
+                codes.push(base);
+            }
+        }
+        if codes.len() < 4 {
+            return codes
+                .iter()
+                .map(|code| text(lang, &format!("tts_{code}")))
+                .collect::<Vec<_>>()
+                .join(" · ");
+        }
+        format!(
+            "{} · +{}",
+            codes[..4].join(" · ").to_ascii_uppercase(),
+            codes.len() - 4
+        )
+    }
+
     pub fn download(&self, lang: &str) -> String {
         size(self.mb, lang)
     }

@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$Engine,
     [Parameter(Mandatory)][string]$Studio,
-    [Parameter(Mandatory)][string]$Destination
+    [Parameter(Mandatory)][string]$Destination,
+    [switch]$Fixture
 )
 . "$PSScriptRoot/Common.ps1"
 $nativeRoot = Split-Path -Parent $PSScriptRoot
@@ -15,7 +16,12 @@ Push-Location $nativeRoot
 try {
     $env:STORY_SETUP_ENGINE = (Resolve-Path -LiteralPath $Engine).Path
     $env:STORY_SETUP_STUDIO_SHA256 = Get-Sha256 $Studio
-    & cargo rustc --release --locked --offline -p story-setup --bin story-setup -- -C strip=symbols
+    $flags = @('-C','strip=symbols')
+    if ($Fixture) {
+        if ([IO.Path]::GetFileName($Destination) -ne 'mock.exe') { throw 'Recorder must be named mock.exe.' }
+        $flags += @('--cfg','setup_fixture')
+    }
+    & cargo rustc --release --locked --offline -p story-setup --bin story-setup -- @flags
     if ($LASTEXITCODE -ne 0) { throw 'Slint setup build failed.' }
     $launcher = Join-Path $nativeRoot 'target/release/story-setup.exe'
     Assert-X64Executable $launcher

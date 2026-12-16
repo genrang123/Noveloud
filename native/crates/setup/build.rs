@@ -2,6 +2,11 @@
 mod resources;
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(setup_fixture)");
+    println!(
+        "cargo:rustc-env=PACKAGE_VERSION={}",
+        resources::package_version()
+    );
     println!("cargo:rerun-if-env-changed=STORY_SETUP_ENGINE");
     println!("cargo:rerun-if-env-changed=STORY_SETUP_STUDIO_SHA256");
     println!("cargo:rerun-if-changed=../windows_resources.rs");

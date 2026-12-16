@@ -191,7 +191,10 @@ pub(super) const LANGUAGES: [&str; 14] = [
 
 #[derive(Serialize, Deserialize)]
 struct Preferences {
+    // Keep the old flag for previews which support only English and Vietnamese.
     en: bool,
+    #[serde(default)]
+    interface_language: Option<String>,
     size: f32,
     follow: bool,
     source: bool,
@@ -207,6 +210,39 @@ struct Preferences {
 }
 fn preferences(root: &Path) -> Option<Preferences> {
     serde_json::from_reader(fs::File::open(root.join("preferences.json")).ok()?).ok()
+}
+
+fn preferred_language(prefs: Option<&Preferences>, installed: Option<&str>) -> &'static str {
+    if let Some(p) = prefs {
+        return p
+            .interface_language
+            .as_deref()
+            .and_then(i18n::supported)
+            .unwrap_or(if p.en { "en" } else { "vi" });
+    }
+    installed.and_then(i18n::supported).unwrap_or("vi")
+}
+
+#[test]
+fn default_interface_language_follows_setup() {
+    for lang in setup_locale::CODES {
+        assert_eq!(preferred_language(None, Some(lang)), lang);
+    }
+    assert_eq!(preferred_language(None, Some("bogus")), "vi");
+    assert_eq!(preferred_language(None, None), "vi");
+}
+
+fn installed_language() -> Option<String> {
+    if super::DEV_DATA.is_some() {
+        return None;
+    }
+    data_location::registry_string(r"Software\StoryAudiobook\NativePreview", "SetupLanguage")
+        .ok()
+        .flatten()
+}
+
+pub(super) fn interface_language(root: &Path) -> &'static str {
+    preferred_language(preferences(root).as_ref(), installed_language().as_deref())
 }
 
 pub(super) fn reduce_motion(root: &Path) -> bool {
@@ -292,6 +328,7 @@ fn settings(ui: &Studio, root: &Path) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(root)?;
     let prefs = Preferences {
         en: ui.get_en(),
+        interface_language: Some(i18n::code(ui.global::<Locale>().get_current()).into()),
         size: ui.get_body_size(),
         follow: ui.get_follow(),
         source: ui.get_show_source(),
@@ -312,6 +349,7 @@ fn settings(ui: &Studio, root: &Path) -> Result<()> {
 pub(super) struct StudioState {
     pub root: PathBuf,
     pub control: Arc<Control>,
+    pub playback: player::PlaybackState,
     pub tray: Option<reader_tray::Tray>,
     bridge: Option<reader_bridge::Server>,
     archive_review: Option<(String, String)>,
@@ -326,15 +364,14 @@ pub(super) struct StudioState {
     pub job_status: metadata::SharedJob,
     pub selection: Arc<RwLock<(usize, i64, usize)>>,
     last_folder: Option<PathBuf>,
+    direct_output: Option<PathBuf>,
     migrations: Vec<String>,
-    adoption: Option<Box<reader_recovery::Adoption>>,
     imports: Vec<PathBuf>,
     pub next_project: Option<PathBuf>,
     versions: Vec<reader_versions::Run>,
     prepared: Option<Arc<analysis::Prepared>>,
     ai_options: Option<analysis::Options>,
     retry: Option<reader_pipeline::Retry>,
-    continuation: Option<Box<analysis::Continuation>>,
 }
 
 // A rename changes display labels only. Keep the current playhead, audio,
@@ -385,16 +422,20 @@ fn refresh_engines(ui: &Studio) -> Vec<String> {
 
 impl StudioState {
     pub fn init(ui: &Studio, tx: &Dispatcher, root: PathBuf) -> Self {
+        let prefs = preferences(&root);
+        let code = preferred_language(prefs.as_ref(), installed_language().as_deref());
+        i18n::bind(ui.global::<Locale>(), code);
+        quick::bind(ui);
         ui.set_sample_text(analysis::SOURCE.into());
         analysis::restore_provider(ui, &root);
+        analysis::bind_pricing(ui, &root);
         ui.set_language_list(model(
             LANGUAGES.iter().map(|l| language_name(l).into()).collect(),
         ));
         ui.set_library_path(root.join("Books").display().to_string().into());
         let migrations = migration::refresh(ui, &root);
         let engines = refresh_engines(ui);
-        if let Some(p) = preferences(&root) {
-            ui.set_en(p.en);
+        if let Some(p) = prefs {
             ui.set_body_size(p.size.clamp(13., 23.));
             ui.set_follow(p.follow);
             ui.set_show_source(p.source);
@@ -414,9 +455,13 @@ impl StudioState {
         } else {
             reader_tray::Tray::start(ui.get_en(), move |action| send.send(Event::Tray(action))).ok()
         };
+        if let Some(tray) = &tray {
+            i18n::tray_labels(tray, code);
+        }
         Self {
             root,
             control: Arc::default(),
+            playback: player::PlaybackState::default(),
             tray,
             bridge: None,
             archive_review: None,
@@ -431,14 +476,13 @@ impl StudioState {
             selection: Arc::default(),
             job_status: Arc::new(std::sync::Mutex::new(metadata::JobStatus::idle())),
             last_folder: None,
+            direct_output: None,
             migrations,
-            adoption: None,
             imports: vec![],
             next_project: None,
             versions: vec![],
             prepared: None,
             ai_options: None,
-            continuation: None,
             retry: None,
         }
     }
@@ -449,11 +493,6 @@ impl StudioState {
         ui.set_cast_error(false);
         ui.set_cast_status(Default::default());
         self.saved_cast = saved;
-    }
-    pub fn clear_adoption(&mut self, ui: &Studio) {
-        self.adoption = None;
-        ui.set_migration_consent(false);
-        ui.set_migration_summary(Default::default());
     }
     pub fn reset_versions(&mut self, ui: &Studio) {
         self.versions.clear();
@@ -480,6 +519,9 @@ impl StudioState {
         ui.set_allow_controls(false);
     }
     fn message(&self, ui: &Studio, msg: SharedString, failed: bool) {
+        if !failed {
+            ui.set_technical_error(Default::default());
+        }
         ui.set_failed(failed);
         if ui.get_panel() == 0 {
             ui.set_cast_status(msg.clone());
@@ -502,6 +544,20 @@ impl StudioState {
 }
 
 fn show_selection(ui: &Studio, paths: &[PathBuf]) {
+    ui.set_import_title(Default::default());
+    ui.set_batch_saved(false);
+    ui.set_import_chapters(0);
+    ui.set_language_detected(false);
+    ui.set_can_translate_files(
+        !paths.is_empty()
+            && paths.iter().all(|p| {
+                p.extension().is_some_and(|ext| {
+                    reader_importer::BOOK_EXTENSIONS
+                        .iter()
+                        .any(|e| ext.eq_ignore_ascii_case(e))
+                })
+            }),
+    );
     ui.set_has_pdf(paths.iter().any(|p| {
         p.extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
@@ -558,7 +614,15 @@ fn destination(_: &Studio) -> Option<PathBuf> {
 
 impl Reader {
     fn check_output(&self, ui: &Studio, path: &Path) -> Result<()> {
-        ensure!(!path.try_exists()?, "Choose a new output filename");
+        ensure!(
+            !path.try_exists()?,
+            "{}",
+            tr(
+                ui,
+                "Hãy chọn tên khác. Tệp này đã tồn tại.",
+                "Choose a different name. The file already exists."
+            )
+        );
         let library = self.studio.root.join("Books");
         let parent = path.parent().context("No parent")?.canonicalize()?;
         for protected in [
@@ -624,8 +688,10 @@ impl Reader {
             );
         }
         if ui.get_playing() {
-            let _ = self.audio.send(Command::Toggle);
+            let _ = self.audio.send(Command::Pause);
         }
+        self.remember(ui, true);
+        self.shelf.invalidate();
         ui.set_busy(true);
         ui.set_paused(false);
         ui.set_interruptible(interruptible);
@@ -637,18 +703,18 @@ impl Reader {
             control: control.clone(),
             tx: Some(tx.clone()),
             workspace: self.studio.root.clone(),
-            en: ui.get_en(),
+            language: i18n::code(ui.global::<Locale>().get_current()),
         };
         thread::spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task(&ctx)))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Task interrupted")));
-            tx.send(Event::Finished(
+            tx.send(Event::Finished(Box::new(
                 if result.is_err() && control.cancel.load(Ordering::Acquire) {
                     Ok(Outcome::Cancelled)
                 } else {
                     result
                 },
-            ));
+            )));
         });
         job_id
     }
@@ -696,17 +762,6 @@ impl Reader {
                 ui.set_voices(voices);
                 tr(ui, "Đã gộp nhân vật", "Characters merged")
             }
-            Ok(Outcome::Filled(count)) => {
-                self.load(ui);
-                ui.invoke_studio_page(0);
-                let message = if ui.get_en() {
-                    format!("Saved {count} missing translations in the Native copy")
-                } else {
-                    format!("Đã lưu {count} đoạn dịch còn thiếu vào bản sao Native")
-                };
-                ui.set_warning(message.clone().into());
-                message.into()
-            }
             Ok(Outcome::Directed) => {
                 self.studio.direction = None;
                 self.return_to = usize::try_from(ui.get_direction_index()).ok();
@@ -735,6 +790,7 @@ impl Reader {
                                 .position(|g| *g == p.gender)
                                 .unwrap_or_default() as i32,
                             passages: i32::try_from(p.passages).unwrap_or(i32::MAX),
+                            chapter_count: i32::try_from(p.chapter_count).unwrap_or(i32::MAX),
                         })
                         .collect(),
                 ));
@@ -750,11 +806,15 @@ impl Reader {
                     SharedString::default()
                 }
             }
-            Ok(Outcome::Prepared(source)) => {
-                ui.set_ai_series(source.label.contains('\n'));
-                ui.set_ai_file(source.label.clone().into());
+            Ok(Outcome::ReviewSource(source)) => {
+                ui.invoke_studio_page(4);
+                source.show(ui);
                 self.studio.prepared = Some(Arc::new(source));
-                ui.set_ai_consent(false);
+                tr(ui, "Đã đọc tệp trên máy.", "File read locally.")
+            }
+            Ok(Outcome::Prepared(source)) => {
+                source.show(ui);
+                self.studio.prepared = Some(Arc::new(source));
                 tr(ui, "Đã đọc tệp trên máy.", "File read locally.")
             }
             Ok(Outcome::AudioIncomplete(project, message)) => {
@@ -786,9 +846,18 @@ impl Reader {
                 ui.invoke_studio_page(2);
                 summary.into()
             }
-            Ok(Outcome::SelectedFiles(files)) => {
-                self.studio.imports = files;
+            Ok(Outcome::SelectedFiles(selection)) => {
+                self.studio.imports = selection.files;
                 show_selection(ui, &self.studio.imports);
+                ui.set_import_title(selection.title.into());
+                ui.set_import_chapters(selection.chapters as i32);
+                if let Some(index) = selection.language {
+                    ui.set_source_index(index as i32);
+                    ui.set_language_detected(true);
+                }
+                ui.set_pasting(false);
+                ui.set_direct_file(Default::default());
+                self.studio.direct_output = None;
                 ui.set_ocr_pdf(false);
                 ui.set_import_errors(Default::default());
                 format!(
@@ -801,6 +870,15 @@ impl Reader {
             Ok(Outcome::Batch(report)) => {
                 let failed = report.errors.len();
                 let output = report.folder.is_some();
+                self.studio.direct_output = report.saved;
+                ui.set_direct_file(
+                    self.studio
+                        .direct_output
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().as_ref().into())
+                        .unwrap_or_default(),
+                );
                 if let Some(folder) = report.folder {
                     self.studio.last_folder = Some(folder);
                 }
@@ -808,6 +886,7 @@ impl Reader {
                     self.studio.imports = report.remaining;
                     show_selection(ui, &self.studio.imports);
                 }
+                ui.set_batch_saved(output && self.studio.direct_output.is_none());
                 ui.set_import_errors(model(report.errors.into_iter().map(Into::into).collect()));
                 if let Some(project) = report.first {
                     self.studio.next_project = Some(project);
@@ -846,29 +925,6 @@ impl Reader {
                 ui.invoke_studio_page(0);
                 self.handle(ui, Event::Browse(self.studio.root.join("Books")));
                 tr(ui, "Đã nhập sách.", "Book imported.")
-            }
-            Ok(Outcome::Adoption(plan)) => {
-                self.studio.clear_adoption(ui);
-                ui.set_migration_summary(migration::summary(&plan, ui.get_en()));
-                self.studio.adoption = Some(plan);
-                tr(
-                    ui,
-                    "Kiểm tra thư mục và dung lượng trước khi sao chép.",
-                    "Check the folder and space before copying.",
-                )
-            }
-            Ok(Outcome::Migrated(folder, warnings)) => {
-                self.studio.migrations = migration::refresh(ui, &self.studio.root);
-                self.studio.last_folder = folder.parent().map(Path::to_owned);
-                self.handle(ui, Event::Browse(folder));
-                ui.invoke_studio_page(0);
-                let msg = if ui.get_en() {
-                    format!("Native copy ready · {warnings} audio entries need review")
-                } else {
-                    format!("Đã chuyển bản sao · {warnings} mục audio cần kiểm tra")
-                };
-                ui.set_warning(msg.clone().into());
-                msg.into()
             }
             Ok(Outcome::Restored(path)) => {
                 self.handle(ui, Event::Browse(path));
@@ -996,6 +1052,24 @@ impl Reader {
                     "Voice saved to the Native workspace.",
                 )
             }
+            Ok(Outcome::QuickVoices(voices)) => {
+                let n = voices.len();
+                ui.set_quick_ids(model(
+                    voices.iter().map(|(id, _)| id.as_str().into()).collect(),
+                ));
+                ui.set_quick_labels(model(
+                    voices.into_iter().map(|(_, label)| label.into()).collect(),
+                ));
+                if n == 0 {
+                    tr(
+                        ui,
+                        "Không có giọng tương thích. Hãy đổi bộ đọc hoặc cài thêm giọng.",
+                        "No compatible voice. Choose another engine or install voices.",
+                    )
+                } else {
+                    format!("{n} {}", tr(ui, "giọng tương thích", "compatible voices")).into()
+                }
+            }
             Ok(Outcome::Voices(voices)) => {
                 let n = voices.len();
                 ui.set_voices(model(voices.into_iter().map(Into::into).collect()));
@@ -1035,16 +1109,6 @@ impl Reader {
                 }
             }
             Ok(Outcome::Inspection(summary)) => summary.into(),
-            Ok(Outcome::Continuation(state)) => {
-                let message = SharedString::from(state.summary.as_str());
-                ui.set_tail_summary(message.clone());
-                ui.set_tail_ready(state.complete());
-                ui.set_tail_retry(state.retry());
-                ui.set_tail_new(state.fresh());
-                ui.set_tail_consent(false);
-                self.studio.continuation = Some(state);
-                message
-            }
             Ok(Outcome::ModelsUpdated) => {
                 let current = engine(ui);
                 let list = refresh_engines(ui);
@@ -1166,10 +1230,26 @@ impl Reader {
                         return;
                     }
                 }
+                ui.set_technical_error(format!("{error:#}").into());
+                let advice = if ui.get_panel() == 4 {
+                    tr(
+                        ui,
+                        "Hãy kiểm tra cấu hình AI và lịch sử gửi trước khi thử lại.",
+                        "Check your AI settings and request history before trying again.",
+                    )
+                } else if ui.get_panel() == 1 && error.to_string().contains("EPUB") {
+                    error.to_string().into()
+                } else {
+                    tr(
+                        ui,
+                        "Hãy kiểm tra tệp đã chọn, giọng đọc và thư mục xuất rồi thử lại.",
+                        "Check the selected file, voice and output folder, then try again.",
+                    )
+                };
                 self.studio.message(
                     ui,
                     format!(
-                        "{} · {error:#}",
+                        "{} · {advice}",
                         tr(ui, "Không hoàn tất", "Unable to finish")
                     )
                     .into(),
@@ -1278,6 +1358,31 @@ impl Reader {
                     Ok(Outcome::Directed)
                 });
             }
+            "preview-direction" if ui.get_panel() == 6 => {
+                let d = self.studio.direction.clone().context("Missing passage")?;
+                let index = usize::try_from(ui.get_direction_index())?;
+                let span = self
+                    .spans
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .context("Missing passage")?;
+                let book = self
+                    .books
+                    .get(self.selected)
+                    .context("Select a book")?
+                    .clone();
+                let preview = direction::preview_direction(
+                    ui,
+                    book,
+                    self.chapter,
+                    self.edition,
+                    span,
+                    &d,
+                    engine(ui),
+                )?;
+                self.run_job(ui, true, move |ctx| preview.run(ctx));
+            }
             "cancel-direction" if ui.get_panel() == 6 => {
                 self.studio.direction = None;
                 direction::close(ui);
@@ -1347,16 +1452,25 @@ impl Reader {
                 ui.set_failed(false);
             }
             _ if ui.get_panel() == 5 => (),
-            "install-models" => self.run_job(ui, false, move |ctx| {
-                let mut cmd = std::process::Command::new(std::env::current_exe()?);
-                cmd.arg("--tts-models");
-                if ctx.en {
-                    cmd.arg("--en");
-                }
-                ensure!(cmd.status()?.success(), "Model setup could not finish");
-                Ok(Outcome::ModelsUpdated)
-            }),
-            "hardware" => self.run_job(ui, false, move |ctx| local::hardware(&root, ctx.en)),
+            "install-models" => {
+                let missing_language = (ui.get_panel() == 1
+                    && ui.get_quick_audio()
+                    && ui.get_quick_engines().row_count() == 0)
+                    .then(|| LANGUAGES.get(ui.get_source_index() as usize).copied())
+                    .flatten();
+                let code = i18n::code(ui.global::<Locale>().get_current());
+                self.run_job(ui, false, move |_| {
+                    let mut picker = std::process::Command::new(std::env::current_exe()?);
+                    picker.arg("--tts-models");
+                    if let Some(lang) = missing_language {
+                        picker.arg(format!("--for-language={lang}"));
+                    }
+                    let status = picker.arg(format!("--lang={code}")).status()?;
+                    ensure!(status.success(), "Model setup could not finish");
+                    Ok(Outcome::ModelsUpdated)
+                })
+            }
+            "hardware" => self.run_job(ui, false, move |ctx| local::hardware(&root, ctx.language)),
             "verify-models" => self.run_job(ui, true, local::verify_models),
             "suggest-cast" if ui.get_panel() == 2 && ui.get_cast_consent() && !self.demo => {
                 ui.set_cast_consent(false);
@@ -1506,12 +1620,12 @@ impl Reader {
                         .archive_export(run, &language, scope)?;
                     Ok(Outcome::Inspection(match result.value {
                         Some(path) => path.display().to_string(),
-                        None => if ctx.en {
-                            "No current MP3 export for this scope."
-                        } else {
-                            "Chưa có MP3 ghép cho phạm vi này."
-                        }
-                        .into(),
+                        None => ctx
+                            .local(
+                                "Chưa có MP3 ghép cho phạm vi này.",
+                                "No current MP3 export for this scope.",
+                            )
+                            .into(),
                     }))
                 });
             }
@@ -1685,11 +1799,7 @@ impl Reader {
                     _ => bail!("Confirm this operation first"),
                 }
             }
-            "ai" if !self.demo
-                && ui.get_panel() == 4
-                && ui.get_ai_consent()
-                && ui.get_tail_summary().is_empty() =>
-            {
+            "ai" if !self.demo && ui.get_panel() == 4 && ui.get_ai_consent() => {
                 ui.set_ai_consent(false);
                 let mode = match ui.get_start_mode() {
                     0 => reader_pipeline::StartMode::Continue,
@@ -1785,153 +1895,22 @@ impl Reader {
                     Ok(result)
                 });
             }
-            #[cfg(windows)]
-            "continue-copy" | "apply-copy"
-                if !self.demo && ui.get_panel() == 4 && !ui.get_tail_summary().is_empty() =>
-            {
-                let state = self
-                    .studio
-                    .continuation
-                    .as_ref()
-                    .context("Check the copy first")?;
-                let book = self.books.get(self.selected).context("Select a book")?;
-                let chapter = book
-                    .chapters
-                    .get(self.chapter)
-                    .context("Select a chapter")?;
-                ensure!(
-                    ui.get_ai_file().is_empty()
-                        && state.matches(book, chapter.id, &analysis::Options::from_ui(ui))
-                        && state.summary == ui.get_tail_summary().as_str(),
-                    "Check the copy again"
-                );
-                if action == "apply-copy" {
-                    ensure!(
-                        state.complete()
-                            && book.migrated()
-                            && book.native_id(&root).is_some()
-                            && book.languages[self.edition] == state.language(),
-                        "Select the matching translation in the Native copy"
-                    );
-                    let book = book.clone();
-                    let state = self.studio.continuation.take().unwrap();
-                    ui.set_ai_consent(false);
-                    ui.set_tail_consent(false);
-                    ui.set_tail_summary(Default::default());
-                    self.run_job(ui, false, move |ctx| state.apply(ctx, &book));
-                    return Ok(());
-                }
-                let output = if state.complete() {
-                    let Some(path) = choose_output(2) else {
-                        return Ok(());
-                    };
-                    self.check_output(ui, &path)?;
-                    Some(path)
-                } else {
-                    ensure!(ui.get_tail_consent(), "Approve the next batch first");
-                    None
-                };
-                let state = self.studio.continuation.take().unwrap();
-                ui.set_ai_consent(false);
-                ui.set_tail_consent(false);
-                ui.set_tail_summary(Default::default());
-                self.run_job(ui, false, move |ctx| state.advance(ctx, output));
-            }
-            "check-python" | "prepare-copy" if !self.demo && ui.get_panel() == 4 => {
-                use reader_pipeline::python_checkpoints::{
-                    BlockReason, ContinueOutcome, ContinueRequest, PythonProject,
-                    PythonProviderConfig,
-                };
-                let book = self
-                    .books
-                    .get(self.selected)
-                    .context("Select a book")?
-                    .clone();
-                let id = book
-                    .chapters
-                    .get(self.chapter)
-                    .context("Select a chapter")?
-                    .id;
-                let mode = if ui.get_ai_schema() {
-                    reader_ai::ResponseMode::JsonSchema
-                } else {
-                    reader_ai::ResponseMode::Prompt
-                };
-                let provider =
-                    PythonProviderConfig::new(&ui.get_ai_url(), &ui.get_ai_model(), mode)?;
-                let request = ContinueRequest {
-                    chapter_id: id,
-                    target_language: LANGUAGES[ui.get_target_index() as usize].into(),
-                    provider,
-                    expected_run: Some(book.run),
-                };
-                let options = analysis::Options::from_ui(ui);
-                let prepare = action == "prepare-copy";
-                self.studio.continuation = None;
-                ui.set_tail_consent(false);
-                ui.set_tail_summary(Default::default());
-                ui.set_ai_consent(false);
-                self.run_job(ui, false, move |ctx| {
-                    if prepare {
-                        book.validate_active()?;
-                        return analysis::Continuation::inspect(ctx,book.project_root()?.to_owned(),request,options);
-                    }
-                    let project = PythonProject::open_readonly(book.project_root()?)?;
-                    let summary = match project.inspect_chapter_continue(&request)? {
-                        ContinueOutcome::Complete(ch) => format!(
-                            "{} · {}",
-                            if ctx.en {
-                                "Validated receipts"
-                            } else {
-                                "Biên nhận đã xác minh"
-                            },
-                            ch.validated_hashes.len()
-                        ),
-                        ContinueOutcome::Partial(ch) if ch.next_translation.is_some() => {
-                            let next = ch.next_translation.as_ref().unwrap();
-                            let done = ch.translation_batches.len();
-                            let total = done + ch.pending_stages.len();
-                            let first = next.span_range.start + 1;
-                            let last = next.span_range.end;
-                            if ctx.en {
-                                format!("Verified {done}/{total} batches · Next passages {first}–{last}")
-                            } else {
-                                format!("Đã xác minh {done}/{total} nhóm · Tiếp theo là đoạn {first}–{last}")
-                            }
-                        }
-                        ContinueOutcome::Partial(ch) => format!(
-                            "{} · {:?}",
-                            if ctx.en { "Pending" } else { "Chưa xong" },
-                            ch.pending_stages
-                        ),
-                        ContinueOutcome::Blocked(block) => {
-                            let reason = match block.reason {
-                                BlockReason::Uncertain { .. } => "uncertain",
-                                BlockReason::Running { .. } => "running",
-                                BlockReason::Failed { .. } => "failed",
-                                BlockReason::HashMismatch { .. } => "hash mismatch",
-                                _ => "review required",
-                            };
-                            format!(
-                                "{} · {:?} · {reason}",
-                                if ctx.en { "Blocked" } else { "Đã chặn" },
-                                block.stage
-                            )
-                        }
-                    };
-                    Ok(Outcome::Inspection(summary))
-                });
-            }
             "native-productions" => {
                 ui.set_history(Default::default());
                 self.run_job(ui, false, move |ctx| {
-                    Ok(Outcome::History(analysis::productions(&root, ctx.en)?))
+                    Ok(Outcome::History(analysis::productions(
+                        &root,
+                        ctx.language != "vi",
+                    )?))
                 });
             }
             "native-history" => {
                 ui.set_history(Default::default());
                 self.run_job(ui, false, move |ctx| {
-                    Ok(Outcome::History(analysis::usage_localized(&root, ctx.en)?))
+                    Ok(Outcome::History(analysis::usage_localized(
+                        &root,
+                        ctx.language != "vi",
+                    )?))
                 });
             }
             "mark" | "recall" if ui.get_playable() => {
@@ -1959,21 +1938,6 @@ impl Reader {
                     self.seek(value.as_secs_f64(), false);
                 }
             }
-            "history" => {
-                let folder = self.folder.clone().context("Select a library")?;
-                ui.set_history(Default::default());
-                self.run_job(ui,false,move|ctx|{
-                    let Some(snapshot)=reader_storage::token_snapshot(&folder)? else{return Ok(Outcome::History(vec![]));};
-                    let history=reader_history::History::open_read_only(&snapshot.path().join("token-usage.db"),"native-viewer")?;
-                    let rows=history.list_runs(0,100,true)?;
-                    let lines=rows["runs"].as_array().context("Invalid history")?.iter().map(|v|{
-                        let n=|key:&str|v[key].as_i64().map(|n|n.to_string()).unwrap_or_else(||"—".into());
-                        let s=|key:&str|v[key].as_str().unwrap_or("—");
-                        format!("{}   ·   {}   ·   {}   ·   {}\n{} {}    {} {}   ·   Cache {}    Reasoning {}   ·   {} {}",s("started_at"),s("project_title"),s("target_language"),s("status"),if ctx.en{"In"}else{"Vào"},n("incoming"),if ctx.en{"Out"}else{"Ra"},n("outgoing"),n("cached_tokens"),n("reasoning_tokens"),if ctx.en{"Missing"}else{"Thiếu"},n("missing"))
-                    }).collect();
-                    Ok(Outcome::History(lines))
-                });
-            }
             "welcome-ai" | "welcome-import" if !self.demo && ui.get_panel() == 7 => {
                 settings(ui, &root)?;
                 ui.invoke_studio_page(if action == "welcome-ai" { 4 } else { 1 });
@@ -1986,49 +1950,6 @@ impl Reader {
                 self.run_job(ui, false, move |_| {
                     Ok(Outcome::Imported(sample::create(&root, en)?))
                 });
-            }
-            "review-library" if !self.demo && ui.get_panel() == 3 => {
-                self.studio.clear_adoption(ui);
-                let folder = self
-                    .folder
-                    .clone()
-                    .context("Open the WebApp library first")?;
-                ensure!(
-                    !self.books.is_empty() && !ui.get_native_book(),
-                    "Open the WebApp library first"
-                );
-                ensure!(
-                    !ui.get_cast_dirty(),
-                    "Save or discard voice assignments first"
-                );
-                self.run_job(ui, false, move |_| {
-                    Ok(Outcome::Adoption(Box::new(
-                        reader_recovery::Adoption::inspect(&folder, &root)?,
-                    )))
-                });
-            }
-            "cancel-migration" => self.studio.clear_adoption(ui),
-            "migrate-library"
-                if !self.demo && ui.get_panel() == 3 && ui.get_migration_consent() =>
-            {
-                let plan = self
-                    .studio
-                    .adoption
-                    .take()
-                    .context("Review the library first")?;
-                self.studio.clear_adoption(ui);
-                ensure!(
-                    self.folder
-                        .as_deref()
-                        .map(std::path::absolute)
-                        .transpose()?
-                        .as_deref()
-                        == Some(plan.source())
-                        && !ui.get_cast_dirty(),
-                    "Library changed"
-                );
-                self.studio.stop_bridge(ui);
-                self.run_job(ui, true, move |ctx| migration::copy(ctx, *plan));
             }
             "open-migration" if !self.demo && ui.get_panel() == 3 => {
                 ensure!(
@@ -2068,13 +1989,23 @@ impl Reader {
                     self.studio.imports.clear();
                     show_selection(ui, &[]);
                     ui.set_import_errors(Default::default());
+                    ui.set_direct_file(Default::default());
+                    self.studio.direct_output = None;
                     self.run_job(ui, true, move |ctx| {
-                        Ok(Outcome::SelectedFiles(incoming::sources(&folder, ctx)?))
+                        Ok(Outcome::SelectedFiles(incoming::Selection::inspect(
+                            incoming::sources(&folder, ctx)?,
+                            ctx,
+                        )?))
                     });
                 }
             }
             #[cfg(windows)]
-            "source" if !self.demo => {
+            "source" | "welcome-open" if !self.demo => {
+                if action == "welcome-open" {
+                    settings(ui, &root)?;
+                    ui.invoke_studio_page(1);
+                    ui.set_pasting(false);
+                }
                 if let Some(paths) = rfd::FileDialog::new()
                     .add_filter(
                         "Books & images",
@@ -2088,11 +2019,35 @@ impl Reader {
                     .add_filter("Windows OCR", reader_importer::IMAGE_EXTENSIONS)
                     .pick_files()
                 {
-                    self.studio.imports = paths;
-                    show_selection(ui, &self.studio.imports);
-                    ui.set_ocr_pdf(false);
+                    self.studio.imports.clear();
+                    show_selection(ui, &[]);
                     ui.set_import_errors(Default::default());
+                    ui.set_direct_file(Default::default());
+                    self.studio.direct_output = None;
+                    self.run_job(ui, true, move |ctx| {
+                        Ok(Outcome::SelectedFiles(incoming::Selection::inspect(
+                            paths, ctx,
+                        )?))
+                    });
                 }
+            }
+            #[cfg(windows)]
+            "play-direct" if ui.get_panel() == 1 => {
+                let path = self
+                    .studio
+                    .direct_output
+                    .as_ref()
+                    .context("No saved audio")?;
+                ensure!(
+                    path.is_file()
+                        && path
+                            .file_name()
+                            .is_some_and(|n| n.to_string_lossy() == ui.get_direct_file().as_str()),
+                    "Audio unavailable"
+                );
+                std::process::Command::new("explorer.exe")
+                    .arg(path)
+                    .spawn()?;
             }
             #[cfg(windows)]
             "results" => {
@@ -2188,7 +2143,27 @@ impl Reader {
                     ui.set_output_path(path.display().to_string().into());
                 }
             }
-            "import" if !self.demo && ui.get_panel() == 1 => {
+            "review-source"
+                if !self.demo
+                    && ui.get_panel() == 1
+                    && !ui.get_pasting()
+                    && ui.get_can_translate_files() =>
+            {
+                let paths = self.studio.imports.clone();
+                ui.set_ai_consent(false);
+                self.studio.retry = None;
+                self.run_job(ui, false, move |_| {
+                    Ok(Outcome::ReviewSource(analysis::Prepared::series(
+                        paths, &root,
+                    )?))
+                });
+            }
+            "quick-voices" if !self.demo && ui.get_panel() == 1 && ui.get_quick_audio() => {
+                let engine = quick::engine(ui)?;
+                let lang = LANGUAGES[ui.get_source_index() as usize];
+                self.run_job(ui, true, move |ctx| quick::voices(ctx, engine, lang));
+            }
+            "import" | "quick-preview" if !self.demo && ui.get_panel() == 1 => {
                 let from = LANGUAGES[ui.get_source_index() as usize];
                 let to = LANGUAGES[ui.get_target_index() as usize];
                 let text = ui.get_pasting().then(|| ui.get_pasted_text().to_string());
@@ -2197,13 +2172,18 @@ impl Reader {
                 } else {
                     self.studio.imports.clone()
                 };
+                let ocr_pdf = ui.get_ocr_pdf() && ui.get_has_pdf() && text.is_none();
+                if action == "quick-preview" {
+                    ensure!(ui.get_quick_audio(), "Select direct audio");
+                    let audio = quick::options(ui)?;
+                    self.run_job(ui, true, move |ctx| {
+                        incoming::preview(ctx, paths, text, from, audio, ocr_pdf)
+                    });
+                    return Ok(());
+                }
                 let audio = if ui.get_quick_audio() {
-                    let i = ui.get_quick_format();
-                    let format = if i >= 2 { i + 2 } else { i };
-                    ensure!(
-                        extension(format)? != "txt" && !engine(ui).is_empty(),
-                        "Choose an audio format and engine"
-                    );
+                    let mut options = quick::options(ui)?;
+                    let format = options.format;
                     #[cfg(windows)]
                     let dest = if paths.len() > 1 {
                         let Some(folder) = rfd::FileDialog::new().pick_folder() else {
@@ -2220,19 +2200,12 @@ impl Reader {
                     };
                     #[cfg(not(windows))]
                     let dest: PathBuf = bail!("Windows only");
-                    Some(incoming::Audio {
-                        destination: dest,
-                        format,
-                        stereo: ui.get_stereo(),
-                        engine: engine(ui),
-                        voice: ui.get_quick_voice().trim().into(),
-                        markup: ui.get_quick_markup(),
-                    })
+                    options.destination = dest;
+                    Some(options)
                 } else {
                     None
                 };
                 ui.set_import_errors(Default::default());
-                let ocr_pdf = ui.get_ocr_pdf() && ui.get_has_pdf() && text.is_none();
                 self.run_job(ui, true, move |ctx| {
                     Ok(Outcome::Batch(incoming::run(
                         ctx, paths, text, from, to, audio, ocr_pdf,
@@ -2277,6 +2250,25 @@ impl Reader {
                         )?))
                     });
                 }
+            }
+            action if ui.get_panel() == 2 && action.starts_with("assign-role:") => {
+                direction::assign_role_action(ui, action);
+            }
+            action if ui.get_panel() == 2 && action.starts_with("preview-role:") => {
+                let book = self
+                    .books
+                    .get(self.selected)
+                    .context("Select a book")?
+                    .clone();
+                let preview = direction::preview_role(
+                    ui,
+                    book,
+                    self.chapter,
+                    self.edition,
+                    action,
+                    engine(ui),
+                )?;
+                self.run_job(ui, true, move |ctx| preview.run(ctx));
             }
             "voices" | "preview" | "export" | "create-voice" => {
                 let book = self
@@ -2656,40 +2648,33 @@ impl Reader {
         })
     }
     fn mcp_summary(&self, ui: &Studio, render: &Render, phase: &str) -> String {
-        let en = ui.get_en();
-        let action = match (phase, en) {
-            ("merge_export", true) => "merge existing chapter MP3s",
-            ("merge_export", false) => "ghép MP3 chương có sẵn",
-            (_, true) => "local audio synthesis",
-            (_, false) => "tạo audio cục bộ",
+        let action = if phase == "merge_export" {
+            tr(ui, "Ghép MP3 chương có sẵn", "Merge existing chapter MP3s")
+        } else {
+            tr(ui, "Tạo audio cục bộ", "Local audio synthesis")
         };
-        let scope = match (render.scope, en) {
-            (0, true) => "this chapter",
-            (0, false) => "chương hiện tại",
-            (1, true) => "this volume",
-            (1, false) => "tập hiện tại",
-            (_, true) => "all included chapters",
-            (_, false) => "tất cả chương đã chọn",
+        let scope = match render.scope {
+            0 => tr(ui, "Chương hiện tại", "This chapter"),
+            1 => tr(ui, "Tập hiện tại", "This volume"),
+            _ => tr(ui, "Tất cả chương đã chọn", "All included chapters"),
         };
-        let language = render
+        let edition = render
             .book
             .languages
             .get(render.edition)
             .map_or("", |value| language_name(value));
-        let format = extension(render.format).unwrap_or("audio");
-        if en {
-            format!(
-                "MCP request · {action} · {} · {language} · {scope} · {format} · {}. Local only; no AI or paid API calls. Approve once to start.",
-                render.book.title,
-                render.destination.display()
+        format!(
+            "{} · {action} · {} · {edition} · {scope} · {} · {}. {}",
+            tr(ui, "Yêu cầu MCP", "MCP request"),
+            render.book.title,
+            extension(render.format).unwrap_or("audio"),
+            render.destination.display(),
+            tr(
+                ui,
+                "Chỉ chạy trên máy. Không gọi AI hoặc API trả phí. Duyệt một lần để bắt đầu.",
+                "Local only. No AI or paid API calls. Approve once to start."
             )
-        } else {
-            format!(
-                "Yêu cầu MCP · {action} · {} · {language} · {scope} · {format} · {}. Chỉ chạy trên máy; không gọi AI hoặc API trả phí. Duyệt một lần để bắt đầu.",
-                render.book.title,
-                render.destination.display()
-            )
-        }
+        )
     }
     fn start_mcp_approved(&mut self, ui: &Studio, pending: &mut PendingMcp) -> Result<Value> {
         let render = self.prepare_mcp_run(ui, pending)?;

@@ -58,7 +58,12 @@ fn waiting(process: &OwnedHandle, millis: u32) -> bool {
 
 // Direct double-clicks on the private Inno engine have no switches. Let its
 // initial clone release the uninstall log before reopening in UI-host mode.
-fn reopen(dir: &Path, name: &str, legacy: bool, process: Option<OwnedHandle>) -> Result<i32> {
+pub(super) fn reopen(
+    dir: &Path,
+    name: &str,
+    legacy: bool,
+    process: Option<OwnedHandle>,
+) -> Result<i32> {
     ensure!(dir.ends_with("Maintenance"), "Invalid wizard directory");
     let number = name
         .strip_prefix("unins")

@@ -81,6 +81,7 @@ pub struct EpubMetadata {
 /// Result of parsing a supported book or text document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedBook {
+    pub author: Option<String>,
     pub chapters: Vec<DraftChapter>,
     pub title: Option<String>,
     pub source_language: Option<String>,
@@ -165,12 +166,14 @@ pub fn parse_book(path: &Path) -> Result<ParsedBook> {
             documents::parse(path, &ext)
         }
         "pdf" => Ok(ParsedBook {
+            author: None,
             chapters: parse_pdf(path)?,
             title: None,
             source_language: None,
             cover: None,
         }),
         "txt" => Ok(ParsedBook {
+            author: None,
             chapters: parse_txt(path, None)?,
             title: None,
             source_language: None,

@@ -298,11 +298,10 @@ pub fn verify_models(ctx: &jobs::ContextJob) -> Result<Outcome> {
     let engines = super::model_install::engines();
     ensure!(!engines.is_empty(), "No speech models detected");
     let mut lines = vec![
-        if ctx.en {
-            "Local model files · no Python probe or network access"
-        } else {
-            "Tệp model cục bộ · không chạy Python hoặc truy cập mạng"
-        }
+        ctx.local(
+            "Tệp model cục bộ · không chạy Python hoặc truy cập mạng",
+            "Local model files · no Python probe or network access",
+        )
         .to_owned(),
     ];
     let bundle = ManifestBundle::builtin();
@@ -346,13 +345,13 @@ pub fn verify_models(ctx: &jobs::ContextJob) -> Result<Outcome> {
             let invalid =
                 r.hash_mismatches.len() + r.size_mismatches.len() + r.corrupt_configs.len();
             let runtime = r.runtime_marker;
-            lines.push(if ctx.en{format!("{id} · {device} · {checked} verified · {missing} missing · {invalid} mismatches · runtime {runtime:?}")}else{format!("{id} · {device} · khớp {checked} · thiếu {missing} · lỗi {invalid} · runtime {runtime:?}")});
+            lines.push(if ctx.language != "vi" {format!("{id} · {device} · {checked} verified · {missing} missing · {invalid} mismatches · runtime {runtime:?}")}else{format!("{id} · {device} · khớp {checked} · thiếu {missing} · lỗi {invalid} · runtime {runtime:?}")});
         }
     }
     Ok(Outcome::Hardware(lines.join("\n")))
 }
 
-pub fn hardware(root: &Path, en: bool) -> Result<Outcome> {
+pub fn hardware(root: &Path, language: &str) -> Result<Outcome> {
     use reader_runtime::{
         ManifestBundle, detect_system_hardware, query_disk_space, recommend_device,
     };
@@ -371,7 +370,7 @@ pub fn hardware(root: &Path, en: bool) -> Result<Outcome> {
         hw.cpu.logical_cores,
         if gpu.is_empty() { "CPU" } else { &gpu },
         space.available_bytes as f64 / 1073741824.,
-        if en { "free" } else { "trống" }
+        crate::i18n::text(language, "free", "trống")
     )];
     let available = super::model_install::engines();
     for (id, spec) in ManifestBundle::builtin().engines {
@@ -383,11 +382,10 @@ pub fn hardware(root: &Path, en: bool) -> Result<Outcome> {
         } else {
             format!("{:.1} MiB", size as f64 / 1048576.)
         };
-        let status = match (available.iter().any(|v| v == id.as_str()), en) {
-            (true, true) => "Detected",
-            (true, false) => "Đã tìm thấy",
-            (false, true) => "Missing",
-            (false, false) => "Chưa có",
+        let status = if available.iter().any(|v| v == id.as_str()) {
+            crate::i18n::text(language, "Detected", "Đã tìm thấy")
+        } else {
+            crate::i18n::text(language, "Missing", "Chưa có")
         };
         lines.push(format!("{id} · {device} · {mb} · {status}"));
     }
@@ -561,7 +559,7 @@ mod tests {
             assert!(save_cast(root, &book, 0, "espeak", &stale, expected, false).is_err());
         }
         assert_eq!(load_cast(root, &book, 0, "espeak")?, value);
-        assert!(matches!(hardware(root,true)?, Outcome::Hardware(s) if s.contains("omnivoice")));
+        assert!(matches!(hardware(root,"en")?, Outcome::Hardware(s) if s.contains("omnivoice")));
         Ok(())
     }
 }

@@ -1,10 +1,6 @@
 //! The library picker remembers only verified Native library IDs, never arbitrary paths.
-use super::{
-    jobs::{ContextJob, Outcome},
-    *,
-};
+use super::*;
 use anyhow::{Context, ensure};
-use reader_recovery::Adoption;
 use std::{fs, io::Write, path::Path};
 
 const START: &str = "startup-library.txt";
@@ -88,7 +84,7 @@ pub fn remember(root: &Path, folder: &Path) -> Result<()> {
             .context("Invalid library")?;
         ensure!(
             library_path(root, id)?.0 == folder,
-            "Choose a migrated library"
+            "Choose a saved library"
         );
         id
     };
@@ -104,76 +100,4 @@ pub fn reopen(root: &Path, ids: &[String], index: i32) -> Result<PathBuf> {
         .get(usize::try_from(index)?)
         .context("Select a library")?;
     Ok(library_path(root, id)?.0)
-}
-
-pub fn summary(plan: &Adoption, en: bool) -> SharedString {
-    let size = |bytes: u64| format!("{:.1} MiB", bytes as f64 / 1048576.0);
-    let free = plan.free.map_or_else(|| "—".into(), size);
-    let (count, files, space, required) = (
-        plan.count(),
-        plan.files,
-        size(plan.bytes),
-        size(plan.required),
-    );
-    let path = plan.source().display();
-    if en {format!("{path}\n{count} books · {files} files · {space}\nEstimated space needed {required} · Available {free}")}else{format!("{path}\n{count} sách · {files} tệp · {space}\nCần khoảng {required} · Còn trống {free}")}.into()
-}
-
-pub fn copy(ctx: &ContextJob, plan: Adoption) -> Result<Outcome> {
-    let _lease = voices::lease(&ctx.workspace, true)?;
-    let count = plan.count();
-    let mut checked = 0usize;
-    let mut warnings = 0usize;
-    let books = plan.publish(
-        |path| {
-            let library = library(path)?;
-            ensure!(
-                library.unavailable.is_empty() && library.books.len() == count,
-                "Not all books could be reopened"
-            );
-            for book in &library.books {
-                ensure!(book.migrated(), "Missing migration marker");
-                for chapter in &book.chapters {
-                    for lang in &book.languages {
-                        ctx.control.checkpoint()?;
-                        let (_, audio) = book.read_parts(chapter.id, lang)?;
-                        if audio
-                            .verify(|| ctx.control.cancel.load(Ordering::Acquire))
-                            .is_err()
-                        {
-                            warnings += 1;
-                        }
-                    }
-                }
-            }
-            Ok(())
-        },
-        |step| {
-            ctx.control.checkpoint()?;
-            let (p, en, vi) = match step {
-                "backup" => (
-                    0.05,
-                    "Backing up the closed library",
-                    "Sao lưu thư viện đã đóng",
-                ),
-                "restore" => (0.35, "Restoring a separate copy", "Khôi phục bản sao riêng"),
-                "validate" => {
-                    checked += 1;
-                    (
-                        0.55 + 0.35 * checked as f32 / count as f32,
-                        "Checking versions and audio",
-                        "Kiểm tra phiên bản và audio",
-                    )
-                }
-                _ => (
-                    0.98,
-                    "Saving the verified library",
-                    "Lưu thư viện đã xác minh",
-                ),
-            };
-            ctx.progress(p, if ctx.en { en } else { vi }.into());
-            Ok(())
-        },
-    )?;
-    Ok(Outcome::Migrated(books, warnings))
 }

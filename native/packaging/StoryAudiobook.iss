@@ -219,9 +219,9 @@ end;
 
 function SelectedLanguage(Param: String): String;
 begin
-  { Interactive masks always carry the exact Slint selection. Silent repairs
-    have no language page and preserve the previously selected locale. }
-  if ChoiceMask > 0 then Result := SetupLocale else Result := RemovalLanguage;
+  { App-only interactive installs also select a language. }
+  if ExpandConstant('{param:STORYLANG|}') <> '' then Result := SetupLocale
+  else Result := RemovalLanguage;
 end;
 
 function RegistrationKey: String;

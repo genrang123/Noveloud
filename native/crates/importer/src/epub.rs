@@ -117,6 +117,7 @@ struct ParsedOpf {
     guide_cover_hrefs: Vec<String>,
     meta_cover_refs: Vec<String>,
     book_title: Option<String>,
+    author: Option<String>,
     source_language: Option<String>,
 }
 
@@ -234,6 +235,7 @@ pub fn parse_epub(path: &Path) -> Result<ParsedBook> {
     let cover = discover_epub_cover(&mut reader, &obfuscated_paths, opf_dir, &parsed);
 
     Ok(ParsedBook {
+        author: parsed.author,
         chapters,
         title: parsed.book_title,
         source_language: parsed.source_language,
@@ -622,6 +624,7 @@ fn parse_opf_document(data: &[u8], opf_dir: &str, strict_paths: bool) -> Result<
     let mut guide_cover_hrefs: Vec<String> = Vec::new();
     let mut meta_cover_refs: Vec<String> = Vec::new();
     let mut languages: Vec<String> = Vec::new();
+    let mut author = None;
     let mut raw_titles: Vec<(String, String, usize)> = Vec::new();
     let mut title_types: HashMap<String, String> = HashMap::new();
     let mut display_seqs: HashMap<String, u64> = HashMap::new();
@@ -756,6 +759,12 @@ fn parse_opf_document(data: &[u8], opf_dir: &str, strict_paths: bool) -> Result<
                                 languages.push(cleaned);
                             }
                         }
+                        "creator" if author.is_none() && ns.is_none_or(|n| n == DC_NAMESPACE) => {
+                            let name = clean_epub_metadata_text(&node_iter_text(child));
+                            if !name.is_empty() {
+                                author = Some(name.chars().take(256).collect());
+                            }
+                        }
                         "title" => {
                             if ns.is_some_and(|n| n != DC_NAMESPACE) {
                                 continue;
@@ -838,6 +847,7 @@ fn parse_opf_document(data: &[u8], opf_dir: &str, strict_paths: bool) -> Result<
         guide_non_reading,
         guide_cover_hrefs,
         meta_cover_refs,
+        author,
         book_title: select_book_title(&raw_titles, &title_types, &display_seqs),
         source_language,
     })
@@ -1400,6 +1410,7 @@ pub(crate) fn standalone_text(text: &str, mobi: bool) -> Result<ParsedBook> {
         .or(page.first_heading)
         .filter(|s| !s.trim().is_empty());
     Ok(ParsedBook {
+        author: None,
         title,
         chapters: crate::split_txt(&page.text)?,
         source_language: None,

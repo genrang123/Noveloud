@@ -4,6 +4,7 @@ mod analysis;
 #[path = "../../data_location.rs"]
 mod data_location;
 mod direction;
+mod i18n;
 mod incoming;
 mod jobs;
 mod local;
@@ -13,11 +14,15 @@ mod model_install;
 mod model_setup;
 mod narration;
 mod player;
+mod quick;
 mod renders;
 mod sample;
 #[path = "../../setup_channel.rs"]
 mod setup_channel;
+#[path = "../../setup_locale.rs"]
+mod setup_locale;
 mod setup_worker;
+mod shelf;
 mod studio;
 mod voices;
 use anyhow::Result;
@@ -52,8 +57,14 @@ fn clock(pos: Duration) -> String {
     }
 }
 
+fn reader_message(ui: &Studio, vi: &str, en: &str) {
+    ui.set_message_en(en.into());
+    ui.set_message_vi(vi.into());
+    ui.set_message_detail(Default::default());
+}
+
 fn tr(ui: &Studio, vi: &str, en: &str) -> SharedString {
-    if ui.get_en() { en.into() } else { vi.into() }
+    i18n::text(i18n::code(ui.global::<Locale>().get_current()), en, vi).into()
 }
 
 // Compare canonically equivalent input without changing stored text or Python offsets.
@@ -79,8 +90,11 @@ fn connect_select(ui: &Studio) {
 
 enum Event {
     Operation(String),
+    InterfaceLanguage,
+    ShowShelf,
+    Shelf(Arc<AtomicBool>, usize, shelf::Detail),
     Progress(f32, String),
-    Finished(Result<jobs::Outcome>),
+    Finished(Box<Result<jobs::Outcome>>),
     Tray(reader_tray::Action),
     Browse(PathBuf),
     Refresh,
@@ -96,6 +110,12 @@ enum Event {
     Skip(i32),
     Jump(usize),
     Passage(usize),
+    Toggle,
+    Volume(f32),
+    ToggleMute,
+    Speed(f32),
+    AutoNext(bool),
+    Sleep(i32),
     Commit(usize, String, String),
     Saved(u64, Result<Option<PathBuf>>),
     Mcp(studio::McpEvent),
@@ -116,6 +136,7 @@ impl Dispatcher {
 }
 
 struct Reader {
+    shelf: shelf::Shelf,
     studio: studio::StudioState,
     tx: Dispatcher,
     cancelled: Arc<AtomicBool>,
@@ -137,7 +158,25 @@ struct Reader {
 }
 
 impl Reader {
+    fn remember(&mut self, ui: &Studio, force: bool) {
+        if self
+            .shelf
+            .save(ui, &self.books, self.position, force)
+            .is_err()
+        {
+            ui.set_warning(tr(
+                ui,
+                "Không lưu được vị trí. Hãy kiểm tra thư mục dữ liệu.",
+                "Could not save your place. Check the data folder.",
+            ));
+        }
+    }
+    fn scan_shelf(&mut self, ui: &Studio) {
+        self.shelf
+            .scan(ui, &self.books, self.tx.clone(), self.studio.root.clone());
+    }
     fn reset(&mut self, ui: &Studio) {
+        self.remember(ui, true);
         self.cancelled.store(true, Ordering::Relaxed);
         self.cancelled = Arc::default();
         ui.set_cast_status(Default::default());
@@ -158,10 +197,12 @@ impl Reader {
         ui.set_playable(false);
         ui.set_mark_time(Default::default());
         ui.set_playing(false);
+        self.studio.playback.on_reset();
+        ui.set_playback_status(Default::default());
         ui.set_elapsed(clock(self.position).into());
         ui.set_position(0.);
         ui.set_audio_state(0);
-        ui.set_message(tr(ui, "Đang mở…", "Opening…"));
+        reader_message(ui, "Đang mở…", "Opening…");
     }
 
     fn chapters(&mut self, ui: &Studio, filter: &str) {
@@ -207,7 +248,7 @@ impl Reader {
         let book = self.books[self.selected].clone();
         let Some(chapter) = book.chapters.get(self.chapter) else {
             ui.set_chapter_name(Default::default());
-            ui.set_message(tr(ui, "Chưa có chương được chọn.", "No included chapters."));
+            reader_message(ui, "Chưa có chương được chọn.", "No included chapters.");
             return;
         };
         *self.studio.selection.write().unwrap() = (self.selected, chapter.volume, self.edition);
@@ -256,11 +297,11 @@ impl Reader {
     }
 
     fn present(&mut self, ui: &Studio, rows: Vec<Row>) {
-        ui.set_message(if rows.is_empty() {
-            tr(ui, "Chương trống.", "Empty chapter.")
+        if rows.is_empty() {
+            reader_message(ui, "Chương trống.", "Empty chapter.");
         } else {
-            SharedString::default()
-        });
+            reader_message(ui, "", "");
+        }
         ui.set_audio_state(3);
         self.spans = rows
             .iter()
@@ -321,14 +362,48 @@ impl Reader {
                 })
                 .collect(),
         ));
-        ui.invoke_reveal(self.return_to.take().unwrap_or(0) as i32);
+        let book = &self.books[self.selected];
+        let scroll = self.shelf.begin(
+            self.selected,
+            book.chapters[self.chapter].id,
+            &book.languages[self.edition],
+        );
+        if let Some(row) = self.return_to.take() {
+            ui.invoke_reveal(row as i32)
+        } else {
+            ui.invoke_restore_scroll(scroll);
+        }
     }
 
     fn verified(&mut self, ui: &Studio, result: Result<Option<Track>>) {
+        let auto_requested = self
+            .studio
+            .playback
+            .consume_pending_auto_play(self.sequence);
         let track = match result {
             Ok(Some(track)) => track,
-            Ok(None) => return ui.set_audio_state(1),
-            Err(_) => return ui.set_audio_state(2),
+            Ok(None) => {
+                ui.set_audio_state(1);
+                if auto_requested {
+                    ui.set_playback_status(tr(
+                        ui,
+                        "Đã dừng tự chuyển: chương kế chưa có audio.",
+                        "Auto-next stopped: next chapter has no audio.",
+                    ));
+                }
+                return;
+            }
+            Err(_) => {
+                ui.set_audio_state(2);
+                if auto_requested {
+                    ui.set_playback_status(tr(
+                        ui,
+                        "Đã dừng tự chuyển: audio chương kế chưa xác minh.",
+                        "Auto-next stopped: next chapter audio is unverified.",
+                    ));
+                }
+                return;
+            }
         };
         let starts: std::collections::HashMap<_, _> = track
             .timeline
@@ -360,6 +435,7 @@ impl Reader {
         {
             ui.set_mark_time(clock(value).into());
         }
+        let resume = self.shelf.audio(ui, &track);
         ui.set_peaks(model(waveform(&track.peaks, 175)));
         self.timeline = Some(track.timeline);
         let _ = self
@@ -367,6 +443,21 @@ impl Reader {
             .send(Command::Load(self.sequence, Some(track.file)));
         ui.set_audio_state(0);
         ui.set_playable(true);
+        if auto_requested
+            && self.studio.playback.can_auto_start(
+                self.sequence,
+                !ui.get_busy()
+                    && !ui.get_editing()
+                    && !ui.get_profile_dirty()
+                    && !matches!(ui.get_panel(), 5 | 6),
+                std::time::Instant::now(),
+            )
+        {
+            let _ = self.audio.send(Command::Play(self.sequence));
+        } else if let Some(at) = resume {
+            self.position = at;
+            self.seek(at.as_secs_f64(), false);
+        }
     }
 
     fn seek(&self, seconds: f64, play: bool) {
@@ -416,12 +507,26 @@ impl Reader {
         if ui.get_editing()
             && !matches!(
                 &event,
-                Event::Commit(..) | Event::Saved(..) | Event::Verified(..) | Event::Mcp(_)
+                Event::Commit(..)
+                    | Event::Saved(..)
+                    | Event::Verified(..)
+                    | Event::Shelf(..)
+                    | Event::Mcp(_)
             )
         {
             return;
         }
         match event {
+            Event::Shelf(cancel, i, data) => self.shelf.apply(ui, &cancel, i, data),
+            Event::ShowShelf => {
+                self.remember(ui, true);
+                self.scan_shelf(ui);
+            }
+            Event::InterfaceLanguage => {
+                if let Some(tray) = &self.studio.tray {
+                    i18n::tray_labels(tray, i18n::code(ui.global::<Locale>().get_current()));
+                }
+            }
             Event::Operation(action) => {
                 if let Err(error) = self.operation(ui, &action) {
                     if ui.get_panel() == 0
@@ -437,7 +542,7 @@ impl Reader {
                 }
             }
             Event::Progress(value, text) => self.studio.update_progress(ui, value, text),
-            Event::Finished(result) => self.finish(ui, result),
+            Event::Finished(result) => self.finish(ui, *result),
             Event::Mcp(event) => self.mcp_event(ui, event),
             Event::Commit(index, action, text)
                 if ui.get_saving() && ui.get_edit_index() == index as i32 =>
@@ -501,7 +606,6 @@ impl Reader {
                     *state = metadata::JobStatus::idle();
                 }
                 ui.set_history(Default::default());
-                self.studio.clear_adoption(ui);
                 ui.set_migrated(false);
                 ui.set_current_library(false);
                 ui.set_active_library(folder.display().to_string().into());
@@ -512,8 +616,10 @@ impl Reader {
                 ui.set_copy_edits(false);
                 ui.set_can_edit(false);
                 self.reset(ui);
+                self.shelf.clear(ui);
                 self.books.clear();
                 self.filtered.clear();
+                ui.set_book_index(-1);
                 ui.set_books(Default::default());
                 ui.set_chapters(Default::default());
                 ui.set_editions(Default::default());
@@ -535,28 +641,35 @@ impl Reader {
                 });
             }
             Event::Books(seq, result) if seq == self.sequence => {
+                ui.set_library_state(0);
                 let Ok(data) = result else {
-                    ui.set_message(tr(ui, "Không mở được thư viện.", "Library unavailable."));
+                    ui.set_library_state(2);
+                    reader_message(ui, "Không mở được thư viện.", "Library unavailable.");
                     return;
                 };
                 if !data.unavailable.is_empty() {
+                    ui.set_library_state(2);
                     ui.set_warning(data.unavailable.join("\n").into());
                 }
                 if data.books.is_empty() {
-                    ui.set_message(tr(ui, "Chưa mở được sách.", "No books available."));
+                    reader_message(ui, "Chưa mở được sách.", "No books available.");
                     return;
                 }
                 ui.set_books(model(
                     data.books.iter().map(|b| b.title.clone().into()).collect(),
                 ));
                 self.books = data.books.into_iter().map(Arc::new).collect();
+                let recent = self.shelf.populate(ui, &self.books);
                 let selected = self
                     .studio
                     .next_project
                     .take()
                     .and_then(|path| self.books.iter().position(|book| book.belongs_to(&path)))
-                    .unwrap_or(0);
+                    .unwrap_or(recent);
                 self.handle(ui, Event::Book(selected));
+                if matches!(ui.get_panel(), 8 | 9) {
+                    self.scan_shelf(ui);
+                }
             }
             Event::Book(i) if i < self.books.len() => {
                 if ui.get_allow_text() || ui.get_allow_controls() {
@@ -595,6 +708,10 @@ impl Reader {
                 } else {
                     0
                 };
+                if let Some((chapter, edition)) = self.shelf.restore(i, book) {
+                    self.chapter = chapter;
+                    self.edition = edition;
+                }
                 ui.set_book_name(book.title.clone().into());
                 ui.set_editions(model(
                     book.languages
@@ -651,13 +768,11 @@ impl Reader {
                     ui.set_can_edit(self.writer.is_some());
                     self.present(ui, reading)
                 }
-                Err(e) => ui.set_message(
-                    format!(
-                        "{} · {e}",
-                        tr(ui, "Không thể mở chương", "Unable to open chapter")
-                    )
-                    .into(),
-                ),
+                Err(e) => {
+                    self.studio.playback.cancel_auto_play();
+                    reader_message(ui, "Không thể mở chương", "Unable to open chapter");
+                    ui.set_message_detail(format!(" · {e}").into());
+                }
             },
             Event::Verified(seq, result) if seq == self.sequence => self.verified(ui, result),
             Event::Seek(value) => {
@@ -670,6 +785,8 @@ impl Reader {
                 if let (Some(Some(id)), Some(t)) = (self.spans.get(i), &self.timeline)
                     && let Some((start, end)) = t.passage(*id)
                 {
+                    self.studio.playback.mark_user_play();
+                    ui.set_playback_status(Default::default());
                     let _ = self.audio.send(Command::Passage(start, end));
                 }
             }
@@ -677,11 +794,116 @@ impl Reader {
                 if let (Some(Some(id)), Some(t)) = (self.spans.get(i), &self.timeline)
                     && let Some(c) = t.cues.iter().find(|c| c.span == *id)
                 {
+                    self.studio.playback.mark_user_play();
+                    ui.set_playback_status(Default::default());
                     self.seek(t.time(c.start).as_secs_f64(), true)
+                }
+            }
+            Event::Toggle => {
+                if ui.get_playing() {
+                    self.studio.playback.mark_user_pause(self.sequence);
+                    ui.set_playing(false);
+                    let _ = self.audio.send(Command::Pause);
+                } else if ui.get_playable() && !ui.get_busy() {
+                    self.studio.playback.mark_user_play();
+                    ui.set_playback_status(Default::default());
+                    let _ = self.audio.send(Command::Play(self.sequence));
+                }
+            }
+            Event::Volume(value) => {
+                let gain = self.studio.playback.set_volume(value);
+                ui.set_volume(self.studio.playback.volume());
+                ui.set_muted(self.studio.playback.muted());
+                let _ = self.audio.send(Command::SetVolume(gain));
+            }
+            Event::ToggleMute => {
+                let gain = self.studio.playback.toggle_mute();
+                ui.set_volume(self.studio.playback.volume());
+                ui.set_muted(self.studio.playback.muted());
+                let _ = self.audio.send(Command::SetVolume(gain));
+            }
+            Event::Speed(value) => {
+                let speed = self.studio.playback.set_speed(value);
+                ui.set_playback_speed(speed);
+                ui.set_speed_label(player::format_speed(speed).into());
+                ui.set_speed_index(player::speed_preset_index(speed));
+                let _ = self.audio.send(Command::SetSpeed(speed));
+            }
+            Event::AutoNext(enabled) => {
+                self.studio.playback.set_auto_next(enabled);
+                ui.set_auto_next(enabled);
+                if !enabled {
+                    ui.set_playback_status(Default::default());
+                }
+            }
+            Event::Sleep(index) => {
+                let now = std::time::Instant::now();
+                let mode = player::SleepMode::from_index(index);
+                self.studio.playback.set_sleep(mode, now);
+                ui.set_sleep_mode(mode.index());
+                ui.set_playback_status(Default::default());
+                if let Some(remaining) = self.studio.playback.sleep_remaining(now) {
+                    let rounded = Duration::from_secs(
+                        remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0),
+                    );
+                    ui.set_sleep_remaining(clock(rounded).into());
+                } else {
+                    ui.set_sleep_remaining(Default::default());
                 }
             }
             _ => (), // A late result from a previously selected chapter or library.
         }
+    }
+
+    fn tick_sleep(&mut self, ui: &Studio) {
+        let now = std::time::Instant::now();
+        match self
+            .studio
+            .playback
+            .tick_sleep(now, ui.get_playing(), self.sequence)
+        {
+            player::SleepTick::Expired { was_active } => {
+                let _ = self.audio.send(Command::Pause);
+                ui.set_playing(false);
+                ui.set_sleep_mode(0);
+                ui.set_sleep_remaining(Default::default());
+                if was_active {
+                    ui.set_playback_status(tr(
+                        ui,
+                        "Đã tạm dừng theo hẹn giờ.",
+                        "Sleep timer paused playback.",
+                    ));
+                }
+            }
+            player::SleepTick::None => {
+                if let Some(remaining) = self.studio.playback.sleep_remaining(now) {
+                    let rounded = Duration::from_secs(
+                        remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0),
+                    );
+                    let text = clock(rounded);
+                    if ui.get_sleep_remaining().as_str() != text {
+                        ui.set_sleep_remaining(text.into());
+                    }
+                }
+            }
+        }
+    }
+
+    fn advance_auto_next(&mut self, ui: &Studio) {
+        let total = self
+            .books
+            .get(self.selected)
+            .map_or(0, |b| b.chapters.len());
+        let Some((chapter, chapter_index)) =
+            player::next_chapter_target(&self.filtered, total, self.chapter)
+        else {
+            ui.set_playback_status(tr(ui, "Đã hết chương cuối.", "Reached the last chapter."));
+            return;
+        };
+        self.chapter = chapter;
+        ui.set_chapter_index(chapter_index);
+        self.load(ui);
+        self.studio.playback.arm_auto_play(self.sequence);
     }
 
     fn update(&mut self, ui: &Studio, status: player::Status) {
@@ -690,12 +912,19 @@ impl Reader {
         }
         let Some(t) = &self.timeline else { return };
         if status.failed {
-            ui.set_warning(tr(ui, "Không thể phát.", "Playback failed."));
+            let msg = tr(ui, "Không thể phát.", "Playback failed.");
+            ui.set_warning(msg.clone());
+            ui.set_playback_status(msg);
         }
         ui.set_playing(status.playing);
         self.position = status.position;
         ui.set_elapsed(clock(self.position).into());
-        ui.set_position((self.position.as_secs_f32() / t.duration().as_secs_f32()).min(1.));
+        let total = t.duration().as_secs_f32();
+        ui.set_position(if total > 0. {
+            (self.position.as_secs_f32() / total).clamp(0., 1.)
+        } else {
+            0.
+        });
         let index = if self.position.is_zero() && !status.playing {
             None
         } else {
@@ -708,6 +937,28 @@ impl Reader {
             if ui.get_follow() && index >= 0 {
                 ui.invoke_reveal(index);
             }
+        }
+        let can_advance = !ui.get_busy()
+            && !ui.get_editing()
+            && !ui.get_profile_dirty()
+            && !matches!(ui.get_panel(), 5 | 6);
+        match self.studio.playback.on_track_end(
+            status,
+            self.sequence,
+            can_advance,
+            std::time::Instant::now(),
+        ) {
+            player::TrackAction::None => {}
+            player::TrackAction::SleepEndOfChapter => {
+                ui.set_sleep_mode(0);
+                ui.set_sleep_remaining(Default::default());
+                ui.set_playback_status(tr(
+                    ui,
+                    "Đã dừng ở cuối chương.",
+                    "Stopped at end of chapter.",
+                ));
+            }
+            player::TrackAction::AutoNext => self.advance_auto_next(ui),
         }
     }
 }
@@ -744,10 +995,32 @@ mod tests;
 #[cfg(test)]
 mod trial_tests;
 
+// A development build is pinned at compile time, including its child model picker.
+// Never consult the installed application's registry when the sandbox is unavailable.
+const DEV_DATA: Option<&str> = option_env!("NOVELOUD_DEV_DATA");
+
+fn selected_data() -> Result<Option<String>> {
+    match DEV_DATA {
+        Some(path) => {
+            let root = std::path::Path::new(path);
+            anyhow::ensure!(
+                data_location::valid_folder(path)
+                    && root
+                        .parent()
+                        .is_some_and(|parent| parent.join(".noveloud-dev").is_file())
+                    && data_location::marked(root),
+                "Development data directory unavailable"
+            );
+            Ok(Some(path.to_owned()))
+        }
+        None => data_location::saved(),
+    }
+}
+
 fn workspace_dir() -> Result<PathBuf> {
     let local =
         dirs::data_local_dir().ok_or_else(|| anyhow::anyhow!("LocalAppData unavailable"))?;
-    data_location::resolve(&local, data_location::saved()?)
+    data_location::resolve(&local, selected_data()?)
 }
 
 #[cfg(test)]
@@ -796,7 +1069,30 @@ fn connect_workspace(
         window: ui.as_weak(),
     };
     let (audio, status) = player::spawn();
+    shelf::bind(ui);
+    let full_window = ui.as_weak();
+    ui.on_maximize_player(move |full| {
+        if let Some(ui) = full_window.upgrade() {
+            ui.window().set_fullscreen(full);
+            if full {
+                ui.invoke_show_shelf();
+            }
+        }
+    });
+    let remember = !demo && (!cfg!(test) || workspace_dir().ok().as_ref() != Some(&root));
     let mut state = Reader {
+        shelf: if remember {
+            shelf::Shelf::open(&root).unwrap_or_else(|_| {
+                ui.set_warning(tr(
+                    ui,
+                    "Không thể lưu tiến độ đọc.",
+                    "Could not save reading progress.",
+                ));
+                Default::default()
+            })
+        } else {
+            Default::default()
+        },
         studio: studio::StudioState::init(ui, &tx, root),
         demo,
         tx: tx.clone(),
@@ -819,7 +1115,7 @@ fn connect_workspace(
     if let Some(path) = folder {
         state.handle(ui, Event::Browse(path));
     } else {
-        ui.set_message(tr(ui, "Chưa mở thư viện", "No library open"));
+        reader_message(ui, "Chưa mở thư viện", "No library open");
     }
     macro_rules! route {
         ($callback:ident, $event:expr) => {{
@@ -829,6 +1125,9 @@ fn connect_workspace(
             });
         }};
     }
+    let language_tx = tx.clone();
+    ui.global::<Locale>()
+        .on_picked(move || language_tx.send(Event::InterfaceLanguage));
     route!(on_operation, |name: SharedString| Event::Operation(
         name.to_string()
     ));
@@ -841,6 +1140,14 @@ fn connect_workspace(
     route!(on_play_passage, |i| Event::Passage(i as usize));
     route!(on_seek, Event::Seek);
     route!(on_skip, Event::Skip);
+    route!(on_set_volume, Event::Volume);
+    route!(on_set_speed, Event::Speed);
+    route!(on_set_auto_next, Event::AutoNext);
+    route!(on_set_sleep_mode, Event::Sleep);
+    let mute_tx = tx.clone();
+    ui.on_toggle_mute(move || {
+        mute_tx.send(Event::ToggleMute);
+    });
     let commit = tx.clone();
     ui.on_commit(move |index, action, text| {
         commit.send(Event::Commit(
@@ -849,12 +1156,15 @@ fn connect_workspace(
             text.to_string(),
         ))
     });
+    let shelf_tx = tx.clone();
+    ui.on_show_shelf(move || shelf_tx.send(Event::ShowShelf));
     let refresh = tx.clone();
     ui.on_refresh(move || {
         refresh.send(Event::Refresh);
     });
+    let toggle_tx = tx.clone();
     ui.on_toggle(move || {
-        let _ = audio.send(Command::Toggle);
+        toggle_tx.send(Event::Toggle);
     });
     #[cfg(windows)]
     ui.on_browse(move || {
@@ -869,16 +1179,30 @@ fn connect_workspace(
             for e in rx.try_iter() {
                 state.handle(&ui, e);
             }
-            if let Some(s) = status.try_iter().last() {
+            if ui.get_busy()
+                && ui.get_paused()
+                && ui.get_interruptible()
+                && state.studio.control.waiting.load(Ordering::Acquire)
+            {
+                ui.set_progress_text(tr(&ui, "Đã tạm dừng.", "Paused."));
+            }
+            state.tick_sleep(&ui);
+            for s in status.try_iter() {
                 state.update(&ui, s);
+            }
+            if !ui.get_busy() {
+                state.remember(&ui, ui.get_flush_place());
             }
         }
     });
-    // Only the playback clock needs periodic updates. UI and storage events wake Slint directly.
+    // Tick playback, acknowledge worker pauses, and checkpoint scrolling at most every 3s.
     let weak = ui.as_weak();
     timer.start(TimerMode::Repeated, Duration::from_millis(33), move || {
         if let Some(ui) = weak.upgrade()
-            && ui.get_playable()
+            && (ui.get_playable()
+                || ui.get_paused()
+                || ui.get_sleep_mode() != 0
+                || ui.get_readable() && ui.get_panel() == 0)
         {
             ui.invoke_dispatch();
         }
@@ -900,6 +1224,40 @@ fn system_reduced_motion() -> bool {
     }
     #[cfg(not(windows))]
     false
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn dev_data_and_worker_stay_in_the_sandbox() -> Result<()> {
+    let Some(dev) = DEV_DATA else { return Ok(()) };
+    let root = workspace_dir()?;
+    assert_eq!(root, PathBuf::from(dev));
+    assert_eq!(model_install::root()?, data_location::managed(&root));
+    assert_ne!(data_location::saved()?.as_deref(), Some(dev));
+    let cfg = model_install::config("omnivoice", false)?;
+    assert!(cfg.model_path.starts_with(&root) && cfg.python.starts_with(&root));
+    let store = reader_speech::PresetStore::new(root.join("voices"))?;
+    let voices = store.list_user_presets()?;
+    assert!(!voices.is_empty());
+    let worker = jobs::worker(jobs::OMNI_LOCAL, false, &AtomicBool::new(false), &root)?;
+    assert!(
+        voices
+            .iter()
+            .all(|preset| worker.voices().iter().any(|v| v.id == preset.id))
+    );
+    eprintln!(
+        "Verified {} user presets with the local worker",
+        voices.len()
+    );
+    worker.close()?;
+    Ok(())
+}
+
+fn startup_library(root: &std::path::Path) -> Option<PathBuf> {
+    migration::startup(root)
+        .ok()
+        .flatten()
+        .or_else(|| root.join("Books").is_dir().then(|| root.join("Books")))
 }
 
 fn main() -> Result<()> {
@@ -934,15 +1292,12 @@ fn main() -> Result<()> {
         && !root.join("Books").exists()
         && !root.join("preferences.json").exists()
         && !root.join("Migrations").exists();
+    let startup_home = first.is_none() && !first_launch;
     let editing = first.as_deref() == Some(std::ffi::OsStr::new("--edit-demo"));
     let folder = if editing {
         args.next().map(PathBuf::from)
     } else {
-        first
-            .map(PathBuf::from)
-            .or_else(|| migration::startup(&root).ok().flatten())
-            .or_else(|| root.join("Books").is_dir().then(|| root.join("Books")))
-            .or_else(|| dirs::document_dir().map(|dir| dir.join("StoryAudiobook")))
+        first.map(PathBuf::from).or_else(|| startup_library(&root))
     };
     let writer = if editing {
         folder
@@ -963,10 +1318,14 @@ fn main() -> Result<()> {
     let _timer = connect_workspace(&ui, folder, writer, root);
     if first_launch {
         ui.invoke_studio_page(7);
+    } else if startup_home {
+        ui.invoke_studio_page(8);
     }
     if unavailable {
         ui.set_warning("Không mở được chế độ sửa sách mẫu. Chỉ cho phép đọc.".into());
     }
     ui.run()?;
+    ui.set_flush_place(true);
+    ui.invoke_dispatch();
     Ok(())
 }

@@ -67,7 +67,7 @@ impl Adoption {
         let parent = tree::absolute_directory(existing)?.canonicalize()?;
         ensure!(
             !parent.starts_with(&original),
-            "Choose a WebApp library outside the Native data directory"
+            "Choose a library outside the app data directory"
         );
         fs::create_dir_all(&workspace)?;
         let data = tree::absolute_directory(&workspace)?.canonicalize()?;
@@ -113,10 +113,7 @@ impl Adoption {
             }
             files += 1;
         }
-        ensure!(
-            !projects.is_empty(),
-            "Select the folder containing WebApp books"
-        );
+        ensure!(!projects.is_empty(), "Select the folder containing books");
         let required = bytes
             .saturating_mul(2)
             .saturating_add(largest.saturating_mul(2))

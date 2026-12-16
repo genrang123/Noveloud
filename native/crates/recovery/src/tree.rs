@@ -33,6 +33,7 @@ pub(crate) fn is_database(name: &str) -> bool {
         "attempts.sqlite3",
         "receipts.sqlite3",
         "index.sqlite3",
+        "reading.sqlite3",
     ]
     .iter()
     .any(|candidate| name.eq_ignore_ascii_case(candidate))

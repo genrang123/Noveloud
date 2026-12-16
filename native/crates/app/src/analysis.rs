@@ -13,13 +13,20 @@ use std::{
 };
 
 mod cast;
+mod pricing;
 mod provider;
 pub(super) use cast::CastRequest;
+// Exercise historical journals in compatibility tests without exposing a send path in Studio.
+#[cfg(test)]
 mod continuation;
+#[cfg(test)]
 pub(super) use continuation::Continuation;
 pub(super) fn restore_provider(ui: &super::Studio, root: &Path) {
     // Missing or corrupt preferences must never enable a credential or consent.
     let _ = provider::restore(ui, root);
+}
+pub(super) fn bind_pricing(ui: &super::Studio, root: &Path) {
+    pricing::bind(ui, root);
 }
 
 pub const SOURCE: &str = include_str!("../../../ui/samples/en.txt");
@@ -37,7 +44,20 @@ pub struct Prepared {
     previous: Option<reader_storage::Book>,
     key: String,
     pub label: String,
+    stats: reader_pipeline::estimate::BookStats,
 }
+fn grouped(value: u64) -> slint::SharedString {
+    let digits = value.to_string();
+    let mut result = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            result.push('\u{202f}');
+        }
+        result.push(digit);
+    }
+    result.into()
+}
+
 fn fingerprint(path: &Path) -> Result<String> {
     let mut hash = Sha256::new();
     std::io::copy(&mut fs::File::open(path)?, &mut hash)?;
@@ -76,6 +96,7 @@ impl Prepared {
         let owner = tempfile::tempdir_in(workspace)?;
         let mut volumes = Vec::new();
         let mut labels = Vec::new();
+        let mut stats = reader_pipeline::estimate::BookStats::default();
         let mut seen = std::collections::BTreeSet::new();
         for (index, path) in paths.iter().enumerate() {
             let name = path.file_name().context("Missing source filename")?;
@@ -92,6 +113,9 @@ impl Prepared {
                 .filter(|c| c.included && !c.text.trim().is_empty())
                 .collect::<Vec<_>>();
             ensure!(!chapters.is_empty(), "No readable chapters");
+            for chapter in &chapters {
+                stats.add_chapter(&chapter.title, &chapter.text)?;
+            }
             let hash = fingerprint(&source)?;
             ensure!(seen.insert(hash.clone()), "Duplicate volume source");
             let order = if paths.len() > 1 {
@@ -129,7 +153,41 @@ impl Prepared {
             previous: None,
             key,
             label: labels.join("\n"),
+            stats,
         })
+    }
+
+    pub(super) fn show(&self, ui: &super::Studio) {
+        let stats = self.stats;
+        ui.on_forecast(move |source, target, mode, analysis_only| {
+            use super::studio::LANGUAGES;
+            use reader_pipeline::StartMode;
+            let (Some(source), Some(target)) = (
+                LANGUAGES.get(source as usize),
+                LANGUAGES.get(target as usize),
+            ) else {
+                return Default::default();
+            };
+            let mode = match mode {
+                0 => StartMode::Continue,
+                1 if source != target && !analysis_only => StartMode::Translate,
+                2 => StartMode::Analyze,
+                3 => StartMode::All,
+                _ => return Default::default(),
+            };
+            let cost = stats.estimate(source, target, mode, analysis_only);
+            let round = |n: u64| n.div_ceil(10) * 10;
+            let (input, output) = (round(cost.input), round(cost.output));
+            super::TokenEstimate {
+                input: grouped(input),
+                output: grouped(output),
+                total: grouped(input + output),
+            }
+        });
+        ui.set_ai_series(self.volumes.len() > 1);
+        ui.set_ai_source_key(format!("{}\0{}", self.key, self.label).into());
+        ui.set_ai_file(self.label.clone().into());
+        ui.set_ai_consent(false);
     }
 
     fn stage(
@@ -211,9 +269,9 @@ fn history(
             .context("Missing continuation key")?;
         for (time, seq, line) in read(&file, en)? {
             let title = if en {
-                "Python continuation"
+                "Translation history"
             } else {
-                "Dịch tiếp từ Python"
+                "Lịch sử dịch"
             };
             rows.push((time, seq, format!("{title} · {}\n{line}", &id[..12])));
         }
@@ -538,11 +596,10 @@ impl Options {
         let edits = copy_from
             .map(|previous| previous.translation_edits(&ctx.workspace, &db))
             .transpose()
-            .context(if ctx.en {
-                "Cannot copy manual translations"
-            } else {
-                "Không thể chép bản dịch sửa tay"
-            })?;
+            .context(ctx.local(
+                "Không thể chép bản dịch sửa tay",
+                "Cannot copy manual translations",
+            ))?;
         let directions = directions_from
             .map(|b| b.direction_edits(&ctx.workspace, &db))
             .transpose()?;
@@ -582,6 +639,30 @@ impl Options {
             "Use Continue for analysis only"
         );
         let run = pipeline.begin_production(book, self.target, run, mode)?;
+        // A missing optional forecast must never change a successful production into a retry.
+        let remember_forecast = || {
+            if let Some(file) = prepared
+                && !self.send_address
+                && mode == reader_pipeline::StartMode::Continue
+            {
+                let scope = pricing::evidence::Scope {
+                    book,
+                    source: language,
+                    target: self.target,
+                    run: &run,
+                    endpoint: &self.endpoint,
+                    model: &self.model,
+                    schema: self.schema,
+                    stream: self.streaming,
+                };
+                let _ = scope.record(
+                    &ctx.workspace,
+                    self.analysis_only,
+                    file.stats
+                        .estimate(language, self.target, mode, self.analysis_only),
+                );
+            }
+        };
         let mut incoming = 0;
         let mut outgoing = 0;
         let mut cached = 0;
@@ -622,12 +703,7 @@ impl Options {
             };
             ctx.progress(
                 (index as f32 + progress) / count as f32,
-                format!(
-                    "{} / {} · {}",
-                    index + 1,
-                    count,
-                    if ctx.en { en } else { vi }
-                ),
+                format!("{} / {} · {}", index + 1, count, ctx.local(vi, en)),
             );
             ctx.control.checkpoint().is_err()
         };
@@ -637,16 +713,9 @@ impl Options {
             else {
                 return Ok(Outcome::Cancelled);
             };
+            remember_forecast();
             let sent = receipts.iter().filter(|r| !r.reused).count();
-            return Ok(Outcome::Inspection(if ctx.en {
-                format!(
-                    "Script saved · {sent} new requests. Clear Analysis only and continue to finish the book."
-                )
-            } else {
-                format!(
-                    "Đã lưu kịch bản · {sent} yêu cầu mới. Bỏ chọn Chỉ phân tích rồi tiếp tục để hoàn tất sách."
-                )
-            }));
+            return Ok(Outcome::Inspection(ctx.local("Đã lưu kịch bản · {sent} yêu cầu mới. Bỏ chọn Chỉ phân tích rồi tiếp tục để hoàn tất sách.", "Script saved · {sent} new requests. Clear Analysis only and continue to finish the book.").replace("{sent}",&sent.to_string())));
         }
         let output = if self.parallel {
             pipeline.run_parallel(&inputs, &client, &consent, retry, progress)?
@@ -704,11 +773,10 @@ impl Options {
                 ensure!(
                     update.execute(params![text, self.target, chapter, start, end])? == 1,
                     "{} {chapter} · {start}–{end}",
-                    if ctx.en {
+                    ctx.local(
+                        "Ranh giới đoạn đã đổi ở chương",
                         "Passage boundaries changed in chapter"
-                    } else {
-                        "Ranh giới đoạn đã đổi ở chương"
-                    }
+                    )
                 );
             }
             tx.execute(
@@ -738,25 +806,31 @@ impl Options {
             fs::rename(project, &path)?;
         }
         pipeline.mark_published()?;
-        let summary = if ctx.en {
-            format!(
-                "AI · {incoming} in / {outgoing} out · cache {cached} · reasoning {reasoning} · {missing} missing · {reused} reused"
-            )
-        } else {
-            format!(
-                "AI · {incoming} vào / {outgoing} ra · cache {cached} · reasoning {reasoning} · thiếu {missing} · dùng lại {reused}"
-            )
-        };
-        let summary = match (copied, ctx.en) {
-            (0, _) => summary,
-            (_, true) => format!("Copied {copied} manual translations · {summary}"),
-            (_, false) => format!("Đã chép {copied} bản dịch sửa tay · {summary}"),
-        };
-        let summary = match transferred {
-            Some(n) if ctx.en => format!("Copied cast and {n} direction edits · {summary}"),
-            Some(n) => format!("Đã chép phân vai và {n} chỉnh sửa · {summary}"),
-            None => summary,
-        };
+        remember_forecast();
+        let mut summary = ctx.local(
+            "AI · {incoming} vào / {outgoing} ra · cache {cached} · reasoning {reasoning} · thiếu {missing} · dùng lại {reused}",
+            "AI · {incoming} in / {outgoing} out · cache {cached} · reasoning {reasoning} · {missing} missing · {reused} reused",
+        ).replace("{incoming}",&incoming.to_string()).replace("{outgoing}",&outgoing.to_string())
+            .replace("{cached}",&cached.to_string()).replace("{reasoning}",&reasoning.to_string())
+            .replace("{missing}",&missing.to_string()).replace("{reused}",&reused.to_string());
+        if copied > 0 {
+            let label = ctx
+                .local(
+                    "Đã chép {copied} bản dịch sửa tay",
+                    "Copied {copied} manual translations",
+                )
+                .replace("{copied}", &copied.to_string());
+            summary = format!("{label} · {summary}");
+        }
+        if let Some(n) = transferred {
+            let label = ctx
+                .local(
+                    "Đã chép phân vai và {n} chỉnh sửa",
+                    "Copied cast and {n} direction edits",
+                )
+                .replace("{n}", &n.to_string());
+            summary = format!("{label} · {summary}");
+        }
         Ok(Outcome::Analyzed(path, summary))
     }
 }

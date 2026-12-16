@@ -70,7 +70,7 @@ A boat arrived.",
     let file = analysis::Prepared::open(&source, root.path())?;
     std::fs::write(&source, "Replacement text must stay local.")?;
     let job = jobs::ContextJob {
-        en: true,
+        language: "en",
         workspace: root.path().into(),
         tx: None,
         control: Arc::default(),
@@ -251,7 +251,7 @@ fn explicit_reruns_inherit_only_completed_upstream_receipts() -> Result<()> {
     let endpoint = format!("http://{}/v1", listener.local_addr()?);
     let root = tempfile::tempdir()?;
     let job = jobs::ContextJob {
-        en: true,
+        language: "en",
         workspace: root.path().into(),
         tx: None,
         control: Arc::default(),
@@ -402,7 +402,7 @@ fn offline_trial_reopens_a_translated_project_without_resending() -> Result<()> 
     });
     let root = tempfile::tempdir()?;
     let job = jobs::ContextJob {
-        en: true,
+        language: "en",
         workspace: root.path().into(),
         tx: None,
         control: Arc::default(),
@@ -444,7 +444,7 @@ fn offline_trial_reopens_a_translated_project_without_resending() -> Result<()> 
     );
     let recovered = jobs::ContextJob {
         workspace: restored,
-        en: true,
+        language: "en",
         tx: None,
         control: Arc::default(),
     };

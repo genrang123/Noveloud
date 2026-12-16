@@ -20,6 +20,13 @@ pub(super) struct Part<'a> {
     pub gap: u32,
 }
 
+pub(super) struct DraftRow<'a> {
+    pub source: &'a str,
+    pub role: &'a str,
+    pub voice_role: &'a str,
+    pub pauses: &'a [(usize, String)],
+}
+
 /// Translate the text boundaries into gaps before invoking a worker. SML can
 /// split a row into several phrases. Offsets remain relative to the full row.
 pub(super) fn parts<'a>(
@@ -29,15 +36,34 @@ pub(super) fn parts<'a>(
     markup: bool,
     minimum: u32,
 ) -> Result<Vec<Part<'a>>> {
+    let view: Vec<DraftRow<'_>> = rows
+        .iter()
+        .map(|r| DraftRow {
+            source: &r.source,
+            role: &r.role,
+            voice_role: r.voice_role(),
+            pauses: &r.pauses,
+        })
+        .collect();
+    parts_for_rows(script, ends, &view, markup, minimum)
+}
+
+pub(super) fn parts_for_rows<'a>(
+    script: &'a str,
+    ends: &[usize],
+    rows: &[DraftRow<'_>],
+    markup: bool,
+    minimum: u32,
+) -> Result<Vec<Part<'a>>> {
     use reader_script::reading::{has_paragraph_break, pause_target, reading_breaks, speech_parts};
     let role = |i: usize| {
         let r = &rows[i];
         if r.role == "narrator" || r.role.is_empty() {
             "narrator"
-        } else if r.voice_role().is_empty() {
-            &r.role
+        } else if r.voice_role.is_empty() {
+            r.role
         } else {
-            r.voice_role()
+            r.voice_role
         }
     };
     let mut result = Vec::<Part>::new();
@@ -66,11 +92,11 @@ pub(super) fn parts<'a>(
             if let Some(prev) = result.last_mut() {
                 let paragraph = has_paragraph_break(&script[previous_end..head])
                     || (prev.row != i && {
-                        let before = &rows[prev.row].source;
-                        let after = &rows[i].source;
+                        let before = rows[prev.row].source;
+                        let after = rows[i].source;
                         let mut space = before[before.trim_end().len()..].to_owned();
                         for skipped in &rows[prev.row + 1..i] {
-                            space.push_str(&skipped.source);
+                            space.push_str(skipped.source);
                         }
                         space.push_str(&after[..after.len() - after.trim_start().len()]);
                         has_paragraph_break(&space)

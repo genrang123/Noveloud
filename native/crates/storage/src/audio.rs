@@ -11,6 +11,7 @@ use std::time::UNIX_EPOCH;
 
 #[derive(Debug)]
 pub struct Track {
+    pub identity: String,
     // Keep the verified handle instead of reopening a possibly replaced path at play time.
     pub file: File,
     pub timeline: Timeline,
@@ -132,6 +133,9 @@ pub(super) fn load(
         .ok_or_else(|| anyhow::anyhow!("Invalid timeline"))?;
     Ok(Some(PendingTrack {
         track: Track {
+            identity: sha256
+                .clone()
+                .unwrap_or_else(|| format!("{fingerprint}-{size}-{mtime}")),
             file,
             timeline,
             peaks,

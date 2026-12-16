@@ -18,7 +18,7 @@ fn options(listener: &TcpListener) -> Result<analysis::Options> {
 fn job(path: &std::path::Path) -> jobs::ContextJob {
     jobs::ContextJob {
         workspace: path.to_owned(),
-        en: true,
+        language: "en",
         control: Arc::default(),
         tx: None,
     }
@@ -113,6 +113,34 @@ fn multi_volume_parallel_translation_preserves_order_and_replays_serially() -> R
     };
     server.join().unwrap()?;
     assert!(meter.contains("500 in / 150 out"), "{meter}");
+    // The fake provider has closed. Reviewing a paid, fully verified run is offline.
+    {
+        use slint::Model;
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = Studio::new()?;
+        analysis::bind_pricing(&ui, root.path());
+        ui.set_en(true);
+        ui.set_ai_url(options.endpoint.clone().into());
+        ui.set_ai_model(options.model.clone().into());
+        ui.set_ai_schema(true);
+        ui.set_ai_stream(false);
+        ui.set_source_index(1);
+        ui.set_target_index(0);
+        selected.show(&ui);
+        ui.invoke_studio_page(4);
+        let summary = ui.get_ai_summary();
+        assert!(summary.row_data(8).unwrap().contains("500"));
+        let remaining = summary.row_data(10).unwrap();
+        assert!(remaining.contains("≈ 0 tokens"), "{remaining}");
+        ui.set_ai_model("different".into());
+        assert!(
+            ui.get_ai_summary()
+                .row_data(10)
+                .unwrap()
+                .contains("cannot be determined")
+        );
+        assert!(!ui.get_ai_consent());
+    }
     let book = library(path.parent().unwrap())?
         .books
         .into_iter()
@@ -255,18 +283,8 @@ main()"#,
         )?,
         expected_run: expected["active_run"].as_i64(),
     };
-    let inspect = || -> Result<_> {
-        let jobs::Outcome::Continuation(state) = analysis::Continuation::inspect(
-            &ctx,
-            project.clone(),
-            request.clone(),
-            options.clone(),
-        )?
-        else {
-            panic!()
-        };
-        Ok(*state)
-    };
+    let inspect =
+        || analysis::Continuation::inspect(&ctx, project.clone(), request.clone(), options.clone());
     if final_draft {
         let db = rusqlite::Connection::open(project.join(".project-runs/run-000002/project.db"))?;
         let batches = expected["ch3_replay"]["replies"].as_array().unwrap();
@@ -334,11 +352,11 @@ main()"#,
         assert!(
             attempts
                 .iter()
-                .all(|s| s.contains("Python continuation") && s.contains("In 100  Out 30"))
+                .all(|s| s.contains("Translation history") && s.contains("In 100  Out 30"))
         );
         let totals = analysis::productions(&ctx.workspace, false)?;
         assert_eq!(totals.len(), 1);
-        assert!(totals[0].contains("Dịch tiếp từ Python") && totals[0].contains("In 300  Out 90"));
+        assert!(totals[0].contains("Lịch sử dịch") && totals[0].contains("In 300  Out 90"));
     }
     let out = tmp.path().join("bản dịch.txt");
     let state = inspect()?;
@@ -360,9 +378,7 @@ main()"#,
     let saved = inspect()?;
     if migrate {
         let stale = inspect()?;
-        let jobs::Outcome::Filled(count) = saved.apply(&ctx, &book)? else {
-            panic!()
-        };
+        let count = saved.apply(&ctx, &book)?;
         assert_eq!(count, 132);
         assert!(stale.apply(&ctx, &book).is_err());
         let rows = book.read(request.chapter_id, "vi")?.rows;

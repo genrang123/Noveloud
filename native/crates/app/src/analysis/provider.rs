@@ -64,12 +64,8 @@ impl Options {
         file.as_file().sync_all()?;
         file.persist(ctx.workspace.join("ai-provider.json"))?;
         Ok(Outcome::Inspection(
-            if ctx.en {
-                "Provider settings saved"
-            } else {
-                "Đã lưu cấu hình API"
-            }
-            .into(),
+            ctx.local("Đã lưu cấu hình API", "Provider settings saved")
+                .into(),
         ))
     }
 
@@ -89,11 +85,13 @@ impl Options {
         );
         set_secret(&WindowsCredentialManager, &target, key)?;
         Ok(Outcome::Inspection(
-            match (remove, ctx.en) {
-                (true, true) => "Windows key removed",
-                (true, false) => "Đã xóa khóa trong Windows",
-                (false, true) => "Key saved in Windows. Enable the saved key to use it.",
-                (false, false) => "Đã lưu khóa trong Windows. Chọn dùng khóa đã lưu để sử dụng.",
+            if remove {
+                ctx.local("Đã xóa khóa trong Windows", "Windows key removed")
+            } else {
+                ctx.local(
+                    "Đã lưu khóa trong Windows. Chọn dùng khóa đã lưu để sử dụng.",
+                    "Key saved in Windows. Enable the saved key to use it.",
+                )
             }
             .into(),
         ))
@@ -131,10 +129,12 @@ impl Options {
             .usage
             .total
             .map_or_else(|| "—".into(), |v| v.to_string());
-        Ok(Outcome::Inspection(if ctx.en {
-            format!("Connection verified · {tokens} tokens")
-        } else {
-            format!("Kết nối thành công · {tokens} token")
-        }))
+        Ok(Outcome::Inspection(
+            ctx.local(
+                "Kết nối thành công · {tokens} token",
+                "Connection verified · {tokens} tokens",
+            )
+            .replace("{tokens}", &tokens),
+        ))
     }
 }

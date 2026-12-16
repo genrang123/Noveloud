@@ -25,24 +25,79 @@ use super::data_location::{self, valid_folder};
 
 const SETTINGS: &str = r"Software\StoryAudiobook\NativePreview";
 
-#[derive(Default)]
+const REGISTRATION: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{E064FE16-92EF-4B61-AB0B-4BC083FF32AB}_is1";
+pub const VERSION: &str = env!("PACKAGE_VERSION");
+
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct Previous {
-    app: Option<String>,
-    root: Option<String>,
-    data: Option<String>,
+    pub app: Option<String>,
+    pub root: Option<String>,
+    pub data: Option<String>,
+    pub version: Option<String>,
+    pub language: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Mode {
+    Fresh,
+    Update,
+    Maintain,
+    Downgrade,
+    Invalid,
+}
+
+fn parse_version(value: &str) -> Option<[u16; 4]> {
+    let mut numbers = value.split('.');
+    let mut result = [0; 4];
+    for n in &mut result {
+        let field = numbers.next()?;
+        if !field.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *n = field.parse().ok()?;
+    }
+    numbers.next().is_none().then_some(result)
 }
 
 impl Previous {
     pub fn load() -> Result<Self> {
+        // The isolated Inno recorder must never read a real user registration.
+        if cfg!(setup_fixture) {
+            return Ok(Self::default());
+        }
         Ok(Self {
-            app: data_location::registry_string(
-                r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{E064FE16-92EF-4B61-AB0B-4BC083FF32AB}_is1",
-                "Inno Setup: App Path",
-            )?,
+            app: data_location::registry_string(REGISTRATION, "Inno Setup: App Path")?,
+            version: data_location::registry_string(SETTINGS, "PackageVersion")?,
+            language: data_location::registry_string(SETTINGS, "SetupLanguage")?,
             root: data_location::registry_string(SETTINGS, "InstallRoot")?
                 .filter(|s| !s.is_empty()),
             data: data_location::saved()?,
         })
+    }
+
+    pub fn mode(&self) -> Mode {
+        let Some(value) = &self.version else {
+            return if self.app.is_some() {
+                Mode::Invalid
+            } else {
+                Mode::Fresh
+            };
+        };
+        let Some(old) = parse_version(value) else {
+            return Mode::Invalid;
+        };
+        let current = parse_version(VERSION).expect("Cargo package version");
+        if current < old {
+            return Mode::Downgrade;
+        }
+        if self.app.is_none() {
+            return Mode::Fresh;
+        }
+        if current == old {
+            Mode::Maintain
+        } else {
+            Mode::Update
+        }
     }
 
     pub fn initial(&self, local: &Path) -> String {
@@ -62,6 +117,12 @@ impl Previous {
     pub fn layout(&self, root: &str, local: &Path) -> Result<Layout> {
         ensure!(valid_folder(root), "Invalid folder");
         let base = Path::new(root);
+        if self.app.is_some() {
+            ensure!(
+                self.initial(local).eq_ignore_ascii_case(root),
+                "Locked root"
+            );
+        }
         let same = |path: &str| {
             path.eq_ignore_ascii_case(root)
                 || comparable(base).is_some_and(|p| Some(p) == comparable(Path::new(path)))
@@ -107,6 +168,10 @@ impl Previous {
                 .app
                 .as_ref()
                 .is_some_and(|v| v.eq_ignore_ascii_case(&app));
+            ensure!(
+                self.app.is_none() || installed,
+                "Inconsistent data location"
+            );
             if self.root.as_deref().is_some_and(same) {
                 ensure!(
                     self.data
@@ -181,6 +246,7 @@ mod location_tests {
             app: Some(plan.app.clone()),
             root: Some(folder.to_owned()),
             data: Some(plan.data.clone()),
+            ..Default::default()
         };
         assert_eq!(saved.initial(local), folder);
         assert_eq!(saved.layout(folder, local)?.app, plan.app);
@@ -210,6 +276,8 @@ mod location_tests {
             app: Some(app.to_str().unwrap().into()),
             root: None,
             data: Some(data.to_str().unwrap().into()),
+            version: Some(VERSION.into()),
+            ..Default::default()
         };
         let plan = saved.layout(&saved.initial(tmp.path()), tmp.path())?;
         assert_eq!(Path::new(&plan.app), app);
@@ -242,6 +310,10 @@ pub fn layout(root: &str) -> Result<Layout> {
 }
 
 pub fn deployment(args: &[OsString], previous: &Previous, local: &Path) -> Result<Vec<OsString>> {
+    ensure!(
+        !matches!(previous.mode(), Mode::Downgrade | Mode::Invalid),
+        "Blocked package version"
+    );
     let mut result = Vec::new();
     let mut root = None;
     for arg in args {
@@ -319,7 +391,7 @@ pub fn interactive(layout: &Layout, lang: &str, desktop: bool, mask: u8) -> Resu
         super::CODES.contains(&lang)
             && valid_folder(&layout.app)
             && valid_data(&layout.app, &layout.data)
-            && (1..=31).contains(&mask),
+            && mask <= 31,
         "Invalid selection"
     );
     let [dir, data] = layout.arguments();
@@ -396,11 +468,48 @@ fn verified_file(path: &Path, expected: &str) -> Result<File> {
     Ok(file)
 }
 
-pub fn launch(folder: &str) -> Result<()> {
+pub fn launch(folder: &str, models: bool) -> Result<()> {
     ensure!(valid_folder(folder), "Invalid folder");
     let exe = Path::new(folder).join(STUDIO);
     let _guard = verified_file(&exe, STUDIO_HASH)?;
-    Command::new(exe).current_dir(folder).spawn()?;
+    let mut cmd = Command::new(exe);
+    if models {
+        cmd.arg("--tts-models");
+    }
+    cmd.current_dir(folder).spawn()?;
+    Ok(())
+}
+
+// Resolve only the registered Inno journal for this installation. Never execute
+// command text or flags from the registry. The wizard asks for confirmation.
+#[cfg(windows)]
+pub fn uninstall(app: &str) -> Result<()> {
+    let command = data_location::registry_string(REGISTRATION, "UninstallString")?
+        .context("No registered uninstaller")?;
+    let path = if let Some(rest) = command.strip_prefix('"') {
+        rest.split_once('"').context("Invalid uninstaller")?.0
+    } else {
+        command
+            .strip_suffix(" /VERYSILENT /NORESTART /SUPPRESSMSGBOXES /STORYUI")
+            .unwrap_or(&command)
+    };
+    let exe = Path::new(path);
+    let parent = exe.parent().context("Invalid uninstaller path")?;
+    let maintenance = Path::new(app).join("Maintenance");
+    ensure!(
+        valid_folder(app) && (parent == maintenance || parent == Path::new(app)),
+        "Wrong installation"
+    );
+    reader_runtime::paths::ensure_safe_root_ancestors(exe)?;
+    reader_runtime::paths::check_no_reparse_point(&exe.with_extension("dat"))?;
+    super::removal::reopen(
+        &maintenance,
+        exe.file_name()
+            .and_then(|n| n.to_str())
+            .context("Invalid name")?,
+        parent != maintenance,
+        None,
+    )?;
     Ok(())
 }
 

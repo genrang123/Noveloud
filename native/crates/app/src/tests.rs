@@ -1,5 +1,6 @@
 mod direction;
 mod migration_ui;
+mod shelf_ui;
 use super::*;
 use slint::{
     Model,
@@ -16,7 +17,7 @@ pub(super) fn info_button(window: &slint::Window, label: &str) -> i_slint_core::
     accessible_item(window, label, None)
 }
 
-fn accessible_item(
+pub(super) fn accessible_item(
     window: &slint::Window,
     label: &str,
     role: Option<i_slint_core::items::AccessibleRole>,
@@ -39,7 +40,7 @@ fn accessible_item(
                 ControlFlow::Continue(())
             }
         })
-        .expect("accessible information button")
+        .unwrap_or_else(|| panic!("Missing accessible control {label}"))
 }
 
 fn press(ui: &Studio, text: impl Into<SharedString>) {
@@ -87,7 +88,7 @@ fn copy_paragraphs_and_compose_text_in_an_isolated_clipboard() {
     ui.set_full_translation(expected.into());
     ui.show().unwrap();
     // Focus the translated TextEdit and round-trip through Slint's mock clipboard.
-    let position = slint::LogicalPosition::new(850., 180.);
+    let position = slint::LogicalPosition::new(850., 275.);
     let button = slint::platform::PointerEventButton::Left;
     ui.window()
         .dispatch_event(WindowEvent::PointerPressed { position, button });
@@ -255,6 +256,9 @@ fn sakuga_select_search_cancel_and_commit() -> Result<()> {
     assert_eq!(popups(), 1);
     press(&ui, Key::Escape);
     ui.set_quick_audio(true);
+    tick();
+    info_button(window, "Advanced options")
+        .accessible_action(&i_slint_core::accessibility::AccessibilityAction::Default);
     tick();
     click_control(window, "Output");
     tick();
@@ -461,6 +465,8 @@ fn character_directory_preserves_cast_text_audio_and_detects_conflicts() -> Resu
 #[test]
 fn sakuga_select_speaker_updates_only_the_active_draft() -> Result<()> {
     let ui = software_studio()?;
+    i18n::bind(ui.global::<Locale>(), "en");
+    ui.set_reader_mode(2);
     connect_select(&ui);
     studio::connect_cast(&ui);
     let tick = || i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(75));
@@ -494,6 +500,12 @@ fn sakuga_select_speaker_updates_only_the_active_draft() -> Result<()> {
     ui.set_voices(model(vec!["en-us".into(), "en-gb".into(), "en-sc".into()]));
     ui.set_casting("Oliver = en-gb\nNarrator = en-us".into());
     ui.show()?;
+    ui.invoke_navigate(4);
+    window.set_size(slint::LogicalSize::new(1000., 1320.));
+    tick();
+    snapshot(&ui, "cast-table");
+    ui.invoke_navigate(2);
+    window.set_size(slint::LogicalSize::new(1370., 800.));
     tick();
     click_control(window, "Voice · Nora");
     tick();
@@ -553,6 +565,80 @@ fn software_studio() -> Result<Studio> {
 }
 
 #[test]
+fn interface_language_picker_switches_all_setup_locales_and_restores_selection() -> Result<()> {
+    let ui = software_studio()?;
+    let dir = tempfile::tempdir()?;
+    let _reader = connect_workspace(&ui, None, None, dir.path().to_owned());
+    let window = ui.window();
+    window.set_size(slint::LogicalSize::new(740., 790.));
+    ui.invoke_studio_page(7);
+    ui.show()?;
+    let tick = || i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    tick();
+    let locale = ui.global::<Locale>();
+    let editions = (ui.get_source_index(), ui.get_target_index());
+    assert_eq!(locale.get_names().row_count(), setup_locale::CODES.len());
+    for (index, &code) in setup_locale::CODES.iter().enumerate() {
+        let label = tr(&ui, "Ngôn ngữ giao diện", "Interface language");
+        click_control(window, &label);
+        tick();
+        if index == 2 {
+            snapshot(&ui, "languages-open");
+        }
+        press(&ui, Key::Home);
+        for _ in 0..index {
+            press(&ui, Key::DownArrow);
+        }
+        press(&ui, Key::Return);
+        tick();
+        assert_eq!(locale.get_current(), index as i32, "{code}");
+        assert_eq!(locale.get_family(), setup_locale::font(code));
+        assert_eq!(
+            locale.get_names().row_data(index).unwrap(),
+            setup_locale::text(code, "name")
+        );
+        assert_eq!(editions, (ui.get_source_index(), ui.get_target_index()));
+        let sample = tr(&ui, "Mở sách mẫu", "Open the sample book");
+        assert!(code == "en" || sample != "Open the sample book", "{code}");
+        info_button(window, &sample);
+        assert_eq!(
+            ui.get_message(),
+            tr(&ui, "Chưa mở thư viện", "No library open")
+        );
+        snapshot(&ui, &format!("welcome-{code}"));
+        if matches!(code, "de" | "ja" | "th" | "fr") {
+            ui.invoke_studio_page(3);
+            tick();
+            snapshot(&ui, &format!("settings-{code}"));
+            ui.invoke_studio_page(7);
+            tick();
+        }
+    }
+    ui.invoke_studio_page(3);
+    ui.global::<Locale>().invoke_choose(1);
+    ui.set_library_path("D:/Noveloud/Data/Books".into());
+    tick();
+    snapshot(&ui, "settings-example");
+    ui.global::<Locale>().invoke_choose(13);
+    tick();
+    ui.invoke_operation("preferences".into());
+    ui.invoke_dispatch();
+    assert_eq!(studio::interface_language(dir.path()), "id");
+    let next = Studio::new()?;
+    let _again = connect_workspace(&next, None, None, dir.path().to_owned());
+    assert_eq!(i18n::code(next.global::<Locale>().get_current()), "id");
+    let path = dir.path().join("preferences.json");
+    let mut old: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    old.as_object_mut().unwrap().remove("interface_language");
+    for (previous, expected) in [(false, "vi"), (true, "en")] {
+        old["en"] = previous.into();
+        std::fs::write(&path, serde_json::to_vec(&old)?)?;
+        assert_eq!(studio::interface_language(dir.path()), expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn first_launch_creates_an_offline_book_and_remembers_language() -> Result<()> {
     let ui = software_studio()?;
     let root = tempfile::tempdir()?;
@@ -596,6 +682,229 @@ fn first_launch_creates_an_offline_book_and_remembers_language() -> Result<()> {
 }
 
 #[test]
+fn import_intents_and_quick_voices_are_independent_of_cast() -> Result<()> {
+    let ui = software_studio()?;
+    let tmp = tempfile::tempdir()?;
+    let _reader = connect_workspace(&ui, None, None, tmp.path().into());
+    let window = ui.window();
+    window.set_size(slint::LogicalSize::new(960., 815.));
+    ui.set_library_path("D:/Noveloud/Data/Books".into());
+    ui.set_en(false);
+    ui.invoke_studio_page(1);
+    ui.set_import_path("Ngọn đèn.epub".into());
+    ui.set_import_title("Ngọn đèn".into());
+    ui.set_import_chapters(2);
+    ui.set_language_detected(true);
+    ui.set_can_translate_files(true);
+    ui.set_source_index(0);
+    ui.set_engines(model(vec!["espeak".into(), "vieneu".into()]));
+    ui.show()?;
+    let tick = || i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(80));
+    tick();
+    ui.set_casting("Nora = demo".into());
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let out = events.clone();
+    ui.on_operation(move |name| out.borrow_mut().push(name.to_string()));
+    let click = |name: &str| {
+        let item = info_button(window, name);
+        let center = item.map_to_window(item.geometry().center());
+        let position = slint::LogicalPosition::new(center.x, center.y);
+        let button = slint::platform::PointerEventButton::Left;
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        tick();
+    };
+    snapshot(&ui, "first-library");
+    click("Dịch sách");
+    snapshot(&ui, "first-translate");
+    click("Xem trước khi dịch");
+    assert_eq!(events.borrow().last().unwrap(), "review-source");
+    assert!(!ui.get_ai_consent());
+    click("Tạo sách nói");
+    assert!(ui.get_quick_audio());
+    assert_eq!(quick::engine(&ui)?, "vieneu");
+    click("Nghe thử đoạn đầu");
+    assert_eq!(events.borrow().last().unwrap(), "quick-preview");
+    ui.set_quick_ids(model(vec!["voice-01".into()]));
+    ui.set_quick_labels(model(vec!["Mai".into()]));
+    tick();
+    click_control(window, "Giọng kể chuyện");
+    tick();
+    press(&ui, Key::End);
+    press(&ui, Key::Return);
+    tick();
+    assert_eq!(quick::options(&ui)?.voice, "voice-01");
+    snapshot(&ui, "first-voice");
+    ui.set_busy(true);
+    ui.set_interruptible(true);
+    ui.set_progress(0.4);
+    ui.set_progress_text("Chương 2/5 · Đoạn 4/10".into());
+    tick();
+    snapshot(&ui, "audio-progress");
+    ui.set_paused(true);
+    ui.set_progress_text("Đã tạm dừng.".into());
+    tick();
+    snapshot(&ui, "audio-paused");
+    ui.set_interruptible(false);
+    ui.set_progress_text("Đang dừng…".into());
+    tick();
+    snapshot(&ui, "audio-stopping");
+    ui.set_busy(false);
+    ui.set_paused(false);
+    ui.set_progress_text("Đã dừng. Những đoạn hoàn tất vẫn được giữ.".into());
+    tick();
+    snapshot(&ui, "audio-cancelled");
+    ui.set_failed(true);
+    ui.set_progress_text("Không có giọng tương thích. Hãy đổi bộ đọc hoặc cài thêm giọng.".into());
+    ui.set_technical_error("Fixture · Missing voice".into());
+    tick();
+    snapshot(&ui, "audio-error");
+    ui.set_failed(false);
+    ui.set_progress_text(Default::default());
+    ui.set_technical_error(Default::default());
+    ui.set_source_index(1);
+    tick();
+    tick();
+    assert_eq!(quick::engine(&ui)?, "espeak");
+    assert!(ui.get_quick_voice().is_empty());
+    assert_eq!(ui.get_casting(), "Nora = demo");
+    ui.set_source_index(0);
+    ui.set_engines(Default::default());
+    tick();
+    assert!(quick::options(&ui).is_err());
+    snapshot(&ui, "first-install");
+    window.set_size(slint::LogicalSize::new(640., 600.));
+    ui.set_engines(model(vec!["vieneu".into()]));
+    tick();
+    tick();
+    snapshot(&ui, "first-small");
+    ui.set_import_path(Default::default());
+    ui.set_import_title(Default::default());
+    ui.set_direct_file("Ngọn đèn.mp3".into());
+    tick();
+    snapshot(&ui, "first-saved");
+    assert!(!tmp.path().join("ai-trial").exists());
+    ui.hide()?;
+    Ok(())
+}
+
+#[test]
+fn epub_token_estimate_updates_before_consent() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("The lantern.epub");
+    let root = dir.path().join("Studio");
+    let fixture = r#"
+from zipfile import ZipFile
+from sys import argv
+with ZipFile(argv[1], 'w') as z:
+    z.writestr('mimetype','application/epub+zip')
+    z.writestr('META-INF/container.xml','<container><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+    z.writestr('book.opf','<package><metadata><title>The lantern</title><creator>River Lin</creator></metadata><manifest><item id="cover" href="cover.png" media-type="image/png" properties="cover-image"/><item id="ch1" href="a.xhtml" media-type="application/xhtml+xml"/><item id="ch2" href="b.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/><itemref idref="ch2"/></spine></package>')
+    z.write(argv[2], 'cover.png')
+    for chapter in ['a','b']:
+        z.writestr(chapter+'.xhtml','<html><body><h1>Chapter '+chapter+'</h1>' + '<p>A lantern swayed in the wind. The boat came closer.</p>'*80 + '</body></html>')
+"#;
+    assert!(
+        crate::reference::command()
+            .arg("-c")
+            .arg(fixture)
+            .arg(&file)
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../packaging/art/studio.png"
+            ))
+            .status()?
+            .success()
+    );
+    let separate = dir.path().join("TestLibrary");
+    reader_importer::import_book(&file, &separate, "en", "vi")?;
+    assert_eq!(
+        library(&separate)?.books[0].author.as_deref(),
+        Some("River Lin")
+    );
+    assert!(shelf::thumbnail(&library(&separate)?.books[0]).is_some());
+    let prepared = analysis::Prepared::open(&file, &root)?;
+    assert!(prepared.label.contains(" · 2 · "), "{}", prepared.label);
+    let ui = software_studio()?;
+    let _reader = connect_workspace(&ui, None, None, root.clone());
+    let window = ui.window();
+    window.set_size(slint::LogicalSize::new(880., 1250.));
+    ui.invoke_studio_page(4);
+    ui.set_en(false);
+    ui.set_source_index(1);
+    ui.set_target_index(0);
+    ui.set_ai_model("example".into());
+    ui.set_ai_url("https://api.example.org/v1".into());
+    ui.show()?;
+    let tick = || i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
+    tick();
+    assert!(ui.get_estimate().total.is_empty());
+    ui.set_ai_consent(true);
+    prepared.show(&ui);
+    tick();
+    assert!(!ui.get_ai_consent());
+    let number = |s: &SharedString| s.replace('\u{202f}', "").parse::<u64>().unwrap();
+    let full = ui.get_estimate();
+    assert_eq!(
+        number(&full.total),
+        number(&full.input) + number(&full.output)
+    );
+    assert!(number(&full.output) > 0);
+    snapshot(&ui, "estimate-vi");
+    ui.set_ai_price_in("0.4".into());
+    ui.set_ai_price_out("1.6".into());
+    ui.set_ai_price_date("2026-12-16".into());
+    ui.set_ai_price_source("Fixture".into());
+    ui.set_ai_fx_rate("25500".into());
+    ui.set_ai_fx_date("2026-12-16".into());
+    tick();
+    assert!(ui.get_ai_summary().row_data(3).unwrap().contains("USD"));
+    assert!(ui.get_ai_summary().row_data(4).unwrap().contains('₫'));
+    window.set_size(slint::LogicalSize::new(920., 1640.));
+    tick();
+    snapshot(&ui, "ai-review");
+    ui.set_ai_consent(true);
+    ui.set_ai_model("second".into());
+    tick();
+    assert!(!ui.get_ai_consent());
+    assert!(ui.get_ai_price_in().is_empty());
+    assert!(!ui.get_ai_summary().row_data(3).unwrap().contains("USD"));
+    window.set_size(slint::LogicalSize::new(880., 1250.));
+    ui.set_en(true);
+    tick();
+    snapshot(&ui, "estimate-en");
+    ui.set_ai_consent(true);
+    ui.set_analysis_only(true);
+    tick();
+    assert!(!ui.get_ai_consent());
+    let script = ui.get_estimate();
+    assert!(number(&script.total) < number(&full.total));
+    ui.set_analysis_only(false);
+    ui.set_target_index(1);
+    tick();
+    assert_eq!(ui.get_estimate().total, script.total);
+    ui.set_target_index(0);
+    ui.set_start_mode(1);
+    tick();
+    assert!(number(&ui.get_estimate().total) < number(&full.total));
+    window.set_size(slint::LogicalSize::new(640., 760.));
+    tick();
+    snapshot(&ui, "estimate-compact");
+    ui.set_start_mode(0);
+    let other = dir.path().join("Small.txt");
+    std::fs::write(&other, "A quiet night.")?;
+    analysis::Prepared::open(&other, &root)?.show(&ui);
+    tick();
+    assert!(number(&ui.get_estimate().total) < number(&script.total));
+    ui.set_ai_file(Default::default());
+    assert!(ui.get_estimate().total.is_empty());
+    assert!(!root.join("ai-trial").exists() && !root.join("Books").exists());
+    ui.hide()?;
+    Ok(())
+}
+
+#[test]
 fn provider_controls_clear_sensitive_values_and_consent_when_address_changes() -> Result<()> {
     let ui = software_studio()?;
     let tmp = tempfile::tempdir()?;
@@ -631,15 +940,13 @@ fn provider_controls_clear_sensitive_values_and_consent_when_address_changes() -
     ui.set_confirm_key(true);
     ui.set_confirm_probe(true);
     ui.set_ai_consent(true);
-    ui.set_tail_summary("reviewed".into());
-    ui.set_tail_consent(true);
     ui.set_cast_consent(true);
     ui.set_ai_url("https://second.invalid/v1".into());
     tick();
     tick();
     assert!(ui.get_key_input().is_empty() && !ui.get_ai_credential());
     assert!(!ui.get_confirm_key() && !ui.get_confirm_probe() && !ui.get_ai_consent());
-    assert!(!ui.get_tail_consent() && ui.get_tail_summary().is_empty() && !ui.get_cast_consent());
+    assert!(!ui.get_cast_consent());
     ui.set_edit_source("Lighthouse · #1".into());
     tick();
     ui.set_copy_directions(true);
@@ -661,17 +968,11 @@ fn provider_controls_clear_sensitive_values_and_consent_when_address_changes() -
     ui.set_chapter_name("The crossing".into());
     window.set_size(slint::LogicalSize::new(640., 960.));
     tick();
-    ui.set_tail_summary("Đã kiểm tra nháp 2 tại máy · Tiếp theo · Nhóm 3/4 · Đoạn 81–107".into());
-    tick();
-    assert!(!ui.get_tail_consent());
-    snapshot(&ui, "draft-vi");
+    assert!(!ui.get_ai_consent());
+    snapshot(&ui, "ai-sample-vi");
     ui.set_en(true);
-    ui.set_tail_ready(true);
-    ui.set_tail_summary(
-        "Draft 4 verified offline · Translation verified. Save a new text file.".into(),
-    );
     tick();
-    snapshot(&ui, "draft-en");
+    snapshot(&ui, "ai-sample-en");
     ui.set_key_input("temporary".into());
     ui.invoke_studio_page(3);
     tick();
@@ -818,6 +1119,7 @@ fn sakuga_controls_and_motion_preferences() -> Result<()> {
     assert!(!ui.get_ocr_pdf());
     assert_eq!(ui.global::<Sk>().get_effect(), "puff");
     // Import is also a navigation label. The command is unique in direct audio mode.
+    quick::bind(&ui);
     ui.set_engines(model(vec!["espeak".into()]));
     ui.set_quick_audio(true);
     tick(10);
@@ -863,6 +1165,9 @@ fn sakuga_controls_and_motion_preferences() -> Result<()> {
     ui.set_edit_source(Default::default());
     ui.set_ai_file(Default::default());
     tick(10);
+    window.set_size(slint::LogicalSize::new(980., 2050.));
+    tick(40);
+    click("Advanced details", "advanced");
     let schema = ui.get_ai_schema();
     click("JSON Schema", "check");
     assert_ne!(ui.get_ai_schema(), schema);
@@ -871,6 +1176,7 @@ fn sakuga_controls_and_motion_preferences() -> Result<()> {
         if schema { "puff" } else { "slash" }
     );
     assert!(!ui.get_ai_consent());
+    window.set_size(slint::LogicalSize::new(820., 690.));
     ui.invoke_studio_page(0);
     ui.set_books(model(vec!["Light".into()]));
     ui.set_library_open(false);

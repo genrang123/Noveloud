@@ -1,8 +1,12 @@
 //! Map display-only selector indices to immutable public IDs from one revision.
+mod preview;
 use super::*;
 use anyhow::{Context, ensure};
+pub use preview::{assign_role_action, preview_direction, preview_role};
 use reader_storage::editing::{AddressScope, AddressTerms, Direction, DirectionDraft};
 use slint::Model;
+
+const GENDERS: [&str; 5] = ["unknown", "male", "female", "other", "nonbinary"];
 
 fn fill_address(value: &mut AddressValues, terms: Option<&AddressTerms>) {
     if let Some(terms) = terms {
@@ -156,6 +160,23 @@ pub fn show(ui: &Studio, d: &Direction) {
         ("Tự nói", "Self"),
         ("Nhóm", "Group"),
     ]));
+    ui.set_profiles(model(
+        d.people()
+            .iter()
+            .map(|p| CharacterCard {
+                name: p.name.as_str().into(),
+                role: p.voice_role.as_str().into(),
+                aliases: p.aliases.join("\n").into(),
+                traits: p.traits.as_str().into(),
+                gender: GENDERS
+                    .iter()
+                    .position(|g| *g == p.gender)
+                    .unwrap_or_default() as i32,
+                passages: i32::try_from(p.passages).unwrap_or(i32::MAX),
+                chapter_count: i32::try_from(p.chapter_count).unwrap_or(i32::MAX),
+            })
+            .collect(),
+    ));
     let passages = d.passages();
     ui.set_direction_passage_names(model(
         passages
@@ -274,6 +295,7 @@ pub fn close(ui: &Studio) {
     ui.set_direction(ui.get_saved_direction());
     ui.set_actor_names(Default::default());
     ui.set_listener_names(Default::default());
+    ui.set_profiles(Default::default());
     ui.set_direction_text(Default::default());
     ui.set_direction_passage_names(Default::default());
     ui.set_direction_passage_starts(Default::default());

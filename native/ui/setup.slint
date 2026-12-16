@@ -89,7 +89,20 @@ export component Setup inherits Window {
     changed height => { Sk.window-height = root.height; }
     in property <int> page;
     changed page => { hints.dismiss(); body.content-y = 0px; }
-    in property <string> version: "0.1.0-alpha.1";
+    in property <string> version;
+    in property <string> installed-version;
+    in property <string> data-path;
+    in property <string> saved-data;
+    in property <bool> upgrading;
+    in property <bool> maintaining;
+    in property <bool> checking;
+    in property <bool> scan-failed;
+    in property <int> voice-count;
+    in property <string> installed-models;
+    in property <[int]> costs;
+    in property <int> tools-mask;
+    callback manage(string);
+    private property <bool> existing: upgrading || maintaining;
     in-out property <string> folder;
     in-out property <bool> desktop: true;
     in-out property <bool> launch;
@@ -149,6 +162,39 @@ export component Setup inherits Window {
                         }
                         Notice { text: "Unsigned internal preview · Test data only"; }
                     }
+                    if root.page == 7 || root.page == 8: VerticalLayout {
+                        vertical-stretch: 0; spacing: root.height < 520px ? 9px : 13px;
+                        Heading { text: root.t(root.page == 7 ? "update_title" : "maintenance"); }
+                        Label { text: root.t("current_version") + "   " + root.installed-version; }
+                        if root.page == 7: Label { text: root.t("new_version") + "   " + root.version; color: Sk.violet; }
+                        Text { text: root.folder; wrap: char-wrap; color: Sk.ink; font-size: 15px; }
+                        if root.page == 7: Label { text: root.t("keep_data"); }
+                        Rectangle { height: 1px; background: Sk.border; }
+                        if root.page == 7: Label { text: root.t("download") + "   0 MB"; color: #216b50; }
+                        if root.page == 7: Action { label: root.t("advanced"); height: 40px; clicked => { root.manage("advanced"); } }
+                        if root.page == 8: Action { label: root.t("repair_app"); height: 40px; clicked => { root.manage("repair"); } }
+                        if root.page == 8: Action { label: root.t("manage_models"); height: 40px; clicked => { root.manage("models"); } }
+                        if root.page == 8: Action { label: root.t("uninstall_app"); height: 40px; clicked => { root.manage("remove"); } }
+                    }
+                    if root.page == 9: Heading { text: "Noveloud   " + root.version; }
+                    if root.page == 10 || root.page == 11: VerticalLayout {
+                        spacing: 12px; vertical-stretch: 0;
+                        Heading { text: root.t("reuse_title"); }
+                        if root.page == 11: Text { text: root.saved-data; wrap: char-wrap; color: Sk.ink; font-size: 15px; }
+                        if root.page == 11: Notice { text: root.t("new_data"); }
+                        if root.page == 11: Label { text: root.t("folder"); }
+                        Text { text: root.data-path; wrap: char-wrap; color: Sk.violet; font-size: 15px; }
+                        if root.page == 10: Label { text: root.t("keep_data"); }
+                        if root.page == 11: Notice { text: root.t("move_warning"); }
+                        Action { height: 39px; label: root.t("elsewhere"); clicked => { root.back(); } }
+                    }
+                    if root.page == 7 || root.page == 8 || root.page == 10: VerticalLayout {
+                        vertical-stretch: 0; spacing: 7px;
+                        if root.checking: Label { text: root.t("checking"); }
+                        if !root.checking && !root.scan-failed: Label { text: root.t("model_count") + "   " + root.installed-models; color: #216b50; }
+                        if !root.checking: Label { text: root.t("voice_count") + "   " + root.voice-count; }
+                    }
+                    if root.scan-failed && (root.page == 2 || root.page == 7 || root.page == 8 || root.page == 10): Notice { text: root.t("check_failed"); }
                     if root.page == 1: VerticalLayout {
                         vertical-stretch: 0; spacing: root.height < 520px ? 8px : 14px;
                         Heading { text: root.t("install_title"); }
@@ -169,8 +215,8 @@ export component Setup inherits Window {
                     if root.page == 2: VerticalLayout {
                         spacing: 7px;
                         Heading { text: root.t("models"); }
-                        Label { text: root.t("later"); }
-                        for choice[i] in root.choices: ModelRow { height: 53px; item: choice; toggle => { root.toggle(i); } }
+                        Label { text: root.t(root.checking ? "checking" : "optional_models"); }
+                        for choice[i] in root.choices: ModelRow { height: 53px; item: choice; busy: root.checking || root.scan-failed; toggle => { root.toggle(i); } }
                         if root.disclosure: Notice { text: root.t("license"); }
                     }
                     if root.page == 3: VerticalLayout {
@@ -178,9 +224,9 @@ export component Setup inherits Window {
                         Heading { text: root.t("review"); }
                         Label { text: root.t("folder"); }
                         Text { text: root.folder; wrap: char-wrap; color: Sk.ink; font-size: 15px; }
-                        DesktopShortcut { label: root.t("shortcut"); checked <=> root.desktop; }
+                        if !root.existing: DesktopShortcut { label: root.t("shortcut"); checked <=> root.desktop; }
                         Rectangle { height: 1px; background: Sk.border; }
-                        Label { text: "TTS  ·  CPU"; }
+                        Label { text: root.count == 0 ? root.t("no_models") : "TTS  ·  CPU"; }
                         for choice in root.choices: HorizontalLayout {
                             if choice.selected: Text { text: choice.title; font-size: 15px; color: Sk.ink; }
                             if choice.selected: Text { text: choice.badge; horizontal-alignment: right; color: Sk.line; font-family: "IBM Plex Mono"; font-size: 14px; }
@@ -188,7 +234,7 @@ export component Setup inherits Window {
                         if root.disclosure: Notice { text: root.t("license"); }
                     }
                     if root.page == 4 && !root.waiting-tts: VerticalLayout { vertical-stretch: 0; spacing: 20px;
-                        Heading { text: root.t("installing"); }
+                        Heading { text: root.t(root.upgrading ? "checking_update" : "installing"); }
                         ProgressIndicator { indeterminate: true; }
                     }
                     if root.waiting-tts: VerticalLayout { vertical-stretch: 0; spacing: root.height < 520px ? 9px : 16px;
@@ -252,21 +298,23 @@ export component Setup inherits Window {
                     if root.page != 5: Action {
                         width: root.page == 6 ? 178px : 114px;
                         enabled: !root.stopping;
-                        label: root.t(root.page == 6 ? "defer" : "cancel");
+                        label: root.t(root.page == 6 ? "defer" : root.page >= 7 && root.page <= 9 ? "close" : "cancel");
                         clicked => { root.cancel(); }
                     }
                     Rectangle { horizontal-stretch: 1; }
                     if root.step: Action { width: 96px; label: root.t("back"); clicked => { root.back(); } }
-                    if root.page != 4: Action {
-                        width: root.page == 6 ? 180px : 144px; primary: true;
-                        label: root.t(root.page == 6 ? "retry" : root.page == 5 ? "finish" : root.page == 3 ? "install" : "next");
-                        enabled: root.language >= 0 && root.language < root.languages.length && (root.page != 2 || root.count > 0);
+                    if root.page != 4 && root.page != 9: Action {
+                        width: root.page >= 7 ? min(320px, root.width - 225px) : root.page == 6 ? 180px : 144px; primary: true;
+                        label: root.t(root.page == 7 ? "update_now" : root.page == 8 ? "open_app" : root.page == 10 ? "reuse" : root.page == 11 ? "separate" : root.page == 6 ? "retry" : root.page == 5 ? "finish" : root.page == 3 ? (root.upgrading ? "update_now" : root.maintaining ? "repair_app" : "install") : "next");
+                        description: self.label;
+                        enabled: root.language >= 0 && root.language < root.languages.length;
                         clicked => { root.next(); }
                     }
                 }
             }
         }
     }
+    out property <bool> showing-tip: hints.shown;
     hints := HoverLayer { z: 2100; }
     Effects { z: 2000; }
 }

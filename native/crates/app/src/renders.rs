@@ -146,6 +146,7 @@ pub fn load(root: &Path, id: &str, cancel: &AtomicBool) -> Result<Option<Track>>
     let timeline =
         Timeline::new(rate, frames.try_into()?, cues).context("Invalid recording timeline")?;
     Ok(Some(Track {
+        identity: sha,
         file,
         timeline,
         peaks,

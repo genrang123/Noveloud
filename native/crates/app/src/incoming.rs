@@ -1,4 +1,5 @@
 //! The local import queue and one-off conversions never enter the AI workflow.
+use super::studio::LANGUAGES;
 use super::{
     jobs::{self, ContextJob, Render},
     local,
@@ -62,6 +63,59 @@ pub fn sources(folder: &Path, ctx: &ContextJob) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+pub struct Selection {
+    pub files: Vec<PathBuf>,
+    pub title: String,
+    pub chapters: usize,
+    pub language: Option<usize>,
+}
+
+impl Selection {
+    pub fn inspect(files: Vec<PathBuf>, ctx: &ContextJob) -> Result<Self> {
+        let mut result = Self {
+            files,
+            title: String::new(),
+            chapters: 0,
+            language: None,
+        };
+        if let [path] = result.files.as_slice()
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("epub"))
+        {
+            ctx.control.checkpoint()?;
+            let message = ctx.local(
+                "Không mở được EPUB. Hãy tải lại sách hoặc chọn tệp khác.",
+                "This EPUB could not be opened. Try downloading it again or choose another file.",
+            );
+            let parsed =
+                reader_importer::parse_epub(path).map_err(|_| anyhow::anyhow!("{message}"))?;
+            result.title = parsed
+                .title
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    path.file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                });
+            result.chapters = parsed
+                .chapters
+                .iter()
+                .filter(|c| c.included && !c.text.trim().is_empty())
+                .count();
+            ensure!(result.chapters > 0, "{message}");
+            result.language = parsed.source_language.as_deref().and_then(|tag| {
+                let primary = tag.trim().split(['-', '_']).next()?;
+                LANGUAGES
+                    .iter()
+                    .position(|code| code.eq_ignore_ascii_case(primary))
+            });
+        }
+        Ok(result)
+    }
+}
+
 pub struct Audio {
     pub destination: PathBuf,
     pub format: i32,
@@ -75,6 +129,7 @@ pub struct Audio {
 pub struct Report {
     pub first: Option<PathBuf>,
     pub folder: Option<PathBuf>,
+    pub saved: Option<PathBuf>,
     pub completed: usize,
     pub remaining: Vec<PathBuf>,
     pub errors: Vec<String>,
@@ -103,12 +158,26 @@ impl Audio {
         ensure!(
             !destination.try_exists()?,
             "{}",
-            if ctx.en {
-                "Output already exists"
-            } else {
-                "Tệp xuất đã tồn tại"
-            }
+            ctx.local("Tệp xuất đã tồn tại", "Output already exists")
         );
+        self.render(
+            source,
+            language,
+            ctx,
+            control,
+            Some((&destination, position)),
+        )?;
+        Ok(destination)
+    }
+
+    fn render(
+        &self,
+        source: &Path,
+        language: &str,
+        ctx: &ContextJob,
+        control: &reader_importer::ImportControl<'_>,
+        output: Option<(&Path, (usize, usize))>,
+    ) -> Result<jobs::Outcome> {
         let scratch = tempfile::tempdir_in(&ctx.workspace)?;
         reader_importer::import_book_controlled(
             source,
@@ -135,12 +204,12 @@ impl Audio {
             book: Arc::new(book),
             chapter: 0,
             edition,
-            scope: 2,
-            format: self.format,
+            scope: if output.is_some() { 2 } else { 0 },
+            format: if output.is_some() { self.format } else { 0 },
             stereo: self.stereo,
             markup: self.markup,
             reuse: false,
-            preview: false,
+            preview: output.is_none(),
             preview_row: None,
             engine: self.engine.clone(),
             cuda: false,
@@ -148,43 +217,49 @@ impl Audio {
             roles: Default::default(),
             pause_ms: 0,
             cover: true,
-            destination: destination.clone(),
+            destination: output.map(|(path, _)| path.to_owned()).unwrap_or_default(),
         };
-        task.run_unindexed(ctx, position)?;
-        Ok(destination)
+        match output {
+            Some((_, position)) => task.run_unindexed(ctx, position),
+            None => task.run(ctx),
+        }
     }
 }
 
-pub fn run(
+pub fn preview(
+    ctx: &ContextJob,
+    files: Vec<PathBuf>,
+    text: Option<String>,
+    language: &str,
+    audio: Audio,
+    ocr_pdf: bool,
+) -> Result<jobs::Outcome> {
+    let (_scratch, files) = inputs(ctx, files, text)?;
+    let control = reader_importer::ImportControl {
+        ocr_pdf,
+        checkpoint: &|_, _| ctx.control.checkpoint(),
+    };
+    audio.render(&files[0], language, ctx, &control, None)
+}
+
+fn inputs(
     ctx: &ContextJob,
     mut files: Vec<PathBuf>,
     text: Option<String>,
-    from: &str,
-    to: &str,
-    audio: Option<Audio>,
-    ocr_pdf: bool,
-) -> Result<Report> {
+) -> Result<(tempfile::TempDir, Vec<PathBuf>)> {
     ensure!(
         files.is_empty() == text.is_some(),
         "Choose files or enter text"
     );
     fs::create_dir_all(&ctx.workspace)?;
     let scratch = tempfile::tempdir_in(&ctx.workspace)?;
-    let mut report = Report {
-        pasted: text.is_some(),
-        ..Default::default()
-    };
     if let Some(value) = text {
         ensure!(
             !value.trim().is_empty() && value.len() <= 1_048_576 && !value.contains('\0'),
             "{}",
-            if ctx.en {
-                "Enter text up to 1 MiB"
-            } else {
-                "Nhập văn bản tối đa 1 MiB"
-            }
+            ctx.local("Nhập văn bản tối đa 1 MiB", "Enter text up to 1 MiB")
         );
-        let path = scratch.path().join(if ctx.en {
+        let path = scratch.path().join(if ctx.language != "vi" {
             "Pasted text.txt"
         } else {
             "Văn bản đã dán.txt"
@@ -192,6 +267,23 @@ pub fn run(
         fs::write(&path, value)?;
         files.push(path);
     }
+    Ok((scratch, files))
+}
+
+pub fn run(
+    ctx: &ContextJob,
+    files: Vec<PathBuf>,
+    text: Option<String>,
+    from: &str,
+    to: &str,
+    audio: Option<Audio>,
+    ocr_pdf: bool,
+) -> Result<Report> {
+    let mut report = Report {
+        pasted: text.is_some(),
+        ..Default::default()
+    };
+    let (_scratch, files) = inputs(ctx, files, text)?;
     let total = files.len();
     for (i, path) in files.iter().enumerate() {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -223,6 +315,9 @@ pub fn run(
                 report.completed += 1;
                 if audio.is_some() {
                     report.folder = output.parent().map(Path::to_owned);
+                    if total == 1 {
+                        report.saved = Some(output);
+                    }
                 } else {
                     report.first.get_or_insert(output);
                 }

@@ -124,6 +124,22 @@ fn nearby<'a>(texts: impl IntoIterator<Item = &'a str>, preceding: bool) -> Vec<
     result
 }
 
+/// The source windows sent with a translation batch, shared with offline estimates.
+pub fn source_context<'a>(left: &[Passage<'a>], right: &[Passage<'a>]) -> (String, Vec<&'a str>) {
+    let before = nearby(
+        left.iter()
+            .rev()
+            .take(CONTEXT_NEIGHBORS)
+            .map(|span| span.text),
+        true,
+    );
+    let following = nearby(
+        right.iter().take(CONTEXT_NEIGHBORS).map(|span| span.text),
+        false,
+    );
+    (before.concat(), following)
+}
+
 /// Build the canonical batch request before prompt compaction. `previous` contains accepted
 /// translations preceding the batch, including approved manual edits.
 pub fn batch_payload(
@@ -173,13 +189,7 @@ pub fn batch_payload(
         segments.push(Value::Object(row));
         sentences.push(json!({"id": id, "text": span.text}));
     }
-    let before = nearby(
-        passages[start.saturating_sub(CONTEXT_NEIGHBORS)..start]
-            .iter()
-            .rev()
-            .map(|span| span.text),
-        true,
-    );
+    let (before, following) = source_context(&passages[..start], &passages[end..]);
     let preceding = nearby(
         previous
             .iter()
@@ -188,19 +198,12 @@ pub fn batch_payload(
             .map(String::as_str),
         true,
     );
-    let following = nearby(
-        passages[end..]
-            .iter()
-            .take(CONTEXT_NEIGHBORS)
-            .map(|span| span.text),
-        false,
-    );
     let mut result = base.clone();
     result.extend([
         ("sentences".into(), json!(sentences)),
         ("segments".into(), json!(segments)),
         ("protected_boundaries".into(), json!(protected)),
-        ("previous_context".into(), json!(before.concat())),
+        ("previous_context".into(), json!(before)),
         ("preceding_translations".into(), json!(preceding)),
         ("following_context".into(), json!(following)),
     ]);

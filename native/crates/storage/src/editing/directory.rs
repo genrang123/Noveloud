@@ -24,6 +24,7 @@ pub struct Profile {
     pub gender: String,
     pub voice_role: String,
     pub passages: i64,
+    pub chapter_count: i64,
 }
 
 pub struct ProfileDraft {
@@ -48,9 +49,9 @@ pub(super) fn profiles(db: &Connection) -> Result<Vec<Profile>> {
     } else {
         "'legacy_char_'||c.id,'unknown',''"
     };
-    let mut query = db.prepare(&format!("SELECT c.id,c.name,{fields},coalesce(v.value,c.name),coalesce(n.total,0)
+    let mut query = db.prepare(&format!("SELECT c.id,c.name,{fields},coalesce(v.value,c.name),coalesce(n.total,0),coalesce(n.chapters,0)
         FROM characters c LEFT JOIN settings v ON v.name='native_cast_role:'||c.id
-        LEFT JOIN (SELECT s.character,count(*) total FROM spans s JOIN active_chapters a ON a.id=s.chapter WHERE a.included=1 AND s.character IS NOT NULL GROUP BY s.character) n ON n.character=c.id
+        LEFT JOIN (SELECT s.character,count(*) total,count(DISTINCT s.chapter) chapters FROM spans s JOIN active_chapters a ON a.id=s.chapter WHERE a.included=1 AND s.character IS NOT NULL GROUP BY s.character) n ON n.character=c.id
         ORDER BY c.id"))?;
     let mut people = query
         .query_map([], |r| {
@@ -62,6 +63,7 @@ pub(super) fn profiles(db: &Connection) -> Result<Vec<Profile>> {
                 traits: r.get(4)?,
                 voice_role: r.get(5)?,
                 passages: r.get(6)?,
+                chapter_count: r.get(7)?,
                 aliases: vec![],
             })
         })?

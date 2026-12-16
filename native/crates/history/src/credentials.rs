@@ -65,9 +65,16 @@ mod windows {
     fn win_error(code: u32) -> anyhow::Error {
         anyhow::anyhow!("Windows credential operation failed (error {code})")
     }
+    fn storage_target(target: &str) -> Result<Vec<u16>> {
+        if option_env!("NOVELOUD_DEV_DATA").is_some() {
+            wide(&format!("Noveloud.Dev:{target}"))
+        } else {
+            wide(target)
+        }
+    }
     impl CredentialBackend for WindowsCredentialManager {
         fn read(&self, target: &str) -> Result<Option<Vec<u8>>> {
-            let target = wide(target)?;
+            let target = storage_target(target)?;
             let mut cred = ptr::null_mut();
             // SAFETY: target is NUL terminated and cred points to writable storage.
             if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred) } == 0 {
@@ -98,7 +105,7 @@ mod windows {
         }
         fn write(&self, target: &str, account: &str, blob: &[u8]) -> Result<()> {
             ensure!(blob.len() <= 2560, "Credential blob too large");
-            let mut target = wide(target)?;
+            let mut target = storage_target(target)?;
             let mut account = wide(account)?;
             let mut bytes = blob.to_vec();
             let cred = CREDENTIALW {
@@ -124,7 +131,7 @@ mod windows {
             Ok(())
         }
         fn delete(&self, target: &str) -> Result<()> {
-            let target = wide(target)?;
+            let target = storage_target(target)?;
             // SAFETY: target is NUL terminated and lives for the complete call.
             if unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
                 let code = unsafe { GetLastError() };

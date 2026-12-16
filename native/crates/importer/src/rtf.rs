@@ -195,6 +195,7 @@ pub(super) fn parse(data: &[u8]) -> Result<ParsedBook> {
     let text = String::from_utf16(&body.units)?;
     ensure!(!text.contains('\0'), "Unexpected binary RTF data");
     Ok(ParsedBook {
+        author: None,
         title: None,
         chapters: split_txt(&text)?,
         cover: None,

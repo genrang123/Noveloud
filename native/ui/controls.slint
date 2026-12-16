@@ -7,8 +7,6 @@ export component CheckBox inherits FocusScope {
     in property <string> text;
     in-out property <bool> checked;
     in property <bool> switch;
-    in property <string> hint;
-    Hint { hovered: touch.has-hover && !touch.pressed; heading: root.text; detail: root.hint; }
     in property <bool> controlled;
     callback toggled;
     accessible-role: checkbox;

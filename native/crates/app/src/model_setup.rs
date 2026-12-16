@@ -1,6 +1,9 @@
+use super::{Locale, i18n, setup_locale as locale};
 use super::{ModelSetup, TtsChoice, model, model_install};
-#[path = "../../setup_locale.rs"]
-mod locale;
+
+fn language(ui: &ModelSetup) -> &'static str {
+    i18n::code(ui.global::<Locale>().get_current())
+}
 use anyhow::{Result, ensure};
 use model_install::{EngineInspection, InstallHealth};
 use reader_runtime::EngineId;
@@ -69,93 +72,106 @@ fn format_bytes(bytes: u64) -> String {
         String::new()
     }
 }
-fn inspection_detail(item: &EngineInspection, subtitle: &str, en: bool) -> String {
+fn inspection_detail(item: &EngineInspection, subtitle: &str, lang: &str) -> String {
     match item.health {
         InstallHealth::Ready => {
             let note = if item.model.deep_verified {
-                if en {
-                    "Verified: model assets and CPU Python environment are intact."
-                } else {
-                    "Đã xác minh: tệp model và môi trường Python CPU hợp lệ."
-                }
-            } else if en {
-                "Ready: model assets and CPU Python environment are present."
+                i18n::text(
+                    lang,
+                    "Verified: model assets and CPU Python environment are intact.",
+                    "Đã xác minh: tệp model và môi trường Python CPU hợp lệ.",
+                )
             } else {
-                "Sẵn sàng: tệp model và môi trường Python CPU đã có."
+                i18n::text(
+                    lang,
+                    "Ready: model assets and CPU Python environment are present.",
+                    "Sẵn sàng: tệp model và môi trường Python CPU đã có.",
+                )
             };
             format!("{subtitle}\n{note}")
         }
         InstallHealth::NotInstalled => {
-            let note = if en {
-                "Not installed. Select to download and set up locally."
-            } else {
-                "Chưa cài. Chọn để tải và thiết lập cục bộ."
-            };
+            let note = i18n::text(
+                lang,
+                "Not installed. Select to download and set up locally.",
+                "Chưa cài. Chọn để tải và thiết lập cục bộ.",
+            );
             format!("{subtitle}\n{note}")
         }
         InstallHealth::NeedsRepair => {
             let mut notes = Vec::new();
             if !item.env.healthy {
                 if item.env.unsafe_path {
-                    notes.push(if en {
-                        "Unsafe environment path".to_owned()
-                    } else {
-                        "Đường dẫn môi trường không an toàn".to_owned()
-                    });
+                    notes.push(
+                        i18n::text(
+                            lang,
+                            "Unsafe environment path",
+                            "Đường dẫn môi trường không an toàn",
+                        )
+                        .to_owned(),
+                    );
                 } else if !item.env.exists {
-                    notes.push(if en {
-                        "CPU Python environment missing".to_owned()
-                    } else {
-                        "Thiếu môi trường Python CPU".to_owned()
-                    });
+                    notes.push(
+                        i18n::text(
+                            lang,
+                            "CPU Python environment missing",
+                            "Thiếu môi trường Python CPU",
+                        )
+                        .to_owned(),
+                    );
                 } else {
                     if item.env.incomplete_marker {
-                        notes.push(if en {
-                            "Interrupted setup marker".to_owned()
-                        } else {
-                            "Có dấu cài dở dang".to_owned()
-                        });
+                        notes.push(
+                            i18n::text(lang, "Interrupted setup marker", "Có dấu cài dở dang")
+                                .to_owned(),
+                        );
                     }
                     if !item.env.native_stamp_ok {
-                        notes.push(if en {
-                            "Environment or lockfile changed".to_owned()
-                        } else {
-                            "Môi trường hoặc lockfile đã đổi".to_owned()
-                        });
+                        notes.push(
+                            i18n::text(
+                                lang,
+                                "Environment or lockfile changed",
+                                "Môi trường hoặc lockfile đã đổi",
+                            )
+                            .to_owned(),
+                        );
                     }
                     if !item.env.worker_scripts_ok {
-                        notes.push(if en {
-                            "Worker script missing or changed".to_owned()
-                        } else {
-                            "Thiếu hoặc khác tệp worker".to_owned()
-                        });
+                        notes.push(
+                            i18n::text(
+                                lang,
+                                "Worker script missing or changed",
+                                "Thiếu hoặc khác tệp worker",
+                            )
+                            .to_owned(),
+                        );
                     }
                     if !item.env.ready_marker_ok {
-                        notes.push(if en {
-                            "Ready marker invalid".to_owned()
-                        } else {
-                            "Thiếu hoặc hỏng dấu sẵn sàng".to_owned()
-                        });
+                        notes.push(
+                            i18n::text(
+                                lang,
+                                "Ready marker invalid",
+                                "Thiếu hoặc hỏng dấu sẵn sàng",
+                            )
+                            .to_owned(),
+                        );
                     }
                     if !item.env.python_ok {
-                        notes.push(if en {
-                            "Python interpreter missing".to_owned()
-                        } else {
-                            "Thiếu Python riêng".to_owned()
-                        });
+                        notes.push(
+                            i18n::text(lang, "Python interpreter missing", "Thiếu Python riêng")
+                                .to_owned(),
+                        );
                     } else if !item.env.packages_ok {
                         if item.env.missing_packages.is_empty() {
-                            notes.push(if en {
-                                "Python packages incomplete".to_owned()
-                            } else {
-                                "Thiếu gói Python".to_owned()
-                            });
+                            notes.push(
+                                i18n::text(lang, "Python packages incomplete", "Thiếu gói Python")
+                                    .to_owned(),
+                            );
                         } else {
                             let pkgs = item.env.missing_packages.join(", ");
-                            notes.push(if en {
-                                format!("Missing packages: {pkgs}")
-                            } else {
-                                format!("Thiếu gói: {pkgs}")
+                            notes.push({
+                                i18n::text(lang, "Missing packages: {pkgs}", "Thiếu gói: {pkgs}")
+                                    .replace("{pkgs}", &pkgs)
                             });
                         }
                     }
@@ -163,81 +179,93 @@ fn inspection_detail(item: &EngineInspection, subtitle: &str, en: bool) -> Strin
             }
             if !item.model.healthy {
                 if item.model.unsafe_path {
-                    notes.push(if en {
-                        "Unsafe model path".to_owned()
-                    } else {
-                        "Đường dẫn model không an toàn".to_owned()
-                    });
+                    notes.push(
+                        i18n::text(lang, "Unsafe model path", "Đường dẫn model không an toàn")
+                            .to_owned(),
+                    );
                 } else {
                     let missing = item.model.missing_files.len();
                     let invalid = item.model.invalid_files.len();
                     if missing > 0 && invalid > 0 {
-                        notes.push(if en {
-                            format!("{missing} missing and {invalid} corrupted model file(s)")
-                        } else {
-                            format!("Thiếu {missing} và hỏng {invalid} tệp model")
-                        });
+                        notes.push(
+                            i18n::text(
+                                lang,
+                                "{missing} missing and {invalid} corrupted model file(s)",
+                                "Thiếu {missing} và hỏng {invalid} tệp model",
+                            )
+                            .replace("{missing}", &missing.to_string())
+                            .replace("{invalid}", &invalid.to_string()),
+                        );
                     } else if invalid > 0 {
-                        notes.push(if en {
-                            format!("{invalid} corrupted or mismatched model file(s)")
-                        } else {
-                            format!("{invalid} tệp model bị hỏng hoặc sai lệch")
-                        });
+                        notes.push(
+                            i18n::text(
+                                lang,
+                                "{invalid} corrupted or mismatched model file(s)",
+                                "{invalid} tệp model bị hỏng hoặc sai lệch",
+                            )
+                            .replace("{invalid}", &invalid.to_string()),
+                        );
                     } else {
-                        notes.push(if en {
-                            "Model files missing or incomplete".to_owned()
-                        } else {
-                            "Tệp model bị thiếu hoặc chưa đủ".to_owned()
-                        });
+                        notes.push(
+                            i18n::text(
+                                lang,
+                                "Model files missing or incomplete",
+                                "Tệp model bị thiếu hoặc chưa đủ",
+                            )
+                            .to_owned(),
+                        );
                     }
                 }
             }
             if item.model.healthy {
-                notes.push(if en {
-                    "Valid model assets will be kept.".to_owned()
-                } else {
-                    "Tệp model hợp lệ sẽ được giữ nguyên.".to_owned()
-                });
+                notes.push(
+                    i18n::text(
+                        lang,
+                        "Valid model assets will be kept.",
+                        "Tệp model hợp lệ sẽ được giữ nguyên.",
+                    )
+                    .to_owned(),
+                );
             } else if item.env.healthy {
-                notes.push(if en {
-                    "Valid CPU Python environment will be kept.".to_owned()
-                } else {
-                    "Môi trường Python CPU hợp lệ sẽ được giữ nguyên.".to_owned()
-                });
+                notes.push(
+                    i18n::text(
+                        lang,
+                        "Valid CPU Python environment will be kept.",
+                        "Môi trường Python CPU hợp lệ sẽ được giữ nguyên.",
+                    )
+                    .to_owned(),
+                );
             } else if item.model.verified_files > 0 {
-                notes.push(if en {
-                    "Valid model files on disk will be reused.".to_owned()
-                } else {
-                    "Các tệp model hợp lệ trên máy sẽ được giữ lại.".to_owned()
-                });
+                notes.push(
+                    i18n::text(
+                        lang,
+                        "Valid model files on disk will be reused.",
+                        "Các tệp model hợp lệ trên máy sẽ được giữ lại.",
+                    )
+                    .to_owned(),
+                );
             }
             format!("{subtitle}\n{}", notes.join(" · "))
         }
     }
 }
-fn choice_from_inspection(item: &EngineInspection, en: bool, wanted: &[EngineId]) -> TtsChoice {
+fn choice_from_inspection(item: &EngineInspection, lang: &str, wanted: &[EngineId]) -> TtsChoice {
     let guide = guide(item.id);
-    let lang = if en { "en" } else { "vi" };
     let size = guide.download(lang);
     let installed = item.health == InstallHealth::Ready;
     let repair = item.health == InstallHealth::NeedsRepair;
     let badge = if installed {
-        if en { "Installed" } else { "Đã cài" }.to_owned()
+        i18n::text(lang, "Installed", "Đã cài").to_owned()
     } else if repair {
         if item.model.healthy {
-            if en {
-                "Repair env"
-            } else {
-                "Sửa môi trường"
-            }
-            .to_owned()
+            i18n::text(lang, "Repair env", "Sửa môi trường").to_owned()
         } else {
             let est = if item.model.missing_bytes > 0 {
                 format_bytes(item.model.missing_bytes)
             } else {
                 size.to_owned()
             };
-            let prefix = if en { "Needs repair" } else { "Cần sửa" };
+            let prefix = i18n::text(lang, "Needs repair", "Cần sửa");
             if est.is_empty() {
                 prefix.to_owned()
             } else {
@@ -250,7 +278,8 @@ fn choice_from_inspection(item: &EngineInspection, en: bool, wanted: &[EngineId]
     let (preview, detail) = guide.help(lang);
     TtsChoice {
         title: guide.title.into(),
-        detail: inspection_detail(item, &detail, en).into(),
+        languages: guide.language_caption(lang).into(),
+        detail: inspection_detail(item, &detail, lang).into(),
         preview: preview.into(),
         badge: badge.into(),
         selected: !installed && wanted.contains(&item.id),
@@ -269,16 +298,17 @@ fn update(ui: &ModelSetup) {
     ui.set_repair_selected(repair_selected);
 }
 fn apply_inspections(ui: &ModelSetup, items: &[EngineInspection], wanted: &[EngineId]) {
-    let en = ui.get_en();
+    let lang = language(ui);
     ui.set_choices(model(
         items
             .iter()
-            .map(|item| choice_from_inspection(item, en, wanted))
+            .map(|item| choice_from_inspection(item, lang, wanted))
             .collect(),
     ));
     update(ui);
 }
 fn refresh(ui: &ModelSetup, root: &Path, wanted: &[EngineId]) {
+    let lang = language(ui);
     let items: Vec<EngineInspection> = EngineId::ALL
         .into_iter()
         .map(|id| model_install::inspect_fast(root, id))
@@ -294,12 +324,7 @@ fn refresh(ui: &ModelSetup, root: &Path, wanted: &[EngineId]) {
         {
             row.installed = false;
             row.selected = true;
-            row.badge = if ui.get_en() {
-                "Pending verification"
-            } else {
-                "Chờ kiểm tra"
-            }
-            .into();
+            row.badge = i18n::text(lang, "Pending verification", "Chờ kiểm tra").into();
             choices.set_row_data(index, row);
         }
     }
@@ -312,10 +337,8 @@ fn cancel(ui: &ModelSetup, flag: &AtomicBool) {
         ui.set_status(
             if ui.get_guided() {
                 locale::text(&ui.get_locale(), "stopping")
-            } else if ui.get_en() {
-                "Stopping…"
             } else {
-                "Đang dừng…"
+                i18n::text(language(ui), "Stopping…", "Đang dừng…")
             }
             .into(),
         );
@@ -353,7 +376,7 @@ fn finish(
     ui.set_stopping(false);
     // Keep deep inspection results on failure, cancellation and untouched rows.
     // A fast rescan alone must never turn a failed repair into a success.
-    let en = ui.get_en();
+    let lang = language(ui);
     let choices = ui.get_choices();
     for (index, id) in EngineId::ALL.into_iter().enumerate() {
         if ids.contains(&id)
@@ -364,7 +387,7 @@ fn finish(
             })
         {
             let item = model_install::inspect_fast(root, id);
-            choices.set_row_data(index, choice_from_inspection(&item, en, ids));
+            choices.set_row_data(index, choice_from_inspection(&item, lang, ids));
         }
     }
     update(ui);
@@ -401,14 +424,9 @@ fn finish(
         return;
     }
     let text = if pending.is_empty() {
-        if en {
-            "Ready to use."
-        } else {
-            "Đã cài xong."
-        }
-        .to_owned()
+        i18n::text(lang, "Ready to use.", "Đã cài xong.").to_owned()
     } else if stopped {
-        if en { "Stopped." } else { "Đã dừng." }.to_owned()
+        i18n::text(lang, "Stopped.", "Đã dừng.").to_owned()
     } else if let Some(results) = report {
         let names = pending
             .iter()
@@ -423,40 +441,27 @@ fn finish(
         // Keep provider responses, private paths and signed URLs out of the dialog.
         let phase = match step.as_str() {
             "Python" | "PyPI" | "TTS" | "SHA-256" => step.as_str(),
-            "Lock" => {
-                if en {
-                    "Another setup is running"
-                } else {
-                    "Có trình cài đặt khác đang chạy"
-                }
-            }
+            "Lock" => i18n::text(
+                lang,
+                "Another setup is running",
+                "Có trình cài đặt khác đang chạy",
+            ),
             "Not enough free space" => {
-                if en {
-                    "Insufficient disk space"
-                } else {
-                    "Không đủ dung lượng trống"
-                }
+                i18n::text(lang, "Insufficient disk space", "Không đủ dung lượng trống")
             }
-            _ => {
-                if en {
-                    "Download or extraction"
-                } else {
-                    "Tải hoặc giải nén"
-                }
-            }
+            _ => i18n::text(lang, "Download or extraction", "Tải hoặc giải nén"),
         };
-        if en {
-            format!("Could not install {names} ({phase}).")
-        } else {
-            format!("Chưa cài được {names} ({phase}).")
+        {
+            i18n::text(
+                lang,
+                "Could not install {names} ({phase}).",
+                "Chưa cài được {names} ({phase}).",
+            )
+            .replace("{names}", &names)
+            .replace("{phase}", phase)
         }
     } else {
-        if en {
-            "Setup unavailable."
-        } else {
-            "Chưa thể cài."
-        }
-        .to_owned()
+        i18n::text(lang, "Setup unavailable.", "Chưa thể cài.").to_owned()
     };
     ui.set_problem(!pending.is_empty());
     ui.set_status(text.into());
@@ -470,22 +475,15 @@ fn finish_inspect(
 ) {
     ui.set_busy(false);
     ui.set_stopping(false);
-    let en = ui.get_en();
+    let lang = language(ui);
     if stopped {
         ui.set_problem(false);
-        ui.set_status(if en { "Stopped." } else { "Đã dừng." }.into());
+        ui.set_status(i18n::text(lang, "Stopped.", "Đã dừng.").into());
         return;
     }
     let Some(items) = report else {
         ui.set_problem(true);
-        ui.set_status(
-            if en {
-                "Inspection unavailable."
-            } else {
-                "Chưa thể kiểm tra."
-            }
-            .into(),
-        );
+        ui.set_status(i18n::text(lang, "Inspection unavailable.", "Chưa thể kiểm tra.").into());
         return;
     };
     let keep = selected(ui);
@@ -502,45 +500,33 @@ fn finish_inspect(
         .iter()
         .filter(|item| item.health == InstallHealth::NotInstalled)
         .count();
-    if repair_count > 0 {
-        ui.set_problem(true);
-        let text = if explicit {
-            if en {
-                format!(
-                    "Checked {} models: {ready_count} ready, {repair_count} to repair, {missing_count} not installed.",
-                    items.len()
-                )
-            } else {
-                format!(
-                    "Đã kiểm tra {} model: {ready_count} sẵn sàng, {repair_count} cần sửa, {missing_count} chưa cài.",
-                    items.len()
-                )
-            }
-        } else if en {
-            format!("Models needing repair: {repair_count}.")
-        } else {
-            format!("Có {repair_count} model cần sửa.")
-        };
-        ui.set_status(text.into());
-    } else {
-        ui.set_problem(false);
-        let text = if explicit {
-            if en {
-                format!(
-                    "Checked {} models: {ready_count} ready, {missing_count} not installed.",
-                    items.len()
-                )
-            } else {
-                format!(
-                    "Đã kiểm tra {} model: {ready_count} sẵn sàng, {missing_count} chưa cài.",
-                    items.len()
-                )
-            }
-        } else {
-            String::new()
-        };
-        ui.set_status(text.into());
-    }
+    ui.set_problem(repair_count > 0);
+    let template = match (explicit, repair_count > 0) {
+        (true, true) => i18n::text(
+            lang,
+            "Checked {} models: {ready_count} ready, {repair_count} to repair, {missing_count} not installed.",
+            "Đã kiểm tra {} model: {ready_count} sẵn sàng, {repair_count} cần sửa, {missing_count} chưa cài.",
+        ),
+        (true, false) => i18n::text(
+            lang,
+            "Checked {} models: {ready_count} ready, {missing_count} not installed.",
+            "Đã kiểm tra {} model: {ready_count} sẵn sàng, {missing_count} chưa cài.",
+        ),
+        (false, true) => i18n::text(
+            lang,
+            "Models needing repair: {repair_count}.",
+            "Có {repair_count} model cần sửa.",
+        ),
+        (false, false) => "",
+    };
+    ui.set_status(
+        template
+            .replace("{}", &items.len().to_string())
+            .replace("{ready_count}", &ready_count.to_string())
+            .replace("{repair_count}", &repair_count.to_string())
+            .replace("{missing_count}", &missing_count.to_string())
+            .into(),
+    );
 }
 
 fn start_inspect(ui: &ModelSetup, root: &Path, stop: &Arc<AtomicBool>, explicit: bool) {
@@ -550,13 +536,13 @@ fn start_inspect(ui: &ModelSetup, root: &Path, stop: &Arc<AtomicBool>, explicit:
     ui.set_busy(true);
     ui.set_problem(false);
     stop.store(false, Ordering::Release);
-    let en = ui.get_en();
+    let lang = language(ui);
     ui.set_status(
-        if en {
-            "Inspecting local models and environments…"
-        } else {
-            "Đang kiểm tra model và môi trường cục bộ…"
-        }
+        i18n::text(
+            lang,
+            "Inspecting local models and environments…",
+            "Đang kiểm tra model và môi trường cục bộ…",
+        )
         .into(),
     );
     let flag = stop.clone();
@@ -600,8 +586,30 @@ pub fn run(args: Vec<std::ffi::OsString>, from_setup: bool) -> Result<()> {
     if guided.is_some() {
         args.pop();
     }
-    let en = args.last().is_some_and(|s| s == "--en");
-    if en {
+    let explicit = args.last().and_then(|s| s.to_str()).and_then(|s| {
+        if s == "--en" {
+            Some("en")
+        } else if !from_setup {
+            s.strip_prefix("--lang=").and_then(i18n::supported)
+        } else {
+            None
+        }
+    });
+    if explicit.is_some() {
+        args.pop();
+    }
+    // A source-language hint only preselects an optional item in the interactive
+    // picker. It never authorizes an installation or changes the Setup path.
+    let suggested = if !from_setup && args.len() == 1 {
+        args[0]
+            .to_str()
+            .and_then(|arg| arg.strip_prefix("--for-language="))
+            .and_then(i18n::supported)
+            .and_then(super::quick::suggested_install)
+    } else {
+        None
+    };
+    if suggested.is_some() {
         args.pop();
     }
     ensure!(
@@ -615,19 +623,26 @@ pub fn run(args: Vec<std::ffi::OsString>, from_setup: bool) -> Result<()> {
     };
     let root = model_install::root()?;
     let ui = ModelSetup::new()?;
+    let workspace = super::workspace_dir()?;
     ui.set_system_reduced(
-        super::system_reduced_motion() || super::studio::reduce_motion(&super::workspace_dir()?),
+        super::system_reduced_motion() || super::studio::reduce_motion(&workspace),
     );
-    ui.set_en(en);
+    let code = guided
+        .or(explicit)
+        .unwrap_or_else(|| super::studio::interface_language(&workspace));
+    i18n::bind(ui.global::<Locale>(), code);
+    ui.set_locale_font(locale::font(code).into());
+    ui.set_locale(code.into());
     if let Some(code) = guided {
         ui.on_message(move |key| locale::text(code, &key).into());
-        ui.set_locale_font(locale::font(code).into());
-        ui.set_locale(code.into());
         ui.set_guided(true);
     }
     refresh(&ui, &root, &wanted);
     let stop = Arc::new(AtomicBool::new(false));
     connect_choices(&ui);
+    if let Some(index) = EngineId::ALL.iter().position(|id| Some(*id) == suggested) {
+        ui.invoke_toggle(index as i32);
+    }
     let weak = ui.as_weak();
     let flag = stop.clone();
     ui.on_cancel(move || cancel(&weak.unwrap(), &flag));
@@ -794,7 +809,22 @@ fn compact_model_help_fits_window_and_keeps_selection() -> Result<()> {
         assert!(
             row.preview.contains("6–8 GB+ VRAM") && row.detail.starts_with(row.preview.as_str())
         );
-        let trigger = super::tests::info_button(window, "OmniVoice");
+        // The first accessible element with this label is the checkbox.
+        let name = super::tests::info_button(window, "OmniVoice");
+        let center = name.map_to_window(name.geometry().center());
+        window.dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(center.x, center.y),
+        });
+        mock_elapsed_time(std::time::Duration::from_millis(600));
+        assert!(
+            !ui.get_showing_tip(),
+            "Hovering the model name must not show help"
+        );
+        let trigger = super::tests::accessible_item(
+            window,
+            "OmniVoice",
+            Some(i_slint_core::items::AccessibleRole::Button),
+        );
         let center = trigger.map_to_window(trigger.geometry().center());
         window.dispatch_event(WindowEvent::PointerMoved {
             position: slint::LogicalPosition::new(center.x, center.y),
@@ -823,6 +853,24 @@ fn compact_model_help_fits_window_and_keeps_selection() -> Result<()> {
         window.dispatch_event(WindowEvent::KeyPressed {
             text: Key::Escape.into(),
         });
+        assert_eq!(selected(&ui), [EngineId::Kokoro]);
+    }
+    Ok(())
+}
+
+#[test]
+fn model_picker_matches_the_setup_language() -> Result<()> {
+    i_slint_backend_testing::init_no_event_loop();
+    let dir = tempfile::tempdir()?;
+    let ui = ModelSetup::new()?;
+    for code in locale::CODES {
+        i18n::bind(ui.global::<Locale>(), code);
+        refresh(&ui, dir.path(), &[EngineId::Kokoro]);
+        for (i, guide) in locale::MODELS.iter().enumerate() {
+            let row = ui.get_choices().row_data(i).unwrap();
+            assert_eq!(row.preview.as_str(), guide.help(code).0);
+            assert!(row.detail.starts_with(row.preview.as_str()));
+        }
         assert_eq!(selected(&ui), [EngineId::Kokoro]);
     }
     Ok(())

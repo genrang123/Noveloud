@@ -32,6 +32,7 @@ pub(super) struct Tray {
 
 enum Command {
     Status(String),
+    MenuLabels(&'static str, &'static str),
     Stop,
     #[cfg(test)]
     Inspect(mpsc::Sender<Snapshot>),
@@ -39,6 +40,7 @@ enum Command {
 
 #[cfg(test)]
 struct Snapshot {
+    labels: (&'static str, &'static str),
     tooltip: [u16; 128],
     state: u32,
     flags: u32,
@@ -86,6 +88,10 @@ impl Tray {
         }
     }
 
+    pub(super) fn set_menu_labels(&self, open: &'static str, quit: &'static str) {
+        self.send(Command::MenuLabels(open, quit));
+    }
+
     pub(super) fn status(&self, text: &str) {
         self.send(Command::Status(text.to_owned()));
     }
@@ -117,7 +123,7 @@ struct State {
     added: Cell<bool>,
     stopping: Cell<bool>,
     taskbar_created: u32,
-    en: bool,
+    labels: Cell<(&'static str, &'static str)>,
     handle: Box<dyn Fn(Action) + Send>,
     commands: mpsc::Receiver<Command>,
 }
@@ -159,6 +165,7 @@ impl State {
     fn commands(&self) {
         while let Ok(command) = self.commands.try_recv() {
             match command {
+                Command::MenuLabels(open, quit) => self.labels.set((open, quit)),
                 Command::Status(text) => {
                     let mut data = self.data.get();
                     data.szTip = tooltip(&text);
@@ -182,6 +189,7 @@ impl State {
                     let data = self.data.get();
                     if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0 {
                         let _ = reply.send(Snapshot {
+                            labels: self.labels.get(),
                             tooltip: data.szTip,
                             state: data.dwState,
                             flags: data.uFlags,
@@ -200,12 +208,9 @@ impl State {
             if menu.is_null() {
                 return;
             }
-            let show = wide(if self.en {
-                "Open Studio"
-            } else {
-                "Mở Studio"
-            });
-            let quit = wide(if self.en { "Quit" } else { "Thoát" });
+            let (open, quit) = self.labels.get();
+            let show = wide(open);
+            let quit = wide(quit);
             if AppendMenuW(menu, MF_STRING, SHOW, show.as_ptr()) == 0
                 || AppendMenuW(menu, MF_STRING, QUIT, quit.as_ptr()) == 0
             {
@@ -367,7 +372,11 @@ fn run(
         added: Cell::new(false),
         stopping: Cell::new(false),
         taskbar_created: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
-        en,
+        labels: Cell::new(if en {
+            ("Open Studio", "Quit")
+        } else {
+            ("Mở Studio", "Thoát")
+        }),
         handle,
         commands,
     });
@@ -439,10 +448,12 @@ mod tests {
         let hwnd = tray.hwnd as HWND;
         assert_ne!(unsafe { IsWindow(hwnd) }, 0);
         assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
+        tray.set_menu_labels("Studio を表示", "終了");
         tray.status("Đang đọc 日本語 🎧");
         let (reply, received) = mpsc::channel();
         tray.send(Command::Inspect(reply));
         let data = received.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(data.labels, ("Studio を表示", "終了"));
         assert_eq!(data.tooltip, tooltip("Đang đọc 日本語 🎧"));
         assert_eq!(data.state & NIS_HIDDEN, NIS_HIDDEN);
         assert_eq!(data.flags & NIF_INFO, 0);

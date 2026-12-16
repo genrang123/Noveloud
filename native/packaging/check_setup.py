@@ -1,11 +1,11 @@
 """Windows Slint → private Inno → harmless argument recorder. No product installation."""
 
 import ctypes as ct
-from ctypes import wintypes as wt
-from pathlib import Path
 import subprocess
 import tempfile
 import time
+from ctypes import wintypes as wt
+from pathlib import Path
 
 from PIL import ImageGrab
 
@@ -175,6 +175,7 @@ Source: "{recorder}"; DestDir: "{{tmp}}"; Flags: ignoreversion
             recorder,
             "-Destination",
             folder / "mock.exe",
+            "-Fixture",
         ],
         check=True,
     )
@@ -235,14 +236,14 @@ if ($link.TargetPath -ne (Resolve-Path -LiteralPath './Noveloud.exe').Path -or
 
 
 def journey(folder, lang):
-    en = lang == "en"
+    en = lang in ("en", "app-only")
     received = folder / "received"
     args = folder / "params.txt"
     received.unlink(missing_ok=True)
     args.unlink(missing_ok=True)
     for flag in ("fail", "cancel", "paused", "progress", "answered"):
         (folder / flag).unlink(missing_ok=True)
-    if en:
+    if lang == "en":
         (folder / "fail").touch()
     elif lang == "vi":
         (folder / "cancel").touch()
@@ -278,7 +279,17 @@ def journey(folder, lang):
         if lang == "vi":
             click(370, 386)
         click(740, 560)
-        click(740, 560)
+        if lang == "app-only":
+            click(740, 560)  # Continue with an empty selection.
+            click(740, 560)  # Install the recorder only.
+            wait_for(lambda: received.exists() and received.stat().st_size)
+            assert received.read_text() == "en-0-1"
+            check_desktop(folder, True)
+            time.sleep(1)
+            click(740, 560)
+            assert process.wait(timeout=10) == 0 and not args.exists()
+            print("PASS interactive app-only, no TTS worker", flush=True)
+            return
         click(366, 166)
         click(366, 286 if en else 346)
         # Opening the guide must not affect the model mask received by Inno.
@@ -432,6 +443,7 @@ def check_custom_root(folder):
                     f"/DIR={root}",
                     *extra,
                 ],
+                check=False,
                 timeout=20,
             )
             assert (result.returncode == 0) == success and received.is_file() == success
@@ -492,7 +504,7 @@ def main():
     check_desktop(folder, False)
     print("PASS silent", flush=True)
     check_custom_root(folder)
-    for lang in ("vi", "en", "ja"):
+    for lang in ("app-only", "vi", "en", "ja"):
         journey(folder, lang)
 
 

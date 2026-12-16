@@ -1,3 +1,4 @@
+import { Locale } from "locale.slint";
 import { ListView, LineEdit } from "std-widgets.slint";
 import { Sk, Spring } from "sakuga.slint";
 
@@ -9,9 +10,10 @@ export component ComboBox inherits FocusScope {
     in property <string> label;
     in property <string> placeholder;
     in property <bool> controlled;
+    in property <string> short-label;
     callback selected(string);
     callback picked(int);
-    min-width: 80px; preferred-width: 168px; horizontal-stretch: 1;
+    min-width: short-label == "" ? 80px : 44px; preferred-width: short-label == "" ? 168px : 44px; horizontal-stretch: 1;
     height: 39px;
     private property <bool> available: self.enabled && model.length > 0;
     private property <bool> expanded;
@@ -70,9 +72,10 @@ export component ComboBox inherits FocusScope {
         border-color: root.has-focus || root.expanded ? Sk.violet : Sk.line;
         border-radius: 8px; border-width: root.has-focus || root.expanded ? 2px : 1px;
         background: root.expanded ? #f5f3ff : hit.has-hover ? Sk.paper : white;
-        Text { text: root.value; color: Sk.ink; font-size: 13.5px; font-weight: 600;
-            x: 11px; width: max(0px, parent.width - 40px); vertical-alignment: center; overflow: elide; }
-        Path { x: parent.width - 25px; width: 13px; height: 9px * spring.value; y: (parent.height - self.height) / 2;
+        Text { text: root.short-label != "" ? root.short-label : root.value; color: Sk.ink; font-size: 13.5px; font-weight: 600;
+            horizontal-alignment: root.short-label == "" ? left : center;
+            x: root.short-label == "" ? 11px : 0px; width: root.short-label == "" ? max(0px, parent.width - 40px) : parent.width; vertical-alignment: center; overflow: elide; }
+        if root.short-label == "": Path { x: parent.width - 25px; width: 13px; height: 9px * spring.value; y: (parent.height - self.height) / 2;
             viewbox-width: 14; viewbox-height: 9; commands: root.expanded ? "M1 7 L7 1 L13 7" : "M1 1 L7 7 L13 1"; stroke: Sk.muted; stroke-width: 2px; }
     }
     hit := TouchArea { enabled: root.available; mouse-cursor: pointer; clicked => { root.open(); } }
@@ -120,7 +123,7 @@ export component ComboBox inherits FocusScope {
                 query := LineEdit {
                     visible: root.searchable; enabled: root.searchable;
                     x: 7px; y: 6px; width: parent.width - 14px; height: 34px;
-                    placeholder-text: Sk.english ? "Search" : "Tìm kiếm";
+                    placeholder-text: Sk.english ? "Search" : Locale.t("Search", "Tìm kiếm");
                     accessible-label: self.placeholder-text + " · " + root.label;
                     changed has-focus => { root.expanded = menu.has-focus || self.has-focus; }
                     edited(s) => { menu.move(0); }
@@ -174,7 +177,7 @@ export component ComboBox inherits FocusScope {
                 if menu.count == 0: Text {
                     x: list.x; y: list.y; width: list.width; height: list.height; color: Sk.muted;
                     horizontal-alignment: center; vertical-alignment: center;
-                    text: Sk.english ? "No matches" : "Không tìm thấy";
+                    text: Sk.english ? "No matches" : Locale.t("No matches", "Không tìm thấy");
                 }
             }
         }

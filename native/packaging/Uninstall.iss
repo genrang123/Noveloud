@@ -18,7 +18,7 @@ begin
   end;
   if (SetupLease = nil) or not SafeParents(Root + '\models') then exit;
   { Do not delete the v1 root, the voices tree, arbitrary model directories,
-    other versions, or external Python and WebApp installations. }
+    other versions, or other applications and their Python installations. }
   Names := ['models\OmniVoice', 'models\Kokoro', 'models\eSpeakNG',
             'models\Supertonic3', 'models\models--pnnbao-ump--VieNeu-TTS-v3-Turbo',
             'models\models--OpenMOSS-Team--MOSS-Audio-Tokenizer-Nano-ONNX',

@@ -108,7 +108,12 @@ fn current_sid() -> Result<String> {
 /// Fixed local pipe name derived from the Windows token SID, never from caller paths.
 pub fn pipe_name() -> Result<String> {
     Ok(format!(
-        r"\\.\pipe\StoryAudiobook.Native.MCP.v1.{}",
+        r"\\.\pipe\StoryAudiobook.Native.MCP.v1.{}{}",
+        if option_env!("NOVELOUD_DEV_DATA").is_some() {
+            "dev."
+        } else {
+            ""
+        },
         current_sid()?
     ))
 }

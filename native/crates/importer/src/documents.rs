@@ -83,6 +83,7 @@ pub(super) fn parse_bytes(bytes: &[u8], ext: &str) -> Result<ParsedBook> {
         paragraphs(content, ext, &mut parts, 0)?;
     }
     Ok(ParsedBook {
+        author: None,
         chapters: parts.finish()?,
         title,
         cover: None,

@@ -6,6 +6,11 @@ $nativeRoot = Split-Path -Parent $PSScriptRoot
 $root = Join-Path $nativeRoot ('target/packaging/tests-' + [guid]::NewGuid().ToString('N'))
 [void](New-Item -ItemType Directory -Path $root)
 $script:checks = 0
+$exe = Join-Path $nativeRoot 'target/release/story-audiobook-native.exe'
+Assert-X64Executable $exe
+$info = (Get-Item -LiteralPath $exe).VersionInfo
+$releaseVersion = $info.FileVersionRaw.ToString()
+$releaseName = $info.ProductVersion
 function Check([bool]$Condition, [string]$Message) {
     if (-not $Condition) { throw "FAIL: $Message" }
     $script:checks++
@@ -38,7 +43,7 @@ Write-Utf8 (Join-Path $texts 'LicenseRef-Example.md') 'Additional terms fixture'
 Write-Utf8 (Join-Path $texts 'unrelated.exe') 'Ignored fixture'
 $metadata = @{
     packages = @(
-        @{ id = 'app'; name = 'story-audiobook-native'; version = '0.1.0-alpha.1'; manifest_path = "$crate/Cargo.toml"; source = $null; license = $null; license_file = $null; repository = $null },
+        @{ id = 'app'; name = 'story-audiobook-native'; version = $releaseName; manifest_path = "$crate/Cargo.toml"; source = $null; license = $null; license_file = $null; repository = $null },
         @{ id = 'lib'; name = 'fixture-library'; version = '1.0.0'; manifest_path = "$crate/Cargo.toml"; source = 'registry+fixture'; license = 'MIT'; license_file = $null; repository = 'https://example.invalid/fixture' },
         @{ id = 'dev'; name = 'fixture-dev-only'; version = '1.0.0'; manifest_path = "$crate/Cargo.toml"; source = 'registry+fixture'; license = 'MIT'; license_file = $null; repository = $null }
     )
@@ -83,9 +88,6 @@ $pinned = (Get-Content -LiteralPath "$root/pinned-licenses/inventory.json" -Raw 
 Check ($pinned.upstreamRevision -ceq $pin.revision -and $pinned.reviewRequired) 'Retain review for repository-level terms'
 Check ((Get-Sha256 "$root/pinned-licenses/taffy-0.15.1/upstream/LICENSE") -ieq $pin.files[0].sha256) 'Preserve upstream license bytes'
 
-$exe = Join-Path $nativeRoot 'target/release/story-audiobook-native.exe'
-Assert-X64Executable $exe
-$info = (Get-Item -LiteralPath $exe).VersionInfo
 Check ($info.ProductName -ceq 'Noveloud' -and $info.OriginalFilename -ceq 'Noveloud.exe') 'Studio resources match the packaged Noveloud executable'
 Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'Noveloud.exe')
 Copy-Item -LiteralPath (Join-Path $nativeRoot 'target/release/reader-mcp.exe') -Destination (Join-Path $payload 'reader-mcp.exe')
@@ -94,7 +96,7 @@ foreach ($name in @('INTERNAL-PREVIEW.txt', 'LICENSE-REVIEW.md')) {
 }
 $manifest = [ordered]@{
     schema = 1; channel = 'internal-preview'; publicReleaseAllowed = $false
-    appVersion = '0.1.0-alpha.1'; packageVersion = '0.1.0.1'
+    appVersion = $releaseName; packageVersion = $releaseVersion
     testFixtureOnly = $true
     files = @(foreach ($name in Get-RelativeNames $payload) {
         $path = Join-Path $payload $name
@@ -103,7 +105,7 @@ $manifest = [ordered]@{
 }
 Write-Utf8 (Join-Path $payload 'package-manifest.json') ($manifest | ConvertTo-Json -Depth 12)
 $null = Assert-Payload $payload
-$zip1 = Join-Path $root 'Noveloud-0.1.0-alpha.1-internal-portable.zip'
+$zip1 = Join-Path $root "Noveloud-$releaseName-internal-portable.zip"
 $zip2 = Join-Path $root 'second.zip'
 New-ReproducibleZip $payload $zip1
 # Timestamp changes do not alter the ZIP, nor do payload folder absolute paths.
@@ -177,9 +179,9 @@ if ($CompileInstaller) {
     $codes = @($translations.PSObject.Properties.Name)
     Check ($scriptText.Contains('AppName=Noveloud') -and $scriptText.Contains('Name: "{autodesktop}\Noveloud"; Filename: "{app}\Noveloud.exe"') -and $scriptText.Contains("''story-audiobook-native.exe'' OR Name = ''Noveloud.exe''")) 'Noveloud shortcuts and both generations of Studio process guards'
     Check ($codes.Count -eq 14 -and $codes[0] -eq 'en' -and $scriptText.Contains(',' + ($codes -join ',') + ',')) 'Inno accepts the same 14 languages as Setup'
-    Check ($scriptText -notmatch 'InfoBeforeFile=' -and $ui.Contains('root.t("later")') -and $translations.en.later.Contains('add more models later')) 'Brief localized model notice without the full manual'
+    Check ($scriptText -notmatch 'InfoBeforeFile=' -and $ui.Contains('"optional_models"') -and $translations.en.optional_models.Contains('optional')) 'Brief localized model notice without the full manual'
     Check ($scriptText -match '(?m)^UsePreviousLanguage=no' -and $scriptText -match '(?m)^ShowLanguageDialog=no') 'Disable Inno language preselection and previous-language reuse'
-    Check ($ui.Contains('current-index <=> root.language') -and $ui.Contains('property <int> language: 0') -and $ui.Contains('root.count > 0') -and $scriptText.Contains('Result := WizardSilent and')) 'Language and model selections belong to the Slint launcher'
+    Check ($ui.Contains('current-index <=> root.language') -and $ui.Contains('property <int> language: 0') -and !$ui.Contains('root.count > 0') -and $ui.Contains('root.t("no_models")') -and $scriptText.Contains('Result := WizardSilent and')) 'Language and model selections belong to the Slint launcher'
     Check ($scriptText.Contains('Name: "{code:ShortcutFolder}\Uninstall"; Filename: "{uninstallexe}"') -and $scriptText.Contains('Name: "{group}\Uninstall Noveloud"; Filename: "{uninstallexe}"')) 'Both uninstall shortcuts use the registered Inno uninstaller'
     $location = Get-Content -Raw -Encoding UTF8 -LiteralPath "$PSScriptRoot/DataRoot.iss"
     Check ($scriptText.Contains('#include "Uninstall.iss"') -and $scriptText.Contains('#include "DataRoot.iss"') -and $location.Contains("PinnedRuntime := Root + '\TTS\v1'") -and $location.Contains('DataMarker(Root)') -and $scriptText -notmatch '(?i)\[UninstallDelete\]') 'TTS uninstall scope uses only the validated managed subtree'
@@ -226,9 +228,9 @@ end;
     Check ($choiceTest.WaitForExit(30000) -and $choiceTest.ExitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $root 'checked.txt'))) 'Inno model choices and silent mode'
     $removal = Join-Path $root 'wizard.exe'
     & "$PSScriptRoot/New-RemovalWizard.ps1" -Destination $removal
-    & $compiler "/DRemovalWizard=$removal" "/DPayloadDir=$payload" "/DOutputDir=$root" '/DAppVersion=0.1.0-alpha.1' '/DPackageVersion=0.1.0.1' "$PSScriptRoot/StoryAudiobook.iss"
+    & $compiler "/DRemovalWizard=$removal" "/DPayloadDir=$payload" "/DOutputDir=$root" "/DAppVersion=$releaseName" "/DPackageVersion=$releaseVersion" "$PSScriptRoot/StoryAudiobook.iss"
     Check ($LASTEXITCODE -eq 0) 'Inno installer compiles'
-    $setup = Join-Path $root 'Noveloud-0.1.0-alpha.1-internal-setup.exe'
+    $setup = Join-Path $root "Noveloud-$releaseName-internal-setup.exe"
     & "$PSScriptRoot/New-Setup.ps1" -Engine (Join-Path $root 'install.exe') -Studio $exe -Destination $setup
     Assert-X64Executable $setup
     Check ((Get-AuthenticodeSignature -LiteralPath $setup).Status -eq 'NotSigned') 'Test installer is unsigned as documented'
@@ -238,7 +240,7 @@ end;
     $signatureRejection = ''
     try {
         & "$PSScriptRoot/Test-Update.ps1" -Candidate $setup -ExpectedSha256 (Get-Sha256 $setup) `
-            -ExpectedSignerThumbprint ('b' * 40) -CurrentVersion '0.1.0.0' -CandidateVersion '0.1.0.1' -ApplicationIdle
+            -ExpectedSignerThumbprint ('b' * 40) -CurrentVersion '0.1.0.0' -CandidateVersion $releaseVersion -ApplicationIdle
     } catch { $signatureRejection = $_.Exception.Message }
     Check ($signatureRejection -like '*Authenticode signature is not valid*') 'Real generated setup rejected specifically by signature gate'
     Write-Output 'Compiled test installer uses a fixture license inventory. Do not distribute it.'
@@ -249,6 +251,8 @@ $fixtureMetadataJson = Get-Content -LiteralPath $metadataPath -Raw
 $fixtureBuildName = 'tests-build-' + [guid]::NewGuid().ToString('N')
 function cargo { $global:LASTEXITCODE = 0; $fixtureMetadataJson }
 try {
+    Reject { & "$PSScriptRoot/Build-Packages.ps1" -OutputName ('m6-internal-0-test-' + [guid]::NewGuid().ToString('N')) -SkipInstaller } 'Reject numbered release without matching alpha revision'
+    Reject { & "$PSScriptRoot/Build-Packages.ps1" -OutputName ($fixtureBuildName + '-invalid') -PackageVersion '0.0.0.0' -SkipInstaller } 'Reject different package and executable revisions'
     & "$PSScriptRoot/Build-Packages.ps1" -OutputName $fixtureBuildName -SkipInstaller
 } finally { Remove-Item Function:cargo }
 $fixtureBuildRoot = Join-Path $nativeRoot "target/packaging/$fixtureBuildName"

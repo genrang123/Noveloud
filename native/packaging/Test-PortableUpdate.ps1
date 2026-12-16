@@ -305,19 +305,21 @@ try {
             $p = Join-Path $realStage $n
             [ordered]@{ path = $n; size = (Get-Item -LiteralPath $p).Length; sha256 = Get-Sha256 $p }
         })
+        $info = (Get-Item -LiteralPath $realExe).VersionInfo
+        $actual = $info.FileVersionRaw.ToString()
+        $actualApp = $info.ProductVersion
         $realManifest = [ordered]@{
-            schema = 1; appVersion = '0.1.0-alpha.2'; packageVersion = '0.1.0.1'; channel = 'internal-preview'
+            schema = 1; appVersion = $actualApp; packageVersion = $actual; channel = 'internal-preview'
             publicReleaseAllowed = $false; target = 'x86_64-pc-windows-gnu'; testFixtureOnly = $true; files = $realFiles
         }
-        # Note: realExe FileVersionRaw is 0.1.0.1; test upgrading 0.1.0.0 -> 0.1.0.1 to prove Authenticode specifically blocks it.
         Write-Utf8 (Join-Path $realStage 'package-manifest.json') (($realManifest | ConvertTo-Json -Depth 10) + "`n")
         $realZip = Join-Path $bundlesDir 'real-unsigned.zip'
         New-ReproducibleZip $realStage $realZip
         $realZipSha = Get-Sha256 $realZip
         $realManSha = Get-Sha256 (Join-Path $realStage 'package-manifest.json')
         $realCanon = (@(
-            'story-audiobook-portable-release-v1', 'channel=internal-preview', 'appVersion=0.1.0-alpha.2',
-            'packageVersion=0.1.0.1', 'target=x86_64-pc-windows-gnu', "zipSha256=$realZipSha",
+            'story-audiobook-portable-release-v1', 'channel=internal-preview', "appVersion=$actualApp",
+            "packageVersion=$actual", 'target=x86_64-pc-windows-gnu', "zipSha256=$realZipSha",
             "manifestSha256=$realManSha", "signerThumbprint=$($signerA.Thumbprint.ToUpperInvariant())"
         ) -join "`n") + "`n"
         $realSigBytes = $signerA.Rsa.SignData([Text.Encoding]::UTF8.GetBytes($realCanon), [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
@@ -325,7 +327,7 @@ try {
         Write-Utf8 $realSig (([ordered]@{
             schema = 1; algorithm = 'RSA-SHA256'; signerThumbprint = $signerA.Thumbprint.ToUpperInvariant()
             payload = [ordered]@{
-                schema = 1; channel = 'internal-preview'; appVersion = '0.1.0-alpha.2'; packageVersion = '0.1.0.1'
+                schema = 1; channel = 'internal-preview'; appVersion = $actualApp; packageVersion = $actual
                 target = 'x86_64-pc-windows-gnu'; zipSha256 = $realZipSha; manifestSha256 = $realManSha
             }
             signatureBase64 = [Convert]::ToBase64String($realSigBytes)
@@ -337,7 +339,7 @@ try {
         Reject {
             & $updateScript -InstallRoot $v0Install -CandidateZip $realZip -ReleaseSignaturePath $realSig `
                 -TrustedCertificatePath $signerA.CertPath -ExpectedZipSha256 $realZipSha `
-                -ExpectedSignerThumbprint $signerA.Thumbprint -CurrentVersion '0.1.0.0' -CandidateVersion '0.1.0.1' `
+                -ExpectedSignerThumbprint $signerA.Thumbprint -CurrentVersion '0.1.0.0' -CandidateVersion $actual `
                 -MaintenanceRoot $maintRoot -ApplicationIdle
         } '*Authenticode signature is not valid*' 'Real unsigned Noveloud.exe rejected by Authenticode gate'
     }

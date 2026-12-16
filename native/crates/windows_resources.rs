@@ -1,17 +1,26 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
-pub fn windows_resources(binary: &str, description: &str) {
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let revision = env!("CARGO_PKG_VERSION_PRE")
-        .strip_prefix("alpha.")
-        .unwrap_or("65535");
-    let version = format!(
+pub fn package_version() -> String {
+    let revision = match env!("CARGO_PKG_VERSION_PRE") {
+        "" => u16::MAX,
+        pre => pre
+            .strip_prefix("alpha.")
+            .and_then(|n| n.parse::<u16>().ok())
+            .filter(|n| *n < u16::MAX)
+            .expect("Use alpha.0 through alpha.65534"),
+    };
+    format!(
         "{}.{}.{}.{}",
         env!("CARGO_PKG_VERSION_MAJOR"),
         env!("CARGO_PKG_VERSION_MINOR"),
         env!("CARGO_PKG_VERSION_PATCH"),
         revision
-    );
+    )
+}
+
+pub fn windows_resources(binary: &str, description: &str) {
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let version = package_version();
     let rc = include_str!("app/windows.rc")
         .replace("APP_BINARY", binary)
         .replace("APP_DESCRIPTION", description)

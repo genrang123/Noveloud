@@ -19,6 +19,7 @@ fn harness_with_book() -> Result<(Studio, Reader, mpsc::Receiver<Event>, tempfil
     };
     let (audio, _status) = mpsc::channel();
     let mut state = Reader {
+        shelf: Default::default(),
         studio: studio::StudioState::init(&ui, &tx, root.clone()),
         demo: false,
         tx: tx.clone(),
@@ -555,7 +556,10 @@ fn mcp_run_project_requires_studio_confirmation_and_revalidates_approval() -> Re
             |ui, _| !ui.get_mcp_request().is_empty()
         ));
         assert!(ui.get_mcp_request().contains("MCP request"));
-        assert!(ui.get_mcp_request().contains("no AI"));
+        assert!(
+            ui.get_mcp_request()
+                .contains("Local only. No AI or paid API calls. Approve once to start.")
+        );
         state.handle(&ui, Event::Operation("mcp-deny".into()));
         handle.join().unwrap()
     });

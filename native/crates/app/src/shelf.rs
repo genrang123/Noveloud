@@ -1,0 +1,407 @@
+use super::*;
+use anyhow::Context;
+use rusqlite::{Connection, params};
+use slint::{Image, Model, Rgb8Pixel, SharedPixelBuffer};
+use std::{io::Cursor, path::Path, time::Instant};
+
+#[derive(Default, Clone, PartialEq)]
+struct Place {
+    chapter: i64,
+    edition: String,
+    milliseconds: u64,
+    audio: String,
+    scroll: f32,
+    recent: i64,
+}
+
+impl Place {
+    fn selected(&self, book: &Book) -> Option<(usize, usize)> {
+        Some((
+            book.chapters.iter().position(|c| c.id == self.chapter)?,
+            book.languages.iter().position(|l| l == &self.edition)?,
+        ))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Shelf {
+    db: Option<PathBuf>,
+    places: Vec<Place>,
+    last: Option<Instant>,
+    active: Option<(usize, Place)>,
+    cancel: Arc<AtomicBool>,
+    scanning: Option<Vec<String>>,
+}
+
+impl Drop for Shelf {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+impl Shelf {
+    pub fn open(root: &Path) -> Result<Self> {
+        std::fs::create_dir_all(root)?;
+        let db = Connection::open(root.join("reading.sqlite3"))?;
+        db.busy_timeout(Duration::from_millis(80))?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS reading(
+            book TEXT PRIMARY KEY, chapter INTEGER NOT NULL, edition TEXT NOT NULL,
+            milliseconds INTEGER NOT NULL, audio TEXT NOT NULL, scroll REAL NOT NULL, recent INTEGER NOT NULL)")?;
+        let mut shelf = Self::default();
+        // A live SQLite writer prevents the Windows snapshot guard from opening this file.
+        shelf.db = Some(root.join("reading.sqlite3"));
+        Ok(shelf)
+    }
+    pub fn invalidate(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        self.scanning = None;
+    }
+    pub fn clear(&mut self, ui: &Studio) {
+        self.cancel.store(true, Ordering::Release);
+        self.scanning = None;
+        self.places.clear();
+        self.active = None;
+        ui.set_shelf_order(Default::default());
+        ui.set_shelf_items(Default::default());
+        ui.set_library_state(1);
+    }
+    fn read(db: &Connection, book: &Book) -> Option<Place> {
+        let place = db
+            .query_row(
+                "SELECT chapter,edition,milliseconds,audio,scroll,recent FROM reading WHERE book=?",
+                [book.cache_id(0)],
+                |r| {
+                    Ok(Place {
+                        chapter: r.get(0)?,
+                        edition: r.get(1)?,
+                        milliseconds: r.get::<_, i64>(2)?.max(0) as u64,
+                        audio: r.get(3)?,
+                        scroll: r.get(4)?,
+                        recent: r.get(5)?,
+                    })
+                },
+            )
+            .ok()?;
+        place.selected(book)?;
+        Some(place)
+    }
+    pub fn populate(&mut self, ui: &Studio, books: &[Arc<Book>]) -> usize {
+        let db = self.db.as_ref().and_then(|path| {
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
+        });
+        if let Some(db) = &db {
+            let _ = db.busy_timeout(Duration::ZERO);
+        }
+        self.places = books
+            .iter()
+            .map(|b| {
+                db.as_ref()
+                    .and_then(|db| Self::read(db, b))
+                    .unwrap_or_default()
+            })
+            .collect();
+        let cards = books
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let mut c = ShelfItem {
+                    title: b.title.clone().into(),
+                    author: b.author.as_deref().unwrap_or_default().into(),
+                    number: i as i32,
+                    run: b.run.to_string().into(),
+                    chapters: b.chapters.len() as i32,
+                    translated: -1,
+                    recorded: -1,
+                    ..Default::default()
+                };
+                self.describe(&mut c, b);
+                c
+            })
+            .collect();
+        ui.set_shelf_items(model(cards));
+        self.places
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, p)| p.recent)
+            .filter(|(_, p)| p.recent > 0)
+            .map_or(0, |(i, _)| i)
+    }
+    fn describe(&self, c: &mut ShelfItem, book: &Book) {
+        let place = &self.places[c.number as usize];
+        let (index, edition) = place.selected(book).unwrap_or_default();
+        c.edition = book.languages[edition].to_uppercase().into();
+        c.started = place.recent > 0;
+        c.fraction = place.scroll.clamp(0., 1.);
+        c.chapter = (index + 1).min(book.chapters.len()) as i32;
+        c.subtitle = book
+            .chapters
+            .get(index)
+            .map(|v| v.title.clone().into())
+            .unwrap_or_default();
+        c.elapsed = if place.milliseconds > 0 {
+            clock(Duration::from_millis(place.milliseconds)).into()
+        } else {
+            Default::default()
+        };
+    }
+    pub fn restore(&self, index: usize, book: &Book) -> Option<(usize, usize)> {
+        self.places.get(index)?.selected(book)
+    }
+    pub fn begin(&mut self, index: usize, chapter: i64, edition: &str) -> f32 {
+        let mut p = self
+            .places
+            .get(index)
+            .filter(|p| p.chapter == chapter && p.edition == edition)
+            .cloned()
+            .unwrap_or_default();
+        p.chapter = chapter;
+        p.edition = edition.to_string();
+        let scroll = p.scroll.clamp(0., 1.);
+        self.active = Some((index, p));
+        scroll
+    }
+    pub fn audio(&mut self, ui: &Studio, track: &Track) -> Option<Duration> {
+        let (_, p) = self.active.as_mut()?;
+        let valid = p.audio == track.identity;
+        p.audio.clone_from(&track.identity);
+        let time = Duration::from_millis(p.milliseconds);
+        if !time.is_zero() && (!valid || time >= track.timeline.duration()) {
+            p.milliseconds = 0;
+            p.scroll = 0.;
+            ui.invoke_restore_scroll(0.);
+            if !valid {
+                ui.set_warning(tr(
+                    ui,
+                    "Bản thu đã thay đổi. Hãy nghe lại từ đầu.",
+                    "The recording changed. Play from the beginning.",
+                ));
+            }
+            return None;
+        }
+        (!time.is_zero()).then_some(time)
+    }
+    pub fn save(
+        &mut self,
+        ui: &Studio,
+        books: &[Arc<Book>],
+        position: Duration,
+        force: bool,
+    ) -> Result<()> {
+        if !force
+            && self
+                .last
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+        {
+            return Ok(());
+        }
+        self.last = Some(Instant::now());
+        let Some((i, p)) = &mut self.active else {
+            return Ok(());
+        };
+        let i = *i;
+        let Some((db, b)) = self.db.as_ref().zip(books.get(i)) else {
+            return Ok(());
+        };
+        if ui.get_playable() {
+            p.milliseconds = position.as_millis() as u64;
+        }
+        if !ui.get_continuous()
+            && ui.get_panel() == 0
+            && !ui.get_full_player()
+            && !ui.get_editing()
+            && ui.get_readable()
+        {
+            p.scroll = ui.get_read_scroll();
+        }
+        if p == &self.places[i] || (ui.get_panel() != 0 && p.recent == 0 && position.is_zero()) {
+            return Ok(());
+        }
+        let db = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        db.busy_timeout(Duration::from_millis(80))?;
+        let recent=db.query_row("INSERT OR REPLACE INTO reading VALUES(?,?,?,?,?,?,(SELECT coalesce(max(recent),0)+1 FROM reading)) RETURNING recent",params![b.cache_id(0),p.chapter,p.edition,p.milliseconds as i64,p.audio,p.scroll],|r|r.get(0))?;
+        p.recent = recent;
+        self.places[i] = p.clone();
+        if let Some(mut c) = ui.get_shelf_items().row_data(i) {
+            let old = c.edition.clone();
+            self.describe(&mut c, b);
+            if ui.get_playable() && !position.is_zero() {
+                c.fraction = ui.get_position().clamp(0., 1.);
+            }
+            if old != c.edition {
+                self.scanning = None;
+                self.cancel.store(true, Ordering::Release);
+                c.translated = -1;
+                c.recorded = -1;
+                c.length = Default::default();
+            }
+            ui.get_shelf_items().set_row_data(i, c);
+        }
+        Ok(())
+    }
+    pub fn scan(&mut self, ui: &Studio, books: &[Arc<Book>], tx: Dispatcher, root: PathBuf) {
+        let editions = books
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b.languages[self.restore(i, b).unwrap_or_default().1].clone())
+            .collect::<Vec<_>>();
+        let mut order: Vec<_> = (0..books.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(self.places[i].recent));
+        ui.set_shelf_order(model(order.iter().map(|&i| i as i32).collect()));
+        if self.scanning.as_ref() == Some(&editions) {
+            return;
+        }
+        self.scanning = Some(editions.clone());
+        self.cancel.store(true, Ordering::Release);
+        self.cancel = Arc::default();
+        let cancel = self.cancel.clone();
+        let books = books.to_vec();
+        thread::spawn(move || {
+            for &i in &order {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Some(cover) = thumbnail(&books[i]) {
+                    tx.send(Event::Shelf(cancel.clone(), i, Detail::Cover(cover)));
+                }
+            }
+            for i in order {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let result = measure(&books[i], &editions[i], &root, &cancel);
+                tx.send(Event::Shelf(cancel.clone(), i, Detail::Stats(result.ok())));
+            }
+        });
+    }
+    pub fn apply(&self, ui: &Studio, cancel: &Arc<AtomicBool>, i: usize, detail: Detail) {
+        if cancel.load(Ordering::Acquire) || !Arc::ptr_eq(cancel, &self.cancel) {
+            return;
+        }
+        let Some(mut c) = ui.get_shelf_items().row_data(i) else {
+            return;
+        };
+        match detail {
+            Detail::Cover(rgb) => {
+                c.cover = Image::from_rgb8(SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(
+                    rgb.as_raw(),
+                    rgb.width(),
+                    rgb.height(),
+                ));
+                c.has_cover = true;
+            }
+            Detail::Stats(Some((translated, recorded, length))) => {
+                c.translated = translated;
+                c.recorded = recorded;
+                c.length = if length.is_zero() {
+                    Default::default()
+                } else {
+                    clock(length).into()
+                };
+            }
+            Detail::Stats(None) => {
+                c.recorded = -2;
+                c.translated = -2;
+            }
+        }
+        ui.get_shelf_items().set_row_data(i, c);
+    }
+}
+
+pub(super) enum Detail {
+    Cover(image::RgbImage),
+    Stats(Option<(i32, i32, Duration)>),
+}
+
+pub(super) fn thumbnail(book: &Book) -> Option<image::RgbImage> {
+    let bytes = book.cover_bytes().ok()??;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(6000);
+    limits.max_image_height = Some(6000);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    reader.limits(limits);
+    let rgba = reader.decode().ok()?.thumbnail(252, 360).to_rgba8();
+    Some(image::RgbImage::from_fn(
+        rgba.width(),
+        rgba.height(),
+        |x, y| {
+            let [r, g, b, a] = rgba.get_pixel(x, y).0;
+            image::Rgb([r, g, b].map(|v| 255 - (((255 - v) as u16 * a as u16) / 255) as u8))
+        },
+    ))
+}
+
+fn measure(
+    book: &Book,
+    lang: &str,
+    root: &Path,
+    cancel: &AtomicBool,
+) -> Result<(i32, i32, Duration)> {
+    let mut translated = 0;
+    let mut recorded = 0;
+    let mut duration = Duration::ZERO;
+    let local = root.join("recordings/index.sqlite3").is_file();
+    for ch in &book.chapters {
+        anyhow::ensure!(!cancel.load(Ordering::Acquire), "Cancelled");
+        let (rows, pending) = book.read_parts(ch.id, lang)?;
+        if lang != "original"
+            && ch.source_language.split('-').next() != Some(lang)
+            && !rows.is_empty()
+            && rows.iter().all(|r| {
+                !r.stale
+                    && r.translation
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+            })
+        {
+            translated += 1;
+        }
+        let cached = if local {
+            renders::load(
+                root,
+                &renders::key(&book.cache_id(ch.id), lang, &rows),
+                cancel,
+            )?
+        } else {
+            None
+        };
+        let track = match cached {
+            Some(t) => Some(t),
+            None => pending
+                .verify(|| cancel.load(Ordering::Acquire))
+                .context("Unverified recording")?,
+        };
+        if let Some(track) = track {
+            recorded += 1;
+            duration = duration.saturating_add(track.timeline.duration());
+        }
+    }
+    Ok((translated, recorded, duration))
+}
+
+pub fn bind(ui: &Studio) {
+    ui.on_match_books(|items, order, query, filter| {
+        let q = search_key(&query);
+        model(
+            order
+                .iter()
+                .filter(|i| {
+                    items.row_data(*i as usize).is_some_and(|c| {
+                        (q.is_empty()
+                            || search_key(&c.title).contains(&q)
+                            || search_key(&c.author).contains(&q))
+                            && match filter {
+                                1 => c.started,
+                                2 => c.recorded > 0,
+                                3 => c.translated > 0,
+                                4 => c.recorded == 0,
+                                _ => true,
+                            }
+                    })
+                })
+                .collect(),
+        )
+    });
+}

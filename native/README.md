@@ -1,10 +1,18 @@
 # Noveloud Native · Studio cho Windows x64
 
-**0.1.0-alpha.1 · m6-internal-32 · Bản thử nội bộ, chưa ký.** Giữ WebApp cho công việc sản xuất. [Bảng nghiệm thu M0–M6](ACCEPTANCE.md) ghi riêng những chức năng đã chạy và điều kiện còn thiếu. Studio dùng Rust, Slint, SQLite và Rodio. Đọc sách và phát MP3 không cần trình duyệt, Python, FFmpeg hay kết nối AI.
+**0.1.0-alpha.38 · m6-internal-38 · Bản thử nội bộ, chưa ký.** Dùng thư viện thử nghiệm riêng. [Bảng nghiệm thu M0–M6](ACCEPTANCE.md) ghi riêng những chức năng đã chạy và điều kiện còn thiếu. Studio dùng Rust, Slint, SQLite và Rodio. Đọc sách và phát MP3 không cần trình duyệt, Python, FFmpeg hay kết nối AI.
 
-Trên máy phát triển, dùng gói trong `target/packaging/m6-internal-32/`. [Đối chiếu mã SHA-256](ACCEPTANCE.md#studio--m6-internal-32) trước khi dùng.
+Trên máy phát triển, dùng gói trong `target/packaging/m6-internal-37b/`. [Đối chiếu mã SHA-256](ACCEPTANCE.md#studio--m6-internal-37b) trước khi dùng.
 
-Xem [đối chiếu WebApp và cách quay lại bản cũ](WEBAPP-CUTOVER.md) trước khi chuyển thư viện.
+## Tìm và mở lại sách
+
+Sau lần đầu, **Trang chủ** hiển thị tối đa sáu sách, ưu tiên sách gần đây. Trong **Thư viện**, tìm theo tên hoặc tác giả, lọc sách có bản dịch hoặc audio, chọn lưới hoặc danh sách. **Tùy chọn** chọn cuốn sách để mở lệnh thêm tập, phiên bản, phân vai và dịch nếu sách hỗ trợ. Với cửa sổ hẹp, dùng danh sách điều hướng ở trên cùng. Tác giả lấy từ EPUB khi nhập mới.
+
+Trong **Đọc và nghe**, chọn **Đọc** để đổi cỡ chữ và màu giấy. Chọn **Nghe** để nghe riêng một đoạn bằng nút tam giác, nghe tiếp từ mốc giờ, đổi tốc độ từ 0,5× đến 3×, điều chỉnh âm lượng và hẹn dừng. Bật **Tự chuyển chương** để theo danh sách chương hiện tại. Tốc độ có thể làm thay đổi cao độ. Nhấn Esc để thoát toàn màn hình. Chọn **Biên tập** để mở vai đọc và nghe thử bản nháp trước khi lưu. Bảng **Giọng đọc** liệt kê vai trong chương đang mở. Lưu phân vai trước khi đổi sách, bản đọc hoặc bộ giọng.
+
+Studio lưu chương, bản đọc, tỷ lệ cuộn trong danh sách đoạn và thời gian nghe vào `reading.sqlite3` ở thư mục dữ liệu Native. Khi mở lại, Studio dùng phiên bản đang hoạt động và đối chiếu bản ghi trước khi tua. Bấm Phát để nghe tiếp. Chế độ văn bản liền mạch không lưu riêng vị trí cuộn. **Cài đặt → Tùy chọn nâng cao** chứa kiểm tra phần cứng, xác minh model và quyền MCP.
+
+Khi khởi động, Studio mở thư viện đã chọn trong **Cài đặt** hoặc thư mục `Books` trong vùng dữ liệu của Noveloud. Nếu chưa có sách, chọn **Mở sách của tôi** hoặc **Mở sách mẫu**. Để xem thư viện khác, vào **Thư viện → Chọn thư mục…**. Với bản sao đã lưu từ trước, vào **Cài đặt → Thư viện đã lưu**, chọn thư viện và bấm **Mở**. Dùng **Mở thư viện này khi khởi động** để ghi nhớ lựa chọn.
 
 ## Nâng cấp lên Noveloud
 
@@ -36,7 +44,7 @@ Chọn thư mục trống trên ổ cục bộ hoặc thư mục Noveloud đã d
 
 Studio đặt sách trong `Books`, giọng tự tạo trong `voices` và các model trong `TTS\v1\models`. Cài đặt, bản ghi và lịch sử AI cùng nằm trong thư mục dữ liệu. Bản portable và trình cài thêm model dùng chung lựa chọn của tài khoản Windows. Giữ tệp `.storyaudiobook-data-v1` để ứng dụng nhận ra thư mục. Nếu ổ đĩa tạm thời mất kết nối, hãy kết nối lại trước khi mở Studio.
 
-**Đổi đường dẫn không tự di chuyển dữ liệu cũ.** Chọn lại thư mục đã lưu bằng Setup để mở lại dữ liệu ở đó. Kho TTS trước bản 23 và thư viện WebApp vẫn ở nguyên chỗ. Khi chưa có lựa chọn đã lưu, Studio tiếp tục dùng kho cũ nếu có. Sau khi chọn thư mục ở bước cài, các model được chọn sẽ được cài vào kho mới. Không chạy lại tác vụ AI đã trả phí trong thư mục trống.
+**Cập nhật tại chỗ.** Khi Windows còn đăng ký Noveloud, Setup giữ nguyên vị trí đã cài và mở màn hình cập nhật theo ngôn ngữ đã chọn. Bấm **Cập nhật ngay** để chỉ thay tệp ứng dụng. Chọn **Tùy chọn nâng cao** nếu muốn cài hoặc sửa thêm model. Cùng phiên bản sẽ mở màn hình bảo trì. Setup chặn hạ cấp và đường dẫn cài khác. Khi chỉ còn dữ liệu sau khi gỡ, chọn **Dùng dữ liệu có sẵn** hoặc xác nhận dùng thư viện riêng ở vị trí khác. Setup không tự di chuyển sách và model. Kho TTS trước bản 23 vẫn ở nguyên chỗ. Khi chưa có lựa chọn đã lưu, Studio tiếp tục dùng kho giọng cũ nếu có. Sau khi chọn thư mục ở bước cài, các model được chọn sẽ được cài vào kho mới. Không chạy lại tác vụ AI đã trả phí trong thư mục trống.
 
 ## Gỡ cài đặt
 
@@ -45,16 +53,18 @@ Studio đặt sách trong `Books`, giọng tự tạo trong `voices` và các mo
 - **Chỉ gỡ ứng dụng** là mặc định, kể cả khi gỡ im lặng. Các model đã tải vẫn dùng được với bản portable và lần cài sau.
 - **Gỡ ứng dụng và xóa model TTS** cần đánh dấu xác nhận xóa vĩnh viễn. Các bộ đọc CPU do Native quản lý, môi trường Python riêng và bộ nhớ đệm TTS dùng chung với bản portable sẽ bị xóa. Muốn dùng lại cần tải lại.
 
-Cả hai lựa chọn đều giữ sách, bản ghi, giọng tự tạo, cài đặt Studio và dữ liệu WebApp. Thư mục chính chỉ hiện một mục **Uninstall** theo thiết lập mặc định của Explorer. Bản cài mới lưu các tệp hỗ trợ trong `App\Maintenance`. Khi nâng cấp, các tệp `uninsNNN.exe` và `uninsNNN.dat` cũ được ẩn tại chỗ để giữ nhật ký. Đừng xóa thủ công các tệp này. ZIP portable không tạo trình gỡ.
+Cả hai lựa chọn đều giữ sách, bản ghi, giọng tự tạo và cài đặt Studio. Thư mục chính chỉ hiện một mục **Uninstall** theo thiết lập mặc định của Explorer. Bản cài mới lưu các tệp hỗ trợ trong `App\Maintenance`. Khi nâng cấp, các tệp `uninsNNN.exe` và `uninsNNN.dat` cũ được ẩn tại chỗ để giữ nhật ký. Đừng xóa thủ công các tệp này. ZIP portable không tạo trình gỡ.
 
 ## Thử nhanh
 
-Bộ cài luôn mở bằng tiếng Anh. Trong **Language**, giữ **English** hoặc chọn một trong 13 ngôn ngữ khác, rồi bấm **Continue**. Ngôn ngữ này áp dụng cho quá trình cài ứng dụng, tải model và gỡ cài đặt. Studio vẫn hỗ trợ tiếng Việt và tiếng Anh. Bước chọn thư mục bật sẵn **Tạo lối tắt Noveloud trên Desktop**. Bạn có thể bỏ chọn tại đây hoặc đổi lại ở bước **Xác nhận cài đặt**. Lối tắt mở trực tiếp Studio. Chọn ít nhất một bộ đọc CPU, kiểm tra dung lượng tải rồi nhấn **Cài đặt**. Setup hiển thị tiến độ cho từng model ngay trong cửa sổ này. Khi có tổng dung lượng, bạn sẽ thấy số MB và phần trăm tải tệp của model đang cài. Các bước chuẩn bị Python, giải nén và kiểm tra giọng hiển thị tên bước. Có thể bổ sung hoặc thử lại trong **Cài đặt → Cài thêm model TTS**. Bước 1 bên dưới dành cho bản portable.
+Khi cài mới, bộ cài mở bằng tiếng Anh. Trong **Language**, giữ **English** hoặc chọn một trong 13 ngôn ngữ khác, rồi bấm **Continue**. Studio dùng ngôn ngữ của bộ cài nếu bạn chưa lưu lựa chọn riêng. Cửa sổ cài model mở từ Studio dùng ngôn ngữ đang hiển thị. Bước chọn thư mục bật sẵn **Tạo lối tắt Noveloud trên Desktop**. Bạn có thể bỏ chọn tại đây hoặc đổi lại ở bước **Xác nhận cài đặt**. Lối tắt mở trực tiếp Studio. Có thể tiếp tục với 0 model để cài riêng ứng dụng. Nếu chọn bộ đọc CPU, kiểm tra dung lượng tải rồi nhấn **Cài đặt**. Setup hiển thị tiến độ cho từng model ngay trong cửa sổ này. Khi có tổng dung lượng, bạn sẽ thấy số MB và phần trăm tải tệp của model đang cài. Các bước chuẩn bị Python, giải nén và kiểm tra giọng hiển thị tên bước. Có thể bổ sung hoặc thử lại trong **Cài đặt → Cài thêm model TTS**. Bước 1 bên dưới dành cho bản portable.
 
 1. Giải nén toàn bộ gói portable vào thư mục mới rồi mở `Noveloud.exe`. Máy phát triển có thể chạy thẳng EXE trong `target/release/`. [Hướng dẫn đóng gói](packaging/README.md) có quy trình kiểm tra ZIP, bộ cài và cập nhật.
-2. Chọn **Nhập sách → Tạo sách mẫu** rồi nhấn **Phát**. Đổi EN/VI trước khi tạo để nghe hai mẫu khác nhau. Mỗi mẫu đã có bản ghi eSpeak NG. Có thể lưu vị trí và quay lại bằng dấu trang.
-3. Chọn **Nhập sách → Tệp sách** để mở một hoặc nhiều tệp EPUB, TXT, RTF, PDF, MOBI 6, DOCX, ODT, FB2, HTML, XHTML, ZIP, CBZ hoặc ảnh. Bạn cũng có thể chọn **Dán văn bản**. Studio giữ bản sao nguồn và bìa EPUB nếu có. Chọn ngôn ngữ nguồn và bản đọc rồi nhập. Thao tác này hoàn toàn cục bộ. Với PDF quét ảnh, bật **OCR tất cả trang PDF**. Studio từ chối tệp mã hóa hoặc cấu trúc chưa hỗ trợ.
-4. **Mở thư viện Native** mở `Books` trong thư mục dữ liệu đã chọn. Dùng **Cài đặt** để lưu ngôn ngữ, kiểu đọc, cấu hình xuất và xem thông tin CPU/GPU, dung lượng, bộ đọc có sẵn.
+2. Chọn **Mở sách mẫu** trên trang bắt đầu hoặc **Nhập sách → Thêm vào thư viện → Tạo sách mẫu** rồi nhấn **Phát**. Giao diện tiếng Việt dùng mẫu tiếng Việt. Các giao diện khác dùng mẫu tiếng Anh. Mỗi mẫu đã có bản ghi eSpeak NG. Có thể lưu vị trí và quay lại bằng dấu trang.
+3. Bấm **Mở sách của tôi** trên trang bắt đầu hoặc chọn **Nhập sách → Tệp sách** để mở một hoặc nhiều tệp EPUB, TXT, RTF, PDF, MOBI 6, DOCX, ODT, FB2, HTML, XHTML, ZIP, CBZ hoặc ảnh. Bạn cũng có thể chọn **Dán văn bản**. Chọn **Thêm vào thư viện** để Studio giữ bản sao nguồn và bìa EPUB nếu có. Chọn ngôn ngữ nguồn và bản đọc rồi nhập. Thao tác này hoàn toàn cục bộ. Với PDF quét ảnh, bật **OCR tất cả trang PDF**. Studio từ chối tệp mã hóa hoặc cấu trúc chưa hỗ trợ.
+4. **Mở thư viện** mở `Books` trong thư mục dữ liệu đã chọn. Dùng **Cài đặt** để lưu ngôn ngữ, kiểu đọc, cấu hình xuất và xem thông tin CPU/GPU, dung lượng, bộ đọc có sẵn.
+
+**Đổi ngôn ngữ giao diện** bằng nút mã ngôn ngữ trên thanh điều hướng, mục **Ngôn ngữ giao diện** trong **Cài đặt** hoặc trang hướng dẫn ban đầu. Có thể chọn tiếng Anh, Việt, Trung giản thể, Nhật, Hàn, Pháp, Đức, Tây Ban Nha, Ý, Bồ Đào Nha, Nga, Hindi, Thái và Indonesia. Chọn **Cài đặt → Lưu tùy chọn** để giữ lựa chọn khi mở lại. Các thiết lập tiếng Việt và tiếng Anh đã lưu từ bản cũ vẫn được giữ. Ngôn ngữ của sách, bản dịch và giọng đọc được chọn riêng.
 
 Di chuột lên biểu tượng ⓘ để xem hướng dẫn. Bạn cũng có thể bấm vào biểu tượng hoặc dùng Tab rồi Enter hay Space. Nhấn Esc để đóng tooltip.
 
@@ -62,7 +72,7 @@ Bản portable vẫn lưu dữ liệu trong tài khoản Windows. Giữ riêng t
 
 ### Giao diện Sakuga
 
-Ở chiều rộng từ 1.230 px logic, khi mở sách theo đoạn và hiện thư viện, Studio chia thành bốn cột gồm thanh điều hướng, thư viện, nội dung đọc và giọng đọc của chương. Từ chiều cao 640 px, hàng phím tắt giúp mở trang phân tích, phân vai, tạo audio và ghép MP3 có sẵn. Mở trang phân tích vẫn yêu cầu chọn nguồn và xác nhận phí trước khi gửi. Các lối tắt xuất tệp chỉ mở cấu hình. Cửa sổ hẹp và chế độ đọc liền mạch dành thêm chỗ cho văn bản.
+Trong **Biên tập**, ở chiều rộng từ 1.230 px logic, khi mở sách theo đoạn và hiện thư viện, Studio chia thành bốn cột gồm thanh điều hướng, thư viện, nội dung đọc và giọng đọc của chương. Từ chiều cao 640 px, hàng phím tắt giúp mở trang phân tích, phân vai, tạo audio và ghép MP3 có sẵn. Mở trang phân tích vẫn yêu cầu chọn nguồn và xác nhận phí trước khi gửi. Các lối tắt xuất tệp chỉ mở cấu hình. Cửa sổ hẹp và chế độ đọc liền mạch dành thêm chỗ cho văn bản.
 
 Bấm ô chọn hoặc dùng Enter, Space hay mũi tên lên/xuống để mở danh sách. Nếu có hơn tám mục, gõ một phần tên để lọc. Tìm kiếm giữ dấu tiếng Việt và nhận các cách gõ Unicode tương đương. Dùng mũi tên để di chuyển, Enter để chọn và Esc để hủy. Các thao tác di chuyển chưa thay đổi sách, bản đọc hay giọng.
 
@@ -74,7 +84,7 @@ Trong **Cài đặt**, bật **Giảm chuyển động** rồi **Lưu tùy chọ
 
 ### Hồ sơ nhân vật
 
-Khi sách có nhân vật, chọn biểu tượng **Nhân vật** trên thanh bên trái của Reader. Chọn một người để xem tên, bí danh, giới tính, đặc điểm và số đoạn có gắn nhân vật trong các chương được chọn. Thư viện WebApp và Lighthouse chỉ cho xem hồ sơ. Sách nhập cục bộ chưa có kết quả phân tích thường chưa có nhân vật.
+Khi sách có nhân vật, chọn biểu tượng **Nhân vật** trên thanh bên trái của Reader. Chọn một người để xem tên, bí danh, giới tính, đặc điểm, số đoạn và số chương có gắn nhân vật trong phạm vi đã chọn. Thư viện ngoài và Lighthouse chỉ cho xem hồ sơ. Sách nhập cục bộ chưa có kết quả phân tích thường chưa có nhân vật.
 
 Ở phiên bản đầu tiên của sách đã phân tích bằng Native trong thư mục riêng `Books`, sửa hồ sơ rồi bấm **Lưu hồ sơ**. Mỗi bí danh nằm trên một dòng. Chọn **Bỏ sửa** để bỏ bản nháp. Khi cửa sổ khác đã sửa danh sách, hãy sao chép các thay đổi cần giữ, bấm **Bỏ sửa** rồi **Tải lại** trước khi nhập lại. Studio chặn chuyển nhân vật hoặc đóng cửa sổ khi còn thay đổi chưa lưu.
 
@@ -98,7 +108,7 @@ Trên thẻ có mốc thời gian, bấm **▶** để nghe riêng đoạn đó 
 
 ### Chọn bộ đọc TTS
 
-Trong bộ cài EXE, chọn ít nhất một model. Có thể đánh dấu nhiều mục cùng lúc. Bấm **Install** để cài Studio và tải các bộ đọc đã chọn. Lần đầu cần kết nối Internet. Nếu chỉ cần tiếng Việt, chọn **VieNeu v3 Turbo**. **eSpeak NG** là lựa chọn nhẹ để thử các ngôn ngữ khác.
+Bộ cài EXE cho phép bỏ qua model hoặc chọn nhiều mục. Model hợp lệ được đánh dấu đã cài và loại khỏi phần cần tải. Số MB là dự toán cho model và môi trường chạy, có thể thay đổi khi tải tiếp hoặc dùng lại bộ nhớ đệm. Bấm **Cài đặt** để cài Studio và các bộ đọc đã chọn. Chỉ cần mạng nếu phải tải thêm tệp. Nếu chỉ cần tiếng Việt, chọn **VieNeu v3 Turbo**. **eSpeak NG** là lựa chọn nhẹ để thử các ngôn ngữ khác.
 
 Nếu từng gặp “Could not install OmniVoice (Python)” ở bản 14a, đóng cửa sổ TTS và hoàn tất hoặc đóng Setup cũ. Chạy bộ cài 23 vào đúng thư mục cũ và chọn lại OmniVoice. Có thể dùng ngay bản portable 23 bằng cách giải nén vào thư mục mới rồi mở **Cài đặt → Cài thêm model TTS**. Trình cài sẽ kiểm tra và dùng lại Python riêng hợp lệ đã tải. Không cần sửa PATH, cài Python hệ thống hay chạy với quyền quản trị.
 
@@ -106,7 +116,7 @@ Nếu từng gặp “Could not install OmniVoice (Python)” ở bản 14a, đ�
 
 Cửa sổ model tự kiểm tra môi trường CPU do Native quản lý. Dùng **Kiểm tra** để quét lại. Việc kiểm tra đọc tệp trên máy và không tải dữ liệu. Nếu có cảnh báo, chọn đúng các mục cần sửa và bấm **Sửa và cài đặt**. Khi chỉ thiếu mã worker hoặc dấu xác nhận tương thích, Studio có thể sửa cục bộ. Tải lại môi trường hoặc tệp model có thể cần Internet.
 
-Rê chuột lên tên model hoặc **ⓘ** để xem ngôn ngữ đọc được trong Studio và cấu hình dự trù. Bấm **ⓘ** để xem thêm đặc điểm model gốc, tần số lấy mẫu, khả năng nhân bản giọng và tình trạng cài đặt trong Studio. Có thể dùng Tab để đến nút thông tin, Enter hoặc phím cách để mở và Esc để đóng. Ngôn ngữ của bộ cài độc lập với ngôn ngữ đọc sách.
+Bấm tên model để chọn hoặc bỏ chọn. Rê chuột lên **ⓘ** để xem ngôn ngữ đọc được trong Studio và cấu hình dự trù. Bấm **ⓘ** để xem thêm đặc điểm model gốc, tần số lấy mẫu, khả năng nhân bản giọng và tình trạng cài đặt trong Studio. Có thể dùng Tab để đến nút thông tin, Enter hoặc phím cách để mở và Esc để đóng. Ngôn ngữ của bộ cài độc lập với ngôn ngữ đọc sách.
 
 | Gói CPU | Đọc được trong Noveloud | Tải | RAM ước tính | Ổ trống | GPU tùy chọn |
 |---|---|---:|---:|---:|---|
@@ -132,7 +142,7 @@ Cần thêm khoảng 40 MB tải lần đầu cho Python và công cụ dùng ch
 
 ## Mở bản thử đã build
 
-Nhấp đúp `target/release/story-audiobook-native.exe` để mở thư viện mặc định trong Documents. Chọn **Chọn thư mục thư viện…** để trỏ đến thư mục cha chứa các dự án. Nút mũi tên tròn tải lại danh sách và đưa bạn về sách đầu tiên.
+Nhấp đúp `target/release/story-audiobook-native.exe` để mở Studio. Chọn **Chọn thư mục thư viện…** trong trình đọc để mở thư mục cha chứa các dự án. Nút mũi tên tròn tải lại danh sách.
 
 Có thể truyền một thư mục làm đối số. Ví dụ sau chạy từ `native/` khi đã tạo thư viện mẫu.
 
@@ -142,7 +152,7 @@ Có thể truyền một thư mục làm đối số. Ví dụ sau chạy từ `
 
 - Chọn sách, lọc chương theo tên chương hoặc tên tập. Số `02.01` chỉ chương đầu tiên được đưa vào bản đọc của tập 2.
 - Chọn ngôn ngữ đã lưu ở góc trên bên phải. Dùng **Hiện nguyên tác** để đối chiếu. **Đọc liền mạch** cho phép chọn và sao chép qua nhiều đoạn. Chế độ chia đoạn hỗ trợ tô sáng và tự cuộn theo audio.
-- Bấm **Phát**, bấm vào waveform để tua, hoặc bấm mốc thời gian bên cạnh một đoạn để nghe từ đó. `A−` và `A+` đổi cỡ chữ. `EN` và `VI` chuyển ngôn ngữ giao diện.
+- Bấm **Phát**, bấm vào waveform để tua, hoặc bấm mốc thời gian bên cạnh một đoạn để nghe từ đó. `A−` và `A+` đổi cỡ chữ. Dùng nút mã ngôn ngữ trên thanh điều hướng để đổi ngôn ngữ giao diện.
 
 Khi cửa sổ hẹp hơn 920 px logic, thư viện và vùng đọc dùng chung không gian. Chọn chương để trở lại trang sách. Nút đầu tiên trên thanh dọc mở lại thư viện. Kích thước tối thiểu là 640 × 420 px logic.
 
@@ -166,41 +176,33 @@ Trong **Sản xuất**, sau khi chọn bộ đọc và lấy danh sách giọng,
 
 ## Phân tích và dịch
 
-Mở **Cài đặt → Phân tích và dịch**. Chọn mẫu tiếng Anh, chọn một hoặc nhiều tệp làm các tập của cùng một sách, hoặc **Nạp các tập gốc** của sách Native đang mở. Kiểm tra thứ tự, tên, số chương, số ký tự và phần đầu SHA-256 của từng tệp trước khi gửi. Tệp mới được xếp theo số trong tên. Sách có sẵn giữ thứ tự trong cơ sở dữ liệu. Chọn một ngôn ngữ nguồn chung cho cả bộ. Lần sản xuất mới dùng chung danh sách nhân vật. Đổi thứ tự hoặc thêm tập tạo mã sách khác và có thể phát sinh phí cho cả bộ.
+Để dịch tệp đã chọn trong **Nhập sách**, chọn **Dịch sách → Xem trước khi dịch**. Nếu chọn nhiều tệp, kiểm tra thứ tự vì Studio sẽ coi chúng là các tập cùng một sách. Việc xem trước chỉ chuẩn bị dữ liệu trên máy. Hãy chọn bản đọc khác ngôn ngữ gốc nếu cần dịch.
 
-**Lưu cấu hình API** ghi địa chỉ, mã mô hình, chế độ JSON Schema và streaming vào `ai-provider.json`. Trong **Khóa API và thử kết nối**, nhập khóa mới, xác nhận rồi bấm **Lưu khóa**. Để xóa khóa, để trống ô nhập và xác nhận xóa. Khóa lưu trong Windows Credential Manager theo địa chỉ HTTPS, dùng chung với WebApp. Chọn **Dùng khóa đã lưu** trước khi gọi. Thay địa chỉ sẽ xóa nội dung đang nhập và đặt lại xác nhận. **Thử kết nối** gửi một yêu cầu mẫu riêng, không gửi nội dung sách và có thể phát sinh phí.
+Bạn cũng có thể mở **Cài đặt → Phân tích và dịch**. Chọn mẫu tiếng Anh, chọn một hoặc nhiều tệp làm các tập của cùng một sách, hoặc **Nạp các tập gốc** của sách Native đang mở. Kiểm tra thứ tự, tên, số chương, số ký tự và phần đầu SHA-256 của từng tệp trước khi gửi. Tệp mới được xếp theo số trong tên. Sách có sẵn giữ thứ tự trong cơ sở dữ liệu. Chọn một ngôn ngữ nguồn chung cho cả bộ. Lần sản xuất mới dùng chung danh sách nhân vật. Đổi thứ tự hoặc thêm tập tạo mã sách khác và có thể phát sinh phí cho cả bộ.
+
+**Token ước tính** hiện ngay dưới tên EPUB hoặc các tập đã chọn và được nhắc lại trước ô đồng ý trả phí. Studio tính trên máy, không cần khóa API. Thay đổi cặp ngôn ngữ, **Chỉ phân tích** hay chế độ chạy lại sẽ cập nhật dự tính. Nếu bản đọc cùng ngôn ngữ với nguyên tác thì phần dịch bằng 0. Nhập vào thư viện và tạo audio cục bộ không dùng token API.
+
+Số đầu vào và đầu ra được làm tròn lên theo chục. Studio dựa trên văn bản các chương được chọn, số câu, nhóm dịch dự kiến, ngữ cảnh lặp lại, hướng dẫn và cấu trúc JSON. Với **Bắt đầu hoặc tiếp tục**, đây là số cho toàn sách trước khi trừ các bước đã hoàn thành. Cách tách token của từng mô hình, phân vai và đối chiếu nhân vật phát sinh, suy luận và lượt gửi lại có thể làm số thực tế khác đáng kể. Xem **Tổng token theo lần sản xuất Native** trong Cài đặt để đối chiếu sau khi chạy.
+
+**Dịch sách** có bốn bước. Chọn nguồn, chọn tác vụ, kiểm tra ngôn ngữ và nhà cung cấp rồi đọc tóm tắt trước khi xác nhận. Mở **Chi tiết nâng cao** để kiểm tra mã băm, địa chỉ API, JSON Schema, streaming và số chương dịch song song. Lần dịch đầu gồm phân tích vai. **Dịch lại** chỉ dùng sau một lần chạy hoàn tất.
+
+Đơn giá nhập tại máy lưu trong `ai-pricing.json` theo địa chỉ API và mã mô hình. Cần giá đầu vào và đầu ra theo triệu token, nguồn, ngày cập nhật và tỷ giá có ngày nếu muốn xem VNĐ. Khi chưa nhập giá, Studio chỉ dùng mức tham chiếu của một số mô hình trên địa chỉ chính thức. Kiểm tra lại với nhà cung cấp trước khi gửi. Dự toán USD và VNĐ áp dụng cho toàn sách theo bước đã chọn. Số token thực lấy từ nhật ký, dấu + cho biết số liệu chưa đầy đủ.
+
+Các lần hoàn tất phân tích hoặc xuất bản đủ điều kiện có thêm `ai-trial/forecast-*.json`. Mất tệp này chỉ ảnh hưởng tới dự toán. Studio chỉ trừ phần đã xác minh trong lần chạy đầu cùng sách, ngôn ngữ, cấu hình và biên nhận. Nếu thiếu bằng chứng, có yêu cầu chưa rõ kết quả, dùng từ xưng hô riêng hoặc bộ phản hồi quá lớn, phần còn lại có thể chưa xác định. Thời gian dự kiến cần tối thiểu ba mẫu đo phù hợp.
+
+**Lưu cấu hình API** ghi địa chỉ, mã mô hình, chế độ JSON Schema và streaming vào `ai-provider.json`. Trong **Khóa API và thử kết nối**, nhập khóa mới, xác nhận rồi bấm **Lưu khóa**. Để xóa khóa, để trống ô nhập và xác nhận xóa. Khóa lưu trong Windows Credential Manager theo địa chỉ HTTPS. Thay hoặc xóa khóa sẽ ảnh hưởng đến các ứng dụng dùng chung khóa đó. Chọn **Dùng khóa đã lưu** trước khi gọi. Thay địa chỉ sẽ xóa nội dung đang nhập và đặt lại xác nhận. **Thử kết nối** gửi một yêu cầu mẫu riêng, không gửi nội dung sách và có thể phát sinh phí.
 
 - **Sau khi phân tích, dịch đồng thời tối đa hai chương** giữ thứ tự phân tích và đối chiếu nhân vật, rồi dịch hai chương độc lập cùng lúc. Các nhóm trong một chương vẫn chạy tuần tự. Khi một yêu cầu lỗi, yêu cầu khác đã gửi có thể vẫn được tính phí. Studio lưu phản hồi hợp lệ và trở về chạy tuần tự khi cần khôi phục.
 
 - **Chỉ phân tích** lưu kết quả quét toàn tập, phân tích và đối chiếu vai. Bỏ chọn rồi tiếp tục với cùng tệp và cấu hình để dịch và tạo sách. Khi chọn ngôn ngữ gốc, Studio bỏ qua dịch.
 - **Bắt đầu hoặc tiếp tục** dùng lại biên nhận hợp lệ trong `ai-trial/checkpoint.sqlite3`. Giữ nguyên tệp, tên, mô hình và tùy chọn. Sau khi ngắt kết nối, xem yêu cầu chưa rõ kết quả và chi phí trước khi cho phép gửi lại một lần. Không xóa nhật ký để khắc phục lỗi. Lần chạy đã hoàn tất có thể được xuất lại thành một sách riêng từ kết quả đã lưu.
-- **Dịch lại**, **Phân tích và dịch lại** và **Chạy lại từ đầu** yêu cầu lần trước đã hoàn tất và xác nhận phí riêng. Các bước kế thừa chỉ đọc biên nhận đã khớp. Sách cũ giữ nguyên bản sửa tay. Lịch sử yêu cầu Native và lịch sử WebApp nằm ở hai danh sách riêng trong Cài đặt.
-- Trong **Cài đặt**, chọn **Tổng token theo lần sản xuất Native** để xem 100 lần sản xuất gần nhất. Mỗi nhóm tính cả các yêu cầu trước lúc tạm dừng hoặc mất kết nối. Dùng mã nhóm 12 ký tự để đối chiếu với **Lần gửi AI của Native**. Dấu `+` chỉ tổng chưa đủ số liệu, dấu `—` chỉ số liệu chưa được báo. Không cộng thêm cache vào đầu vào hoặc suy luận vào đầu ra.
+- **Dịch lại**, **Phân tích và dịch lại** và **Chạy lại từ đầu** yêu cầu lần trước đã hoàn tất và xác nhận phí riêng. Các bước kế thừa chỉ đọc biên nhận đã khớp. Sách cũ giữ nguyên bản sửa tay.
+- Trong **Cài đặt**, chọn **Token theo lần sản xuất** để xem 100 lần sản xuất gần nhất. Mỗi nhóm tính cả các yêu cầu trước lúc tạm dừng hoặc mất kết nối. Dùng mã nhóm 12 ký tự để đối chiếu với **Các lần gửi AI**. Dấu `+` chỉ tổng chưa đủ số liệu, dấu `—` chỉ số liệu chưa được báo. Không cộng thêm cache vào đầu vào hoặc suy luận vào đầu ra.
 - Khi quét tập dài, Studio chia nội dung thành nhiều yêu cầu có biên nhận riêng, theo ngân sách 96 KiB cho chỉ dẫn, JSON và schema. Mỗi phần gửi đi có thể phát sinh phí. Sau khi tạm dừng, những phần đã xác minh được dùng lại. Chương được chia ở ranh giới UTF-8. Nếu thông tin nhân vật hoặc tiêu đề chiếm hết ngân sách, quá trình dừng trước khi gửi phần đó.
-- **Lần gửi AI của Native** hiển thị trạng thái gửi, mã HTTP, nhóm lỗi và các mốc thời gian có sẵn. **Đã gửi** xác nhận việc truyền yêu cầu. Chi phí thực tế phụ thuộc nhà cung cấp. Với phản hồi không phát trực tuyến, thời điểm ghi nhận token đầu có thể là lúc nhận đủ phản hồi. Lịch sử cũ thiếu dữ liệu được đánh dấu chưa rõ.
-- **Kiểm tra biên nhận Python** so khớp ngoại tuyến chương đang mở trên dự án v11/v12 đã đóng. Chọn đúng địa chỉ, mô hình, chế độ schema và bản dịch. Nếu có nhóm dịch đã xác minh và phần còn thiếu liên tục, xem hướng dẫn tiếp tục trên bản sao bên dưới.
+- **Các lần gửi AI** hiển thị trạng thái gửi, mã HTTP, nhóm lỗi và các mốc thời gian có sẵn. **Đã gửi** xác nhận việc truyền yêu cầu. Chi phí thực tế phụ thuộc nhà cung cấp. Với phản hồi không phát trực tuyến, thời điểm ghi nhận token đầu có thể là lúc nhận đủ phản hồi. Lịch sử cũ thiếu dữ liệu được đánh dấu chưa rõ.
 - Có thể chọn tạo M4B một giọng ngay sau khi dịch. Nếu phần audio lỗi, sách đã lưu vẫn mở được trong **Sản xuất**.
 
-### Chuyển thư viện WebApp sang bản làm việc Native
-
-1. Thử trước trên thư viện kiểm thử đã sao chép ra ổ cục bộ. Đóng WebApp, mở thư mục chứa các thư mục sách trong Reader, rồi chọn **Cài đặt → Kiểm tra thư viện WebApp để chuyển**.
-2. Kiểm tra tên thư mục, số sách, số tệp và dung lượng trống. Studio sao chép cả tệp ngoài sách trong thư mục này. Xác nhận đã đóng WebApp và bấm **Tạo bản sao Native**. Quá trình sao chép chạy cục bộ. Nếu có tác vụ vẫn chạy, hãy xử lý trong WebApp trước khi tạo lại bản sao.
-3. Mở thử bản đang dùng và bản chính, đối chiếu từng tập, câu sửa tay, giọng đã khóa, audio và lịch sử token. Dùng **Lấy giọng** với đúng bộ đọc và ngôn ngữ. Native giữ cả phân vai ở trạng thái khóa khi có một vai bị khóa. Cần cài bộ đọc và giọng tương ứng nếu máy chưa có.
-4. Vào **Cài đặt → Mở thư viện này khi khởi động** nếu muốn mở lại bản đã kiểm tra. **Mở bản đã chuyển** dùng lại bản sao hiện có. **Nhập sách → Mở thư viện Native** quay về kho sách mới. Hai thư viện độc lập, các sửa đổi sau khi chuyển không tự đồng bộ.
-
-Studio giữ bản sao lưu đã kiểm chứng tại `Migrations/<mã>/Backup` và bản làm việc tại `Migrations/<mã>/Books` trong thư mục dữ liệu Native. Giữ cả thư mục dữ liệu khi sao lưu để có nhật ký, giọng và bản dịch đang làm. Nếu cần trở lại WebApp, mở thư viện gốc hoặc khôi phục **Backup** ra thư mục mới. Bản gốc không có các sửa đổi phát sinh trong Native. Hãy xuất riêng bản dịch và audio muốn giữ trước khi quay lại.
-
-Khi chạy phân tích mới, **Nạp các tập gốc** cần tệp nguồn đúng mã băm và bản 1 của từng tập. Native kiểm tra nội dung và thứ tự chương trước khi gửi. Có thể chép câu sửa tay khớp nguồn sang sách mới. Giọng và chỉ dẫn từ bản sao WebApp vẫn ở sách cũ.
-
-### Tiếp tục dịch trên bản sao Python
-
-1. Sao lưu và khôi phục vào thư mục riêng. Đóng WebApp trên bản sao. Mở bản sao trong Reader, chọn sách và chương. Vào **Phân tích và dịch**, bấm **Dùng mẫu tiếng Anh** nếu cần bỏ lựa chọn tệp khác. Chọn đúng địa chỉ API, mô hình, JSON Schema, streaming và ngôn ngữ dịch.
-2. Chọn **Xem nhóm dịch còn thiếu trên bản sao Python**. Đối chiếu các biên nhận đã thanh toán, mã lần gửi, nhóm, số đoạn và chi phí. Nhật ký mới không biết công việc từng gửi từ máy khác. Các lần gọi tiếp trong Studio xuất hiện trong lịch sử Native với mã nhật ký riêng của chương. Nếu thông tin chưa khớp, dừng và tìm lại nhật ký cũ.
-3. Mỗi lần xác nhận và bấm **Dịch nhóm này** chỉ gửi một nhóm. Ngữ cảnh có thể chứa bản dịch đã sửa tay, nhân vật và thuật ngữ. Nếu mất kết nối, kiểm tra lại tiến độ trước khi chấp nhận khả năng bị tính phí trùng. Yêu cầu bị chặn trên Python hoặc phản hồi sai không tự gửi lại.
-4. Sau khi hoàn tất, **Lưu chương dịch thành TXT** tạo tệp mới ở ngoài thư viện. Giữ bản sao và thư mục `python-continuations` của Native để mở lại. Studio kiểm tra vị trí, phiên bản và mã băm dữ liệu trước khi tiếp tục. Không ghi kết quả vào cơ sở dữ liệu Python.
-5. Nếu đang dùng **bản sao Native đã chuyển**, chọn đúng bản dịch rồi bấm **Điền bản dịch còn thiếu vào bản sao Native**. Thao tác này đọc kết quả đã kiểm chứng tại máy, tạo bản dự phòng trước khi lưu và giữ nguyên các câu đã có. Studio dừng nếu phát hiện câu đã đổi, khác biên hoặc cần duyệt. Sau đó có thể tạo audio từ chương vừa hoàn thành. Muốn giữ TXT riêng, hãy xuất trước khi điền hoặc dùng chức năng xuất văn bản của Reader sau khi lưu.
-
-Nếu có một bản nháp dịch đang chờ ngay sau các nhóm đã hoàn tất, Studio thử kiểm tra lại tại máy. Khi hiện **Đã kiểm tra nháp**, nhóm đó được dùng lại miễn phí. Hãy kiểm tra số nhóm và phạm vi đoạn tiếp theo trước khi duyệt gửi. Nếu bản nháp khép lại chương, bạn có thể lưu TXT hoặc điền bản dịch trên bản sao Native ngay. Studio vẫn chặn bản nháp phân tích, bản dịch chưa rõ trạng thái gửi, đã bị từ chối hoặc không khớp dữ liệu.
+Với thư viện đã lưu từ trước, **Nạp các tập gốc** kiểm tra mã băm tệp nguồn và thứ tự chương. Nếu sách chỉ hỗ trợ chép bản dịch sửa tay khớp nguồn, giọng và chỉ dẫn vẫn ở sách cũ. Sao lưu toàn bộ dữ liệu để giữ cả các thư viện đã lưu và nhật ký AI.
 
 ### Sửa vai, bằng chứng và ranh giới khi phân tích
 
@@ -226,9 +228,14 @@ Từ bản 31, Studio đánh dấu cảm xúc bạn chọn cho lời thoại. Kh
 
 ## Tạo audio trực tiếp và xử lý nhiều sách
 
-Trong **Nhập sách**, chọn nhiều tệp bằng Ctrl hoặc Shift, hoặc dán văn bản tối đa 1 MiB. Bật **Tạo audio trực tiếp** để đọc nguyên tác trên CPU. Chọn ngôn ngữ, bộ đọc, mã giọng nếu cần, định dạng và số kênh. Với một đầu vào, chọn tên tệp mới. Với nhiều tệp, chọn thư mục đích. Studio dùng tên từng tệp nguồn và thay phần mở rộng. Nếu hai tên trùng nhau, Studio giữ tệp đã có và báo lỗi cho mục sau. Sau lỗi hoặc hủy, danh sách chỉ giữ các tệp chưa hoàn tất. Dùng **Mở thư mục kết quả** để xem các bản đã lưu.
+1. Chọn **Mở sách của tôi** hoặc **Nhập sách → Chọn tệp**. Với một EPUB, Studio hiện tên và số chương đọc được. Kiểm tra ngôn ngữ gốc. Khi EPUB thiếu mã ngôn ngữ phù hợp, chọn đúng ngôn ngữ rồi đánh dấu xác nhận.
+2. Chọn **Tạo sách nói** để đọc nguyên tác trên CPU. Studio lọc bộ giọng đã cài theo ngôn ngữ gốc. Nếu chưa có bộ phù hợp, chọn **Cài bộ giọng…**. Kiểm tra lựa chọn được gợi ý và dung lượng trước khi bấm tải. Đóng cửa sổ cài để trở lại sách.
+3. Giữ **Tự chọn** hoặc bấm **Chọn giọng** để lấy danh sách rồi chọn **Giọng kể chuyện**. Bấm **Nghe thử đoạn đầu** để nghe giọng đọc một phần văn bản của chính bạn. Mở **Tùy chọn nâng cao** nếu cần nhập mã giọng, dùng SML hoặc bật stereo. Việc đổi giọng tại đây độc lập với phân vai trong Studio.
+4. Chọn **MP3 · Phổ biến** hoặc **M4B · Có mốc chương**, bấm **Tạo audio…** rồi chọn tên tệp mới ngoài thư viện. Khi hoàn tất, bấm **Phát tệp** để mở bằng ứng dụng mặc định của Windows hoặc **Mở thư mục kết quả**. Xuất tệp cần FFmpeg và FFprobe.
 
-Chế độ trực tiếp tạo dự án tạm, giữ cache đoạn giọng và không thêm sách vào thư viện. Tắt tùy chọn này nếu muốn lưu sách, phân vai hoặc đọc lại trong Studio. Cả hai chế độ đều chạy trên máy. Chỉ trang **Phân tích và dịch** mới có tùy chọn gửi sách đến API.
+Trong **Nhập sách**, có thể chọn nhiều tệp bằng Ctrl hoặc Shift, hoặc dán văn bản tối đa 1 MiB. Khi nghe thử nhiều tệp, Studio dùng tệp đầu tiên. Với nhiều tệp, chọn thư mục đích. Studio dùng tên từng tệp nguồn và thay phần mở rộng. Nếu hai tên trùng nhau, Studio giữ tệp đã có và báo lỗi cho mục sau. Sau lỗi hoặc hủy, danh sách chỉ giữ các tệp chưa hoàn tất. Dùng **Mở thư mục kết quả** để xem các bản đã lưu.
+
+Chế độ trực tiếp tạo dự án tạm, giữ cache đoạn giọng và không thêm sách vào thư viện. Chọn **Thêm vào thư viện** nếu muốn lưu sách, phân vai hoặc đọc lại trong Studio. Cả hai chế độ đều chạy trên máy. Chỉ trang **Phân tích và dịch** mới có tùy chọn gửi sách đến API.
 
 - **Chọn thư mục** lấy tối đa 1.000 tệp được hỗ trợ, theo thứ tự số trong tên. Studio bỏ qua thư mục con, liên kết, tệp ẩn, tệp hệ thống và tệp tạm Office. Mỗi tệp là một sách độc lập.
 - **ZIP và CBZ** được tính là một sách mỗi tệp. ZIP chứa các chương TXT, RTF, HTML, HTM, XHTML, FB2 hoặc chỉ chứa ảnh. CBZ chứa ảnh. Không trộn chương chữ và ảnh trong một ZIP. Giới hạn 1.000 mục, 32 MiB mỗi mục, 256 MiB cho tệp nén và tổng dữ liệu được đọc sau giải nén. Studio đọc trong bộ nhớ theo thứ tự 1, 2, 10 và giữ nguyên tệp nguồn.
@@ -259,11 +266,11 @@ Studio nhúng bốn tệp Python từ [worker](worker/) để cài TTS. Trên m�
 
 ## Phiên bản và tập sách
 
-Trong **Cài đặt**, chọn **Xem các bản** với sách Native hoặc bản làm việc đã chuyển. Chọn phạm vi dự án hoặc tập hiện tại. Bản đang mở và bản chính có thể khác nhau. **Tạo bản mới** bắt đầu từ nguyên tác. Chuyển về bản trước để đọc lại bản dịch, giọng và audio của bản đó. Chọn **Ngôn ngữ tập mới** rồi **Thêm tập…** để thêm EPUB, PDF có lớp chữ, TXT, MOBI 6, AZW tương thích, RTF, DOCX, ODT, FB2, HTML, HTM hoặc XHTML. Chế độ tự động dùng thông tin EPUB nếu có. Nên chọn ngôn ngữ cụ thể để có thể tạo audio. Studio lưu nguyên tệp, kiểm tra mã băm trùng và thêm các chương trong một giao dịch. Dự án phân tích có ngôn ngữ từng tập khác nhau có thể bị giới hạn chỉnh sửa. Riêng Lighthouse vẫn dùng **Thêm tập TXT** với UTF-8. Nếu lần thêm bị ngắt, dùng **Khôi phục thêm tập** để đối chiếu giao dịch với tệp đã tạo. Bản sao trước thay đổi nằm trong thư mục con `.native-version-backups` của dự án. Lighthouse và bản đã chuyển có nút **Lưu trữ bản MP3 ghép hiện tại**. Cần tệp còn hiệu lực, đúng mã băm, kích thước và thời điểm sửa theo biên nhận.
+Trong **Cài đặt**, chọn **Xem các bản** với sách hỗ trợ quản lý phiên bản. Chọn phạm vi dự án hoặc tập hiện tại. Bản đang mở và bản chính có thể khác nhau. **Tạo bản mới** bắt đầu từ nguyên tác. Chuyển về bản trước để đọc lại bản dịch, giọng và audio của bản đó. Chọn **Ngôn ngữ tập mới** rồi **Thêm tập…** để thêm EPUB, PDF có lớp chữ, TXT, MOBI 6, AZW tương thích, RTF, DOCX, ODT, FB2, HTML, HTM hoặc XHTML. Chế độ tự động dùng thông tin EPUB nếu có. Nên chọn ngôn ngữ cụ thể để có thể tạo audio. Studio lưu nguyên tệp, kiểm tra mã băm trùng và thêm các chương trong một giao dịch. Dự án phân tích có ngôn ngữ từng tập khác nhau có thể bị giới hạn chỉnh sửa. Riêng Lighthouse vẫn dùng **Thêm tập TXT** với UTF-8. Nếu lần thêm bị ngắt, dùng **Khôi phục thêm tập** để đối chiếu giao dịch với tệp đã tạo. Bản sao trước thay đổi nằm trong thư mục con `.native-version-backups` của dự án. Lighthouse và một số thư viện đã lưu có nút **Lưu trữ bản MP3 ghép hiện tại**. Cần tệp còn hiệu lực, đúng mã băm, kích thước và thời điểm sửa theo biên nhận.
 
 ## Sửa bản dịch
 
-Bản dịch vừa phân tích trong thư mục Books riêng của Native được bật sửa trên dự án v12 có dấu `native_workspace=analysis-v1`, bản 1 đang hoạt động. Bản làm việc đã chuyển với dấu `web-copy-v1` cho phép sửa bản dịch ở phiên bản đang dùng, kể cả khi khác bản 1. Trình ghi kiểm tra lại ID sách, bản đọc và nội dung câu. Thư viện WebApp gốc, bản khôi phục ở vị trí khác và sách nhập chưa phân tích vẫn chỉ đọc.
+Với sách đã phân tích trong thư mục Books, Studio cho phép sửa bản dịch khi bản 1 đang hoạt động và dữ liệu hợp lệ. Một số thư viện đã lưu hỗ trợ sửa ở phiên bản đang dùng. Trước khi ghi, Studio kiểm tra lại ID sách, bản đọc và nội dung câu. Thư viện ngoài, bản khôi phục ở vị trí khác và sách nhập chưa phân tích vẫn chỉ đọc.
 
 Nhấp đúp `Try-Editor.cmd` trong `native/` để mở *The Coastal Lighthouse* ở bản tiếng Việt. Nếu chưa có thư viện mẫu, tạo bằng lệnh trong mục kiểm thử bên dưới.
 
@@ -300,13 +307,13 @@ MCP mặc định tắt. **Bật MCP** cho phép đọc thông tin thư viện, 
 
 Reader mở trực tiếp văn bản dự án v8, v11 và v12 đã ghi xong xuống ổ đĩa cục bộ. Khi mở trực tiếp v8 và v11, ứng dụng giữ nguyên schema cũ và tắt phát audio khi thiếu chỉ mục v12. Các phiên bản khác chưa được hỗ trợ. Rust chọn phiên bản dự án qua `.project-runs/catalog.sqlite3` và phiên bản từng tập qua `active_chapters`. Nếu đã có thư mục quản lý phiên bản nhưng thiếu catalog, hoặc đường dẫn này là liên kết kể cả khi đã mất đích, Reader từ chối mở sách. Chỉ dự án cũ không có thư mục quản lý phiên bản mới có thể dùng bản 1 mà không cần catalog. Từ bản 13c, sao lưu, kiểm tra và khôi phục cũng từ chối thư mục phiên bản thiếu catalog, kể cả khi các mã băm khớp. Nếu gặp lỗi, giữ lại dữ liệu hiện có và kiểm tra bản sao đầy đủ trước đó. Không xóa thư mục phiên bản để mở bản 1. Trên Windows, ứng dụng giữ handle chỉ cho phép đọc trong khi truy vấn database, từ chối WAL hoặc journal còn dữ liệu và tránh tạo file phụ bằng `mode=ro&immutable=1`. Với thư viện đang mở để ghi, hãy đóng Studio cũ bình thường trước khi tải lại. Không xóa `-wal` hay `-journal` thủ công.
 
-Bản thử có thể bỏ qua thư mục dùng junction, symlink hoặc reparse point, kể cả một số thư mục OneDrive. Để thử trên dữ liệu như vậy, dùng bản sao cục bộ đã đồng bộ đầy đủ. Tệp MP3 của chương được giữ mở ở chế độ chỉ đọc trong lúc chương được chọn. Đóng bản thử trước khi sản xuất lại audio ở WebApp.
+Bản thử có thể bỏ qua thư mục dùng junction, symlink hoặc reparse point, kể cả một số thư mục OneDrive. Để thử trên dữ liệu như vậy, dùng bản sao cục bộ đã đồng bộ đầy đủ. Tệp MP3 của chương được giữ mở ở chế độ chỉ đọc trong lúc chương được chọn. Đóng bản thử trước khi thay tệp âm thanh từ bên ngoài.
 
-Trình đọc hiện văn bản ngay khi có dữ liệu. Trong lúc kiểm tra MP3, chức năng phát và nhảy đến câu chưa khả dụng. Chuyển chương sẽ hủy việc tính mã băm đang chạy và bỏ qua kết quả đến muộn. Trình phát dùng MP3 chương có chỉ mục waveform v1 và cue. Kiểm tra trạng thái, dấu nhận diện, dung lượng, thời điểm sửa và SHA-256 nếu dự án có lưu biên nhận. Nếu chỉ còn file MP3 ghép, index không khớp hoặc audio cũ, phần văn bản vẫn mở được. Trình đọc chưa định vị câu trực tiếp trong tệp audio ghép. Mã WebApp và dữ liệu gốc được giữ nguyên.
+Trình đọc hiện văn bản ngay khi có dữ liệu. Trong lúc kiểm tra MP3, chức năng phát và nhảy đến câu chưa khả dụng. Chuyển chương sẽ hủy việc tính mã băm đang chạy và bỏ qua kết quả đến muộn. Trình phát dùng MP3 chương có chỉ mục waveform v1 và cue. Kiểm tra trạng thái, dấu nhận diện, dung lượng, thời điểm sửa và SHA-256 nếu dự án có lưu biên nhận. Nếu chỉ còn file MP3 ghép, index không khớp hoặc audio cũ, phần văn bản vẫn mở được. Trình đọc chưa định vị câu trực tiếp trong tệp audio ghép.
 
 ## Build từ mã nguồn
 
-Chỉ cần cây mã nguồn `native/` để biên dịch Studio, công cụ quản lý model và adapter MCP. Không cần thư mục WebApp, Node, môi trường Python của dự án cũ hay `docs/landing/`. Bốn tệp trong `worker/` được nhúng theo byte, nên cần giữ nguyên cả dấu xuống dòng để tiếp tục nhận diện các bộ đọc đã cài. Dùng `python -I -S -B worker/test_standalone.py` để kiểm tra việc nạp các tệp này trong thư mục trống.
+Chỉ cần cây mã nguồn `native/` để biên dịch Studio, công cụ quản lý model và adapter MCP. Bốn tệp trong `worker/` được nhúng theo byte, nên cần giữ nguyên cả dấu xuống dòng để tiếp tục nhận diện các bộ đọc đã cài. Dùng `python -I -S -B worker/test_standalone.py` để kiểm tra việc nạp các tệp này trong thư mục trống.
 
 Dùng Rust stable 1.95 trở lên và bộ công cụ C/C++ phù hợp với target Windows x64. Workspace dùng Slint 1.19.1 với Winit và software renderer. SQLite được biên dịch kèm `rusqlite`. Chạy các lệnh sau từ `native/`.
 
@@ -320,7 +327,7 @@ Lệnh kiểm thử tương thích cần bộ tham chiếu Python theo hướng 
 
 Bản thử trên máy phát triển được build bằng `rustc 1.100.1` cho `x86_64-pc-windows-gnu`, GCC 16.2.0 từ w64devkit và `RUSTFLAGS=-C link-self-contained=yes -C linker=x86_64-w64-mingw32-gcc`. Trên máy đã chuẩn bị sẵn công cụ cục bộ, mở Git Bash trong `native/` và chạy `source .tools/env.sh` trước các lệnh Cargo. `.tools/` và `target/` chỉ tồn tại cục bộ. Bản MSVC chưa được kiểm chứng.
 
-### Kiểm thử khi đã tách WebApp
+### Môi trường kiểm thử tương thích
 
 Các bài đối chiếu hai chiều dùng mã Python đọc và ghi dữ liệu thử. Giữ bộ tham chiếu riêng, ngoài gói Studio. Nếu còn thư mục `src/` và `.venv/` của dự án gốc, các bài thử mặc định vẫn dùng chúng.
 
@@ -375,13 +382,13 @@ cargo test --workspace --release --locked --no-fail-fast -- --include-ignored --
 cargo run --release --locked -p reader-storage --example inspect -- target\m2-demo en
 ```
 
-Kiểm tra chuyển thư viện dùng dữ liệu tổng hợp trong thư mục tạm. Khi đặt `READER_TRIAL_TTS=1`, bài thử Studio còn tạo MP3 VieNeu ở chương ngắn sau khi mở lại. Chạy riêng chương 67 đoạn với hai biến dưới đây. Giới hạn chờ dài hơn chỉ áp dụng cho kiểm thử.
+Kiểm tra mở lại thư viện đã lưu dùng dữ liệu tổng hợp trong thư mục tạm. Khi đặt `READER_TRIAL_TTS=1`, bài thử Studio còn tạo MP3 VieNeu ở chương ngắn sau khi mở lại. Chạy riêng chương 67 đoạn với hai biến dưới đây. Giới hạn chờ dài hơn chỉ áp dụng cho kiểm thử.
 
 ```powershell
 $env:READER_TRIAL_TTS = '1'
 $env:READER_MIGRATION_LONG_TTS = '1'
 try {
-    cargo test --release --locked -p story-audiobook-native --bin story-audiobook-native migrate_web_library -- --nocapture
+    cargo test --release --locked -p story-audiobook-native --bin story-audiobook-native saved_library_edit_reopen_and_export -- --nocapture
 } finally {
     Remove-Item Env:READER_MIGRATION_LONG_TTS
 }
@@ -412,7 +419,7 @@ Ca `gutenberg_mobi6` đọc riêng [mẫu Project Gutenberg](https://www.gutenbe
 
 Bài `online_tts_install` tải thật vào thư mục tạm, tách khỏi bộ kiểm thử trên. Để chạy riêng, đặt `$env:NATIVE_TTS_SMOKE = 'espeak,vieneu'` rồi chạy `cargo test --release --locked -p story-audiobook-native online_tts_install -- --ignored --nocapture`. Chỉ chọn các model muốn tải.
 
-Lượt đầy đủ cần thiết bị audio, GPU NVIDIA, VieNeu, OmniVoice, eSpeak NG, Python có pykakasi, FFmpeg/FFprobe với libvorbis, Windows PowerShell và gói Windows OCR tiếng Anh. `process_child_helper` là điểm vào giả lập tiến trình lỗi, chỉ chạy qua các ca kiểm thử gọi nó. Các bài đối chiếu checkpoint tự sinh database Python trong thư mục tạm. Xem [số đo WebApp và Native](WEB_BASELINE.md).
+Lượt đầy đủ cần thiết bị audio, GPU NVIDIA, VieNeu, OmniVoice, eSpeak NG, Python có pykakasi, FFmpeg/FFprobe với libvorbis, Windows PowerShell và gói Windows OCR tiếng Anh. `process_child_helper` là điểm vào giả lập tiến trình lỗi, chỉ chạy qua các ca kiểm thử gọi nó. Các bài đối chiếu checkpoint tự sinh database Python trong thư mục tạm. Xem [số đo đối chiếu](WEB_BASELINE.md).
 
 Mẫu dùng MP3 có sẵn trong `docs/landing/`, hai tập, phiên bản dự án và tập đang dùng khác bản chính, câu đã sửa và chương 320.000 ký tự. Tập tin `expected.json` ghi kết quả từ Python. Ca đối chiếu tạo bản sao riêng để thử MP3 bị đổi dù giữ kích thước và thời gian sửa. Ca Slint mở cửa sổ tạm, thử tua, đổi ngôn ngữ, lọc chương và nhảy đến cuối chương dài. `READER_AUDIO_TEST=1` kiểm tra phát thật với âm lượng bằng 0. Bỏ biến này trên máy không có thiết bị audio. Đặt `READER_SCREENSHOTS` thành một thư mục có sẵn nếu cần lưu ảnh PPM của sách mẫu.
 
@@ -454,4 +461,4 @@ Máy thử dùng Windows 11 Pro build 26300, Core i5-12400F, 32 GB RAM và RTX 5
 
 Kiểm thử giao diện trên Windows đã mở chương dài, tua, phát MP3 ở âm lượng 0, tìm bằng chuỗi Unicode dạng tổ hợp và chuyển chương bằng bàn phím. Đã kiểm tra ảnh thư viện và trình đọc ở 640 × 420 px logic, cùng ảnh giao diện ở các mức tỷ lệ 100%, 125%, 150% và 200% bằng Slint Viewer.
 
-Kiểm thử đã dùng clipboard cô lập của Slint để sao chép hai đoạn Unicode và mô phỏng IME gõ tạm rồi xác nhận ký tự. Đã thử khóa hai chiều với Python, phục hồi sau tiến trình thoát giữa giao dịch, lỗi sao lưu, lỗi cập nhật audio và ghi trùng phiên bản. Cần kiểm tra IME cùng clipboard thật trên Windows, chuyển màn hình có DPI khác nhau, tốc độ cuộn và so sánh cùng điều kiện với WebApp. Mất kết nối AI đã được thử với máy chủ giả cục bộ. Chưa kiểm tra bản cài trên máy sạch hay máy chỉ có GPU tích hợp.
+Kiểm thử đã dùng clipboard cô lập của Slint để sao chép hai đoạn Unicode và mô phỏng IME gõ tạm rồi xác nhận ký tự. Đã thử khóa hai chiều với Python, phục hồi sau tiến trình thoát giữa giao dịch, lỗi sao lưu, lỗi cập nhật audio và ghi trùng phiên bản. Cần kiểm tra IME cùng clipboard thật trên Windows, chuyển màn hình có DPI khác nhau và tốc độ cuộn. Mất kết nối AI đã được thử với máy chủ giả cục bộ. Chưa kiểm tra bản cài trên máy sạch hay máy chỉ có GPU tích hợp.

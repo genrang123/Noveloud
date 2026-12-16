@@ -30,7 +30,20 @@ fn run(ui: &Studio, op: &str) {
 }
 
 #[test]
-fn migrate_web_library_edit_reopen_and_export() -> Result<()> {
+fn startup_uses_only_saved_or_local_books() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    assert_eq!(startup_library(root), None);
+    let books = root.join("Books");
+    fs::create_dir(&books)?;
+    assert_eq!(startup_library(root), Some(books.clone()));
+    fs::write(root.join("startup-library.txt"), "../other")?;
+    assert_eq!(startup_library(root), Some(books));
+    Ok(())
+}
+
+#[test]
+fn saved_library_edit_reopen_and_export() -> Result<()> {
     let ui = software_studio()?;
     let app = Path::new(env!("CARGO_MANIFEST_DIR"));
     let repo = app.ancestors().nth(3).unwrap();
@@ -74,39 +87,36 @@ fn migrate_web_library_edit_reopen_and_export() -> Result<()> {
     wait(&ui, || ui.get_rows().row_count() > 0);
     assert!(!ui.get_can_edit() && !ui.get_native_book());
     ui.invoke_studio_page(3);
-    ui.set_en(false);
-    run(&ui, "review-library");
-    assert!(
-        ui.get_migration_summary().contains("3 sách"),
-        "{}",
-        ui.get_progress_text()
-    );
-    snapshot(&ui, "migrate-vi");
-    assert!(!ui.get_migration_consent());
-    run(&ui, "migrate-library");
-    assert!(!root.join("Migrations").exists());
-    run(&ui, "cancel-migration");
-    assert!(ui.get_migration_summary().is_empty());
-    ui.set_en(true);
-    run(&ui, "review-library");
-    ui.set_migration_consent(true);
-    snapshot(&ui, "migrate-en");
-    run(&ui, "migrate-library");
-    assert!(
-        ui.get_migration_summary().is_empty() && !ui.get_migration_consent(),
-        "{}",
-        ui.get_progress_text()
-    );
+    assert_eq!(ui.get_migration_libraries().row_count(), 0);
+    for command in ["review-library", "migrate-library"] {
+        run(&ui, command);
+        assert!(!ui.get_busy());
+        assert!(!root.join("Migrations").exists());
+    }
+    assert_eq!(fs::read(&project)?, bytes);
+    ui.hide()?;
+    drop(_timer);
+    drop(ui);
+    // Build an existing saved library outside Studio, then reopen it from Settings.
+    let saved =
+        reader_recovery::Adoption::inspect(&source, &root)?.publish(|_| Ok(()), |_| Ok(()))?;
+    assert!(migration::startup(&root)?.is_none());
+    let ui = Studio::new()?;
+    let _timer = connect_workspace(&ui, None, None, root.clone());
+    ui.show()?;
+    ui.invoke_studio_page(3);
     assert_eq!(
         ui.get_migration_libraries().row_count(),
         1,
         "{}",
         ui.get_progress_text()
     );
+    run(&ui, "open-migration");
     wait(&ui, || ui.get_migrated() && ui.get_rows().row_count() > 0);
+    assert_eq!(Path::new(ui.get_active_library().as_str()), saved);
     ui.invoke_studio_page(3);
     run(&ui, "startup-library");
-    let path = migration::startup(&root)?.unwrap();
+    let path = startup_library(&root).unwrap();
     assert_eq!(path, Path::new(ui.get_active_library().as_str()));
     let books = library(&path)?.books;
     let pos = books.iter().position(|b| b.run == 2).unwrap();

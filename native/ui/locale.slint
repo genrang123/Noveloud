@@ -1,0 +1,22 @@
+// Interface language is independent of the source and listening editions.
+// Indices follow setup_locale::CODES. The English strings are catalog keys.
+export global Locale {
+    in-out property <[string]> names;
+    in-out property <int> index: 1;
+    in-out property <bool> english: self.index != 1;
+    callback picked();
+    pure callback lookup(int, string) -> string;
+    pure callback font(int) -> string;
+    pure callback abbreviation(int) -> string;
+    out property <int> current: !self.english ? 1 : self.index == 1 ? 0 : self.index;
+    out property <string> family: self.current <= 1 ? "Nunito" : self.font(self.current);
+    public pure function t(en: string, vi: string) -> string {
+        return self.current == 1 ? vi : self.current == 0 ? en : self.lookup(self.current, en);
+    }
+    public function choose(i: int) {
+        if i >= 0 && i < self.names.length {
+            self.index = i;
+            self.english = i != 1;
+        }
+    }
+}

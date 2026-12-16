@@ -110,6 +110,15 @@ fn check_hint(ui: &Setup, label: &str, name: &str) {
             );
         }
     };
+    if MODELS.iter().any(|m| m.title == label) {
+        // The model name is a checkbox label, not a second help trigger.
+        window.dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(center.x - 130., center.y),
+        });
+        mock_elapsed_time(std::time::Duration::from_millis(600));
+        assert!(!ui.get_showing_tip(), "model name showed help for {label}");
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+    }
     check("hover");
     window.dispatch_event(WindowEvent::PointerPressed { position, button });
     window.dispatch_event(WindowEvent::PointerReleased { position, button });
@@ -152,7 +161,7 @@ fn setup_journey() -> Result<()> {
     window.set_size(slint::LogicalSize::new(856., 600.));
     let channel = Rc::new(RefCell::new(None));
     let tracker = channel.clone();
-    let exit = connect(&ui, move |_, rx| {
+    let exit = connect(&ui, Previous::default(), move |_, _, rx| {
         tracker.replace(Some(rx));
     });
     let received = || channel.borrow().as_ref().unwrap().try_recv();
@@ -233,6 +242,10 @@ fn setup_journey() -> Result<()> {
     readable_path();
     click(&ui, "Tiếp tục");
     click(&ui, "Tiếp tục");
+    assert_eq!(ui.get_page(), 3);
+    assert_eq!(ui.get_total(), "0 MB");
+    snap("app-only");
+    click(&ui, text("vi", "back"));
     assert_eq!(ui.get_page(), 2);
     assert_eq!(ui.get_count(), 0);
     snap("empty");
@@ -448,6 +461,181 @@ fn removal_journey() -> Result<()> {
 }
 
 #[test]
+fn registered_modes_and_paths() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("Noveloud");
+    let dest = root.display().to_string();
+    let mut old = Previous {
+        app: Some(root.join("App").display().to_string()),
+        root: Some(dest.clone()),
+        data: Some(root.join("Data").display().to_string()),
+        ..Default::default()
+    };
+    assert_eq!(old.mode(), Mode::Invalid);
+    for (ver, mode) in [
+        ("0.1.0.1", Mode::Update),
+        ("0.1.0.9", Mode::Update),
+        (engine::VERSION, Mode::Maintain),
+        ("1.0.0.0", Mode::Downgrade),
+        ("0.1.0.65536", Mode::Invalid),
+        ("0.1.0.x", Mode::Invalid),
+        ("0.1.1", Mode::Invalid),
+        ("0.1.0.38.1", Mode::Invalid),
+    ] {
+        old.version = Some(ver.into());
+        assert_eq!(old.mode(), mode);
+        assert!(engine::deployment(&["/silent".into()], &old, tmp.path()).is_err()); // missing marker
+    }
+    let data = root.join("Data");
+    std::fs::create_dir_all(&data)?;
+    std::fs::write(
+        data.join(".storyaudiobook-data-v1"),
+        b"StoryAudiobook Native data v1",
+    )?;
+    let silent = ["/silent".into()];
+    for ver in ["1.0.0.0", "bad"] {
+        old.version = Some(ver.into());
+        assert!(engine::deployment(&silent, &old, tmp.path()).is_err());
+    }
+    old.version = Some("0.1.0.1".into());
+    let args = engine::deployment(&silent, &old, tmp.path())?;
+    assert!(
+        !args
+            .iter()
+            .any(|s| s.to_string_lossy().contains("STORYTTS"))
+    );
+    assert!(
+        old.layout(tmp.path().join("other").to_str().unwrap(), tmp.path())
+            .is_err()
+    );
+    assert!(
+        engine::deployment(
+            &["/silent".into(), format!("/DIR={}other", dest).into()],
+            &old,
+            tmp.path()
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn maintenance_journey() -> Result<()> {
+    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
+        mock_time: true,
+        threading: false,
+        renderer_name: Some("software".into()),
+    })))
+    .unwrap();
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("Noveloud");
+    let data = root.join("Data");
+    std::fs::create_dir_all(&data)?;
+    std::fs::write(
+        data.join(".storyaudiobook-data-v1"),
+        b"StoryAudiobook Native data v1",
+    )?;
+    let previous = Previous {
+        app: Some(root.join("App").display().to_string()),
+        root: Some(root.display().to_string()),
+        data: Some(data.display().to_string()),
+        version: Some("0.1.0.1".into()),
+        language: Some("vi".into()),
+    };
+    for (ver, page) in [("0.1.0.1", 7), (engine::VERSION, 8), ("1.0.0.0", 9)] {
+        let ui = Setup::new()?;
+        ui.set_folder(previous.initial(tmp.path()).into());
+        let old = Previous {
+            version: Some(ver.into()),
+            ..previous.clone()
+        };
+        let started = Rc::new(Cell::new(false));
+        let flag = started.clone();
+        connect(&ui, old, move |ui, _, _| {
+            assert_eq!(mask(ui), 0);
+            flag.set(true);
+        });
+        ui.window().set_size(slint::LogicalSize::new(856., 600.));
+        ui.show()?;
+        assert_eq!(ui.get_page(), page);
+        assert_eq!(code(&ui), "vi");
+        ui.set_checking(false);
+        let estimates = [786, 383, 0, 16, 12].map(|mb| preflight::Estimate {
+            health: match mb {
+                0 => inventory::InstallHealth::Ready,
+                12 => inventory::InstallHealth::NeedsRepair,
+                _ => inventory::InstallHealth::NotInstalled,
+            },
+            mb,
+            tools: false,
+        });
+        preflight::apply(&ui, &estimates);
+        ui.set_voice_count(33);
+        for (i, lang) in CODES.iter().enumerate() {
+            ui.set_language(i as i32);
+            ui.set_locale_font(locale::font(lang).into());
+            shot(&ui, &format!("mode-{page}-{lang}"));
+        }
+        ui.set_language(1);
+        ui.set_locale_font(locale::font("vi").into());
+        ui.window().set_size(slint::LogicalSize::new(560., 410.));
+        shot(&ui, &format!("compact-{page}"));
+        ui.window().set_size(slint::LogicalSize::new(856., 600.));
+        if page == 7 {
+            click(&ui, text("vi", "advanced"));
+            assert_eq!(ui.get_page(), 2);
+            ui.invoke_toggle(2);
+            assert_eq!(mask(&ui), 0);
+            ui.invoke_toggle(4);
+            assert_eq!(ui.get_total(), "12 MB");
+            shot(&ui, "installed-rows");
+            ui.invoke_back();
+            assert_eq!(ui.get_page(), 7);
+            assert_eq!(mask(&ui), 0);
+            click(&ui, text("vi", "update_now"));
+        } else if page == 8 {
+            click(&ui, text("vi", "repair_app"));
+            assert_eq!(ui.get_page(), 3);
+            ui.invoke_back();
+            assert_eq!(ui.get_page(), 8);
+            ui.invoke_manage("repair".into());
+            ui.invoke_next();
+        } else {
+            assert!(!ui.get_error().is_empty());
+            ui.invoke_next();
+        }
+        assert_eq!(started.get(), page != 9);
+        ui.hide()?;
+    }
+    let ui = Setup::new()?;
+    ui.set_folder(previous.initial(tmp.path()).into());
+    connect(
+        &ui,
+        Previous {
+            app: None,
+            version: None,
+            ..previous
+        },
+        |_, _, _| panic!("not approved"),
+    );
+    ui.show()?;
+    ui.invoke_next();
+    ui.invoke_next();
+    assert_eq!(ui.get_page(), 10);
+    shot(&ui, "reuse");
+    ui.invoke_back();
+    ui.set_folder(tmp.path().join("new").display().to_string().into());
+    ui.invoke_next();
+    assert_eq!(ui.get_page(), 11);
+    shot(&ui, "separate");
+    ui.invoke_next();
+    assert_eq!(ui.get_page(), 2);
+    assert!(!tmp.path().join("new").exists());
+    ui.hide()?;
+    Ok(())
+}
+
+#[test]
 fn selections_and_unattended_contract() {
     let dir = r"C:\Tủ sách\Studio";
     let previous = engine::Previous::default();
@@ -480,7 +668,7 @@ fn selections_and_unattended_contract() {
         assert!(args.contains(&format!("/STORYLANG={lang}").into()));
     }
     assert!(engine::interactive(&layout, "xx", false, 1).is_err());
-    for i in 1..=31 {
+    for i in 0..=31 {
         let args = engine::interactive(&layout, "en", true, i).unwrap();
         assert!(args.contains(&"/LANG=en".into()));
         assert!(args.contains(&"/TASKS=desktopicon".into()));
@@ -488,7 +676,7 @@ fn selections_and_unattended_contract() {
         assert!(args.contains(&format!("/STORYTTS={i}").into()));
         assert!(engine::unattended(&args).is_err());
     }
-    for value in [0, 32, 255] {
+    for value in [32, 255] {
         assert!(engine::interactive(&layout, "vi", false, value).is_err());
     }
     assert!(engine::unattended(&["/verysilent".into(), "/LOG".into()]).unwrap());

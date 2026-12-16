@@ -38,6 +38,14 @@ impl Tray {
         }
     }
 
+    /// Supply localized menu captions without restarting the Windows tray thread.
+    pub fn set_menu_labels(&self, open: &'static str, quit: &'static str) {
+        #[cfg(windows)]
+        self.inner.set_menu_labels(open, quit);
+        #[cfg(not(windows))]
+        let _ = (open, quit);
+    }
+
     /// Queue a tooltip update. Text is truncated at a UTF-16 character boundary
     /// to Windows' 127-unit limit; embedded NUL ends the tooltip. Updates after
     /// the event loop exits are ignored. This never opens a popup or balloon.

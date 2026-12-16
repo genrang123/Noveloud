@@ -449,6 +449,9 @@ pub fn import_book_controlled(
             ("volume_source_language_origin:1", vol_origin),
             ("quick_import_state", "ready"),
         ];
+        if let Some(author) = &parsed.author {
+            settings.push(("author", author));
+        }
         if let Some(src_lang) = &proj_source_lang {
             settings.push(("source_language", src_lang));
         }

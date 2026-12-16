@@ -123,6 +123,7 @@ export component RemovalPanel inherits Rectangle {
         if !root.running: Rectangle {
             height: 72px; background: #f6f5fb;
             HorizontalLayout {
+                x: 0px; y: 0px; width: parent.width; height: parent.height;
                 padding-left: root.pad; padding-right: root.pad; padding-top: 14px; padding-bottom: 16px; spacing: 12px;
                 if root.choosing: Action { width: 114px; label: root.t("cancel"); clicked => { root.close(); } }
                 Rectangle { horizontal-stretch: 1; }

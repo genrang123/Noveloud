@@ -4,6 +4,7 @@ import { Info } from "info.slint";
 
 export struct TtsChoice {
     title: string,
+    languages: string,
     detail: string,
     preview: string,
     badge: string,
@@ -23,13 +24,16 @@ export component ModelRow inherits Rectangle {
     border-color: item.selected ? Sk.line : item.repair ? #e7c5a1 : #e6e3f4;
     background: item.selected ? Sk.paper : item.repair ? #fffaf3 : white;
     HorizontalLayout {
-        padding-left: 12px; padding-right: 14px; padding-top: 8px; padding-bottom: 8px; spacing: 10px;
-        CheckBox {
-            controlled: true; text: item.title; hint: item.preview;
-            width: 184px;
-            enabled: !root.busy && !item.installed;
-            checked: item.selected || item.installed;
-            toggled => { root.toggle(); }
+        padding-left: 12px; padding-right: 14px; padding-top: 3px; padding-bottom: 4px; spacing: 10px;
+        VerticalLayout {
+            width: 184px; alignment: center;
+            CheckBox {
+                controlled: true; text: item.title;
+                enabled: !root.busy && !item.installed;
+                checked: item.selected || item.installed;
+                toggled => { root.toggle(); }
+            }
+            Text { text: item.languages; font-size: 12px; color: #53516c; overflow: elide; }
         }
         Info { subject: item.title; heading: item.title; preview: item.preview; detail: item.detail; }
         Rectangle { horizontal-stretch: 1; }

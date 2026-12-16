@@ -94,7 +94,8 @@ Write-Output 'PASS: both binaries rejected startup under the portable maintenanc
 $metrics = @()
 for ($i=1; $i -le $Runs; $i++) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    $app = Start-Process -FilePath $studio -ArgumentList ('"' + $library + '"') -WorkingDirectory $target -PassThru
+    # The generated demo disables reading-history writes in the user's workspace.
+    $app = Start-Process -FilePath $studio -ArgumentList ('--edit-demo "' + $library + '"') -WorkingDirectory $target -PassThru
     try {
         do {
             $app.Refresh()
@@ -124,7 +125,11 @@ for ($i=1; $i -le $Runs; $i++) {
 }
 # Opening the model picker must work without the source tree or a preinstalled
 # Python. No checkbox selection or network installation is performed here.
-foreach ($modelArgs in @('--tts-models', '--tts-models --en')) {
+$modelArgsList = @('--tts-models', '--tts-models --en')
+foreach ($code in 'en','vi','zh','ja','ko','fr','de','es','it','pt','ru','hi','th','id') {
+    $modelArgsList += "--tts-models --lang=$code"
+}
+foreach ($modelArgs in $modelArgsList) {
     $info = [Diagnostics.ProcessStartInfo]::new($studio, $modelArgs)
     $info.WorkingDirectory = $target
     $info.UseShellExecute = $false
@@ -135,17 +140,26 @@ foreach ($modelArgs in @('--tts-models', '--tts-models --en')) {
         do {
             Start-Sleep -Milliseconds 100
             $picker.Refresh()
-            if ($picker.HasExited -or $watch.ElapsedMilliseconds -gt 15000) {throw 'Model picker did not open.'}
+            if ($picker.HasExited -or $watch.ElapsedMilliseconds -gt 15000) {throw "Model picker did not open ($modelArgs)."}
         } while ($picker.MainWindowTitle -notlike '*TTS*')
         $children = @(Get-LaunchChildren $picker)
         if ($children.Count) {throw "Model picker started a child process: $($children.Name -join ',')."}
-        if (!$picker.CloseMainWindow() -or !$picker.WaitForExit(10000) -or $picker.ExitCode -ne 0) {throw 'Model picker did not close cleanly.'}
+        if (!$picker.CloseMainWindow()) {throw "Model picker did not accept Close ($modelArgs)."}
+        # Close during the initial SHA-256 inspection cancels it and keeps the
+        # window open. Close the idle picker once the cancellation has settled.
+        if (!$picker.WaitForExit(1000)) {
+            $picker.Refresh()
+            if (@(Get-LaunchChildren $picker).Count) {throw "Model picker started a child during inspection ($modelArgs)."}
+            if (!$picker.HasExited) { [void]$picker.CloseMainWindow() }
+        }
+        if (!$picker.WaitForExit(10000)) {throw "Model picker did not exit ($modelArgs)."}
+        if ($picker.ExitCode -ne 0) {throw "Model picker exit code $($picker.ExitCode) ($modelArgs)."}
     } finally {
         if (!$picker.HasExited) {Stop-Process -Id $picker.Id}
         $picker.Dispose()
     }
 }
-Write-Output 'PASS: VI and EN model pickers opened without a worker and closed cleanly.'
+Write-Output 'PASS: Model picker opened and closed without a worker for all 14 languages, default and legacy --en.'
 if (Compare-Object $before @(Get-FixtureHashes)) {throw 'Fixture files changed.'}
 $metrics | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'launch-results.json') -Encoding UTF8
 $metrics | Format-Table

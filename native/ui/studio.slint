@@ -1,7 +1,10 @@
+import { Locale } from "locale.slint";
+import { Shelf, Cover, ShelfItem, Navigation } from "shelf.slint";
+export { ShelfItem }
 import { Sk, Effects } from "sakuga.slint";
 import { ListView, Palette, AboutSlint } from "std-widgets.slint";
 import { ComboBox, LineEdit, TextEdit, CheckBox, Status, WaveSlider } from "controls.slint";
-export { Sk }
+export { Sk, Locale }
 
 import { Action } from "action.slint";
 import { Info, Hint, HoverLayer } from "info.slint";
@@ -9,7 +12,9 @@ import { Characters, CharacterCard } from "characters.slint";
 export { CharacterCard }
 import { DirectionEditor, DirectionValues, AddressValues, PauseItem } from "direction.slint";
 export { DirectionValues, PauseItem }
-import { Production } from "production.slint";
+import { Production, TokenEstimate } from "production.slint";
+export { TokenEstimate }
+import { PlaybackBar } from "playback.slint";
 
 export { ModelSetup, TtsChoice } from "model-setup.slint";
 
@@ -41,6 +46,82 @@ export component Studio inherits Window {
     icon: @image-url("../packaging/art/studio.png");
     in-out property <int> panel;
     changed panel => { hints.dismiss(); }
+    in property <[ShelfItem]> shelf-items;
+    in property <[int]> shelf-order;
+    in property <int> library-state;
+    in-out property <bool> flush-place;
+    in-out property <bool> full-player;
+    changed full-player => {root.maximize-player(root.full-player);}
+    callback maximize-player(bool);
+    in-out property <int> reader-mode: root.demo ? 2 : 0;
+    in-out property <bool> sepia;
+    in-out property <string> shelf-query;
+    in-out property <int> shelf-filter;
+    in-out property <bool> shelf-list;
+    private property <bool> options;
+    private property <bool> voice-page;
+    private property <bool> on-shelf: root.panel == 8 || root.panel == 9;
+    private property <bool> mini: root.playable && (root.playing || root.position > 0) && (root.on-shelf || (root.panel > 0 && root.panel <= 4));
+    out property <bool> readable: root.rows.length > 0 && (!root.compact || !root.library-visible);
+    out property <float> read-scroll: clamp(-reader.content-y / max(1px,reader.content-height - reader.visible-height),0,1);
+    public function restore-scroll(fraction: float) {
+        reader.content-y = -fraction * max(0px,reader.content-height - reader.visible-height);
+    }
+    callback show-shelf();
+    pure callback match-books([ShelfItem],[int],string,int) -> [int];
+    out property <[int]> shelf-matches: root.match-books(root.shelf-items,root.shelf-order,root.panel==8 ? "" : root.shelf-query,root.panel==8 ? 0 : root.shelf-filter);
+    public function navigate(i:int) {
+        if root.busy || root.profile-dirty || root.editing {return;}
+        if i == 0 || i == 1 {root.studio-page(i==0 ? 8 : 9);}
+        if i == 2 {root.studio-page(root.books.length == 0 ? 9 : 0);root.show-reader();}
+        if i == 3 {root.studio-page(root.books.length == 0 ? 1 : 2);}
+        if i == 4 {
+            if root.books.length > 0 {root.assign-voices();} else {root.studio-page(3);}
+            root.voice-page=true;
+        }
+        if i == 5 {root.studio-page(3);}
+    }
+    Navigation {
+        x: 0px; y: 0px; width: root.width; z: 5;
+        visible: !root.editing && !root.full-player && root.panel != 5 && root.panel != 6;
+        page: root.voice-page ? 10 : root.panel; busy: root.busy; has-book: root.books.length>0;
+        route(i) => {root.navigate(i);}
+    }
+    shelf := Shelf {
+        x: 0px; width: root.width;
+        visible: root.on-shelf; enabled: self.visible && !root.busy;
+        y: 54px; height: root.height - 54px - (root.mini ? 54px : 0px);
+        home: root.panel == 8; items: root.shelf-items; current: root.book-index; state: root.library-state;
+        demo: root.demo; native-book: root.native-book; has-characters: root.has-characters;
+        matches: root.shelf-matches; query <=> root.shelf-query; filter <=> root.shelf-filter; list <=> root.shelf-list; options <=> root.options;
+        select-book(i,more) => {
+            if i != root.book-index && !root.cast-dirty {root.open-book(i);}
+            if i != root.book-index && root.cast-dirty {root.assign-voices();return;}
+            root.options=more;
+            if !more {root.navigate(2);}
+        }
+        command(name) => {
+            if name == "import" {root.studio-page(1);}
+            if name == "sample" {root.studio-page(7);}
+            if name == "library" {root.studio-page(9);}
+            if name == "browse" {root.browse();}
+            if name == "refresh" {root.refresh();}
+            if name == "translate" {root.studio-page(4);root.operation("ai-project");}
+            if name == "audio" {root.open-audio(false);}
+            if name == "cast" {root.navigate(4);}
+            if name == "versions" {root.studio-page(3);root.operation("version-list");}
+            if name == "append" {root.studio-page(3);root.operation("append-demo");}
+        }
+    }
+    if root.mini: Rectangle { x: 0px; width: root.width; y: root.height - 54px; height: 54px; background: #eeeafd;
+        HorizontalLayout { padding: 8px; spacing: 9px;
+            Text { text: root.book-name + "   ·   " + root.chapter-name; font-weight: 700; vertical-alignment: center; overflow: elide; min-width: 0px; color: Sk.ink; horizontal-stretch: 1; }
+            Text { text: root.elapsed + " / " + root.duration; color: Sk.ink; vertical-alignment: center; }
+            Action { width: 105px; primary: true; enabled: !root.busy; label: root.playing ? Locale.t("Pause","Tạm dừng") : Locale.t("Play","Phát"); clicked => {root.toggle();} }
+            Action { width: 130px; enabled: !root.busy; label: Locale.t("Open player","Mở trình phát"); clicked => {root.navigate(2);root.reader-mode=1;} }
+        }
+    }
+
     in-out property <int> source-index: 1;
     in-out property <int> target-index;
     in property <[string]> language-list;
@@ -87,17 +168,47 @@ export component Studio inherits Window {
     pure callback assigned-voices([string], string) -> [string];
     pure callback voice-index([string], string) -> int;
     callback assign-role(string, int);
-    private property <[string]> choices: root.voice-choices(root.voices, root.en ? "Default" : "Mặc định");
+    private property <[string]> choices: root.voice-choices(root.voices, Locale.t("Default", "Mặc định"));
     private property <[string]> assigned: root.assigned-voices(root.speakers, root.casting);
     in-out property <bool> system-reduced <=> Sk.system-reduced;
     in-out property <bool> reduce-motion <=> Sk.quiet;
-    private property <bool> wide: root.width >= 1230px && root.rows.length > 0 && !root.continuous;
+    private property <bool> wide: root.reader-mode == 2 && root.width >= 1230px && root.rows.length > 0 && !root.continuous;
     in property <[string]> voices;
     in property <[string]> history;
     in property <string> sample-text;
     in-out property <string> ai-url;
     in-out property <string> ai-model;
     in property <string> ai-file;
+    pure callback forecast(int, int, int, bool) -> TokenEstimate;
+    out property <TokenEstimate> estimate: root.ai-file == "" ? { input: "", output: "", total: "" } : root.forecast(root.source-index, root.target-index, root.start-mode, root.analysis-only);
+    in property <string> ai-source-key;
+    in-out property <string> ai-price-in;
+    in-out property <string> ai-price-out;
+    in-out property <string> ai-price-source;
+    in-out property <string> ai-price-date;
+    in-out property <string> ai-price-for;
+    in-out property <string> ai-fx-rate;
+    in-out property <string> ai-fx-date;
+    in-out property <string> ai-fx-source;
+    in-out property <string> ai-pricing-status;
+    in-out property <int> ai-pricing-rev;
+    callback save-ai-pricing();
+    callback clear-ai-pricing();
+    pure callback ai-review([string], [int]) -> [string];
+    out property <[string]> ai-summary: root.panel != 4 ? [] : root.ai-review(
+        [
+            root.ai-file, root.ai-source-key, root.ai-url, root.ai-model,
+            root.estimate.input, root.estimate.output,
+            root.ai-price-in, root.ai-price-out, root.ai-price-source, root.ai-price-date, root.ai-price-for,
+            root.ai-fx-rate, root.ai-fx-date, root.ai-fx-source
+        ],
+        [
+            root.source-index, root.target-index, root.start-mode,
+            root.analysis-only ? 1 : 0, root.ai-schema ? 1 : 0, root.ai-stream ? 1 : 0,
+            root.busy ? 1 : 0, root.ai-credential ? 1 : 0, root.send-address ? 1 : 0,
+            Locale.current, root.ai-pricing-rev
+        ]
+    );
     in property <string> edit-source;
     in-out property <bool> copy-edits;
     in-out property <bool> copy-directions;
@@ -105,10 +216,8 @@ export component Studio inherits Window {
     in-out property <bool> current-library;
     in property <bool> migrated;
     in property <string> active-library;
-    in property <string> migration-summary;
     in property <[string]> migration-libraries;
     in-out property <int> migration-index;
-    in-out property <bool> migration-consent;
     in-out property <bool> upgrade-copy;
     in-out property <bool> ai-schema;
     in-out property <bool> ai-stream;
@@ -116,11 +225,6 @@ export component Studio inherits Window {
     in-out property <string> key-input;
     in-out property <bool> confirm-key;
     in-out property <bool> confirm-probe;
-    in-out property <string> tail-summary;
-    in-out property <bool> tail-consent;
-    in property <bool> tail-ready;
-    in property <bool> tail-retry;
-    in property <bool> tail-new;
     in-out property <bool> ai-consent;
     in-out property <int> start-mode;
     in-out property <bool> analysis-only;
@@ -143,7 +247,7 @@ export component Studio inherits Window {
     in-out property <bool> allow-text;
     in-out property <bool> allow-controls;
     in property <string> mcp-request;
-    changed engine-index => { root.lock-cast = false; root.voice-id = ""; root.quick-voice = ""; root.casting = ""; root.operation("reset-voices"); }
+    changed engine-index => { root.lock-cast = false; root.voice-id = ""; root.casting = ""; root.operation("reset-voices"); }
     changed format-index => { root.operation("reset-output"); }
     in-out property <int> engine-index;
     in-out property <string> voice-id;
@@ -162,10 +266,24 @@ export component Studio inherits Window {
     in property <bool> busy;
     in property <bool> paused;
     in property <string> progress-text;
+    in property <string> technical-error;
     in property <float> progress;
     in property <bool> failed;
     in-out property <bool> stereo;
     in-out property <bool> markup;
+    in property <string> import-title;
+    in property <int> import-chapters;
+    in property <bool> language-detected;
+    in property <bool> can-translate-files;
+    in property <string> direct-file;
+    in property <bool> batch-saved;
+    in-out property <int> quick-engine-index;
+    in-out property <[string]> quick-labels;
+    in-out property <[string]> quick-ids;
+    pure callback quick-choices([string], int) -> [string];
+    out property <[string]> quick-engines: root.quick-choices(root.engines, root.source-index);
+    changed quick-engines => { root.quick-engine-index = 0; root.quick-voice = ""; root.quick-labels = []; root.quick-ids = []; }
+    changed quick-engine-index => { root.quick-voice = ""; root.quick-labels = []; root.quick-ids = []; }
     in-out property <bool> quick-markup;
     in-out property <bool> quick-audio;
     in-out property <int> quick-format;
@@ -193,10 +311,12 @@ export component Studio inherits Window {
         root.studio-page(2);
     }
     public function studio-page(page: int) {
-        if root.busy || root.profile-dirty { return; }
+        if root.busy || root.profile-dirty || root.editing { return; }
         root.ai-consent = false; root.retry-label = ""; root.retry-once = false; root.start-mode = 0; root.confirm-rerun = false;
         root.copy-edits = false; root.copy-directions = false;
+        root.full-player=false;root.voice-page=false;root.options=false;
         root.panel = page;
+        if page == 8 || page == 9 {root.show-shelf();shelf.focus();return;}
         if page == 0 { shortcuts.focus(); } else if page == 5 { directory.focus(); } else if page == 6 { director.focus(); } else { production.focus(); }
     }
     preferred-width: 1360px;
@@ -206,12 +326,12 @@ export component Studio inherits Window {
     private property <bool> compact: root.width < 920px;
     private property <bool> short: root.height < 560px;
     in-out property <bool> library-open: true;
-    out property <bool> library-visible: library-open || root.books.length == 0;
+    out property <bool> library-visible: !root.full-player && (library-open || root.books.length == 0);
     out property <bool> searching: search.has-focus;
     forward-focus: shortcuts;
     changed compact => { root.library-open = !root.compact; }
     background: white;
-    default-font-family: "Nunito";
+    default-font-family: Locale.family;
     default-font-size: 14px;
     hints := HoverLayer { z: 2100; }
     Effects { z: 2000; }
@@ -222,7 +342,7 @@ export component Studio inherits Window {
     }
     changed width => { Sk.window-width = root.width; }
     changed height => { Sk.window-height = root.height; }
-    in-out property <bool> en <=> Sk.english;
+    in-out property <bool> en <=> Locale.english;
     in-out property <bool> follow: true;
     in-out property <bool> show-source: true;
     in-out property <bool> continuous;
@@ -244,16 +364,30 @@ export component Studio inherits Window {
     in property <[string]> times;
     callback dispatch;
     in property <int> current: -1;
-    in property <string> message;
+    in property <string> message-en;
+    in property <string> message-vi;
+    in property <string> message-detail;
+    out property <string> message: Locale.t(root.message-en, root.message-vi) + root.message-detail;
     in property <string> warning;
     in property <int> audio-state;
-    private property <string> note: audio-state == 3 ? (en ? "Verifying audio…" : "Đang kiểm tra audio…") : audio-state == 1 ? (en ? "No audio for this edition." : "Chưa có audio cho bản đọc này.") : audio-state == 2 ? (en ? "Unverified chapter MP3" : "MP3 chương chưa xác minh") : "";
+    private property <string> note: audio-state == 3 ? (Locale.t("Verifying audio…", "Đang kiểm tra audio…")) : audio-state == 1 ? (Locale.t("No audio for this edition.", "Chưa có audio cho bản đọc này.")) : audio-state == 2 ? (Locale.t("Unverified chapter MP3", "MP3 chương chưa xác minh")) : "";
     in property <bool> playable;
     in property <bool> playing;
     in property <float> position;
     in property <string> elapsed: "0:00";
     in property <string> duration: "0:00";
     in property <[int]> peaks;
+    in-out property <float> volume: 1.0;
+    in-out property <bool> muted;
+    in-out property <float> playback-speed: 1.0;
+    in property <string> speed-label: "1×";
+    in property <int> speed-index: 2;
+    in-out property <bool> auto-next;
+    in-out property <int> sleep-mode;
+    in property <string> sleep-remaining;
+    in property <string> playback-status;
+    out property <bool> can-prev-chapter: root.chapter-index > 0;
+    out property <bool> can-next-chapter: root.chapter-index >= 0 && root.chapter-index + 1 < root.chapters.length;
     in property <bool> demo;
     in property <bool> can-edit;
     in property <bool> native-book;
@@ -303,6 +437,11 @@ export component Studio inherits Window {
     callback play-passage(int);
     callback seek(float);
     callback skip(int);
+    callback set-volume(float);
+    callback toggle-mute;
+    callback set-speed(float);
+    callback set-auto-next(bool);
+    callback set-sleep-mode(int);
     public function reveal(row: int) { if row >= 0 && row < root.rows.length { reader.ensure-row-visible(row, instant); } }
     public function reset-filter() { search.text = ""; }
     public function show-reader() {
@@ -317,18 +456,18 @@ export component Studio inherits Window {
             VerticalLayout {
                 padding: 20px; spacing: 8px;
                 HorizontalLayout {
-                    Text { text: root.en ? "Keyboard shortcuts" : "Phím tắt"; color: #211b3b; font-size: 18px; font-weight: 700; }
+                    Text { text: Locale.t("Keyboard shortcuts", "Phím tắt"); color: #211b3b; font-size: 18px; font-weight: 700; }
                     Rectangle { horizontal-stretch: 1; }
-                    Action { width: 68px; label: root.en ? "Close" : "Đóng"; clicked => { help.close(); } }
+                    Action { width: 68px; label: Locale.t("Close", "Đóng"); clicked => { help.close(); } }
                 }
                 for item in [
-                    { keys: "Ctrl + F", label: root.en ? "Find a chapter" : "Tìm chương" },
-                    { keys: "Ctrl + B", label: root.en ? "Show or hide library" : "Ẩn hoặc hiện thư viện" },
-                    { keys: "Ctrl + PgUp / PgDn", label: root.en ? "Previous or next chapter" : "Chương trước hoặc sau" },
-                    { keys: "Ctrl + Space", label: root.en ? "Play or pause" : "Phát hoặc tạm dừng" },
-                    { keys: "Alt + ← / →", label: root.en ? "Skip 15 seconds" : "Tua 15 giây" },
-                    { keys: "Ctrl + − / + / 0", label: root.en ? "Adjust or reset text size" : "Đổi hoặc đặt lại cỡ chữ" },
-                    { keys: "F1", label: root.en ? "Keyboard shortcuts" : "Xem phím tắt" },
+                    { keys: "Ctrl + F", label: Locale.t("Find a chapter", "Tìm chương") },
+                    { keys: "Ctrl + B", label: Locale.t("Show or hide library", "Ẩn hoặc hiện thư viện") },
+                    { keys: "Ctrl + PgUp / PgDn", label: Locale.t("Previous or next chapter", "Chương trước hoặc sau") },
+                    { keys: "Ctrl + Space", label: Locale.t("Play or pause", "Phát hoặc tạm dừng") },
+                    { keys: "Alt + ← / →", label: Locale.t("Skip 15 seconds", "Tua 15 giây") },
+                    { keys: "Ctrl + − / + / 0", label: Locale.t("Adjust or reset text size", "Đổi hoặc đặt lại cỡ chữ") },
+                    { keys: "F1", label: Locale.t("Keyboard shortcuts", "Xem phím tắt") },
                 ]: HorizontalLayout {
                     Text { width: 156px; text: item.keys; color: #5032ca; font-weight: 600; }
                     Text { text: item.label; color: #332c59; }
@@ -342,6 +481,7 @@ export component Studio inherits Window {
         enabled: !root.editing && !root.busy && root.panel == 0;
         visible: !root.editing && root.panel == 0;
         capture-key-pressed(e) => {
+            if e.text == Key.Escape && root.full-player {root.full-player=false;return accept;}
             if e.text == Key.F1 { help.show(); return accept; }
             if e.modifiers.control && !e.modifiers.alt {
                 if e.text == "f" || e.text == "F" {
@@ -363,8 +503,8 @@ export component Studio inherits Window {
             return reject;
         }
         HorizontalLayout {
-            x: 0px; y: 0px; width: root.width; height: root.height;
-            Rectangle {
+            x: 0px; y: root.full-player ? 0px : 54px; width: root.width; height: root.height - self.y;
+            if !root.full-player: Rectangle {
                 width: 66px; background: #1e193b;
                 VerticalLayout {
                     padding: 11px; spacing: 12px;
@@ -375,25 +515,25 @@ export component Studio inherits Window {
                     }
                     Action {
                         height: 43px; primary: root.library-visible; dark: true;
-                        description: root.en ? "Toggle library" : "Ẩn hoặc hiện thư viện";
+                        description: Locale.t("Toggle library", "Ẩn hoặc hiện thư viện");
                         clicked => { root.library-open = !root.library-open; }
                         Image { width: 24px; height: 24px; source: @image-url("library.svg"); colorize: white; }
                     }
                     Action {
                         height: 43px; dark: true;
-                        description: root.en ? "Production" : "Sản xuất";
+                        description: Locale.t("Production", "Sản xuất");
                         Image { width: 24px; height: 24px; source: @image-url("wave.svg"); colorize: white; }
                         clicked => { root.studio-page(root.books.length == 0 ? 1 : 2); }
                     }
                     if root.has-characters: Action {
-                        height: 43px; dark: true; enabled: root.rows.length > 0; description: root.en ? "Characters" : "Nhân vật";
+                        height: 43px; dark: true; enabled: root.rows.length > 0; description: Locale.t("Characters", "Nhân vật");
                         clicked => {root.operation("directory");}
                         Path { x: 9px; y: 9px; width: 25px; height: 25px; viewbox-width: 24; viewbox-height: 24; stroke: white; stroke-width: 1.8px;
                             commands: "M13 8 A4 4 0 1 1 5 8 A4 4 0 1 1 13 8 M2 21 V19 Q2 15 9 15 Q16 15 16 19 V21 M16 4 Q22 8 16 12 M18 15 Q22 16 22 20"; }
                     }
                     Action {
                         height: 43px; dark: true;
-                        description: root.en ? "Reload library" : "Tải lại thư viện";
+                        description: Locale.t("Reload library", "Tải lại thư viện");
                         clicked => {root.refresh();}
                         Path {
                             x: 10px; y: 10px; width: 24px; height: 24px;
@@ -402,15 +542,8 @@ export component Studio inherits Window {
                         }
                     }
                     Rectangle { vertical-stretch: 1; }
-                    if root.height >= 510px: Action {
-                        dark: true; height: 40px; description: root.en ? "Settings" : "Cài đặt";
-                        clicked => {root.studio-page(3);}
-                        Path { width: 22px; height: 22px; viewbox-width: 24; viewbox-height: 24; stroke: white; stroke-width: 1.5px;
-                            commands: "M10 2 H14 L15 5 L17 6 L20 5 L22 9 L20 11 V13 L22 15 L20 19 L17 18 L15 19 L14 22 H10 L9 19 L7 18 L4 19 L2 15 L4 13 V11 L2 9 L4 5 L7 6 L9 5 Z M15.5 12 A3.5 3.5 0 1 1 8.5 12 A3.5 3.5 0 1 1 15.5 12";
-                        }
-                    }
-                    Action { dark: true; height: 38px; label: "?"; description: root.en ? "Keyboard shortcuts" : "Phím tắt"; clicked => { help.show(); } }
-                    Action { dark: true; height: 38px; label: root.en ? "VI" : "EN"; description: root.en ? "Tiếng Việt" : "English"; clicked => {root.en = !root.en;} }
+                    Action { dark: true; height: 38px; label: "?"; description: Locale.t("Keyboard shortcuts", "Phím tắt"); clicked => { help.show(); } }
+
                 }
             }
             Rectangle {
@@ -420,16 +553,16 @@ export component Studio inherits Window {
                 VerticalLayout {
                     spacing: 10px; padding: 14px;
                     HorizontalLayout { height: 32px;
-                        Text { text: root.en ? "Library" : "Thư viện"; color: #211b3b; font-size: 19px; font-weight: 700; vertical-alignment: center; }
+                        Text { text: Locale.t("Library", "Thư viện"); color: #211b3b; font-size: 19px; font-weight: 700; vertical-alignment: center; }
                         Rectangle { horizontal-stretch: 1; }
-                        if !root.demo: Action { width: 74px; primary: true; label: root.en ? "+ Add" : "+ Nhập"; clicked => { root.studio-page(1); } }
+                        if !root.demo: Action { width: 74px; primary: true; label: Locale.t("+ Add", "+ Nhập"); clicked => { root.studio-page(1); } }
                     }
-                    ComboBox { label: root.en ? "Book" : "Sách"; model: root.books; current-index <=> root.book-index; enabled: root.books.length > 0; selected(v) => { root.open-book(self.current-index); } }
-                    if !root.demo: Action { height: 33px; label: root.en ? "Open library folder…" : "Chọn thư mục thư viện…"; clicked => {root.browse();} }
+                    ComboBox { label: Locale.t("Book", "Sách"); model: root.books; current-index <=> root.book-index; enabled: root.books.length > 0; selected(v) => { root.open-book(self.current-index); } }
+                    if !root.demo: Action { height: 33px; label: Locale.t("Open library folder…", "Chọn thư mục thư viện…"); clicked => {root.browse();} }
                     Rectangle { height: 1px; background: #e7e7ef; }
-                    Text { text: root.en ? "Chapters" : "Chương"; color: #252039; font-weight: 600; }
+                    Text { text: Locale.t("Chapters", "Chương"); color: #252039; font-weight: 600; }
                     search := LineEdit {
-                        placeholder-text: root.en ? "Find chapter" : "Tìm chương";
+                        placeholder-text: Locale.t("Find chapter", "Tìm chương");
                         Tooltip { text: @markdown("Ctrl+F"); }
                         edited(v) => { root.find(v); }
                         accepted(v) => { root.open-chapter(0); }
@@ -441,7 +574,7 @@ export component Studio inherits Window {
                         }
                     }
                     if root.chapters.length == 0 && search.text != "": Text {
-                        text: root.en ? "No matching chapters" : "Không tìm thấy chương";
+                        text: Locale.t("No matching chapters", "Không tìm thấy chương");
                         color: #626078; wrap: word-wrap;
                     }
                     chapters-list := ListView {
@@ -471,8 +604,8 @@ export component Studio inherits Window {
                         }
                     }
                     if root.warning != "": Text { text: root.warning; color: #9b4517; font-size: 12px; wrap: word-wrap; max-height: 86px; overflow: elide; }
-                    if !root.wide: Action { height: 36px; primary: true; enabled: root.books.length > 0; label: root.en ? "Create audiobook" : "Tạo sách nói"; clicked => { root.studio-page(2); } }
-                    Status { text: root.demo ? (root.en ? "Sample book" : "Sách mẫu") : root.can-edit ? (root.en ? "Editable translation" : "Có thể sửa bản dịch") : (root.en ? "Read-only preview" : "Bản thử chỉ đọc"); }
+                    if !root.wide: Action { height: 36px; primary: true; enabled: root.books.length > 0; label: Locale.t("Create audiobook", "Tạo sách nói"); clicked => { root.studio-page(2); } }
+                    Status { text: root.demo ? (Locale.t("Sample book", "Sách mẫu")) : root.can-edit ? (Locale.t("Editable translation", "Có thể sửa bản dịch")) : (Locale.t("Read-only preview", "Bản thử chỉ đọc")); }
                 }
             }
             Rectangle { width: 1px; background: #e7e7ef; }
@@ -483,7 +616,7 @@ export component Studio inherits Window {
                     VerticalLayout { alignment: center; padding: 20px; spacing: 16px;
                         Text { text: root.book-name; font-size: 17px; color: #332c59; font-weight: 600; wrap: word-wrap; max-height: 80px; overflow: elide; horizontal-alignment: center; }
                         Text { text: root.message != "" ? root.message : root.chapter-name; color: #626078; wrap: word-wrap; max-height: 122px; overflow: elide; horizontal-alignment: center; }
-                        if root.books.length > 0: Action { height: 40px; primary: true; label: root.en ? "Back to reader" : "Quay lại đọc"; clicked => { root.show-reader(); } }
+                        if root.books.length > 0: Action { height: 40px; primary: true; label: Locale.t("Back to reader", "Quay lại đọc"); clicked => { root.show-reader(); } }
                     }
                 }
                 reader-panel := VerticalLayout {
@@ -498,43 +631,57 @@ export component Studio inherits Window {
                         }
                         VerticalLayout { alignment: center;
                             HorizontalLayout { spacing: 6px;
-                                if root.playable: Action { width: 38px; description: root.en ? "Save playback position" : "Lưu vị trí nghe"; clicked => {root.operation("mark");}
+                                if root.playable: Action { width: 38px; description: Locale.t("Save playback position", "Lưu vị trí nghe"); clicked => {root.operation("mark");}
                                     Path { width: 16px; height: 18px; viewbox-width: 16; viewbox-height: 18; commands: "M2 2 H14 V16 L8 12 L2 16 Z"; fill: root.mark-time == "" ? white : Sk.soft; stroke: Sk.line; stroke-width: 1.6px; }
                                 }
-                                if root.playable && root.mark-time != "": Action { width: 78px; label: root.mark-time; description: root.en ? "Jump to bookmark" : "Tới dấu trang"; clicked => {root.operation("recall");} }
+                                if root.playable && root.mark-time != "": Action { width: 78px; label: root.mark-time; description: Locale.t("Jump to bookmark", "Tới dấu trang"); clicked => {root.operation("recall");} }
                                 Action { width: 38px; label: "A−"; enabled: root.body-size > 13px; clicked => {root.body-size -= 1px;} }
                                 Action { width: 38px; label: "A+"; enabled: root.body-size < 23px; clicked => {root.body-size += 1px;} }
-                                ComboBox { label: root.en ? "Edition" : "Bản đọc"; width: 162px; model: root.editions; current-index <=> root.edition-index; enabled: root.editions.length > 0; selected(v) => {root.change-edition(self.current-index);} }
+                                ComboBox { label: Locale.t("Edition", "Bản đọc"); width: 162px; model: root.editions; current-index <=> root.edition-index; enabled: root.editions.length > 0; selected(v) => {root.change-edition(self.current-index);} }
                             }
                         }
                     }
-                    if root.rows.length > 0: Rectangle {
+                    if root.warning != "" && !root.library-visible: Text { height: 32px; text: root.warning; color: #8c401a; horizontal-alignment: center; wrap: word-wrap; overflow: elide; }
+                    if root.rows.length > 0: HorizontalLayout {
+                        height: 36px; spacing: 6px; padding-left: 14px; padding-right: 14px;
+                        for name[i] in [Locale.t("Read","Đọc"), Locale.t("Listen","Nghe"), Locale.t("Edit book","Biên tập")]: Action {
+                            label: name; primary: root.reader-mode == i;
+                            clicked => {root.reader-mode=i; if i!=0 {root.continuous=false;} if i!=1 {root.full-player=false;}}
+                        }
+                        if root.reader-mode == 0: Action { primary: root.sepia; label: Locale.t("Paper tint","Màu giấy"); clicked => {root.sepia=!root.sepia;} }
+                        if root.reader-mode == 1: Action { label: root.full-player ? Locale.t("Exit full screen","Thoát toàn màn hình") : Locale.t("Full screen","Toàn màn hình"); clicked => { root.full-player=!root.full-player; } }
+                        if root.reader-mode == 2 && root.has-characters: Action { label: Locale.t("Characters","Nhân vật"); clicked => {root.operation("directory");} }
+                    }
+                    if root.rows.length > 0 && root.reader-mode != 1: Rectangle {
                         height: root.wide ? 48px : 40px; background: #f8f8fc;
                         HorizontalLayout { padding-left: 22px; padding-right: 22px; spacing: 12px;
-                            Text { text: root.original ? (root.en ? "Original" : "Nguyên tác") + "  ·  " + root.source-code : (root.en ? "Bilingual reader" : "Đọc đối chiếu"); color: #433e60; font-weight: 600; vertical-alignment: center; }
-                            if !root.original: CheckBox { switch: true; text: root.en ? "Show original" : "Hiện nguyên tác"; checked <=> root.show-source; }
+                            Text { text: root.original ? (Locale.t("Original", "Nguyên tác")) + "  ·  " + root.source-code : (Locale.t("Bilingual reader", "Đọc đối chiếu")); color: #433e60; font-weight: 600; vertical-alignment: center; }
+                            if !root.original: CheckBox { switch: true; text: Locale.t("Show original", "Hiện nguyên tác"); checked <=> root.show-source; }
                             Rectangle { horizontal-stretch: 1; }
-                            CheckBox { switch: true; text: root.en ? "Continuous text" : "Đọc liền mạch"; checked <=> root.continuous; }
-                            if !root.compact: Text { text: root.rows.length + (root.en ? " passages" : " đoạn"); color: #646078; vertical-alignment: center; }
+                            CheckBox { switch: true; text: Locale.t("Continuous text", "Đọc liền mạch"); checked <=> root.continuous; }
+                            if !root.compact: Text { text: root.rows.length + (Locale.t(" passages", " đoạn")); color: #646078; vertical-alignment: center; }
                         }
                     }
                     if root.wide && root.height >= 640px: HorizontalLayout {
                         padding-left: 20px; padding-right: 20px; padding-top: 12px; padding-bottom: 10px;
                         height: 63px;
-                        if !root.demo: Action { tab: true; label: root.en ? "Analyze" : "Phân tích"; clicked => {root.studio-page(4);} }
-                        Action { tab: true; label: root.en ? "Assign voices" : "Phân vai"; clicked => {root.assign-voices();} }
-                        Action { tab: true; label: root.en ? "Audio" : "Âm thanh"; clicked => {root.open-audio(false);} }
-                        Action { tab: true; label: root.en ? "Merge" : "Ghép audio"; clicked => {root.open-audio(true);} }
+                        if !root.demo: Action { tab: true; label: Locale.t("Analyze", "Phân tích"); clicked => {root.studio-page(4);} }
+                        Action { tab: true; label: Locale.t("Assign voices", "Phân vai"); clicked => {root.assign-voices();} }
+                        Action { tab: true; label: Locale.t("Audio", "Âm thanh"); clicked => {root.open-audio(false);} }
+                        Action { tab: true; label: Locale.t("Merge", "Ghép audio"); clicked => {root.open-audio(true);} }
                     }
                     Rectangle {
                         vertical-stretch: 1;
+                        background: root.sepia && root.reader-mode==0 ? #faf2df : white;
+                        if root.full-player && root.book-index >= 0 && root.book-index < root.shelf-items.length: Cover { x: 24px; y: 12px; height: min(parent.height - 24px,root.width * 0.4); width: self.height * 0.70; book: root.shelf-items[root.book-index]; }
                         if root.message != "": Text { x: 30px; width: parent.width - 60px; text: root.message; color: #55526d; font-size: 17px; wrap: word-wrap; horizontal-alignment: center; vertical-alignment: center; }
                         if root.continuous && root.rows.length > 0: HorizontalLayout {
                             padding: 16px; spacing: 16px;
-                            if root.original || root.show-source: TextEdit { description: root.en ? "Original" : "Nguyên tác"; text: root.full-source; read-only: true; wrap: word-wrap; font-size: root.body-size; }
-                            if !root.original: TextEdit { description: root.en ? "Translation" : "Bản dịch"; text: root.full-translation; read-only: true; wrap: word-wrap; font-size: root.body-size; }
+                            if root.original || root.show-source: TextEdit { description: Locale.t("Original", "Nguyên tác"); text: root.full-source; read-only: true; wrap: word-wrap; font-size: root.body-size; }
+                            if !root.original: TextEdit { description: Locale.t("Translation", "Bản dịch"); text: root.full-translation; read-only: true; wrap: word-wrap; font-size: root.body-size; }
                         }
                         reader := ListView {
+                            x: root.full-player ? root.width * 0.32 : 0px; width: parent.width - self.x;
                             visible: !root.continuous;
                             for row[i] in root.rows: Rectangle {
                                 height: content.preferred-height + 33px;
@@ -547,34 +694,34 @@ export component Studio inherits Window {
                                     spacing: 9px; padding: 16px; padding-left: 22px; padding-right: 22px;
                                     content := VerticalLayout {
                                         spacing: 7px;
-                                        HorizontalLayout { height: 32px; spacing: reader.width < 600px ? 5px : 10px;
-                                            if root.playable && i < root.times.length && root.times[i] != "": Action { label: "▶"; width: 34px; description: (root.en ? "Play passage only · " : "Chỉ nghe đoạn · ") + (i + 1); clicked => {root.play-passage(i);} }
-                                            if root.playable && i < root.times.length && root.times[i] != "": Action { label: root.times[i]; width: 72px; size: 12px; description: (root.en ? "Play from " : "Nghe từ ") + root.times[i]; primary: root.current == i; clicked => {root.jump(i);} }
-                                            if row.directable: Action {
+                                        if root.reader-mode != 0: HorizontalLayout { height: 32px; spacing: reader.width < 600px ? 5px : 10px;
+                                            if root.playable && i < root.times.length && root.times[i] != "": Action { label: "▶"; width: 34px; description: (Locale.t("Play passage only · ", "Chỉ nghe đoạn · ")) + (i + 1); clicked => {root.play-passage(i);} }
+                                            if root.playable && i < root.times.length && root.times[i] != "": Action { label: root.times[i]; width: 72px; size: 12px; description: (Locale.t("Play from ", "Nghe từ ")) + root.times[i]; primary: root.current == i; clicked => {root.jump(i);} }
+                                            if row.directable && root.reader-mode == 2: Action {
                                                 width: min(144px, max(72px, reader.width * 0.23));
-                                                label: (row.speaker == "" ? (root.en ? "Role" : "Vai đọc") : row.speaker) + "  ›";
-                                                description: (root.en ? "Passage settings · " : "Thiết lập đoạn · ") + (i + 1);
+                                                label: (row.speaker == "" ? (Locale.t("Role", "Vai đọc")) : row.speaker) + "  ›";
+                                                description: (Locale.t("Passage settings · ", "Thiết lập đoạn · ")) + (i + 1);
                                                 clicked => { root.direction-index = i; root.operation("direction"); }
                                             }
-                                            if !row.directable: Rectangle {
+                                            if !row.directable || root.reader-mode == 1: Rectangle {
                                                 width: min(speaker.preferred-width + 18px, max(70px, reader.width * 0.3)); height: 25px;
                                                 background: root.current == i ? white : #f2effe; border-radius: 6px; border-width: 1px; border-color: root.current == i ? Sk.line : transparent;
-                                                speaker := Text { x: 8px; width: max(0px, parent.width - 16px); text: row.speaker == "" ? (root.en ? "Passage " : "Đoạn ") + (i + 1) : row.speaker; color: Sk.line; font-size: 13px; font-weight: 700; vertical-alignment: center; overflow: elide; }
+                                                speaker := Text { x: 8px; width: max(0px, parent.width - 16px); text: row.speaker == "" ? (Locale.t("Passage ", "Đoạn ")) + (i + 1) : row.speaker; color: Sk.line; font-size: 13px; font-weight: 700; vertical-alignment: center; overflow: elide; }
                                             }
                                             Rectangle { horizontal-stretch: 1; }
-                                            if root.engines.length > 0 && (root.original || row.translation != ""): Action {
-                                                width: 74px; label: root.en ? "Sample" : "Đọc thử";
+                                            if root.reader-mode == 2 && root.engines.length > 0 && (root.original || row.translation != ""): Action {
+                                                width: 74px; label: Locale.t("Sample", "Đọc thử");
                                                 clicked => { root.preview-row = i; root.format-index = 0; root.reuse = false; root.studio-page(2); }
                                             }
-                                            if row.editable: Action {
-                                                width: 72px; label: root.en ? "Edit" : "Sửa câu";
+                                            if root.reader-mode == 2 && row.editable: Action {
+                                                width: 72px; label: Locale.t("Edit", "Sửa câu");
                                                 clicked => { root.start-edit(i); }
                                             }
-                                            if row.edited || row.stale: Text { text: row.stale ? (root.en ? "Needs review" : "Cần duyệt") : (root.en ? "Edited" : "Đã sửa"); color: row.stale ? #92400e : #386754; font-size: 12px; vertical-alignment: center; }
+                                            if row.edited || row.stale: Text { text: row.stale ? (Locale.t("Needs review", "Cần duyệt")) : (Locale.t("Edited", "Đã sửa")); color: row.stale ? #92400e : #386754; font-size: 12px; vertical-alignment: center; }
                                         }
                                         HorizontalLayout { spacing: 24px;
                                             if root.original || root.show-source: CopyText { value: row.source; ink: root.original ? #221f33 : #53516b; size: root.body-size; }
-                                            if !root.original: CopyText { value: row.translation == "" ? (root.en ? "No translation yet" : "Chưa có bản dịch") : row.translation; ink: row.translation == "" ? #69667e : #171528; size: root.body-size; }
+                                            if !root.original: CopyText { value: row.translation == "" ? (Locale.t("No translation yet", "Chưa có bản dịch")) : row.translation; ink: row.translation == "" ? #69667e : #171528; size: root.body-size; }
                                         }
                                     }
                                 }
@@ -583,26 +730,37 @@ export component Studio inherits Window {
                         }
                     }
                     Rectangle { height: 1px; background: #e6e5ee; }
-                    Rectangle {
-                        height: root.playable ? (root.short ? 92px : 115px) : 44px;
-                        if !root.playable || root.note != "": Text { text: root.note; color: #6a627d; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
-                        if root.playable && root.note == "": VerticalLayout {
-                            padding: root.short ? 6px : 14px; padding-left: 16px; padding-right: 16px; spacing: 8px;
-                            WaveSlider {
-                                height: root.short ? 29px : 37px; peaks: root.peaks; position: root.position;
-                                accessible-label: root.en ? "Playback position" : "Vị trí nghe";
-                                seek(value) => {root.seek(value);}
-                            }
-                            HorizontalLayout { spacing: 8px;
-                                Text { text: root.elapsed + " / " + root.duration; font-family: "IBM Plex Mono"; font-size: 12px; color: Sk.line; width: 136px; vertical-alignment: center; }
-                                Rectangle { horizontal-stretch: 1; }
-                                Action { label: "−15 s"; width: 55px; clicked => {root.skip(-15);} }
-                                Action { label: root.playing ? (root.en ? "Pause" : "Tạm dừng") : (root.en ? "Play" : "Phát"); width: 104px; primary: true; clicked => {root.toggle();} }
-                                Action { label: "+15 s"; width: 55px; clicked => {root.skip(15);} }
-                                Rectangle { horizontal-stretch: 1; }
-                                CheckBox { switch: true; width: 130px; enabled: !root.continuous; text: root.en ? "Auto-scroll" : "Tự cuộn"; checked <=> root.follow; }
-                            }
-                        }
+                    PlaybackBar {
+                        short: root.short;
+                        playable: root.playable;
+                        playing: root.playing;
+                        locked: root.busy || root.editing;
+                        continuous: root.continuous;
+                        note: root.note;
+                        playback-status: root.playback-status;
+                        peaks: root.peaks;
+                        position: root.position;
+                        elapsed: root.elapsed;
+                        duration: root.duration;
+                        follow <=> root.follow;
+                        volume: root.volume;
+                        muted: root.muted;
+                        speed-label: root.speed-label;
+                        speed-index: root.speed-index;
+                        auto-next: root.auto-next;
+                        sleep-mode: root.sleep-mode;
+                        sleep-remaining: root.sleep-remaining;
+                        can-prev: root.can-prev-chapter;
+                        can-next: root.can-next-chapter;
+                        toggle => { root.toggle(); }
+                        seek(value) => { root.seek(value); }
+                        skip(seconds) => { root.skip(seconds); }
+                        adjacent(delta) => { root.adjacent(delta); }
+                        set-volume(value) => { root.set-volume(value); }
+                        toggle-mute => { root.toggle-mute(); }
+                        set-speed(value) => { root.set-speed(value); }
+                        set-auto-next(enabled) => { root.set-auto-next(enabled); }
+                        set-sleep-mode(mode) => { root.set-sleep-mode(mode); }
                     }
                 }
             }
@@ -611,32 +769,32 @@ export component Studio inherits Window {
                 Rectangle { x: 0; width: 1px; background: #e7e9eb; }
                 VerticalLayout {
                     padding: root.short ? 9px : 16px; spacing: root.short ? 5px : 12px;
-                    Action { height: 44px; primary: true; enabled: !root.busy; label: root.en ? "Create audiobook" : "Tạo sách nói";
+                    Action { height: 44px; primary: true; enabled: !root.busy; label: Locale.t("Create audiobook", "Tạo sách nói");
                         clicked => { root.open-audio(false); } }
-                    Action { height: 36px; enabled: !root.busy; label: root.en ? "Export M4B…" : "Xuất M4B…";
+                    Action { height: 36px; enabled: !root.busy; label: Locale.t("Export M4B…", "Xuất M4B…");
                         clicked => { root.open-audio(true); } }
-                    Action { height: 36px; enabled: !root.busy; label: root.en ? "Export text…" : "Xuất văn bản…";
+                    Action { height: 36px; enabled: !root.busy; label: Locale.t("Export text…", "Xuất văn bản…");
                         clicked => { root.preview-row = -1; root.format-index = 2; root.studio-page(2); } }
                     Rectangle { height: 1px; background: #eceef0; }
                     HorizontalLayout { height: 34px; spacing: 4px;
-                        Text { text: root.en ? "Voices" : "Giọng đọc"; color: Sk.ink; font-weight: 700; font-size: 16px; vertical-alignment: center; }
-                        Info { subject: root.en ? "Assignments" : "Giọng theo vai";
-                            detail: root.en ? "Load voices to reopen a saved cast in an empty draft, then select a voice per speaker. Default removes the override. Save the cast to reuse it for this book, edition and engine." : "Lấy giọng sẽ mở phân vai đã lưu nếu bản nháp trống. Chọn giọng cho từng vai. Mặc định bỏ giọng riêng. Lưu phân vai để dùng lại cho sách, bản đọc và bộ đọc này."; }
+                        Text { text: Locale.t("Voices", "Giọng đọc"); color: Sk.ink; font-weight: 700; font-size: 16px; vertical-alignment: center; }
+                        Info { subject: Locale.t("Assignments", "Giọng theo vai");
+                            detail: Locale.t("Load voices to reopen a saved cast in an empty draft, then select a voice per speaker. Default removes the override. Save the cast to reuse it for this book, edition and engine.", "Lấy giọng sẽ mở phân vai đã lưu nếu bản nháp trống. Chọn giọng cho từng vai. Mặc định bỏ giọng riêng. Lưu phân vai để dùng lại cho sách, bản đọc và bộ đọc này."); }
                         Rectangle { horizontal-stretch: 1; }
-                        Action { width: 92px; enabled: !root.busy; label: root.en ? "Manage…" : "Phân vai…"; clicked => {root.assign-voices();} }
+                        Action { width: 92px; enabled: !root.busy; label: Locale.t("Manage…", "Phân vai…"); clicked => {root.assign-voices();} }
                     }
-                    if root.engines.length > 0: ComboBox { label: root.en ? "Speech engine" : "Bộ đọc"; model: root.engines; current-index <=> root.engine-index; enabled: !root.busy; }
-                    if root.engines.length == 0: Action { height: 36px; label: root.en ? "Install TTS models…" : "Cài model TTS…"; clicked => {root.operation("install-models");} }
+                    if root.engines.length > 0: ComboBox { label: Locale.t("Speech engine", "Bộ đọc"); model: root.engines; current-index <=> root.engine-index; enabled: !root.busy; }
+                    if root.engines.length == 0: Action { height: 36px; label: Locale.t("Install TTS models…", "Cài model TTS…"); clicked => {root.operation("install-models");} }
                     if root.engines.length > 0 && root.speakers.length > 0: HorizontalLayout { spacing: 6px; height: 36px;
-                        Action { enabled: !root.busy; label: root.en ? "Load voices" : "Lấy giọng"; clicked => { root.operation("voices"); } }
-                        Action { enabled: root.cast-dirty && !root.busy && !root.lock-cast && root.assigned.length == root.speakers.length; label: root.en ? "Save cast" : "Lưu vai"; clicked => {root.operation("save-cast");} }
+                        Action { enabled: !root.busy; label: Locale.t("Load voices", "Lấy giọng"); clicked => { root.operation("voices"); } }
+                        Action { enabled: root.cast-dirty && !root.busy && !root.lock-cast && root.assigned.length == root.speakers.length; label: Locale.t("Save cast", "Lưu vai"); clicked => {root.operation("save-cast");} }
                     }
                     if root.voices.length > 0 || root.lock-cast || root.cast-dirty || root.assigned.length != root.speakers.length || root.cast-status != "": Status {
                         failed: root.cast-error || root.assigned.length != root.speakers.length;
-                        text: root.assigned.length != root.speakers.length ? (root.en ? "Invalid cast" : "Phân vai không hợp lệ")
-                            : root.cast-error && root.cast-status != "" ? root.cast-status : root.lock-cast ? (root.en ? "Locked" : "Đã khóa")
-                            : root.cast-dirty ? (root.en ? "Unsaved cast" : "Phân vai chưa lưu")
-                            : root.cast-status != "" ? root.cast-status : root.voices.length + (root.en ? " voices" : " giọng");
+                        text: root.assigned.length != root.speakers.length ? (Locale.t("Invalid cast", "Phân vai không hợp lệ"))
+                            : root.cast-error && root.cast-status != "" ? root.cast-status : root.lock-cast ? (Locale.t("Locked", "Đã khóa"))
+                            : root.cast-dirty ? (Locale.t("Unsaved cast", "Phân vai chưa lưu"))
+                            : root.cast-status != "" ? root.cast-status : root.voices.length + (Locale.t(" voices", " giọng"));
                     }
                     ListView {
                         for name[i] in root.speakers: Rectangle {
@@ -657,11 +815,11 @@ export component Studio inherits Window {
                             }
                             if root.voices.length == 0: Text {
                                 x: 43px; y: 25px; height: 19px; width: parent.width - 48px;
-                                text: parent.assigned-id != "" ? parent.assigned-id : root.voice-id != "" ? root.voice-id : (root.en ? "Default" : "Mặc định"); color: Sk.muted; font-size: 12px; overflow: elide;
+                                text: parent.assigned-id != "" ? parent.assigned-id : root.voice-id != "" ? root.voice-id : (Locale.t("Default", "Mặc định")); color: Sk.muted; font-size: 12px; overflow: elide;
                             }
                             if root.voices.length > 0: ComboBox {
                                 x: parent.inline-voice ? parent.width * 0.4 : 43px; y: parent.inline-voice ? 6px : 29px; width: parent.width - self.x - 5px;
-                                label: (root.en ? "Voice · " : "Giọng · ") + parent.display-name;
+                                label: (Locale.t("Voice · ", "Giọng · ")) + parent.display-name;
                                 controlled: true; enabled: !root.busy && !root.lock-cast && root.assigned.length == root.speakers.length;
                                 model: root.choices; placeholder: parent.assigned-id;
                                 current-index: root.voice-index(root.voices, parent.assigned-id);
@@ -688,7 +846,7 @@ export component Studio inherits Window {
             drop-shadow-color: Sk.soft; drop-shadow-offset-x: 3px; drop-shadow-offset-y: 4px;
             HorizontalLayout { padding: 18px; spacing: 12px;
                 Text { text: root.progress-text; vertical-alignment: center; color: Sk.line; overflow: elide; }
-                if root.interruptible: Action { width: 92px; label: root.en ? "Cancel" : "Hủy"; clicked => {root.operation("cancel");} }
+                if root.interruptible: Action { width: 92px; label: Locale.t("Cancel", "Hủy"); clicked => {root.operation("cancel");} }
             }
         }
     }
@@ -697,17 +855,20 @@ export component Studio inherits Window {
         width: root.width; height: root.height;
         chapter-name: root.chapter-name; passage: root.direction-text; number: root.direction-index + 1;
         dialogue: root.is-dialogue; actors: root.actor-names; listeners: root.listener-names;
-        en: root.en; busy: root.busy; failed: root.failed; status: root.progress-text;
+        busy: root.busy; failed: root.failed; status: root.progress-text;
         can-address: root.can-address; saved-address: root.saved-address; address <=> root.address;
         passage-names: root.direction-passage-names; passage-starts: root.direction-passage-starts; passage-ends: root.direction-passage-ends;
         saved-pauses: root.saved-direction-pauses; pauses <=> root.direction-pauses;
+        profiles: root.profiles; casting: root.casting; default-voice: root.voice-id;
+        can-preview: root.engines.length > 0; interruptible: root.interruptible;
+        assigned-voices(names, draft) => { return root.assigned-voices(names, draft); }
         saved: root.saved-direction; draft <=> root.direction;
         operation(action) => {root.operation(action);}
     }
     directory := Characters {
         visible: root.panel == 5; enabled: root.panel == 5;
         width: root.width; height: root.height;
-        book: root.book-name; en: root.en; editable: root.directory-editable;
+        book: root.book-name; editable: root.directory-editable;
         busy: root.busy; failed: root.failed; status: root.progress-text; saved <=> root.person-saved;
         names: root.character-names; cards: root.profiles;
         merging <=> root.merging; confirmed <=> root.merge-confirmed; destination <=> root.merge-target;
@@ -717,9 +878,14 @@ export component Studio inherits Window {
     }
     production := Production {
         visible: (root.panel > 0 && root.panel < 5) || root.panel == 7; enabled: self.visible;
-        x: 0px; y: 0px; width: root.width; height: root.height;
+        x: 0px; y: 54px; width: root.width; height: root.height - 54px - (root.mini ? 54px : 0px);
         append-language <=> root.append-language;
-        page: root.panel; en <=> root.en; sample: root.demo; native-book: root.native-book;
+        page: root.panel; sample: root.demo; native-book: root.native-book; voice-page: root.voice-page;
+        speakers: root.speakers; speaker-labels: root.speaker-labels;
+        cast-choices: root.choices; cast-assigned: root.assigned;
+        cast-dirty: root.cast-dirty; cast-status: root.cast-status; cast-error: root.cast-error;
+        voice-index(voices, id) => { return root.voice-index(voices, id); }
+        assign-role(name, index) => { root.operation("assign-role:" + index + ":" + name); }
         versions: root.versions; volume-mode <=> root.volume-mode; run-index <=> root.run-index;
         book: root.book-name; chapter: root.chapter-name;
         language-list: root.language-list; source-index <=> root.source-index; target-index <=> root.target-index;
@@ -728,23 +894,36 @@ export component Studio inherits Window {
         voice-reference <=> root.voice-reference; emotion-index <=> root.emotion-index;
         engines: root.engines; cuda <=> root.cuda; voices: root.voices; interruptible: root.interruptible; bridge-enabled: root.bridge-enabled; allow-text <=> root.allow-text; allow-controls <=> root.allow-controls; mcp-request: root.mcp-request; engine-index <=> root.engine-index; voice-id <=> root.voice-id; casting <=> root.casting;
         scope-index <=> root.scope-index; format-index <=> root.format-index; reuse <=> root.reuse;
+        technical-error: root.technical-error;
         busy: root.busy; paused: root.paused; progress: root.progress; progress-text: root.progress-text; failed: root.failed;
         import-path: root.import-path; output-path: root.output-path; library-path: root.library-path;
         stereo <=> root.stereo; markup <=> root.markup; import-errors: root.import-errors;
         pasting <=> root.pasting; pasted-text <=> root.pasted-text;
         has-pdf: root.has-pdf; ocr-pdf <=> root.ocr-pdf; import-names: root.import-names;
+        import-title: root.import-title; import-chapters: root.import-chapters; language-detected: root.language-detected;
+        can-translate-files: root.can-translate-files; direct-file: root.direct-file; batch-saved: root.batch-saved;
+        quick-engines: root.quick-engines; quick-engine-index <=> root.quick-engine-index;
+        quick-labels: root.voice-choices(root.quick-labels, Locale.t("Automatic", "Tự chọn")); quick-ids: root.quick-ids;
+        quick-voice-index: root.voice-index(root.quick-ids, root.quick-voice);
         quick-audio <=> root.quick-audio; quick-format <=> root.quick-format;
         quick-voice <=> root.quick-voice; quick-markup <=> root.quick-markup;
-        active-library: root.active-library; migrated: root.migrated; migration-summary: root.migration-summary;
-        migration-libraries: root.migration-libraries; migration-index <=> root.migration-index; migration-consent <=> root.migration-consent;
+        active-library: root.active-library; migrated: root.migrated;
+        migration-libraries: root.migration-libraries; migration-index <=> root.migration-index;
         current-library <=> root.current-library; upgrade-copy <=> root.upgrade-copy;
         preview-row <=> root.preview-row;
         auto-audio <=> root.auto-audio;
         edit-source: root.edit-source; copy-edits <=> root.copy-edits; copy-directions <=> root.copy-directions;
+        estimate: root.estimate;
+        ai-summary: root.ai-summary;
+        ai-price-in <=> root.ai-price-in; ai-price-out <=> root.ai-price-out;
+        ai-price-source <=> root.ai-price-source; ai-price-date <=> root.ai-price-date;
+        ai-price-for <=> root.ai-price-for;
+        ai-fx-rate <=> root.ai-fx-rate; ai-fx-date <=> root.ai-fx-date; ai-fx-source <=> root.ai-fx-source;
+        ai-pricing-status <=> root.ai-pricing-status;
+        save-ai-pricing => { root.save-ai-pricing(); }
+        clear-ai-pricing => { root.clear-ai-pricing(); }
         ai-file: root.ai-file; ai-url <=> root.ai-url; ai-model <=> root.ai-model; ai-schema <=> root.ai-schema;
         cast-consent <=> root.cast-consent; cast-retry <=> root.cast-retry;
-        tail-summary <=> root.tail-summary; tail-consent <=> root.tail-consent;
-        tail-ready: root.tail-ready; tail-retry: root.tail-retry; tail-new: root.tail-new;
         key-input <=> root.key-input; confirm-key <=> root.confirm-key; confirm-probe <=> root.confirm-probe;
         sample-text: root.sample-text; ai-stream <=> root.ai-stream; ai-credential <=> root.ai-credential; ai-consent <=> root.ai-consent;
         analysis-only <=> root.analysis-only;
@@ -774,45 +953,45 @@ export component Studio inherits Window {
                 y: (parent.height - self.height) / 2;
                 spacing: root.short ? 6px : 12px;
                 HorizontalLayout { height: 32px; spacing: 12px;
-                    Text { text: (root.en ? "Edit translation" : "Sửa bản dịch") + "  ·  " + (root.edit-index + 1); color: #211b3b; font-size: 21px; font-weight: 700; }
+                    Text { text: (Locale.t("Edit translation", "Sửa bản dịch")) + "  ·  " + (root.edit-index + 1); color: #211b3b; font-size: 21px; font-weight: 700; }
                     Rectangle { horizontal-stretch: 1; }
-                    if root.demo: Text { text: root.en ? "Sample book" : "Sách mẫu"; color: #5032ca; vertical-alignment: center; font-weight: 600; }
+                    if root.demo: Text { text: Locale.t("Sample book", "Sách mẫu"); color: #5032ca; vertical-alignment: center; font-weight: 600; }
                 }
                 Text { text: root.chapter-name; color: #626078; overflow: elide; height: 20px; }
-                Text { text: root.en ? "Original" : "Nguyên tác"; font-weight: 600; color: #332c59; height: 20px; }
-                TextEdit { description: root.en ? "Original" : "Nguyên tác"; text: root.sentence.source; read-only: true; wrap: word-wrap; font-size: 16px; min-height: 48px; }
-                Text { text: root.en ? "Translation" : "Bản dịch"; font-weight: 600; color: #332c59; height: 20px; }
+                Text { text: Locale.t("Original", "Nguyên tác"); font-weight: 600; color: #332c59; height: 20px; }
+                TextEdit { description: Locale.t("Original", "Nguyên tác"); text: root.sentence.source; read-only: true; wrap: word-wrap; font-size: 16px; min-height: 48px; }
+                Text { text: Locale.t("Translation", "Bản dịch"); font-weight: 600; color: #332c59; height: 20px; }
                 draft-input := TextEdit {
                     text <=> root.draft; read-only: root.saving; wrap: word-wrap;
                     edited(text) => {root.edit-error = "";}
                     font-size: 17px; min-height: 62px; vertical-stretch: 2;
-                    description: root.en ? "Translation" : "Bản dịch";
+                    description: Locale.t("Translation", "Bản dịch");
                 }
                 if root.sentence.generated != "" && (root.sentence.edited || root.sentence.stale): Text {
-                    text: (root.en ? "Generated · " : "Bản dịch máy · ") + root.sentence.generated;
+                    text: (Locale.t("Generated · ", "Bản dịch máy · ")) + root.sentence.generated;
                     color: #53516b; wrap: word-wrap; overflow: elide; max-height: root.short ? 32px : 64px;
                 }
                 if root.edit-error != "" || root.saving: HorizontalLayout {
                     height: 38px; spacing: 6px; alignment: start;
                     Text {
-                        text: root.edit-error != "" ? root.edit-error : (root.en ? "Saving…" : "Đang lưu…");
+                        text: root.edit-error != "" ? root.edit-error : (Locale.t("Saving…", "Đang lưu…"));
                         color: root.edit-error != "" ? #9b4517 : #626078; wrap: word-wrap; vertical-alignment: center;
                     }
-                    if root.edit-error != "": Info {subject: root.en ? "Save" : "Lưu"; detail: root.en ? "Save or cancel before closing. If the text changed, copy your draft before reloading. Check other open projects, write access and free space." : "Lưu hoặc hủy trước khi đóng. Nếu câu đã thay đổi, sao chép bản nháp trước khi tải lại. Kiểm tra cửa sổ khác đang mở dự án, quyền ghi và dung lượng ổ đĩa.";}
+                    if root.edit-error != "": Info {subject: Locale.t("Save", "Lưu"); detail: Locale.t("Save or cancel before closing. If the text changed, copy your draft before reloading. Check other open projects, write access and free space.", "Lưu hoặc hủy trước khi đóng. Nếu câu đã thay đổi, sao chép bản nháp trước khi tải lại. Kiểm tra cửa sổ khác đang mở dự án, quyền ghi và dung lượng ổ đĩa.");}
                 }
                 HorizontalLayout { spacing: 8px; height: 40px;
-                    Action { width: 88px; enabled: !root.saving; label: root.en ? "Cancel" : "Hủy"; clicked => { root.finish-edit(); } }
+                    Action { width: 88px; enabled: !root.saving; label: Locale.t("Cancel", "Hủy"); clicked => { root.finish-edit(); } }
                     Rectangle { horizontal-stretch: 1; }
                     if root.sentence.edited && root.sentence.stale: Action {
-                        width: 120px; label: root.en ? "Keep edit" : "Giữ bản sửa"; enabled: !root.saving && root.draft == root.sentence.translation;
+                        width: 120px; label: Locale.t("Keep edit", "Giữ bản sửa"); enabled: !root.saving && root.draft == root.sentence.translation;
                         clicked => { root.submit-edit("keep"); }
                     }
                     if root.sentence.generated != "" && (root.sentence.edited || root.sentence.stale): Action {
-                        width: 166px; label: root.en ? "Use generated" : "Dùng bản dịch máy"; enabled: !root.saving && root.draft == root.sentence.translation;
+                        width: 166px; label: Locale.t("Use generated", "Dùng bản dịch máy"); enabled: !root.saving && root.draft == root.sentence.translation;
                         clicked => { root.submit-edit("generated"); }
                     }
-                    Info {subject: root.en ? "Backup" : "Sao lưu"; detail: root.en ? "A backup is made before each change." : "Ứng dụng sao lưu trước mỗi lần thay đổi."; }
-                    Action { width: 148px; primary: true; enabled: !root.saving; label: root.en ? "Save  ·  Ctrl+S" : "Lưu  ·  Ctrl+S"; clicked => { root.submit-edit("save"); } }
+                    Info {subject: Locale.t("Backup", "Sao lưu"); detail: Locale.t("A backup is made before each change.", "Ứng dụng sao lưu trước mỗi lần thay đổi."); }
+                    Action { width: 148px; primary: true; enabled: !root.saving; label: Locale.t("Save  ·  Ctrl+S", "Lưu  ·  Ctrl+S"); clicked => { root.submit-edit("save"); } }
                 }
             }
         }

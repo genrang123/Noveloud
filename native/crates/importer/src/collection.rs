@@ -159,6 +159,7 @@ pub(super) fn read(
         chapters = split_txt(&text)?;
     }
     Ok(ParsedBook {
+        author: None,
         title: None,
         source_language: language.map(str::to_owned),
         cover: None,

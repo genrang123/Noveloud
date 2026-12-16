@@ -150,6 +150,7 @@ fn book(text: &str, language: &str) -> Result<ParsedBook> {
         "Windows OCR found no text / Không tìm thấy chữ trong ảnh"
     );
     Ok(ParsedBook {
+        author: None,
         chapters: split_txt(text)?,
         title: None,
         cover: None,

@@ -188,7 +188,7 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let ctx = ContextJob {
             workspace: temp.path().into(),
-            en: true,
+            language: "en",
             tx: None,
             control: Default::default(),
         };

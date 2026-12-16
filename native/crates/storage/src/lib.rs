@@ -11,6 +11,7 @@ use url::Url;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Book {
+    pub author: Option<String>,
     pub title: String,
     pub run: i64,
     pub chapters: Vec<Chapter>,
@@ -298,8 +299,7 @@ impl Book {
                             .transpose()?;
                         let mut names=db.prepare("SELECT coalesce(s.value,c.name) FROM characters c LEFT JOIN settings s ON s.name='native_cast_role:'||c.id WHERE (?1 IS NOT NULL AND c.id=?1) OR (?1 IS NULL AND c.name=?2)")?;
                         let mut hits = names.query(params![id, role])?;
-                        let label: String =
-                            hits.next()?.context("Missing WebApp voice role")?.get(0)?;
+                        let label: String = hits.next()?.context("Missing voice role")?.get(0)?;
                         ensure!(hits.next()?.is_none() && !label.trim().is_empty() && !label.starts_with("SYS_") && db.query_row("SELECT count(*) FROM characters c LEFT JOIN settings s ON s.name='native_cast_role:'||c.id WHERE trim(coalesce(s.value,c.name))=?",[label.trim()],|r|r.get::<_,i64>(0))?==1,"Ambiguous voice role");
                         label.trim().to_owned()
                     }
@@ -311,7 +311,7 @@ impl Book {
                         && !voice.is_empty()
                         && voice.trim() == voice
                         && !voice.chars().any(char::is_control),
-                    "Invalid WebApp cast"
+                    "Invalid saved cast"
                 );
                 result.push((name, voice, row.get(2)?));
             }
@@ -508,6 +508,7 @@ impl Book {
                 languages.push("original".into());
             }
             Ok(Book {
+                author: setting(db, "author")?.or(setting(db, "project_author")?),
                 title,
                 run,
                 chapters,

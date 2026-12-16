@@ -5,6 +5,7 @@
 //! rerun. The caller owns the project revision and publishes a [`ChapterOutput`] only if that
 //! revision still matches its input snapshot.
 
+pub mod estimate;
 mod prescan;
 mod production;
 mod runs;
