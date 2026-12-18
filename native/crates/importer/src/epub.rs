@@ -853,8 +853,33 @@ fn parse_opf_document(data: &[u8], opf_dir: &str, strict_paths: bool) -> Result<
     })
 }
 
+#[test]
+fn ncx_accepts_the_epub2_public_identifier_only() {
+    let public = r#"<?xml version="1.0"?>
+<!DOCTYPE ncx PUBLIC "-//NISO//DTD ncx 2005-1//EN"
+ "http://www.daisy.org/z3986/2005/ncx-2005-1.dtd">
+<ncx><navMap/></ncx>"#;
+    assert!(parse_ncx_xml(public.as_bytes(), "").is_ok());
+    for invalid in [
+        public.replace("www.daisy.org", "example.invalid"),
+        public.replace(r#".dtd">"#, r#".dtd" [<!ENTITY a 'test'>]>"#),
+    ] {
+        assert!(parse_ncx_xml(invalid.as_bytes(), "").is_err());
+    }
+}
+
 fn parse_ncx_xml(data: &[u8], base_dir: &str) -> Result<HashMap<String, String>> {
     let text = decode_xml_utf8(data, "NCX")?;
+    // Ignore the standard EPUB 2 prologue without loading the DTD or allowing subsets.
+    static NCX_PUBLIC: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?x)\A(\s*(?:<\?xml[^>]*\?>\s*)?)<!DOCTYPE\s+ncx\s+PUBLIC\s+
+            ["']-//NISO//DTD\s+ncx\s+2005-1//EN["']\s+
+            ["']https?://www\.daisy\.org/z3986/2005/ncx-2005-1\.dtd["']\s*>"#,
+        )
+        .expect("valid NCX declaration")
+    });
+    let text = NCX_PUBLIC.replace(&text, "$1");
     let doc = parse_xml_doc(&text, "NCX")?;
     let mut exact_titles: HashMap<String, String> = HashMap::new();
     let mut first_titles: HashMap<String, String> = HashMap::new();

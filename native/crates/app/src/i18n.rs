@@ -116,6 +116,13 @@ fn studio_catalog_covers_setup_languages_and_preserves_placeholders() {
     }
     for source in [
         include_str!("../../../ui/studio.slint"),
+        include_str!("../../../ui/create-audio.slint"),
+        include_str!("../../../ui/tasks.slint"),
+        include_str!("../../../ui/ensemble.slint"),
+        include_str!("../../../ui/voice-profiles.slint"),
+        include_str!("../../../ui/connect.slint"),
+        include_str!("../../../ui/preferences.slint"),
+        include_str!("../../../ui/translate.slint"),
         include_str!("../../../ui/shelf.slint"),
         include_str!("../../../ui/playback.slint"),
         include_str!("../../../ui/production.slint"),

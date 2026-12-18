@@ -32,6 +32,7 @@ pub(super) struct Tray {
 
 enum Command {
     Status(String),
+    Notify(String),
     MenuLabels(&'static str, &'static str),
     Stop,
     #[cfg(test)]
@@ -94,6 +95,10 @@ impl Tray {
 
     pub(super) fn status(&self, text: &str) {
         self.send(Command::Status(text.to_owned()));
+    }
+
+    pub(super) fn notify(&self, text: &str) {
+        self.send(Command::Notify(text.to_owned()));
     }
 
     fn shutdown(&mut self) -> Result<()> {
@@ -172,6 +177,16 @@ impl State {
                     self.data.set(data);
                     // A failed modification can occur while Explorer restarts;
                     // TaskbarCreated restores the latest saved tooltip.
+                    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+                }
+                Command::Notify(text) => {
+                    // Send a one-shot balloon. Never store it in the state restored by Explorer.
+                    let mut data = self.data.get();
+                    data.uFlags = NIF_INFO;
+                    data.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+                    data.szInfoTitle = wide_buffer("Noveloud");
+                    data.szInfo = wide_buffer(&text);
+                    // SAFETY: data holds a live tray HWND and inline UTF-16 buffers.
                     unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
                 }
                 Command::Stop => {
@@ -268,7 +283,7 @@ unsafe extern "system" fn window_proc(
             }
             TRAY_EVENT => {
                 match (lparam as u32) & 0xffff {
-                    NIN_SELECT | KEY_SELECT => state.action(Action::Show),
+                    NIN_SELECT | KEY_SELECT | NIN_BALLOONUSERCLICK => state.action(Action::Show),
                     WM_CONTEXTMENU => state.menu(),
                     _ => {}
                 }
@@ -410,7 +425,11 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 fn tooltip(text: &str) -> [u16; 128] {
-    let mut output = [0; 128];
+    wide_buffer(text)
+}
+
+fn wide_buffer<const N: usize>(text: &str) -> [u16; N] {
+    let mut output = [0; N];
     let mut length = 0;
     for character in text.chars().take_while(|&character| character != '\0') {
         let count = character.len_utf16();

@@ -46,8 +46,7 @@ fn startup_uses_only_saved_or_local_books() -> Result<()> {
 fn saved_library_edit_reopen_and_export() -> Result<()> {
     let ui = software_studio()?;
     let app = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repo = app.ancestors().nth(3).unwrap();
-    let temp = tempfile::tempdir_in(repo.join("native/target"))?;
+    let temp = tempfile::tempdir()?;
     let source = temp.path().join("Thư viện 日本");
     let root = temp.path().join("Native");
     assert!(
@@ -163,6 +162,10 @@ fn saved_library_edit_reopen_and_export() -> Result<()> {
     wait(&ui, || ui.get_migrated() && ui.get_books().row_count() == 3);
     open(&ui);
     assert_eq!(ui.get_rows().row_data(index).unwrap().translation, line);
+    run(&ui, "project-audio");
+    assert_eq!((ui.get_panel(), ui.get_import_step()), (1, 2));
+    assert_eq!(ui.get_import_chapters(), books[pos].chapters.len() as i32);
+    ui.invoke_studio_page(0);
     ui.set_scope_index(0);
     ui.set_reuse(false);
     ui.set_engines(model(vec!["vieneu".into()]));

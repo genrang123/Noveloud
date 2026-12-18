@@ -2,15 +2,28 @@ use super::*;
 use i_slint_backend_testing::{TestingBackend, TestingBackendOptions, mock_elapsed_time};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 
-fn click(ui: &impl ComponentHandle, label: &str) {
+fn control(ui: &impl ComponentHandle, label: &str) -> i_slint_core::item_tree::ItemRc {
     use i_slint_core::{
         accessibility::AccessibleStringProperty, item_tree::ItemRc, window::WindowInner,
     };
     use std::ops::ControlFlow;
     let window = ui.window();
-    let item = ItemRc::new_root(WindowInner::from_pub(window).component())
+    ItemRc::new_root(WindowInner::from_pub(window).component())
         .visit_descendants(|item| {
             if item.is_visible()
+                && matches!(
+                    item.accessible_role(),
+                    i_slint_core::items::AccessibleRole::Button
+                        | i_slint_core::items::AccessibleRole::Combobox
+                        | i_slint_core::items::AccessibleRole::TextInput
+                        | i_slint_core::items::AccessibleRole::Checkbox
+                        | i_slint_core::items::AccessibleRole::RadioButton
+                )
+                && (item.accessible_role() != i_slint_core::items::AccessibleRole::Button
+                    || item
+                        .accessible_string_property(AccessibleStringProperty::Description)
+                        .as_deref()
+                        .is_none_or(str::is_empty))
                 && item
                     .accessible_string_property(AccessibleStringProperty::Label)
                     .as_deref()
@@ -21,7 +34,12 @@ fn click(ui: &impl ComponentHandle, label: &str) {
                 ControlFlow::Continue(())
             }
         })
-        .unwrap_or_else(|| panic!("Missing {label}"));
+        .unwrap_or_else(|| panic!("Missing {label}"))
+}
+
+fn click(ui: &impl ComponentHandle, label: &str) {
+    let window = ui.window();
+    let item = control(ui, label);
     let center = item.map_to_window(item.geometry().center());
     let position = slint::LogicalPosition::new(center.x, center.y);
     let button = PointerEventButton::Left;
@@ -54,17 +72,15 @@ fn check_hint(ui: &Setup, label: &str, name: &str) {
     let center = item.map_to_window(item.geometry().center());
     let position = slint::LogicalPosition::new(center.x, center.y);
     let button = PointerEventButton::Left;
-    if name == "download" {
-        item.accessible_action(&i_slint_core::accessibility::AccessibilityAction::Default);
-        assert_eq!(inner.active_popups().len(), 1);
-        window.dispatch_event(WindowEvent::KeyPressed {
-            text: Key::Escape.into(),
-        });
-        window.dispatch_event(WindowEvent::KeyReleased {
-            text: Key::Escape.into(),
-        });
-        assert_eq!(inner.active_popups().len(), 0);
-    }
+    item.accessible_action(&i_slint_core::accessibility::AccessibilityAction::Default);
+    assert_eq!(inner.active_popups().len(), 1);
+    window.dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    window.dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Escape.into(),
+    });
+    assert_eq!(inner.active_popups().len(), 0);
     window.dispatch_event(WindowEvent::PointerMoved { position });
     let check = |mode| {
         mock_elapsed_time(std::time::Duration::from_millis(600));
@@ -101,7 +117,6 @@ fn check_hint(ui: &Setup, label: &str, name: &str) {
                 "{stem} covers its trigger"
             );
         }
-        // The last line must have room to descend, even with a tall script font.
         for y in bounds.3 - 7..=bounds.3 {
             let line = &image.as_slice()[y * w + bounds.0 + 12..y * w + bounds.2 - 12];
             assert!(
@@ -110,15 +125,6 @@ fn check_hint(ui: &Setup, label: &str, name: &str) {
             );
         }
     };
-    if MODELS.iter().any(|m| m.title == label) {
-        // The model name is a checkbox label, not a second help trigger.
-        window.dispatch_event(WindowEvent::PointerMoved {
-            position: slint::LogicalPosition::new(center.x - 130., center.y),
-        });
-        mock_elapsed_time(std::time::Duration::from_millis(600));
-        assert!(!ui.get_showing_tip(), "model name showed help for {label}");
-        window.dispatch_event(WindowEvent::PointerMoved { position });
-    }
     check("hover");
     window.dispatch_event(WindowEvent::PointerPressed { position, button });
     window.dispatch_event(WindowEvent::PointerReleased { position, button });
@@ -148,6 +154,51 @@ fn shot(ui: &impl ComponentHandle, name: &str) {
     std::fs::write(Path::new(&dir).join(format!("{name}.ppm")), bytes).unwrap();
 }
 
+#[derive(Default)]
+struct Spy {
+    installs: Cell<u32>,
+    uninstalls_keep: Cell<u32>,
+    uninstalls_wizard: Cell<u32>,
+    launches: RefCell<Vec<bool>>,
+    fail_launch: Cell<bool>,
+}
+
+impl Spy {
+    fn hooks(self: &Rc<Self>) -> Hooks {
+        let a = self.clone();
+        let b = self.clone();
+        let c = self.clone();
+        let d = self.clone();
+        Hooks {
+            install: Rc::new(move |ui, previous, local| {
+                // Every interactive install must produce a valid app-only (/STORYTTS=0) command.
+                let layout = previous.layout(&ui.get_folder(), local).unwrap();
+                assert_eq!(ui.get_data_path(), layout.data.as_str());
+                let args = engine::interactive(&layout, code(ui), ui.get_desktop()).unwrap();
+                assert!(args.contains(&"/STORYTTS=0".into()));
+                a.installs.set(a.installs.get() + 1);
+            }),
+            uninstall_keep_data: Rc::new(move |ui, previous, local| {
+                let layout = previous.layout(&ui.get_folder(), local).unwrap();
+                assert_eq!(ui.get_data_path(), layout.data.as_str());
+                b.uninstalls_keep.set(b.uninstalls_keep.get() + 1);
+            }),
+            uninstall_wizard: Rc::new(move |ui, previous, local| {
+                let _ = previous.layout(&ui.get_folder(), local)?;
+                c.uninstalls_wizard.set(c.uninstalls_wizard.get() + 1);
+                Ok(())
+            }),
+            launch: Rc::new(move |_, _, _, models| {
+                if d.fail_launch.get() {
+                    anyhow::bail!("simulated launch failure");
+                }
+                d.launches.borrow_mut().push(models);
+                Ok(())
+            }),
+        }
+    }
+}
+
 #[test]
 fn setup_journey() -> Result<()> {
     slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
@@ -156,15 +207,15 @@ fn setup_journey() -> Result<()> {
         renderer_name: Some("software".into()),
     })))
     .unwrap();
+    let tmp = tempfile::tempdir()?;
     let ui = Setup::new()?;
     let window = ui.window();
     window.set_size(slint::LogicalSize::new(856., 600.));
-    let channel = Rc::new(RefCell::new(None));
-    let tracker = channel.clone();
-    let exit = connect(&ui, Previous::default(), move |_, _, rx| {
-        tracker.replace(Some(rx));
-    });
-    let received = || channel.borrow().as_ref().unwrap().try_recv();
+    let root = tmp.path().join("Noveloud");
+    let root_str = root.to_string_lossy().into_owned();
+    ui.set_folder(root_str.clone().into());
+    let spy = Rc::new(Spy::default());
+    let exit = connect(&ui, Previous::default(), tmp.path().to_owned(), spy.hooks());
     ui.show()?;
     let key = |text: slint::SharedString| {
         window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
@@ -174,232 +225,173 @@ fn setup_journey() -> Result<()> {
         mock_elapsed_time(std::time::Duration::from_millis(650));
         shot(&ui, name);
     };
+
+    // G1 · Language selection
+    assert_eq!(ui.get_page(), 0);
     assert_eq!(ui.get_language(), 0);
-    snap("language");
     assert_eq!(code(&ui), "en");
     assert_eq!(ui.get_languages().row_count(), 14);
-    click(&ui, "Continue");
+    assert_eq!(ui.get_data_path(), format!(r"{root_str}\Data"));
+    snap("g1-en");
+    click(&ui, text("en", "next"));
     assert_eq!(ui.get_page(), 1);
-    ui.invoke_back();
-    click(&ui, "Setup language");
-    snap("dropdown");
+    click(&ui, text("en", "back"));
+    assert_eq!(ui.get_page(), 0);
+    click(&ui, text("en", "interface_language"));
+    snap("g1-dropdown");
     key(Key::DownArrow.into());
     key(Key::Escape.into());
     assert_eq!(code(&ui), "en");
-    click(&ui, "Setup language");
+    click(&ui, text("en", "interface_language"));
     key("v".into());
     key("i".into());
     key(Key::Return.into());
     assert_eq!(code(&ui), "vi");
-    for (frame, ms) in [1, 45, 65, 80, 120, 180, 240].into_iter().enumerate() {
-        mock_elapsed_time(std::time::Duration::from_millis(ms));
-        shot(&ui, &format!("motion-{frame}"));
-    }
-    click(&ui, "Continue");
+    snap("g1-vi");
+
+    // G2 · Install Noveloud (no model selection)
+    click(&ui, text("vi", "next"));
     assert_eq!(ui.get_page(), 1);
     ui.set_folder(r"\\host\bad".into());
-    click(&ui, "Tiếp tục");
+    click(&ui, text("vi", "install"));
+    assert_eq!(ui.get_page(), 1);
     assert!(!ui.get_error().is_empty());
     ui.set_folder(format!(r"C:\{}", "X".repeat(143)).into());
-    click(&ui, "Tiếp tục");
+    click(&ui, text("vi", "install"));
     assert_eq!(ui.get_page(), 1);
     assert_eq!(ui.get_error(), text("vi", "invalid"));
-    let root = r"C:\Programs\Noveloud";
-    ui.set_folder(root.into());
-    ui.invoke_clear_error();
-    // Sample only the inside of the field, away from its border, caret and clear icon.
+    ui.set_folder(root_str.clone().into());
+    ui.invoke_folder_edited(root_str.clone().into());
+    assert_eq!(ui.get_error(), "");
+    assert_eq!(ui.get_data_path(), format!(r"{root_str}\Data"));
     let readable_path = || {
         let pixels = window.take_snapshot().unwrap();
+        let input = control(&ui, text("vi", "folder"));
+        let center = input.map_to_window(input.geometry().center());
+        let left = (center.x - input.geometry().width() / 2.) as usize + 8;
         let field = pixels
             .as_slice()
             .chunks_exact(pixels.width() as usize)
-            .skip(320)
+            .skip(center.y as usize - 10)
             .take(20)
-            .flat_map(|line| &line[358..610]);
+            .flat_map(|line| &line[left..left + 200]);
         let dark = field.clone().filter(|p| p.r.max(p.g).max(p.b) < 80).count();
         let light = field.filter(|p| p.r.min(p.g).min(p.b) > 230).count();
         assert!(
-            dark > 50 && light > 3500,
+            dark > 40 && light > 2500,
             "Path contrast: {dark} dark and {light} light pixels"
         );
     };
-    snap("folder-blur");
+    snap("g2-vi");
+    readable_path();
+    click(&ui, text("vi", "folder"));
+    readable_path();
+    check_hint(&ui, text("vi", "folder"), "folder");
+    assert!(ui.get_desktop());
+    click(&ui, text("vi", "shortcut"));
+    assert!(!ui.get_desktop());
+    click(&ui, text("vi", "shortcut"));
+    assert!(ui.get_desktop());
     window.set_size(slint::LogicalSize::new(560., 410.));
-    snap("compact-data");
+    snap("g2-compact");
     window.set_size(slint::LogicalSize::new(856., 600.));
-    snap("folder-vi-ready");
-    readable_path();
-    let position = slint::LogicalPosition::new(460., 330.);
-    let button = PointerEventButton::Left;
-    window.dispatch_event(WindowEvent::PointerPressed { position, button });
-    window.dispatch_event(WindowEvent::PointerReleased { position, button });
-    snap("folder-focus");
-    readable_path();
-    assert!(ui.get_desktop());
-    click(&ui, text("vi", "shortcut"));
-    assert!(!ui.get_desktop());
-    snap("folder");
-    readable_path();
-    click(&ui, "Tiếp tục");
-    click(&ui, "Tiếp tục");
-    assert_eq!(ui.get_page(), 3);
-    assert_eq!(ui.get_total(), "0 MB");
-    snap("app-only");
+
+    // All 14 locales on G1 and G2
     click(&ui, text("vi", "back"));
-    assert_eq!(ui.get_page(), 2);
-    assert_eq!(ui.get_count(), 0);
-    snap("empty");
-    check_hint(&ui, "Tải xuống dự kiến", "download");
-    check_hint(&ui, "OmniVoice", "omni");
-    check_hint(&ui, "Supertonic 3", "supertonic");
-    assert_eq!(mask(&ui), 0);
-    click(&ui, "OmniVoice");
-    assert_eq!(mask(&ui), 4);
-    assert_eq!(ui.get_total(), "3,75 GB");
-    click(&ui, "VieNeu v3 Turbo");
-    assert_eq!(mask(&ui), 5);
-    snap("models");
-    click(&ui, "Tiếp tục");
-    assert_eq!(ui.get_page(), 3);
-    assert!(!ui.get_desktop());
-    snap("review-off");
-    click(&ui, text("vi", "shortcut"));
-    assert!(ui.get_desktop());
-    snap("review");
-    for _ in 0..3 {
-        ui.invoke_back();
-    }
+    assert_eq!(ui.get_page(), 0);
     ui.set_reduced(true);
     for (index, lang) in CODES.iter().enumerate() {
-        click(&ui, "Setup language");
+        let current = code(&ui);
+        click(&ui, text(current, "interface_language"));
         key(Key::Home.into());
         for _ in 0..index {
             key(Key::DownArrow.into());
         }
         key(Key::Return.into());
         assert_eq!(code(&ui), *lang);
-        click(&ui, "Continue");
-        assert!(ui.get_desktop());
-        assert_eq!(ui.get_folder(), root);
-        shot(&ui, &format!("folder-{lang}"));
         click(&ui, text(lang, "next"));
-        assert_eq!(ui.get_page(), 2);
-        assert_eq!(mask(&ui), 5);
-        shot(&ui, &format!("models-{lang}"));
-        for model in &MODELS {
-            check_hint(&ui, model.title, &format!("{}-{lang}", model.id));
-        }
-        assert_eq!(mask(&ui), 5);
+        assert_eq!(ui.get_page(), 1);
+        assert!(ui.get_desktop());
+        assert_eq!(ui.get_folder(), root_str);
+        shot(&ui, &format!("g2-{lang}"));
         let pixels = window.take_snapshot().unwrap();
         let caption = pixels
             .as_slice()
             .chunks_exact(pixels.width() as usize)
-            .skip(550)
-            .take(22)
-            .flat_map(|line| &line[690..810]);
+            .skip(548)
+            .take(26)
+            .flat_map(|line| &line[690..826]);
         assert!(
             caption.filter(|p| p.r > 190 && p.g > 190).count() > 12,
-            "Missing Continue text for {lang}"
+            "Missing Install button text for {lang}"
         );
-        click(&ui, text(lang, "back"));
         click(&ui, text(lang, "back"));
         assert_eq!(ui.get_page(), 0);
     }
-    click(&ui, "Setup language");
+
+    // Switch back to Vietnamese, go straight from G2 -> G3 (no model picker!)
+    click(&ui, text(code(&ui), "interface_language"));
     key(Key::Home.into());
+    key(Key::DownArrow.into());
     key(Key::Return.into());
-    assert_eq!(code(&ui), "en");
-    ui.invoke_next();
-    ui.invoke_next();
-    assert_eq!(mask(&ui), 5);
-    assert_eq!(ui.get_total(), "4.536 GB");
-    click(&ui, "OmniVoice");
-    assert_eq!(ui.get_total(), "826 MB");
-    for i in 1..5 {
-        ui.invoke_toggle(i);
-    }
-    assert_eq!(ui.get_total(), "5.374 GB");
-    assert!(ui.get_disclosure());
-    snap("models-en");
-    click(&ui, "Continue");
-    assert_eq!(ui.get_page(), 3);
-    snap("review-en");
-    window.set_size(slint::LogicalSize::new(560., 410.));
-    snap("compact");
-    click(&ui, text("en", "shortcut"));
-    assert!(!ui.get_desktop());
-    key(" ".into());
-    assert!(ui.get_desktop());
-    check_hint(&ui, "Estimated download", "compact");
-    click(&ui, "Install");
+    assert_eq!(code(&ui), "vi");
+    click(&ui, text("vi", "next"));
+    assert_eq!(ui.get_page(), 1);
+    click(&ui, text("vi", "install"));
+
+    // G3 · Installing Noveloud
     assert_eq!(ui.get_page(), 4);
+    assert_eq!(spy.installs.get(), 1);
     ui.invoke_cancel();
     ui.invoke_back();
+    assert_eq!(ui.get_page(), 4);
     assert!(window.is_visible());
-    snap("busy");
-    finish(&ui, 7);
-    assert_eq!(ui.get_page(), 3);
-    assert!(!ui.get_error().is_empty());
-    assert_eq!(mask(&ui), 31);
-    snap("blocked");
-    window.set_size(slint::LogicalSize::new(856., 600.));
-    ui.invoke_next();
-    assert!(received().is_err());
-    progress(&ui, Event::Model(0, Step::Ready));
-    progress(&ui, Event::Model(1, Step::Ready));
-    progress(&ui, Event::Model(2, Step::Download(1512000000, 3200000000)));
-    assert_eq!(ui.get_completed(), 2);
-    assert_eq!(ui.get_active_model(), 2);
-    assert_eq!(ui.get_fraction(), 0.4725);
-    assert!(ui.get_activity().contains("1512.0 / 3200.0 MB"));
-    snap("download");
-    click(&ui, "Cancel");
-    assert_eq!(received(), Ok(CANCEL));
-    ui.invoke_cancel();
-    assert!(received().is_err() && ui.get_stopping());
-    progress(&ui, Event::Paused(Issue::Cancelled));
+    snap("g3-vi");
+
+    // G7 · Interrupted -> Back to G2 -> Install -> Interrupted -> Retry -> G3
+    finish_install(&ui, 7);
     assert_eq!(ui.get_page(), 6);
-    snap("cancelled");
-    click(&ui, "Retry");
-    assert_eq!(received(), Ok(RETRY));
-    assert!(ui.get_reason().is_empty() && !ui.get_stopping());
-    assert_eq!(mask(&ui), 31);
-    assert_eq!(ui.get_completed(), 2);
-    progress(&ui, Event::Model(2, Step::Python));
-    assert!(ui.get_fraction() < 0.);
-    progress(&ui, Event::Model(2, Step::Failed));
-    progress(&ui, Event::Paused(Issue::Space));
-    assert_eq!(ui.get_reason(), text("en", "space"));
-    snap("retry");
-    window.set_size(slint::LogicalSize::new(560., 410.));
-    for (index, lang) in CODES.iter().enumerate() {
-        ui.set_language(index as i32);
-        ui.set_locale_font(locale::font(lang).into());
-        progress(&ui, Event::Paused(Issue::Space));
-        click(&ui, text(lang, "retry"));
-        assert_eq!(received(), Ok(RETRY));
-        progress(&ui, Event::Model(2, Step::Download(50000000, 100000000)));
-        shot(&ui, &format!("download-{lang}"));
-        progress(&ui, Event::Model(2, Step::Failed));
-        progress(&ui, Event::Paused(Issue::Busy));
-        assert_eq!(ui.get_reason(), text(lang, "busy"));
-        shot(&ui, &format!("retry-{lang}"));
-    }
-    ui.set_language(0);
-    ui.set_locale_font(locale::font("en").into());
-    click(&ui, "Install later");
-    assert_eq!(received(), Ok(LEAVE));
-    assert!(ui.get_stopping());
-    window.set_size(slint::LogicalSize::new(856., 600.));
-    finish(&ui, 17);
+    assert!(ui.get_can_retry());
+    assert!(ui.get_error().contains(text("vi", "blocked")));
+    snap("g7-vi");
+    click(&ui, text("vi", "back"));
+    assert_eq!(ui.get_page(), 1);
+    click(&ui, text("vi", "install"));
+    assert_eq!(ui.get_page(), 4);
+    assert_eq!(spy.installs.get(), 2);
+    finish_install(&ui, 5);
+    assert_eq!(ui.get_page(), 6);
+    click(&ui, text("vi", "retry"));
+    assert_eq!(ui.get_page(), 4);
+    assert_eq!(spy.installs.get(), 3);
+
+    // G4 · Installed (legacy exit 17 fallback + clean exit 0 + Audio settings + Open + Close)
+    finish_install(&ui, 17);
     assert_eq!(ui.get_page(), 5);
     assert!(ui.get_incomplete());
-    assert!(!ui.get_launch());
-    snap("partial");
-    finish(&ui, 0);
-    snap("finish");
+    finish_install(&ui, 0);
+    assert_eq!(ui.get_page(), 5);
     assert!(!ui.get_incomplete());
-    click(&ui, "Finish");
+    snap("g4-vi");
+    spy.fail_launch.set(true);
+    click(&ui, text("vi", "audio_settings"));
+    assert_eq!(ui.get_error(), text("vi", "open_failed"));
+    spy.fail_launch.set(false);
+    click(&ui, text("vi", "audio_settings"));
+    assert_eq!(*spy.launches.borrow(), [true]);
+    assert_eq!(exit.get(), 0);
+
+    // Re-show G4 to verify Open Noveloud and Close
+    ui.show()?;
+    exit.set(2);
+    click(&ui, text("vi", "open_app"));
+    assert_eq!(*spy.launches.borrow(), [true, false]);
+    assert_eq!(exit.get(), 0);
+
+    ui.show()?;
+    exit.set(2);
+    click(&ui, text("vi", "close"));
+    assert_eq!(spy.launches.borrow().len(), 2);
     assert_eq!(exit.get(), 0);
     Ok(())
 }
@@ -475,6 +467,7 @@ fn registered_modes_and_paths() -> Result<()> {
     for (ver, mode) in [
         ("0.1.0.1", Mode::Update),
         ("0.1.0.9", Mode::Update),
+        ("0.1.0.39", Mode::Update),
         (engine::VERSION, Mode::Maintain),
         ("1.0.0.0", Mode::Downgrade),
         ("0.1.0.65536", Mode::Invalid),
@@ -492,25 +485,34 @@ fn registered_modes_and_paths() -> Result<()> {
         data.join(".storyaudiobook-data-v1"),
         b"StoryAudiobook Native data v1",
     )?;
-    let silent = ["/silent".into()];
-    for ver in ["1.0.0.0", "bad"] {
-        old.version = Some(ver.into());
-        assert!(engine::deployment(&silent, &old, tmp.path()).is_err());
+    for silent in [
+        vec!["/silent".into()],
+        vec!["/QUIET".into()],
+        vec!["/q".into()],
+        vec!["--quiet".into()],
+    ] {
+        for ver in ["1.0.0.0", "bad"] {
+            old.version = Some(ver.into());
+            assert!(engine::deployment(&silent, &old, tmp.path()).is_err());
+        }
+        old.version = Some("0.1.0.39".into());
+        let args = engine::deployment(&silent, &old, tmp.path())?;
+        assert!(
+            !args
+                .iter()
+                .any(|s| s.to_string_lossy().contains("STORYTTS"))
+        );
+        assert!(args.contains(&format!(r"/DIR={dest}\App").into()));
+        assert!(args.contains(&format!(r"/STORYDATA={dest}\Data").into()));
     }
-    old.version = Some("0.1.0.1".into());
-    let args = engine::deployment(&silent, &old, tmp.path())?;
-    assert!(
-        !args
-            .iter()
-            .any(|s| s.to_string_lossy().contains("STORYTTS"))
-    );
+    old.version = Some("0.1.0.39".into());
     assert!(
         old.layout(tmp.path().join("other").to_str().unwrap(), tmp.path())
             .is_err()
     );
     assert!(
         engine::deployment(
-            &["/silent".into(), format!("/DIR={}other", dest).into()],
+            &["/quiet".into(), format!("/DIR={}other", dest).into()],
             &old,
             tmp.path()
         )
@@ -520,7 +522,7 @@ fn registered_modes_and_paths() -> Result<()> {
 }
 
 #[test]
-fn maintenance_journey() -> Result<()> {
+fn maintenance_and_uninstall_journey() -> Result<()> {
     slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
         mock_time: true,
         threading: false,
@@ -539,25 +541,24 @@ fn maintenance_journey() -> Result<()> {
         app: Some(root.join("App").display().to_string()),
         root: Some(root.display().to_string()),
         data: Some(data.display().to_string()),
-        version: Some("0.1.0.1".into()),
+        version: Some("0.1.0.39".into()),
         language: Some("vi".into()),
     };
-    for (ver, page) in [("0.1.0.1", 7), (engine::VERSION, 8), ("1.0.0.0", 9)] {
+
+    // G5 (Update), G6 (Maintain), G7 Blocked (Downgrade)
+    for (ver, expected_page) in [("0.1.0.39", 7), (engine::VERSION, 8), ("1.0.0.0", 6)] {
         let ui = Setup::new()?;
+        ui.set_reduced(true);
         ui.set_folder(previous.initial(tmp.path()).into());
         let old = Previous {
             version: Some(ver.into()),
             ..previous.clone()
         };
-        let started = Rc::new(Cell::new(false));
-        let flag = started.clone();
-        connect(&ui, old, move |ui, _, _| {
-            assert_eq!(mask(ui), 0);
-            flag.set(true);
-        });
+        let spy = Rc::new(Spy::default());
+        let exit = connect(&ui, old, tmp.path().to_owned(), spy.hooks());
         ui.window().set_size(slint::LogicalSize::new(856., 600.));
         ui.show()?;
-        assert_eq!(ui.get_page(), page);
+        assert_eq!(ui.get_page(), expected_page);
         assert_eq!(code(&ui), "vi");
         ui.set_checking(false);
         let estimates = [786, 383, 0, 16, 12].map(|mb| preflight::Estimate {
@@ -570,45 +571,107 @@ fn maintenance_journey() -> Result<()> {
             tools: false,
         });
         preflight::apply(&ui, &estimates);
+        assert_eq!(ui.get_installed_models(), "OmniVoice");
         ui.set_voice_count(33);
         for (i, lang) in CODES.iter().enumerate() {
             ui.set_language(i as i32);
-            ui.set_locale_font(locale::font(lang).into());
-            shot(&ui, &format!("mode-{page}-{lang}"));
+            sync_locale(&ui);
+            shot(&ui, &format!("mode-{expected_page}-{lang}"));
         }
         ui.set_language(1);
-        ui.set_locale_font(locale::font("vi").into());
+        sync_locale(&ui);
         ui.window().set_size(slint::LogicalSize::new(560., 410.));
-        shot(&ui, &format!("compact-{page}"));
+        shot(&ui, &format!("compact-{expected_page}"));
         ui.window().set_size(slint::LogicalSize::new(856., 600.));
-        if page == 7 {
-            click(&ui, text("vi", "advanced"));
-            assert_eq!(ui.get_page(), 2);
-            ui.invoke_toggle(2);
-            assert_eq!(mask(&ui), 0);
-            ui.invoke_toggle(4);
-            assert_eq!(ui.get_total(), "12 MB");
-            shot(&ui, "installed-rows");
-            ui.invoke_back();
+
+        if expected_page == 7 {
+            // G5 · Update Noveloud: legacy "advanced" must not open a model selector.
+            assert!(ui.get_update_summary().contains("0.1.0.39"));
+            ui.invoke_manage("advanced".into());
             assert_eq!(ui.get_page(), 7);
-            assert_eq!(mask(&ui), 0);
-            click(&ui, text("vi", "update_now"));
-        } else if page == 8 {
-            click(&ui, text("vi", "repair_app"));
-            assert_eq!(ui.get_page(), 3);
-            ui.invoke_back();
+            assert!(ui.get_keep_existing());
+            shot(&ui, "g5-vi");
+            click(&ui, text("vi", "update_action"));
+            assert_eq!(ui.get_page(), 4);
+            assert_eq!(spy.installs.get(), 1);
+            finish_install(&ui, 0);
+            assert_eq!(ui.get_page(), 5);
+        } else if expected_page == 8 {
+            // G6 · Maintenance: Repair, legacy models launch, G8 Uninstall -> G9 Uninstalled
+            assert!(ui.get_maintenance_summary().contains(engine::VERSION));
+            shot(&ui, "g6-vi");
+            ui.invoke_manage("models".into());
+            assert_eq!(*spy.launches.borrow(), [true]);
+            assert_eq!(exit.get(), 0);
+            ui.show()?;
+            exit.set(2);
+            click(&ui, text("vi", "repair_files"));
+            assert_eq!(ui.get_page(), 4);
+            assert_eq!(spy.installs.get(), 1);
+            finish_install(&ui, 7);
+            assert_eq!(ui.get_page(), 6);
+            assert!(ui.get_can_retry());
+            click(&ui, text("vi", "back"));
             assert_eq!(ui.get_page(), 8);
-            ui.invoke_manage("repair".into());
-            ui.invoke_next();
+
+            // G6 -> G8 (Uninstall confirm) -> Cancel -> back to G6 -> G8 -> G3 -> G7 -> Retry -> G9
+            click(&ui, text("vi", "uninstall_app"));
+            assert_eq!(ui.get_page(), 12);
+            assert!(ui.get_keep_data_on_uninstall());
+            shot(&ui, "g8-vi");
+            click(&ui, text("vi", "cancel"));
+            assert_eq!(ui.get_page(), 8);
+            click(&ui, text("vi", "uninstall_app"));
+            assert_eq!(ui.get_page(), 12);
+            click(&ui, text("vi", "uninstall_action"));
+            assert_eq!(ui.get_page(), 4);
+            assert!(ui.get_uninstalling());
+            assert_eq!(spy.uninstalls_keep.get(), 1);
+            finish_uninstall(&ui, 1);
+            assert_eq!(ui.get_page(), 6);
+            assert!(ui.get_can_retry());
+            assert!(ui.get_uninstalling());
+            click(&ui, text("vi", "retry"));
+            assert_eq!(ui.get_page(), 4);
+            assert_eq!(spy.uninstalls_keep.get(), 2);
+            finish_uninstall(&ui, 0);
+            assert_eq!(ui.get_page(), 13);
+            assert!(
+                ui.get_uninstalled_summary()
+                    .contains(data.to_str().unwrap())
+            );
+            shot(&ui, "g9-vi");
+            click(&ui, text("vi", "close"));
+            assert_eq!(exit.get(), 0);
+
+            // G8 with keep-data unchecked hands off to verified /STORYUI Removal wizard
+            ui.show()?;
+            exit.set(2);
+            ui.set_page(12);
+            click(&ui, text("vi", "keep_all_data"));
+            assert!(!ui.get_keep_data_on_uninstall());
+            shot(&ui, "g8-remove-models-vi");
+            click(&ui, text("vi", "uninstall_action"));
+            assert_eq!(spy.uninstalls_wizard.get(), 1);
+            assert_eq!(exit.get(), 0);
         } else {
-            assert!(!ui.get_error().is_empty());
+            // G7 · Downgrade blocked
+            assert!(!ui.get_can_retry());
+            assert_eq!(ui.get_error(), text("vi", "downgrade"));
+            shot(&ui, "g7-downgrade-vi");
             ui.invoke_next();
+            assert_eq!(spy.installs.get(), 0);
+            click(&ui, text("vi", "close"));
+            assert_eq!(exit.get(), 2);
         }
-        assert_eq!(started.get(), page != 9);
         ui.hide()?;
     }
+
+    // Existing marked data reuse (page 10) & Separate library confirmation (page 11)
     let ui = Setup::new()?;
+    ui.set_reduced(true);
     ui.set_folder(previous.initial(tmp.path()).into());
+    let spy = Rc::new(Spy::default());
     connect(
         &ui,
         Previous {
@@ -616,20 +679,27 @@ fn maintenance_journey() -> Result<()> {
             version: None,
             ..previous
         },
-        |_, _, _| panic!("not approved"),
+        tmp.path().to_owned(),
+        spy.hooks(),
     );
+    ui.window().set_size(slint::LogicalSize::new(856., 600.));
     ui.show()?;
-    ui.invoke_next();
-    ui.invoke_next();
+    ui.invoke_next(); // G1 -> G2
+    assert_eq!(ui.get_page(), 1);
+    ui.invoke_next(); // G2 -> Reuse existing data (page 10)
     assert_eq!(ui.get_page(), 10);
-    shot(&ui, "reuse");
+    shot(&ui, "reuse-en");
     ui.invoke_back();
-    ui.set_folder(tmp.path().join("new").display().to_string().into());
-    ui.invoke_next();
+    assert_eq!(ui.get_page(), 1);
+    let separate = tmp.path().join("new").display().to_string();
+    ui.set_folder(separate.clone().into());
+    ui.invoke_folder_edited(separate.into());
+    ui.invoke_next(); // G2 -> Separate library confirmation (page 11)
     assert_eq!(ui.get_page(), 11);
-    shot(&ui, "separate");
-    ui.invoke_next();
-    assert_eq!(ui.get_page(), 2);
+    shot(&ui, "separate-en");
+    ui.invoke_next(); // Straight to G3 (no model picker!)
+    assert_eq!(ui.get_page(), 4);
+    assert_eq!(spy.installs.get(), 1);
     assert!(!tmp.path().join("new").exists());
     ui.hide()?;
     Ok(())
@@ -643,6 +713,8 @@ fn selections_and_unattended_contract() {
     let data = format!(r"{dir}\Data");
     assert_eq!(layout.app, format!(r"{dir}\App"));
     assert_eq!(layout.data, data);
+
+    // Silent & quiet compatibility
     let args = engine::deployment(
         &["/silent".into(), format!("/dir={dir}").into()],
         &previous,
@@ -651,6 +723,63 @@ fn selections_and_unattended_contract() {
     .unwrap();
     assert!(args.contains(&format!(r"/DIR={dir}\App").into()));
     assert!(args.contains(&format!("/STORYDATA={data}").into()));
+    assert!(
+        !args
+            .iter()
+            .any(|s| s.to_string_lossy().contains("STORYTTS"))
+    );
+
+    for quiet in ["/QUIET", "/q", "--quiet"] {
+        assert!(engine::unattended(&[quiet.into()]).unwrap());
+        let args = engine::deployment(
+            &[
+                quiet.into(),
+                format!("/DIR={dir}").into(),
+                "/LANG=ja".into(),
+            ],
+            &previous,
+            Path::new(r"C:\Local"),
+        )
+        .unwrap();
+        assert!(args.contains(&"/VERYSILENT".into()));
+        assert!(args.contains(&"/SUPPRESSMSGBOXES".into()));
+        assert!(args.contains(&"/NORESTART".into()));
+        assert!(args.contains(&"/LANG=en".into()));
+        assert!(args.contains(&"/STORYLANG=ja".into()));
+        assert!(args.contains(&format!(r"/DIR={dir}\App").into()));
+        assert!(args.contains(&format!("/STORYDATA={data}").into()));
+        assert!(
+            !args
+                .iter()
+                .any(|s| s.to_string_lossy().contains("STORYTTS"))
+        );
+    }
+
+    let vi_quiet = engine::deployment(
+        &["/QUIET".into(), "/LANG=vi".into()],
+        &previous,
+        Path::new(r"C:\Local"),
+    )
+    .unwrap();
+    assert!(vi_quiet.contains(&"/LANG=vi".into()));
+    assert!(vi_quiet.contains(&"/STORYLANG=vi".into()));
+    assert!(
+        engine::deployment(
+            &["/QUIET".into(), "/LANG=xx".into()],
+            &previous,
+            Path::new(r"C:\Local"),
+        )
+        .is_err()
+    );
+    assert!(
+        engine::deployment(
+            &["/QUIET".into(), "/LANG=en".into(), "/LANG=vi".into()],
+            &previous,
+            Path::new(r"C:\Local"),
+        )
+        .is_err()
+    );
+
     for invalid in [
         dir,
         r"C:\TỦ SÁCH",
@@ -661,31 +790,38 @@ fn selections_and_unattended_contract() {
     ] {
         assert!(!engine::valid_data(dir, invalid));
     }
-    assert!(engine::unattended(&["/silent".into(), format!("/STORYDATA={data}").into()]).is_err());
+
+    // Reject private internal switches in all unattended/quiet modes
+    for switch in ["/silent", "/verysilent", "/quiet", "/q", "--quiet"] {
+        assert!(engine::unattended(&[switch.into(), format!("/STORYDATA={data}").into()]).is_err());
+        assert!(engine::unattended(&[switch.into(), "/STORYTTS=0".into()]).is_err());
+        assert!(engine::unattended(&[switch.into(), "/sToRyTTs=4".into()]).is_err());
+        assert!(engine::unattended(&[switch.into(), "/StoryLang=ja".into()]).is_err());
+    }
+
+    // Interactive always produces app-only (/STORYTTS=0) arguments
     for lang in CODES {
-        let args = engine::interactive(&layout, lang, false, 5).unwrap();
+        let args = engine::interactive(&layout, lang, false).unwrap();
         assert!(args.contains(&format!("/STORYDATA={data}").into()));
         assert!(args.contains(&format!("/STORYLANG={lang}").into()));
-    }
-    assert!(engine::interactive(&layout, "xx", false, 1).is_err());
-    for i in 0..=31 {
-        let args = engine::interactive(&layout, "en", true, i).unwrap();
-        assert!(args.contains(&"/LANG=en".into()));
-        assert!(args.contains(&"/TASKS=desktopicon".into()));
-        assert!(args.contains(&format!(r"/DIR={dir}\App").into()));
-        assert!(args.contains(&format!("/STORYTTS={i}").into()));
+        assert!(args.contains(&"/STORYTTS=0".into()));
+        assert!(args.contains(&"/TASKS=!desktopicon".into()));
         assert!(engine::unattended(&args).is_err());
     }
-    for value in [32, 255] {
-        assert!(engine::interactive(&layout, "vi", false, value).is_err());
-    }
+    assert!(engine::interactive(&layout, "xx", false).is_err());
+    let desktop_on = engine::interactive(&layout, "en", true).unwrap();
+    assert!(desktop_on.contains(&"/LANG=en".into()));
+    assert!(desktop_on.contains(&"/TASKS=desktopicon".into()));
+    assert!(desktop_on.contains(&format!(r"/DIR={dir}\App").into()));
+    assert!(desktop_on.contains(&"/STORYTTS=0".into()));
+    let vi_off = engine::interactive(&layout, "vi", false).unwrap();
+    assert!(vi_off.contains(&"/LANG=vi".into()));
+    assert!(vi_off.contains(&"/TASKS=!desktopicon".into()));
+    assert!(vi_off.contains(&"/STORYTTS=0".into()));
+
     assert!(engine::unattended(&["/verysilent".into(), "/LOG".into()]).unwrap());
     assert!(!engine::unattended(&["/LANG=en".into()]).unwrap());
-    assert!(engine::unattended(&["/silent".into(), "/sToRyTTs=4".into()]).is_err());
-    assert!(engine::unattended(&["/silent".into(), "/StoryLang=ja".into()]).is_err());
-    let args = engine::interactive(&layout, "vi", false, 8).unwrap();
-    assert!(args.contains(&"/LANG=vi".into()));
-    assert!(args.contains(&"/TASKS=!desktopicon".into()));
+
     for path in [
         "",
         "relative",
@@ -698,7 +834,7 @@ fn selections_and_unattended_contract() {
     ] {
         assert!(!data_location::valid_folder(path));
     }
-    assert_eq!(size(56, "en"), "56 MB");
-    assert_eq!(size(3710, "vi"), "3,71 GB");
-    assert_eq!(size(1281, "vi"), "1,281 GB");
+    assert_eq!(locale::size(56, "en"), "56 MB");
+    assert_eq!(locale::size(3710, "vi"), "3,71 GB");
+    assert_eq!(locale::size(1281, "vi"), "1,281 GB");
 }

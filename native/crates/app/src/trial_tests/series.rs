@@ -240,9 +240,8 @@ fn continuation_case(migrate: bool, final_draft: bool) -> Result<()> {
     let ctx = job(&data_root.path().join("workspace"));
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let mut options = options(&listener)?;
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(3)
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
         .unwrap();
     let status = crate::reference::command()
         .args([
@@ -254,7 +253,7 @@ main=runpy.run_path(script)['main']
 main.__globals__['PROVIDER_BASE']=endpoint
 main()"#,
         ])
-        .arg(repo.join("native/crates/pipeline/tests/generate_python_fixtures.py"))
+        .arg(crates.join("pipeline/tests/generate_python_fixtures.py"))
         .arg(tmp.path())
         .arg(&options.endpoint)
         .status()?;

@@ -3,7 +3,7 @@
 //! Keep `Tray` alive for as long as the icon should exist. Callbacks run on the
 //! tray thread: enqueue GUI work onto the GUI event loop and return promptly.
 //! `Action::Quit` is a request; the application remains responsible for stopping
-//! jobs and dropping the tray. No notification balloons are displayed.
+//! jobs and dropping the tray. Only explicit completion notifications request a balloon.
 
 /// An application action requested through the tray.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,6 +36,14 @@ impl Tray {
             let _ = (en, handle);
             anyhow::bail!("System tray integration is only supported on Windows")
         }
+    }
+
+    /// Best effort. The Windows notification settings determine visibility.
+    pub fn notify(&self, text: &str) {
+        #[cfg(windows)]
+        self.inner.notify(text);
+        #[cfg(not(windows))]
+        let _ = text;
     }
 
     /// Supply localized menu captions without restarting the Windows tray thread.

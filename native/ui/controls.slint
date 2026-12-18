@@ -49,10 +49,8 @@ export component CheckBox inherits FocusScope {
             height: 18px * pop.value * 18px / self.width;
             border-radius: 10px; background: white; border-width: 1px; border-color: #11182724;
         }
-        if !root.switch && root.checked: Path {
-            x: 3px; y: (parent.height - self.height) / 2; width: 12px; height: 10px;
-            viewbox-width: 12; viewbox-height: 10; commands: "M1 5 L5 9 L11 1";
-            stroke: white; stroke-width: 2px;
+        if !root.switch && root.checked: Image {
+            source: @image-url("selected.svg"); width: 16px; height: 16px;
         }
     }
     label := Text {
@@ -88,7 +86,7 @@ export component LineEdit inherits Rectangle {
     callback accepted <=> input.accepted;
     callback key-pressed <=> input.key-pressed;
     public function select-all() { input.select-all(); }
-    min-width: 84px; horizontal-stretch: 1; height: 36px;
+    min-width: 84px; horizontal-stretch: 1; preferred-height: 44px; min-height: 32px;
     forward-focus: input;
     input := NativeInput {
         input-type: root.password ? InputType.password : InputType.text;
@@ -119,18 +117,15 @@ export component TextEdit inherits Rectangle {
 export component ProgressIndicator inherits Rectangle {
     in property <float> progress;
     in property <bool> indeterminate;
-    height: 15px;
-    border-radius: 8px; background: #f2effe; border-width: 2px; border-color: Sk.line;
+    height: 10px; background: Sk.soft;
     accessible-role: progress-indicator;
     accessible-value: root.indeterminate ? "" : round(root.progress * 100) + "%";
     fill := Spring { target: clamp(root.progress, 0, 1); }
     private property <float> phase: indeterminate && !Sk.reduced ? 0.5 - 0.5 * Math.cos((animation-tick() / 1ms) * 0.24deg) : 0;
     Rectangle {
-        x: 2px + (parent.width - 4px - self.width) * root.phase; y: 2px;
-        width: (parent.width - 4px) * (root.indeterminate ? 0.32 : clamp(fill.value, 0, 1));
-        height: parent.height - 4px; background: Sk.accent; border-radius: 6px; clip: true;
-        for i in 2: Path { x: 24px + i * 12px; width: 12px; height: 11px; viewbox-width: 12; viewbox-height: 11;
-            commands: "M6 0 H12 L6 11 H0 Z"; fill: #fff5fb; }
+        x: (parent.width - self.width) * root.phase;
+        width: parent.width * (root.indeterminate ? 0.32 : clamp(fill.value, 0, 1));
+        height: parent.height; background: #5031cb;
     }
 }
 

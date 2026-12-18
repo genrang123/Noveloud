@@ -1,4 +1,11 @@
 use super::{jobs::*, *};
+mod connections;
+mod ensemble;
+mod profiles;
+mod projects;
+mod setup;
+mod tasks;
+mod translation;
 use anyhow::{Context, bail, ensure};
 use reader_storage::editing::{Directory, ProfileDraft};
 use serde::{Deserialize, Serialize};
@@ -365,6 +372,10 @@ pub(super) struct StudioState {
     pub selection: Arc<RwLock<(usize, i64, usize)>>,
     last_folder: Option<PathBuf>,
     direct_output: Option<PathBuf>,
+    pub(crate) work: tasks::Work,
+    defaults: preferences::SettingsV40,
+    connections: connections::Profiles,
+    translation: translation::Draft,
     migrations: Vec<String>,
     imports: Vec<PathBuf>,
     pub next_project: Option<PathBuf>,
@@ -449,6 +460,14 @@ impl StudioState {
         } else if let Some(i) = engines.iter().position(|e| e == "espeak") {
             ui.set_engine_index(i as i32);
         }
+        let defaults = preferences::load_or_migrate(&root).unwrap_or_default();
+        defaults::apply(ui, &defaults, &root);
+        ui.set_prefs_app_version(env!("CARGO_PKG_VERSION").into());
+        ui.set_source_index(ui.get_default_source());
+        ui.set_target_index(ui.get_default_target());
+        ui.set_quick_destination(ui.get_prefs_output_dir());
+        let connections = connections::Profiles::load(ui, &root);
+        let work = tasks::Work::open(&root, ui);
         let send = tx.clone();
         let tray = if cfg!(test) {
             None
@@ -477,6 +496,10 @@ impl StudioState {
             job_status: Arc::new(std::sync::Mutex::new(metadata::JobStatus::idle())),
             last_folder: None,
             direct_output: None,
+            work,
+            defaults,
+            connections,
+            translation: Default::default(),
             migrations,
             imports: vec![],
             next_project: None,
@@ -695,6 +718,7 @@ impl Reader {
         ui.set_busy(true);
         ui.set_paused(false);
         ui.set_interruptible(interruptible);
+        ui.set_audio_cancelled(false);
         ui.set_progress(0.);
         self.studio
             .message(ui, tr(ui, "Đang chuẩn bị…", "Preparing…"), false);
@@ -745,7 +769,186 @@ impl Reader {
         if let Ok(mut state) = self.studio.job_status.lock() {
             state.finish(terminal, duration, full_progress);
         }
+        ui.set_audio_cancelled(terminal == "cancelled" && ui.get_panel() == 1);
         let msg = match result {
+            Ok(Outcome::TranslationInput(src, title, lang, edition)) => {
+                let reopening = self
+                    .studio
+                    .work
+                    .reopening
+                    .take()
+                    .filter(|p| p.source_hash == src.direct_key());
+                let saved = ui.get_default_target();
+                let mut edition = edition;
+                if let Some(plan) = &reopening {
+                    ui.set_default_target(preferences::language_index(&plan.target_language));
+                    edition = analysis::direct::Edition::load(
+                        &self.studio.root,
+                        src.direct_key(),
+                        &plan.target_language,
+                    )
+                    .ok()
+                    .flatten()
+                    .filter(|e| e.is_valid_for_source(src.direct_key()))
+                    .map(Box::new);
+                }
+                self.studio
+                    .translation
+                    .loaded(ui, src, title, lang, edition);
+                ui.set_default_target(saved);
+                if !ui.get_translation_ready() {
+                    let tokens =
+                        ui.invoke_forecast(ui.get_source_index(), ui.get_target_index(), 1, false);
+                    ui.set_translation_tokens(
+                        format!(
+                            "~{} token · {} / {}",
+                            tokens.total, tokens.input, tokens.output
+                        )
+                        .into(),
+                    );
+                }
+                ui.set_translation_provider(
+                    self.studio
+                        .connections
+                        .options(ui, 1)
+                        .map(|p| p.model.into())
+                        .unwrap_or_default(),
+                );
+                SharedString::default()
+            }
+            Ok(Outcome::Translated(edition, auto)) => {
+                self.studio.last_folder = edition
+                    .output
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .map(Path::to_owned);
+                self.studio.translation.result(ui, edition);
+                self.handle(ui, Event::Browse(self.studio.root.join("Books")));
+                if auto && !ui.get_translation_rebuild() {
+                    self.tx.send(Event::Operation("edition-auto".into()));
+                }
+                tr(ui, "Bản dịch đã lưu", "Translation saved")
+            }
+            Ok(Outcome::NarrateEdition(path, language)) => {
+                ui.invoke_studio_page(1);
+                self.studio.imports = vec![path];
+                show_selection(ui, &self.studio.imports);
+                self.studio.work.project = None;
+                self.studio.work.duplicate = None;
+                ui.set_duplicate_title(Default::default());
+                ui.set_quick_audio(true);
+                ui.set_import_step(2);
+                ui.set_source_index(preferences::language_index(&language));
+                ui.set_language_detected(true);
+                ui.set_import_title(ui.get_translation_title());
+                ui.set_import_author(Default::default());
+                ui.set_import_cover(Default::default());
+                ui.set_source_format(language.to_uppercase().into());
+                ui.set_import_characters(0);
+                ui.set_import_chapters(
+                    self.studio
+                        .translation
+                        .edition
+                        .as_ref()
+                        .map_or(0, |e| e.chapters.len() as i32),
+                );
+                self.apply_audio(ui);
+                ui.set_multi(ui.get_translation_multi());
+                if std::mem::take(&mut self.studio.translation.auto)
+                    && ui.get_quick_engines().row_count() > 0
+                {
+                    self.tx.send(Event::Operation(
+                        if ui.get_multi() {
+                            "review-source"
+                        } else {
+                            "import"
+                        }
+                        .into(),
+                    ));
+                }
+                tr(ui, "Tạo Audio từ bản dịch", "Create audio from translation")
+            }
+            Ok(Outcome::CacheUsage(total, reclaimable, freed)) => {
+                let gb = preferences::cache_limit_from_index(ui.get_prefs_cache_limit_index());
+                let vi = i18n::code(ui.global::<Locale>().get_current()) == "vi";
+                ui.set_prefs_cache_usage_label(
+                    preferences::format_cache_usage(total, gb, vi).into(),
+                );
+                ui.set_prefs_cache_usage_ratio(
+                    (total as f64 / (gb as f64 * 1073741824.)).min(1.) as f32
+                );
+                ui.set_prefs_cache_reclaimable_label(
+                    preferences::format_gb(reclaimable, vi).into(),
+                );
+                ui.set_prefs_cache_note(
+                    freed
+                        .map(|n| {
+                            format!(
+                                "{} · {}",
+                                tr(ui, "Đã dọn", "Removed"),
+                                preferences::format_gb(n, vi)
+                            )
+                            .into()
+                        })
+                        .unwrap_or_default(),
+                );
+                SharedString::default()
+            }
+            Ok(Outcome::AutoCast(cast)) => {
+                self.show_ensemble(ui, *cast);
+                self.handle(ui, Event::Browse(self.studio.root.join("Books")));
+                tr(ui, "Xem phân vai", "Review cast")
+            }
+            Ok(Outcome::Enqueued(errors)) => {
+                ui.set_import_errors(model(errors.into_iter().map(Into::into).collect()));
+                self.handle(ui, Event::Browse(self.studio.root.join("Books")));
+                tr(ui, "Đã thêm vào hàng đợi", "Added to queue")
+            }
+            Ok(Outcome::Produced(plan, path)) => {
+                if self.books.iter().all(|b| !b.belongs_to(&plan.project)) {
+                    self.handle(ui, Event::Browse(self.studio.root.join("Books")));
+                }
+                match self.completed(ui, *plan, path) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        self.studio.message(ui, err.to_string().into(), true);
+                        return;
+                    }
+                }
+            }
+            Ok(Outcome::ProjectUpdated(project, removed)) => {
+                if removed
+                    && self
+                        .studio
+                        .translation
+                        .edition
+                        .as_ref()
+                        .is_some_and(|e| !e.source.is_file())
+                {
+                    self.studio.translation = Default::default();
+                    ui.set_translation_title(Default::default());
+                    ui.set_translation_ready(false);
+                    ui.set_translation_source(Default::default());
+                    ui.set_translation_draft(Default::default());
+                    ui.set_translation_saved(Default::default());
+                }
+                if removed {
+                    if self
+                        .studio
+                        .work
+                        .project
+                        .as_ref()
+                        .is_some_and(|(p, _)| p == &project)
+                    {
+                        self.reset_input(ui);
+                    }
+                    let _ = self.studio.work.refresh(ui);
+                } else {
+                    self.studio.next_project = Some(project);
+                }
+                self.handle(ui, Event::Refresh);
+                tr(ui, "Đã cập nhật thư viện", "Library updated")
+            }
             Ok(Outcome::Direction(d)) => {
                 direction::show(ui, &d);
                 self.studio.direction = Some(d);
@@ -842,19 +1045,53 @@ impl Reader {
             Ok(Outcome::Analyzed(project, summary)) => {
                 self.studio.next_project = Some(project);
                 ui.set_reuse(false);
+                let translated = ui.get_panel() == 4
+                    && !ui.get_analysis_only()
+                    && ui.get_source_index() != ui.get_target_index();
                 self.handle(ui, Event::Browse(self.studio.root.join("Books")));
-                ui.invoke_studio_page(2);
+                ui.invoke_studio_page(if translated { 4 } else { 2 });
                 summary.into()
             }
             Ok(Outcome::SelectedFiles(selection)) => {
+                self.studio.work.cast = None;
+                ui.set_cast_review(false);
+                ui.set_missing_groups(Default::default());
                 self.studio.imports = selection.files;
                 show_selection(ui, &self.studio.imports);
+                ui.set_quick_audio(true);
+                ui.set_import_step(2);
+                ui.set_import_cover(tasks::cover_image(selection.cover));
+                ui.set_import_author(selection.author.into());
+                ui.set_import_characters(selection.characters.min(i32::MAX as usize) as i32);
+                ui.set_duplicate_title(if selection.duplicate.is_some() {
+                    selection.title.as_str().into()
+                } else {
+                    SharedString::default()
+                });
+                self.studio.work.duplicate = selection.duplicate;
+                self.studio.work.project = None;
+                ui.set_source_format(
+                    self.studio
+                        .imports
+                        .first()
+                        .and_then(|p| p.extension())
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_uppercase()
+                        .into(),
+                );
+                ui.set_source_saved(false);
+                ui.set_save_source(false);
+                ui.set_multi(false);
+                ui.set_result_chapters(Default::default());
                 ui.set_import_title(selection.title.into());
                 ui.set_import_chapters(selection.chapters as i32);
+                ui.set_language_detected(false);
                 if let Some(index) = selection.language {
                     ui.set_source_index(index as i32);
                     ui.set_language_detected(true);
                 }
+                self.apply_audio(ui);
                 ui.set_pasting(false);
                 ui.set_direct_file(Default::default());
                 self.studio.direct_output = None;
@@ -882,13 +1119,32 @@ impl Reader {
                 if let Some(folder) = report.folder {
                     self.studio.last_folder = Some(folder);
                 }
-                if !report.pasted {
+                if !report.pasted && self.studio.direct_output.is_none() {
                     self.studio.imports = report.remaining;
                     show_selection(ui, &self.studio.imports);
                 }
                 ui.set_batch_saved(output && self.studio.direct_output.is_none());
                 ui.set_import_errors(model(report.errors.into_iter().map(Into::into).collect()));
-                if let Some(project) = report.first {
+                if output {
+                    if let Some(path) = self
+                        .studio
+                        .direct_output
+                        .as_ref()
+                        .or(self.studio.last_folder.as_ref())
+                    {
+                        ui.set_quick_destination(path.display().to_string().into());
+                    }
+                    ui.set_source_saved(report.first.is_some());
+                    // A library error must not ask the user to synthesize the same file again.
+                    ui.set_import_step(
+                        if self.studio.direct_output.is_some() || (failed == 0 && !report.cancelled)
+                        {
+                            3
+                        } else {
+                            2
+                        },
+                    );
+                } else if let Some(project) = report.first {
                     self.studio.next_project = Some(project);
                     ui.set_reuse(false);
                     if failed == 0 && !report.cancelled {
@@ -1054,6 +1310,7 @@ impl Reader {
             }
             Ok(Outcome::QuickVoices(voices)) => {
                 let n = voices.len();
+
                 ui.set_quick_ids(model(
                     voices.iter().map(|(id, _)| id.as_str().into()).collect(),
                 ));
@@ -1231,6 +1488,27 @@ impl Reader {
                     }
                 }
                 ui.set_technical_error(format!("{error:#}").into());
+                if ui.get_panel() == 9 {
+                    let reason = match error.to_string().as_str() {
+                        "Project busy" | "Project has an active job" => {
+                            tr(ui, "Dự án đang mở ở nơi khác.", "Project in use.")
+                        }
+                        "Read-only project" => tr(ui, "Chỉ đọc", "Read only"),
+                        _ => error.to_string().into(),
+                    };
+                    let message: SharedString = format!(
+                        "{} {reason}",
+                        tr(
+                            ui,
+                            "Không cập nhật được sách.",
+                            "Could not update this book."
+                        )
+                    )
+                    .into();
+                    ui.set_shelf_error(message.clone());
+                    self.studio.message(ui, message, true);
+                    return;
+                }
                 let advice = if ui.get_panel() == 4 {
                     tr(
                         ui,
@@ -1260,7 +1538,63 @@ impl Reader {
         };
         self.studio.message(ui, msg, false);
     }
+    pub(super) fn select_files(&mut self, ui: &Studio, paths: Vec<PathBuf>) {
+        self.run_job(ui, true, move |ctx| {
+            let files = match paths.as_slice() {
+                [folder] if folder.is_dir() => incoming::sources(folder, ctx)?,
+                _ => paths,
+            };
+            ensure!(
+                !files.is_empty()
+                    && files.iter().all(|p| p.is_file()
+                        && p.extension().is_some_and(|ext| {
+                            reader_importer::BOOK_EXTENSIONS
+                                .iter()
+                                .chain(reader_importer::ARCHIVE_EXTENSIONS)
+                                .chain(reader_importer::IMAGE_EXTENSIONS)
+                                .any(|e| ext.eq_ignore_ascii_case(e))
+                        })),
+                "{}",
+                ctx.local(
+                    "Chọn tệp sách được hỗ trợ.",
+                    "Choose a supported book file."
+                )
+            );
+            Ok(Outcome::SelectedFiles(incoming::Selection::inspect(
+                files, ctx,
+            )?))
+        });
+    }
+
     pub fn operation(&mut self, ui: &Studio, action: &str) -> Result<()> {
+        if matches!(action, "pause-exit" | "to-tray") && ui.get_busy() {
+            if ui.get_remember_close() {
+                let mode = if action == "to-tray" { 1 } else { 2 };
+                ui.set_prefs_close_behavior(mode);
+                self.studio.defaults.general.close_behavior =
+                    preferences::CloseBehavior::from_index(mode);
+                preferences::save(&self.studio.root, &self.studio.defaults)?;
+            }
+            ui.set_close_prompt(false);
+            if action == "to-tray" {
+                ensure!(self.studio.tray.is_some(), "System tray unavailable");
+                ui.hide()?;
+                return Ok(());
+            }
+            self.studio.work.queue()?.pause_for_exit()?;
+            self.studio.work.exit = true;
+            if let Some((_, ctrl)) = &self.studio.work.other {
+                ctrl.cancel.store(true, Ordering::Release);
+            }
+            self.studio.control.cancel.store(true, Ordering::Release);
+            return Ok(());
+        }
+        if action == "queue-pause" {
+            return self.operation(ui, "pause");
+        }
+        if let Some(cmd) = action.strip_prefix("queue-") {
+            return self.queue_command(ui, cmd);
+        }
         if matches!(action, "mcp-approve" | "mcp-deny") {
             return self.mcp_confirmation(ui, action == "mcp-approve");
         }
@@ -1305,6 +1639,12 @@ impl Reader {
         }
         let root = self.studio.root.clone();
         let library = root.join("Books");
+        if self.profile_action(ui, action)?
+            || self.ensemble_action(ui, action)?
+            || self.workspace_action(ui, action)?
+        {
+            return Ok(());
+        }
         match action {
             "direction" if ui.get_panel() == 0 => {
                 let index = usize::try_from(ui.get_direction_index())?;
@@ -1563,39 +1903,7 @@ impl Reader {
                     false,
                 );
             }
-            #[cfg(windows)]
-            "append-demo" if self.demo || ui.get_native_book() => {
-                let book = self
-                    .books
-                    .get(self.selected)
-                    .context("Select a book")?
-                    .clone();
-                let demo = self.demo;
-                let language = ui
-                    .get_append_language()
-                    .checked_sub(1)
-                    .and_then(|i| LANGUAGES.get(i as usize))
-                    .copied();
-                let dialog = rfd::FileDialog::new();
-                let dialog = if demo {
-                    dialog.add_filter("UTF-8 TXT", &["txt"])
-                } else {
-                    dialog.add_filter(
-                        tr(ui, "Tập sách", "Volume").as_str(),
-                        reader_versions::BOOK_EXTENSIONS,
-                    )
-                };
-                if let Some(path) = dialog.pick_file() {
-                    self.run_job(ui, false, move |_| {
-                        let versions = local::versions(&root, &book, demo)?;
-                        if demo {
-                            local::append_txt(&versions, book.run, &path)
-                        } else {
-                            local::append_source(&versions, book.run, &path, language)
-                        }
-                    });
-                }
-            }
+
             "archive-demo" if self.demo || ui.get_migrated() => {
                 let demo = self.demo;
                 let book = self
@@ -1630,7 +1938,6 @@ impl Reader {
                 });
             }
             "version-list" | "version-create" | "version-switch" | "version-main"
-            | "recover-append"
                 if self.demo || ui.get_native_book() =>
             {
                 let is_demo = self.demo;
@@ -1662,9 +1969,6 @@ impl Reader {
                 self.run_job(ui, false, move |_| {
                     let demo = local::versions(&root, &book, is_demo)?;
                     match (action.as_str(), volume) {
-                        ("recover-append", _) => {
-                            demo.recover_appends(expected)?;
-                        }
                         ("version-list", None) => {
                             return Ok(Outcome::Versions(demo.project_runs()?));
                         }
@@ -1773,7 +2077,9 @@ impl Reader {
                 }
             }
             "save-provider" | "probe-ai" | "save-key" | "delete-key"
-                if !self.demo && ui.get_panel() == 4 =>
+                if !self.demo
+                    && (ui.get_panel() == 4
+                        || ui.get_panel() == 3 && ui.get_settings_section() == 2) =>
             {
                 let options = analysis::Options::from_ui(ui);
                 let confirmed = ui.get_confirm_key();
@@ -1986,17 +2292,7 @@ impl Reader {
             #[cfg(windows)]
             "source-folder" if !self.demo && ui.get_panel() == 1 => {
                 if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                    self.studio.imports.clear();
-                    show_selection(ui, &[]);
-                    ui.set_import_errors(Default::default());
-                    ui.set_direct_file(Default::default());
-                    self.studio.direct_output = None;
-                    self.run_job(ui, true, move |ctx| {
-                        Ok(Outcome::SelectedFiles(incoming::Selection::inspect(
-                            incoming::sources(&folder, ctx)?,
-                            ctx,
-                        )?))
-                    });
+                    self.select_files(ui, vec![folder]);
                 }
             }
             #[cfg(windows)]
@@ -2019,16 +2315,7 @@ impl Reader {
                     .add_filter("Windows OCR", reader_importer::IMAGE_EXTENSIONS)
                     .pick_files()
                 {
-                    self.studio.imports.clear();
-                    show_selection(ui, &[]);
-                    ui.set_import_errors(Default::default());
-                    ui.set_direct_file(Default::default());
-                    self.studio.direct_output = None;
-                    self.run_job(ui, true, move |ctx| {
-                        Ok(Outcome::SelectedFiles(incoming::Selection::inspect(
-                            paths, ctx,
-                        )?))
-                    });
+                    self.select_files(ui, paths);
                 }
             }
             #[cfg(windows)]
@@ -2163,6 +2450,18 @@ impl Reader {
                 let lang = LANGUAGES[ui.get_source_index() as usize];
                 self.run_job(ui, true, move |ctx| quick::voices(ctx, engine, lang));
             }
+            #[cfg(windows)]
+            "quick-destination" | "choose-output-dir" if !self.demo => {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    self.output_root(ui, &dir)?;
+                    let value = dir.display().to_string().into();
+                    if action == "quick-destination" {
+                        ui.set_quick_destination(value);
+                    } else {
+                        ui.set_prefs_output_dir(value);
+                    }
+                }
+            }
             "import" | "quick-preview" if !self.demo && ui.get_panel() == 1 => {
                 let from = LANGUAGES[ui.get_source_index() as usize];
                 let to = LANGUAGES[ui.get_target_index() as usize];
@@ -2181,34 +2480,12 @@ impl Reader {
                     });
                     return Ok(());
                 }
-                let audio = if ui.get_quick_audio() {
-                    let mut options = quick::options(ui)?;
-                    let format = options.format;
-                    #[cfg(windows)]
-                    let dest = if paths.len() > 1 {
-                        let Some(folder) = rfd::FileDialog::new().pick_folder() else {
-                            return Ok(());
-                        };
-                        self.check_output(ui, &folder.join(".studio-destination-check"))?;
-                        folder
-                    } else {
-                        let Some(path) = choose_output(format) else {
-                            return Ok(());
-                        };
-                        self.check_output(ui, &path)?;
-                        path
-                    };
-                    #[cfg(not(windows))]
-                    let dest: PathBuf = bail!("Windows only");
-                    options.destination = dest;
-                    Some(options)
-                } else {
-                    None
-                };
-                ui.set_import_errors(Default::default());
+                if ui.get_quick_audio() {
+                    return self.enqueue_audio(ui);
+                }
                 self.run_job(ui, true, move |ctx| {
                     Ok(Outcome::Batch(incoming::run(
-                        ctx, paths, text, from, to, audio, ocr_pdf,
+                        ctx, paths, text, from, to, None, ocr_pdf,
                     )?))
                 });
             }

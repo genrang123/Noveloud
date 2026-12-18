@@ -1,0 +1,465 @@
+use super::*;
+use crate::analysis::direct::{
+    Chapter, Line, TranslationPlan, TranslationSpec,
+    tests::{FakeReply, FakeServer, test_ctx, test_options, write_sample_epub},
+};
+use crate::queue::{AttentionKind, JobLane, NewJob};
+use reader_ai::direct::{GlossaryEntry, TermKind, TranslatedItem, TranslationContext, UnitAction};
+use reader_importer::translated_epub::Document;
+use serde_json::json;
+use std::time::{Duration, Instant};
+
+fn make_test_reader(root: &Path) -> Result<(Studio, Reader, mpsc::Receiver<Event>)> {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = Studio::new()?;
+    let (tx_chan, rx) = mpsc::channel();
+    let tx = Dispatcher {
+        queue: tx_chan,
+        window: ui.as_weak(),
+    };
+    let (audio, _status) = player::spawn();
+    let reader = Reader {
+        shelf: Default::default(),
+        studio: studio::StudioState::init(&ui, &tx, root.to_owned()),
+        demo: false,
+        tx,
+        writer: None,
+        sentences: vec![],
+        return_to: None,
+        cancelled: Arc::default(),
+        audio,
+        sequence: 0,
+        books: vec![],
+        folder: None,
+        selected: 0,
+        chapter: 0,
+        filtered: vec![],
+        edition: 0,
+        timeline: None,
+        spans: vec![],
+        position: Duration::ZERO,
+    };
+    Ok((ui, reader, rx))
+}
+
+fn drain_until_idle(ui: &Studio, reader: &mut Reader, rx: &mpsc::Receiver<Event>) {
+    let start = Instant::now();
+    loop {
+        while let Ok(event) = rx.try_recv() {
+            reader.handle(ui, event);
+        }
+        if !ui.get_busy() {
+            // Drain any follow-up events queued by finish_work.
+            while let Ok(event) = rx.try_recv() {
+                reader.handle(ui, event);
+            }
+            if !ui.get_busy() {
+                break;
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "Timed out waiting for background job: {}",
+            ui.get_progress_text()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn configure_local_connection(
+    ui: &Studio,
+    reader: &mut Reader,
+    root: &Path,
+    endpoint: &str,
+    scope: i32,
+) -> Result<()> {
+    let prev_panel = ui.get_panel();
+    let prev_section = ui.get_settings_section();
+    ui.set_panel(3);
+    ui.set_settings_section(2);
+    ui.set_api_index(-1);
+    ui.set_api_name(format!("Local Scope {scope}").into());
+    ui.set_ai_url(endpoint.into());
+    ui.set_ai_model("local-test-model".into());
+    ui.set_ai_stream(false);
+    ui.set_ai_schema(false);
+    ui.set_ai_credential(false);
+    ui.set_api_usage(scope);
+    assert!(reader.connection_action(ui, "save-connection")?);
+    assert!(root.join("connections.json").is_file());
+    ui.set_panel(prev_panel);
+    ui.set_settings_section(prev_section);
+    Ok(())
+}
+
+#[test]
+fn start_translation_job_validates_claim_and_completes_queued_epub_job() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let workspace = tmp.path().join("workspace");
+    let out_dir = tmp.path().join("out");
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&out_dir)?;
+
+    let epub = tmp.path().join("studio_job.epub");
+    write_sample_epub(
+        &epub,
+        "Studio Job Book",
+        "en",
+        &[("Chapter 1", r#"<h1>Chapter 1</h1><p>A quiet harbor.</p>"#)],
+        false,
+        false,
+    )?;
+    let doc = Document::open(&epub)?;
+    let u0: Vec<String> = doc.chapters()[0]
+        .units
+        .iter()
+        .map(|u| u.id.clone())
+        .collect();
+
+    let server = FakeServer::spawn(vec![FakeReply::Json(
+        json!({
+            "items": [
+                {"source_ids": [u0[0]], "action": "translate", "text": "Chương 1", "reason": null},
+                {"source_ids": [u0[1]], "action": "translate", "text": "Một bến cảng yên tĩnh.", "reason": null}
+            ],
+            "glossary_updates": [],
+            "address_updates": [],
+            "summary_update": "Mở đầu"
+        }),
+        Some((40, 20)),
+    )])?;
+
+    let (ui, mut reader, rx) = make_test_reader(&workspace)?;
+    let queue = reader.studio.work.queue()?.clone();
+
+    // Reject wrong job kind.
+    let audio_job = queue.enqueue(NewJob::new("audio", JobLane::Audio, "Audio", "{}"))?;
+    let claimed_audio = queue.claim_next()?.unwrap();
+    assert!(reader.start_translation_job(&ui, &claimed_audio).is_err());
+    queue.cancel(audio_job.id)?;
+
+    // Enqueue a real durable translation job.
+    let ctx = test_ctx(&workspace);
+    let prep = Arc::new(analysis::Prepared::open(&epub, &workspace)?);
+    let spec = TranslationSpec {
+        input: prep,
+        options: test_options(server.endpoint.clone(), "en", "vi"),
+        connection_name: None,
+        style: preset(0, ""),
+        glossary: vec![GlossaryEntry::locked("harbor", "bến cảng", TermKind::Term)],
+        export_epub: true,
+        output_dir: Some(out_dir.clone()),
+        auto_audio: false,
+        multi_voice: false,
+        retry: None,
+    };
+    let (plan, total) = TranslationPlan::prepare(&spec, &ctx)?;
+    let queued = plan.enqueue(&queue, total)?;
+
+    // Reject unclaimed (Queued) translation job.
+    assert!(reader.start_translation_job(&ui, &queued).is_err());
+
+    // Claim and run via Reader::start_translation_job.
+    let claimed = queue.claim_next()?.expect("claim translation job");
+    assert_eq!(claimed.id, queued.id);
+    reader.start_translation_job(&ui, &claimed)?;
+    assert_eq!(
+        reader.studio.work.running.as_ref().map(|r| r.id),
+        Some(claimed.id)
+    );
+    assert!(ui.get_busy());
+
+    drain_until_idle(&ui, &mut reader, &rx);
+
+    assert!(!ui.get_failed(), "{}", ui.get_progress_text());
+    assert!(ui.get_translation_ready());
+    assert!(ui.get_translation_tokens().contains("60"));
+    assert!(ui.get_glossary().contains("harbor = bến cảng"));
+    assert!(reader.studio.work.running.is_none());
+
+    let done = queue.get(queued.id)?.unwrap();
+    assert_eq!(done.state, JobState::Completed);
+    let exported: PathBuf = serde_json::from_str(done.result_json.as_deref().unwrap())?;
+    assert!(exported.is_file());
+    assert_eq!(server.call_count(), 1);
+
+    server.join();
+    Ok(())
+}
+
+#[test]
+fn routing_missing_api_and_uncertain_no_replay_through_translation_action() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let workspace = tmp.path().join("workspace");
+    let out_dir = tmp.path().join("out");
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&out_dir)?;
+
+    let epub = tmp.path().join("routing.epub");
+    write_sample_epub(
+        &epub,
+        "Routing Book",
+        "en",
+        &[("Chapter 1", r#"<h1>Chapter 1</h1><p>Fog rolls in.</p>"#)],
+        false,
+        false,
+    )?;
+
+    let server = FakeServer::spawn(vec![FakeReply::DropConnection])?;
+    let (ui, mut reader, rx) = make_test_reader(&workspace)?;
+    ui.set_panel(4);
+    ui.set_prefs_output_dir(out_dir.display().to_string().into());
+    ui.set_source_index(1); // en
+    ui.set_target_index(0); // vi
+    ui.set_export_epub(true);
+
+    let prep = Arc::new(analysis::Prepared::open(&epub, &workspace)?);
+    reader
+        .studio
+        .translation
+        .loaded(&ui, prep.clone(), "Routing Book".into(), Some(1), None);
+
+    // 1. Missing scope 1 API connection -> sets need-api flag and enqueues nothing.
+    assert!(reader.translation_action(&ui, "direct-start")?);
+    assert!(ui.get_need_api());
+    assert!(reader.studio.work.queue()?.snapshot()?.jobs.is_empty());
+    ui.set_need_api(false);
+
+    // 2. Scope 1 configured, auto_audio + multi_voice enabled, but scope 2 missing -> sets need-api.
+    configure_local_connection(&ui, &mut reader, &workspace, &server.endpoint, 1)?;
+    ui.set_auto_audio(true);
+    ui.set_translation_multi(true);
+    assert!(reader.translation_action(&ui, "direct-start")?);
+    assert!(ui.get_need_api());
+    assert!(reader.studio.work.queue()?.snapshot()?.jobs.is_empty());
+    ui.set_need_api(false);
+    ui.set_auto_audio(false);
+    ui.set_translation_multi(false);
+
+    // 3. Create an uncertain translation job for this exact book+config, then verify `direct-start`
+    // refuses to silently resend and surfaces RetryNeeded instead.
+    let queue = reader.studio.work.queue()?.clone();
+    let ctx = test_ctx(&workspace);
+    let spec = TranslationSpec {
+        input: prep.clone(),
+        options: test_options(server.endpoint.clone(), "en", "vi"),
+        connection_name: None,
+        style: preset(2, "Giữ nhịp chậm."),
+        glossary: vec![GlossaryEntry::locked("Fog", "Sương mù", TermKind::Term)],
+        export_epub: true,
+        output_dir: Some(out_dir.clone()),
+        auto_audio: false,
+        multi_voice: false,
+        retry: None,
+    };
+    let (plan, total) = TranslationPlan::prepare(&spec, &ctx)?;
+    let job = plan.enqueue(&queue, total)?;
+    let claimed = queue.claim_next()?.unwrap();
+    reader.start_translation_job(&ui, &claimed)?;
+    drain_until_idle(&ui, &mut reader, &rx);
+
+    assert_eq!(server.call_count(), 1);
+    assert!(ui.get_translation_retry());
+    assert!(reader.studio.translation.retry.is_some());
+    assert_eq!(
+        queue.get(job.id)?.unwrap().attention_kind,
+        Some(AttentionKind::AiUncertain)
+    );
+
+    // Reloading the book recovers pending RetryNeeded, custom style, and locked glossary directly from queue.sqlite3!
+    ui.set_glossary("Stale = Cũ".into());
+    reader.studio.translation.root = Some(workspace.clone());
+    reader
+        .studio
+        .translation
+        .loaded(&ui, prep.clone(), "Routing Book".into(), Some(1), None);
+    assert!(ui.get_translation_retry());
+    assert_eq!(reader.studio.translation.job_id, Some(job.id));
+    assert_eq!(ui.get_style_index(), 2);
+    assert_eq!(ui.get_style_prompt().as_str(), "Giữ nhịp chậm.");
+    assert_eq!(ui.get_glossary().as_str(), "Fog = Sương mù");
+
+    // Pending retry recovery MUST still work even if an older completed Edition already exists!
+    let older = Edition {
+        source: epub.clone(),
+        hash: prep.direct_key().to_owned(),
+        title: "Routing Book".into(),
+        author: None,
+        target: "vi".into(),
+        chapters: vec![Chapter {
+            index: 0,
+            title: "Chapter 1".into(),
+            lines: vec![Line {
+                source: "Chapter 1".into(),
+                item: TranslatedItem {
+                    id: "u0".into(),
+                    source_ids: vec!["u0".into()],
+                    action: UnitAction::Translate,
+                    text: "Chương 1".into(),
+                    reason: None,
+                },
+                edited: false,
+            }],
+        }],
+        context: TranslationContext::default(),
+        tokens: Some(10),
+        output: None,
+        rebuild: false,
+        rebuild_approved: false,
+    };
+    reader.studio.translation.loaded(
+        &ui,
+        prep.clone(),
+        "Routing Book".into(),
+        Some(1),
+        Some(Box::new(older)),
+    );
+    assert!(ui.get_translation_retry());
+    assert_eq!(reader.studio.translation.job_id, Some(job.id));
+    assert_eq!(ui.get_glossary().as_str(), "Fog = Sương mù");
+
+    // Clicking `direct-start` (NOT `direct-retry`) must NOT resend the uncertain request!
+    ui.set_source_index(1);
+    ui.set_target_index(0);
+    let start_err = reader.translation_action(&ui, "direct-start").unwrap_err();
+    assert!(start_err.downcast_ref::<RetryNeeded>().is_some());
+    assert_eq!(server.call_count(), 1);
+
+    server.join();
+    Ok(())
+}
+
+#[test]
+fn edition_edit_guards_autosave_before_export_and_private_audio_staging() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let workspace = tmp.path().join("workspace");
+    let out_dir = tmp.path().join("out");
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&out_dir)?;
+
+    let epub = tmp.path().join("edit_ui.epub");
+    write_sample_epub(
+        &epub,
+        "Edit UI Book",
+        "en",
+        &[("Ch 1", r#"<h1>Ch 1</h1><p>Original line.</p>"#)],
+        false,
+        false,
+    )?;
+    let doc = Document::open(&epub)?;
+    let u0: Vec<String> = doc.chapters()[0]
+        .units
+        .iter()
+        .map(|u| u.id.clone())
+        .collect();
+
+    let (ui, mut reader, rx) = make_test_reader(&workspace)?;
+    ui.set_panel(4);
+    ui.set_prefs_output_dir(out_dir.display().to_string().into());
+
+    let edition = Edition {
+        source: epub.clone(),
+        hash: doc.source_sha256().into(),
+        title: "Edit UI Book".into(),
+        author: Some("Author".into()),
+        target: "vi".into(),
+        chapters: vec![Chapter {
+            index: 0,
+            title: "Ch 1".into(),
+            lines: vec![
+                Line {
+                    source: "Ch 1".into(),
+                    item: TranslatedItem {
+                        id: u0[0].clone(),
+                        source_ids: vec![u0[0].clone()],
+                        action: UnitAction::Translate,
+                        text: "Chương 1".into(),
+                        reason: None,
+                    },
+                    edited: false,
+                },
+                Line {
+                    source: "Original line.".into(),
+                    item: TranslatedItem {
+                        id: u0[1].clone(),
+                        source_ids: vec![u0[1].clone()],
+                        action: UnitAction::Translate,
+                        text: "Dòng ban đầu.".into(),
+                        reason: None,
+                    },
+                    edited: false,
+                },
+            ],
+        }],
+        context: TranslationContext {
+            glossary: vec![GlossaryEntry::locked("line", "dòng", TermKind::Term)],
+            ..Default::default()
+        },
+        tokens: Some(42),
+        output: None,
+        rebuild: false,
+        rebuild_approved: false,
+    };
+    reader.studio.translation.result(&ui, Box::new(edition));
+
+    // Advance to line 2 and edit it.
+    assert!(reader.translation_action(&ui, "edition-next")?);
+    assert_eq!(reader.studio.translation.position, (0, 1));
+
+    // Unsaved dirty draft blocks navigation and export so manual edits are never dropped.
+    ui.set_translation_draft("Dòng đã sửa chưa lưu.".into());
+    assert!(reader.translation_action(&ui, "edition-prev").is_err());
+    assert!(reader.translation_action(&ui, "edition-export").is_err());
+    assert!(reader.translation_action(&ui, "edition-audio").is_err());
+
+    // Saving persists `edited: true` into editions.sqlite3.
+    assert!(reader.translation_action(&ui, "edition-save")?);
+    let saved = Edition::load(&workspace, doc.source_sha256(), "vi")?.expect("saved edition");
+    assert_eq!(
+        saved.chapters[0].lines[1].item.text,
+        "Dòng đã sửa chưa lưu."
+    );
+    assert!(saved.chapters[0].lines[1].edited);
+
+    // Public export writes edited text and updates output path.
+    assert!(reader.translation_action(&ui, "edition-export")?);
+    drain_until_idle(&ui, &mut reader, &rx);
+    assert!(!ui.get_failed(), "{}", ui.get_progress_text());
+    let public_path = reader
+        .studio
+        .translation
+        .edition
+        .as_ref()
+        .and_then(|e| e.output.clone())
+        .expect("exported public EPUB");
+    assert!(
+        Document::open(&public_path)?.chapters()[0]
+            .text()
+            .contains("Dòng đã sửa chưa lưu.")
+    );
+
+    // Tampering with the public file must NEVER affect `edition-audio`, which exports a fresh
+    // private copy from the latest saved Edition without overwriting `edition.output`!
+    fs::write(&public_path, b"corrupted-public-file")?;
+    assert!(reader.translation_action(&ui, "edition-audio")?);
+    drain_until_idle(&ui, &mut reader, &rx);
+    assert!(!ui.get_failed(), "{}", ui.get_progress_text());
+    assert_eq!(
+        reader
+            .studio
+            .translation
+            .edition
+            .as_ref()
+            .and_then(|e| e.output.as_ref()),
+        Some(&public_path)
+    );
+    let staged_for_audio = reader.studio.imports.first().expect("NarrateEdition path");
+    assert_ne!(staged_for_audio, &public_path);
+    assert!(
+        Document::open(staged_for_audio)?.chapters()[0]
+            .text()
+            .contains("Dòng đã sửa chưa lưu.")
+    );
+
+    Ok(())
+}

@@ -35,6 +35,7 @@ pub fn command() -> Command {
         });
     let mut cmd = Command::new(python);
     cmd.current_dir(repo)
+        .env("READER_NATIVE_SOURCE", native)
         .env("PYTHONPATH", reference.join("src"))
         .env("PYTHONNOUSERSITE", "1")
         .env("PYTHONDONTWRITEBYTECODE", "1")

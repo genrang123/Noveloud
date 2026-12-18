@@ -332,6 +332,9 @@ fn direction_editor_scene_range_and_interior_pause() -> Result<()> {
     assert_eq!(ui.get_direction_passage_names().row_count(), 3);
     assert_eq!(ui.get_direction_pauses().row_count(), 1);
     assert_eq!(ui.get_direction_pauses().row_data(0).unwrap().level, 2);
+    window.set_size(slint::LogicalSize::new(1060., 1050.));
+    activate("Advanced details · 1");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(70));
     click_control(window, "Interior pause 1");
     press(&ui, Key::Home);
     press(&ui, Key::DownArrow);
@@ -369,6 +372,8 @@ fn direction_editor_scene_range_and_interior_pause() -> Result<()> {
         (initial.start, initial.end, initial.from, initial.to),
         (0, 18, 0, 0)
     );
+    activate("Advanced details");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(70));
     click_control(window, "To passage");
     press(&ui, Key::End);
     press(&ui, Key::Return);
@@ -476,6 +481,13 @@ fn direction_editor_keyboard_and_dirty_guard() -> Result<()> {
     ui.set_lock_cast(true);
     let activate =
         |label: &str| info_button(window, label).accessible_action(&AccessibilityAction::Default);
+    ui.invoke_navigate(1);
+    wait(&|| ui.get_panel() == 9 && ui.get_shelf_matches().row_count() == 1);
+    assert!(!has_accessible_item(window, "Add volume"));
+    shift_f10(&ui);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    activate("Edit content");
+    wait(&|| ui.get_panel() == 0 && ui.get_rows().row_count() > 0);
     ui.set_reader_mode(2);
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
     activate("Passage settings · 1");
@@ -484,6 +496,9 @@ fn direction_editor_keyboard_and_dirty_guard() -> Result<()> {
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(950));
     assert!(!ui.get_profile_dirty());
     assert_eq!(ui.get_direction_pauses().row_count(), 1);
+    window.set_size(slint::LogicalSize::new(1060., 1050.));
+    activate("Advanced details · 1");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(70));
     click_control(window, "Interior pause 1");
     press(&ui, Key::Home);
     press(&ui, Key::Return);
@@ -495,6 +510,8 @@ fn direction_editor_keyboard_and_dirty_guard() -> Result<()> {
     snapshot(&ui, "direction-en");
     activate("Address terms");
     wait(&|| ui.get_address().scope == 2);
+    activate("Advanced details");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(70));
     click_control(window, "Rule scope");
     press(&ui, Key::Home);
     press(&ui, Key::Return);
@@ -589,7 +606,10 @@ fn direction_editor_keyboard_and_dirty_guard() -> Result<()> {
     );
     ui.invoke_operation("directory".into());
     wait(&|| ui.get_panel() == 5 && !ui.get_busy());
-    activate("Gộp…");
+    snapshot(&ui, "profiles-compact-vi");
+    activate("Gộp nhân vật…");
+    window.set_size(slint::LogicalSize::new(640., 490.));
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(70));
     click_control(window, "Nhân vật giữ lại");
     press(&ui, Key::End);
     press(&ui, Key::Return);
@@ -605,7 +625,7 @@ fn direction_editor_keyboard_and_dirty_guard() -> Result<()> {
     assert!(!ui.get_merging());
     // An explicit second confirmation with compatible assignments succeeds.
     ui.set_casting("Nora = vi\nOliver = vi".into());
-    activate("Gộp…");
+    activate("Gộp nhân vật…");
     click_control(window, "Nhân vật giữ lại");
     press(&ui, Key::End);
     press(&ui, Key::Return);

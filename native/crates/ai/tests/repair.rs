@@ -352,7 +352,8 @@ fn rejected_listener_pairs_match_python_field_selection_and_merge() {
 import json
 from pathlib import Path
 from story_audiobook.pipeline.script_repair import repair_fields, apply_patches
-schema = json.loads(Path('native/crates/script/src/prompts/analysis_fixed.json').read_text('utf-8'))
+import os
+schema = json.loads((Path(os.environ['READER_NATIVE_SOURCE']) / 'crates/script/src/prompts/analysis_fixed.json').read_text('utf-8'))
 payload = {'registry':[{'id':'c1'},{'id':'c2'}], 'system_roles':{'g':'crowd','n':'narrator'}}
 pairs = [{'addressee_kind':kind, 'addressee_id':'c2'} for kind in ['group','self','unknown']]
 pairs += [{'addressee_kind':'character'}, {'addressee_id':'c2'}]

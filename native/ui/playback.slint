@@ -1,7 +1,7 @@
 import { Locale } from "locale.slint";
 import { Sk, Spring } from "sakuga.slint";
 import { Action } from "action.slint";
-import { CheckBox, ComboBox, WaveSlider } from "controls.slint";
+import { CheckBox, ComboBox } from "controls.slint";
 
 export component VolumeSlider inherits FocusScope {
     in property <float> value: 1.0;
@@ -34,10 +34,10 @@ export component VolumeSlider inherits FocusScope {
     }
     Rectangle {
         x: 6px; y: (root.height - self.height) / 2;
-        width: root.span; height: 6px; border-radius: 3px; background: #e3e0f2;
+        width: root.span; height: 6px; border-radius: 3px; background: Sk.soft;
         Rectangle {
             x: 0px; y: 0px; width: parent.width * root.clamped; height: parent.height;
-            border-radius: 3px; background: #7964df;
+            border-radius: 3px; background: #5031cb;
         }
     }
     Rectangle {
@@ -61,6 +61,77 @@ export component VolumeSlider inherits FocusScope {
         moved => {
             if self.pressed {
                 root.changed-volume(clamp((self.mouse-x - 6px) / root.span, 0, 1));
+            }
+        }
+    }
+}
+
+// Sleek editorial seek rail. Previews locally while dragging and seeks once on release.
+component SeekBar inherits FocusScope {
+    in property <[int]> peaks;
+    in property <float> position;
+    callback seek(float);
+    private property <float> preview: touch.pressed ? clamp(touch.mouse-x / max(1px, root.width), 0, 1) : clamp(root.position, 0, 1);
+    accessible-role: slider;
+    accessible-label: Locale.t("Playback position", "Vị trí nghe");
+    accessible-value: round(root.preview * 100);
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 100;
+    accessible-value-step: 1;
+    accessible-action-increment => { root.seek(min(root.position + 0.01, 1)); }
+    accessible-action-decrement => { root.seek(max(root.position - 0.01, 0)); }
+    accessible-action-set-value(v) => { if v.is-float() { root.seek(clamp(v.to-float() / 100, 0, 1)); } }
+    key-pressed(e) => {
+        if e.modifiers.alt || e.modifiers.control { return reject; }
+        if e.text == Key.LeftArrow { root.seek(max(0, root.position - 0.01)); return accept; }
+        if e.text == Key.RightArrow { root.seek(min(1, root.position + 0.01)); return accept; }
+        if e.text == Key.Home { root.seek(0); return accept; }
+        if e.text == Key.End { root.seek(1); return accept; }
+        return reject;
+    }
+    handle := Spring { target: touch.pressed ? 1.28 : 1; }
+    if root.has-focus: Rectangle {
+        x: 0px; y: (root.height - 14px) / 2;
+        width: root.width; height: 14px;
+        border-radius: 7px; border-width: 2px; border-color: Sk.violet;
+    }
+    Rectangle {
+        x: 0px; y: (root.height - 6px) / 2;
+        width: root.width; height: 6px;
+        border-radius: 3px; background: Sk.soft; clip: true;
+        Rectangle {
+            x: 0px; y: 0px;
+            width: parent.width * root.preview; height: parent.height;
+            border-radius: 3px; background: #5031cb;
+        }
+    }
+    if touch.has-hover || root.has-focus || touch.pressed: Rectangle {
+        x: clamp(root.preview * root.width - self.width / 2, 0px, max(0px, root.width - self.width));
+        y: (root.height - self.height) / 2;
+        width: 12px * handle.value; height: 12px / handle.value;
+        border-radius: self.height / 2; border-width: 2px; border-color: Sk.line;
+        background: touch.pressed ? Sk.accent : white;
+    }
+    if touch.pressed: Rectangle {
+        y: -26px;
+        x: clamp(root.preview * root.width - 23px, 0px, max(0px, root.width - 46px));
+        width: 46px; height: 24px; border-radius: 7px; background: Sk.line;
+        Text {
+            color: white; font-family: "IBM Plex Mono"; font-size: 12px;
+            text: round(root.preview * 100) + "%";
+            horizontal-alignment: center; vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if event.button == PointerEventButton.left && event.kind == PointerEventKind.down { root.focus(); }
+            if event.button == PointerEventButton.left && event.kind == PointerEventKind.up {
+                let value = clamp(self.mouse-x / max(1px, root.width), 0, 1);
+                if Math.abs(self.mouse-x - self.pressed-x) > 60px {
+                    Sk.hit("slash", root.absolute-position.x + value * root.width, root.absolute-position.y + root.height / 2, 4px);
+                }
+                root.seek(value);
             }
         }
     }
@@ -98,26 +169,34 @@ export component PlaybackBar inherits Rectangle {
     callback set-auto-next(bool);
     callback set-sleep-mode(int);
 
-    private property <bool> narrow: root.width < 620px;
+    private property <bool> show-more;
+    private property <bool> narrow: root.width < 600px;
     private property <bool> show-controls: root.playable && root.note == "";
     private property <bool> show-nav: root.can-prev || root.can-next;
     private property <bool> has-status: root.playback-status != "";
+    private property <bool> show-idle: !root.show-controls && (root.note != "" || root.has-status || root.show-nav || root.sleep-mode != 0);
     private property <float> effective-volume: root.muted ? 0 : clamp(root.volume, 0, 1);
     private property <bool> sound-off: root.muted || root.volume <= 0.001;
+    private property <length> control-h: root.short ? 34px : 44px;
     private property <string> sleep-short: root.sleep-mode == 0
         ? Locale.t("Sleep", "Hẹn giờ")
         : root.sleep-mode == 4
             ? Locale.t("End of chapter", "Hết chương")
             : root.sleep-remaining != "" ? root.sleep-remaining : Locale.t("Sleep", "Hẹn giờ");
 
+    background: root.show-controls || root.show-idle ? white : transparent;
     height: root.show-controls
-        ? (root.short ? 100px : 134px) + (root.has-status ? 22px : 0px)
-        : 44px;
+        ? (root.short ? 66px : 110px)
+            + (root.show-more ? (root.narrow ? (root.short ? 82px : 96px) : (root.short ? 46px : 54px)) : 0px)
+            + (root.has-status ? 22px : 0px)
+        : root.show-idle ? 44px : 0px;
 
-    if !root.show-controls: HorizontalLayout {
-        padding-top: 6px; padding-bottom: 6px; padding-left: 14px; padding-right: 14px; spacing: 8px;
+    if root.show-idle: HorizontalLayout {
+        padding-top: 6px; padding-bottom: 6px;
+        padding-left: root.narrow ? 12px : 20px; padding-right: root.narrow ? 12px : 20px;
+        spacing: 8px;
         if root.show-nav: Action {
-            width: 34px; horizontal-stretch: 0; enabled: root.can-prev && !root.locked;
+            width: 34px; height: 34px; enabled: root.can-prev && !root.locked;
             description: Locale.t("Previous chapter", "Chương trước");
             clicked => { root.adjacent(-1); }
             Path {
@@ -128,12 +207,13 @@ export component PlaybackBar inherits Rectangle {
         Text {
             horizontal-stretch: 1; min-width: 0px;
             text: root.playback-status != "" ? root.playback-status : root.note;
-            color: root.playback-status != "" ? #6b3f16 : #6a627d;
-            font-size: 13px; horizontal-alignment: center; vertical-alignment: center;
+            color: root.playback-status != "" ? #6b3f16 : Sk.muted;
+            font-size: 13px; font-weight: 600;
+            horizontal-alignment: center; vertical-alignment: center;
             wrap: word-wrap; overflow: elide;
         }
         if root.sleep-mode != 0: ComboBox {
-            width: 88px; height: 32px; horizontal-stretch: 0; controlled: true;
+            width: 96px; height: 34px; horizontal-stretch: 0; controlled: true;
             label: Locale.t("Sleep timer", "Hẹn giờ dừng");
             short-label: root.sleep-short;
             current-index: root.sleep-mode;
@@ -147,7 +227,7 @@ export component PlaybackBar inherits Rectangle {
             picked(i) => { root.set-sleep-mode(i); }
         }
         if root.show-nav: Action {
-            width: 34px; horizontal-stretch: 0; enabled: root.can-next && !root.locked;
+            width: 34px; height: 34px; enabled: root.can-next && !root.locked;
             description: Locale.t("Next chapter", "Chương kế");
             clicked => { root.adjacent(1); }
             Path {
@@ -158,105 +238,53 @@ export component PlaybackBar inherits Rectangle {
     }
 
     if root.show-controls: VerticalLayout {
-        padding-top: root.short ? 4px : 10px;
-        padding-bottom: root.short ? 4px : 10px;
-        padding-left: root.narrow ? 12px : 16px;
-        padding-right: root.narrow ? 12px : 16px;
-        spacing: root.short ? 3px : 6px;
+        padding-top: root.short ? 6px : 18px;
+        padding-bottom: root.short ? 6px : 18px;
+        padding-left: root.narrow ? 12px : 20px;
+        padding-right: root.narrow ? 12px : 20px;
+        spacing: root.short ? 4px : 12px;
 
-        WaveSlider {
-            height: root.short ? 22px : 34px;
+        SeekBar {
+            height: root.short ? 14px : 18px;
             peaks: root.peaks;
             position: root.position;
-            accessible-label: Locale.t("Playback position", "Vị trí nghe");
             seek(value) => { root.seek(value); }
         }
 
         HorizontalLayout {
-            height: root.short ? 32px : 34px;
-            spacing: root.narrow ? 4px : 8px;
+            height: root.control-h;
+            spacing: root.narrow ? 6px : 8px;
             Text {
-                text: root.elapsed + " / " + root.duration;
-                font-family: "IBM Plex Mono"; font-size: 12px; color: Sk.line;
-                min-width: 78px; vertical-alignment: center;
-            }
-            Rectangle { horizontal-stretch: 1; min-width: 2px; }
-            Action {
-                width: 34px; horizontal-stretch: 0; enabled: root.can-prev && !root.locked;
-                description: Locale.t("Previous chapter", "Chương trước");
-                clicked => { root.adjacent(-1); }
-                Path {
-                    width: 13px; height: 13px; viewbox-width: 16; viewbox-height: 16;
-                    commands: "M3 3 H5 V13 H3 Z M13 3 L6 8 L13 13 Z"; fill: Sk.ink;
-                }
+                horizontal-stretch: 1; min-width: 64px;
+                text: root.elapsed + " / " + root.duration + (root.sleep-mode != 0 && !root.show-more ? "  ·  " + root.sleep-short : "");
+                font-size: 13px; font-weight: 600; color: Sk.muted;
+                vertical-alignment: center; overflow: elide;
             }
             Action {
-                width: 50px; horizontal-stretch: 0; label: "−15 s"; size: 12.5px;
+                height: root.control-h;
+                label: Locale.t("−15 s", "−15 giây");
+                size: 13.5px;
                 description: Locale.t("Skip back 15 seconds", "Tua lùi 15 giây");
                 clicked => { root.skip(-15); }
             }
             Action {
-                width: root.narrow ? 88px : 102px; horizontal-stretch: 0; primary: true;
+                height: root.control-h; primary: true;
                 enabled: !root.locked || root.playing;
                 label: root.playing ? Locale.t("Pause", "Tạm dừng") : Locale.t("Play", "Phát");
+                size: 13.5px;
                 clicked => { root.toggle(); }
             }
             Action {
-                width: 50px; horizontal-stretch: 0; label: "+15 s"; size: 12.5px;
+                height: root.control-h;
+                label: Locale.t("+15 s", "+15 giây");
+                size: 13.5px;
                 description: Locale.t("Skip forward 15 seconds", "Tua tới 15 giây");
                 clicked => { root.skip(15); }
             }
-            Action {
-                width: 34px; horizontal-stretch: 0; enabled: root.can-next && !root.locked;
-                description: Locale.t("Next chapter", "Chương kế");
-                clicked => { root.adjacent(1); }
-                Path {
-                    width: 13px; height: 13px; viewbox-width: 16; viewbox-height: 16;
-                    commands: "M11 3 H13 V13 H11 Z M3 3 L10 8 L3 13 Z"; fill: Sk.ink;
-                }
-            }
-            Rectangle { horizontal-stretch: 1; min-width: 2px; }
-            CheckBox {
-                switch: true; min-width: 88px; max-width: root.narrow ? 124px : 148px;
-                horizontal-stretch: 0; enabled: !root.continuous;
-                text: Locale.t("Auto-scroll", "Tự cuộn");
-                checked <=> root.follow;
-            }
-        }
-
-        HorizontalLayout {
-            height: root.short ? 32px : 34px;
-            spacing: root.narrow ? 6px : 10px;
-            Action {
-                width: 32px; horizontal-stretch: 0;
-                description: root.sound-off ? Locale.t("Unmute", "Bật tiếng") : Locale.t("Mute", "Tắt tiếng");
-                clicked => { root.toggle-mute(); }
-                if !root.sound-off: Path {
-                    width: 16px; height: 16px; viewbox-width: 18; viewbox-height: 18;
-                    commands: "M2 7 H5 L9 3.5 V14.5 L5 11 H2 Z M12 6.5 Q14.5 9 12 11.5 M14 4.5 Q17.5 9 14 13.5";
-                    stroke: Sk.ink; stroke-width: 1.5px;
-                }
-                if root.sound-off: Path {
-                    width: 16px; height: 16px; viewbox-width: 18; viewbox-height: 18;
-                    commands: "M2 7 H5 L9 3.5 V14.5 L5 11 H2 Z M12 6.5 L16 11.5 M16 6.5 L12 11.5";
-                    stroke: #9b4517; stroke-width: 1.6px;
-                }
-            }
-            VolumeSlider {
-                width: root.narrow ? 72px : 96px; horizontal-stretch: 0;
-                value: root.effective-volume;
-                changed-volume(v) => { root.set-volume(v); }
-            }
-            if !root.narrow: Text {
-                width: 34px; horizontal-stretch: 0;
-                text: round(root.effective-volume * 100) + "%";
-                font-family: "IBM Plex Mono"; font-size: 11.5px; color: Sk.muted;
-                vertical-alignment: center;
-            }
             ComboBox {
-                width: 58px; height: root.short ? 32px : 34px; horizontal-stretch: 0; controlled: true;
+                width: 76px; height: root.control-h; horizontal-stretch: 0; controlled: true;
                 label: Locale.t("Playback speed", "Tốc độ phát");
-                short-label: root.speed-label;
+                placeholder: root.speed-label;
                 current-index: root.speed-index;
                 model: ["0.5×", "0.75×", "1×", "1.25×", "1.5×", "2×", "2.5×", "3×"];
                 picked(i) => {
@@ -271,9 +299,74 @@ export component PlaybackBar inherits Rectangle {
                     );
                 }
             }
+            Action {
+                width: 40px; height: root.control-h;
+                primary: root.show-more;
+                description: Locale.t("Advanced options", "Tùy chọn nâng cao");
+                clicked => { root.show-more = !root.show-more; }
+                HorizontalLayout {
+                    alignment: center; spacing: 3px;
+                    for _ in 3: VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 4px; height: 4px; border-radius: 2px;
+                            background: root.show-more ? white : (root.sound-off || root.sleep-mode != 0 ? #5031cb : Sk.muted);
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.show-more: Rectangle { height: 1px; background: #dedbe9; }
+
+        if root.show-more && !root.narrow: HorizontalLayout {
+            height: 36px; spacing: 8px;
+            if root.show-nav: Action {
+                width: 34px; height: 34px; enabled: root.can-prev && !root.locked;
+                description: Locale.t("Previous chapter", "Chương trước");
+                clicked => { root.adjacent(-1); }
+                Path {
+                    width: 13px; height: 13px; viewbox-width: 16; viewbox-height: 16;
+                    commands: "M3 3 H5 V13 H3 Z M13 3 L6 8 L13 13 Z"; fill: Sk.ink;
+                }
+            }
+            if root.show-nav: Action {
+                width: 34px; height: 34px; enabled: root.can-next && !root.locked;
+                description: Locale.t("Next chapter", "Chương kế");
+                clicked => { root.adjacent(1); }
+                Path {
+                    width: 13px; height: 13px; viewbox-width: 16; viewbox-height: 16;
+                    commands: "M11 3 H13 V13 H11 Z M3 3 L10 8 L3 13 Z"; fill: Sk.ink;
+                }
+            }
+            Action {
+                width: 34px; height: 34px;
+                description: root.sound-off ? Locale.t("Unmute", "Bật tiếng") : Locale.t("Mute", "Tắt tiếng");
+                clicked => { root.toggle-mute(); }
+                if !root.sound-off: Path {
+                    width: 16px; height: 16px; viewbox-width: 18; viewbox-height: 18;
+                    commands: "M2 7 H5 L9 3.5 V14.5 L5 11 H2 Z M12 6.5 Q14.5 9 12 11.5 M14 4.5 Q17.5 9 14 13.5";
+                    stroke: Sk.ink; stroke-width: 1.5px;
+                }
+                if root.sound-off: Path {
+                    width: 16px; height: 16px; viewbox-width: 18; viewbox-height: 18;
+                    commands: "M2 7 H5 L9 3.5 V14.5 L5 11 H2 Z M12 6.5 L16 11.5 M16 6.5 L12 11.5";
+                    stroke: #9b4517; stroke-width: 1.6px;
+                }
+            }
+            VolumeSlider {
+                width: 88px; horizontal-stretch: 0;
+                value: root.effective-volume;
+                changed-volume(v) => { root.set-volume(v); }
+            }
+            Text {
+                width: 34px; horizontal-stretch: 0;
+                text: round(root.effective-volume * 100) + "%";
+                font-family: "IBM Plex Mono"; font-size: 11.5px; color: Sk.muted;
+                vertical-alignment: center;
+            }
             ComboBox {
-                width: root.narrow ? 96px : 116px; height: root.short ? 32px : 34px;
-                horizontal-stretch: 0; controlled: true;
+                width: 112px; height: 34px; horizontal-stretch: 0; controlled: true;
                 label: Locale.t("Sleep timer", "Hẹn giờ dừng");
                 short-label: root.sleep-short;
                 current-index: root.sleep-mode;
@@ -288,19 +381,96 @@ export component PlaybackBar inherits Rectangle {
             }
             Rectangle { horizontal-stretch: 1; min-width: 4px; }
             CheckBox {
-                switch: true; controlled: true;
-                min-width: 104px; max-width: root.narrow ? 168px : 196px; horizontal-stretch: 0;
+                switch: true; horizontal-stretch: 0; enabled: !root.continuous;
+                text: Locale.t("Auto-scroll", "Tự cuộn");
+                checked <=> root.follow;
+            }
+            CheckBox {
+                switch: true; controlled: true; horizontal-stretch: 0;
                 text: Locale.t("Auto-next", "Tự chuyển chương");
                 checked: root.auto-next;
                 toggled => { root.set-auto-next(!root.auto-next); }
             }
         }
 
+        if root.show-more && root.narrow: VerticalLayout {
+            spacing: 6px;
+            HorizontalLayout {
+                height: 34px; spacing: 6px;
+                if root.show-nav: Action {
+                    width: 34px; height: 34px; enabled: root.can-prev && !root.locked;
+                    description: Locale.t("Previous chapter", "Chương trước");
+                    clicked => { root.adjacent(-1); }
+                    Path {
+                        width: 13px; height: 13px; viewbox-width: 16; viewbox-height: 16;
+                        commands: "M3 3 H5 V13 H3 Z M13 3 L6 8 L13 13 Z"; fill: Sk.ink;
+                    }
+                }
+                if root.show-nav: Action {
+                    width: 34px; height: 34px; enabled: root.can-next && !root.locked;
+                    description: Locale.t("Next chapter", "Chương kế");
+                    clicked => { root.adjacent(1); }
+                    Path {
+                        width: 13px; height: 13px; viewbox-width: 16; viewbox-height: 16;
+                        commands: "M11 3 H13 V13 H11 Z M3 3 L10 8 L3 13 Z"; fill: Sk.ink;
+                    }
+                }
+                Action {
+                    width: 34px; height: 34px;
+                    description: root.sound-off ? Locale.t("Unmute", "Bật tiếng") : Locale.t("Mute", "Tắt tiếng");
+                    clicked => { root.toggle-mute(); }
+                    if !root.sound-off: Path {
+                        width: 16px; height: 16px; viewbox-width: 18; viewbox-height: 18;
+                        commands: "M2 7 H5 L9 3.5 V14.5 L5 11 H2 Z M12 6.5 Q14.5 9 12 11.5 M14 4.5 Q17.5 9 14 13.5";
+                        stroke: Sk.ink; stroke-width: 1.5px;
+                    }
+                    if root.sound-off: Path {
+                        width: 16px; height: 16px; viewbox-width: 18; viewbox-height: 18;
+                        commands: "M2 7 H5 L9 3.5 V14.5 L5 11 H2 Z M12 6.5 L16 11.5 M16 6.5 L12 11.5";
+                        stroke: #9b4517; stroke-width: 1.6px;
+                    }
+                }
+                VolumeSlider {
+                    horizontal-stretch: 1;
+                    value: root.effective-volume;
+                    changed-volume(v) => { root.set-volume(v); }
+                }
+                ComboBox {
+                    width: 102px; height: 34px; horizontal-stretch: 0; controlled: true;
+                    label: Locale.t("Sleep timer", "Hẹn giờ dừng");
+                    short-label: root.sleep-short;
+                    current-index: root.sleep-mode;
+                    model: [
+                        Locale.t("Sleep timer: Off", "Hẹn giờ dừng: Tắt"),
+                        Locale.t("Stop in 15 min", "Dừng sau 15 phút"),
+                        Locale.t("Stop in 30 min", "Dừng sau 30 phút"),
+                        Locale.t("Stop in 60 min", "Dừng sau 60 phút"),
+                        Locale.t("Stop at end of chapter", "Dừng hết chương"),
+                    ];
+                    picked(i) => { root.set-sleep-mode(i); }
+                }
+            }
+            HorizontalLayout {
+                height: 30px; spacing: 10px;
+                CheckBox {
+                    switch: true; horizontal-stretch: 1; enabled: !root.continuous;
+                    text: Locale.t("Auto-scroll", "Tự cuộn");
+                    checked <=> root.follow;
+                }
+                CheckBox {
+                    switch: true; controlled: true; horizontal-stretch: 1;
+                    text: Locale.t("Auto-next", "Tự chuyển chương");
+                    checked: root.auto-next;
+                    toggled => { root.set-auto-next(!root.auto-next); }
+                }
+            }
+        }
+
         if root.has-status: Text {
-            height: 16px;
+            height: 18px;
             text: root.playback-status;
-            color: #5b3fb8; font-size: 12px; font-weight: 600;
-            horizontal-alignment: center; vertical-alignment: center;
+            color: #5031cb; font-size: 12px; font-weight: 700;
+            horizontal-alignment: left; vertical-alignment: center;
             overflow: elide;
         }
     }

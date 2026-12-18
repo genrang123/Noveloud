@@ -13,6 +13,7 @@ use std::{
 };
 
 mod cast;
+pub(crate) mod direct;
 mod pricing;
 mod provider;
 pub(super) use cast::CastRequest;
@@ -58,7 +59,7 @@ fn grouped(value: u64) -> slint::SharedString {
     result.into()
 }
 
-fn fingerprint(path: &Path) -> Result<String> {
+pub(crate) fn fingerprint(path: &Path) -> Result<String> {
     let mut hash = Sha256::new();
     std::io::copy(&mut fs::File::open(path)?, &mut hash)?;
     Ok(format!("{:x}", hash.finalize()))

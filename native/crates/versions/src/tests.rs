@@ -28,10 +28,10 @@ impl Fixture {
     fn new() -> Self {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
-            .nth(3)
+            .nth(2)
             .unwrap()
             .to_path_buf();
-        let target = repo.join("native/target");
+        let target = repo.join("target");
         fs::create_dir_all(&target).unwrap();
         let directory = tempfile::Builder::new()
             .prefix("versions-test-")
@@ -46,7 +46,7 @@ impl Fixture {
         success(
             fixture
                 .python()
-                .arg(fixture.repo.join("native/tools/make_demo.py"))
+                .arg(fixture.repo.join("tools/make_demo.py"))
                 .arg(&fixture.library)
                 .output()
                 .unwrap(),
@@ -480,10 +480,10 @@ impl NativeFixture {
     fn new() -> Result<Self> {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
-            .nth(3)
+            .nth(2)
             .unwrap()
             .to_path_buf();
-        let target = repo.join("native/target");
+        let target = repo.join("target");
         fs::create_dir_all(&target)?;
         let directory = tempfile::Builder::new()
             .prefix("versions-native-test-")

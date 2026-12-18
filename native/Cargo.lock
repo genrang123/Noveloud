@@ -3776,7 +3776,7 @@ dependencies = [
 
 [[package]]
 name = "reader-ai"
-version = "0.1.0-alpha.38"
+version = "0.1.0-alpha.42"
 dependencies = [
  "reader-script",
  "reqwest",
@@ -3790,7 +3790,7 @@ dependencies = [
 
 [[package]]
 name = "reader-bridge"
-version = "0.1.0-alpha.38"
+version = "0.1.0-alpha.42"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -3800,11 +3800,11 @@ dependencies = [
 
 [[package]]
 name = "reader-core"
-version = "0.1.0-alpha.38"
+version = "0.1.0-alpha.42"
 
 [[package]]
 name = "reader-export"
-version = "0.1.0-alpha.38"
+version = "0.1.0-alpha.42"
 dependencies = [
  "anyhow",
  "serde",
@@ -3815,7 +3815,7 @@ dependencies = [
 
 [[package]]
 name = "reader-history"
-version = "0.1.0-alpha.38"
+version = "0.1.0-alpha.42"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -3828,7 +3828,7 @@ dependencies = [
 
 [[package]]
 name = "reader-importer"
-version = "0.1.0-alpha.38"
+version = "0.1.0-alpha.42"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -3849,7 +3849,7 @@ dependencies = [
 
 [[package]]
 name = "reader-pipeline"
-version = "0.1.0-alpha.38"
+version = "0.1.0-alpha.42"
 dependencies = [
  "reader-ai",
  "reader-script",
@@ -3862,7 +3862,7 @@ dependencies = [
 
 [[package]]
 name = "reader-recovery"
-version = "0.1.0-alpha.38"
+version = "0.1.0-alpha.42"
 dependencies = [
  "anyhow",
  "regex",
@@ -3879,7 +3879,7 @@ dependencies = [
 
 [[package]]
 name = "reader-runtime"
-version = "0.1.0-alpha.38"
+version = "0.1.0-alpha.42"
 dependencies = [
  "anyhow",
  "dirs",
@@ -3897,7 +3897,7 @@ dependencies = [
 
 [[package]]
 name = "reader-script"
-version = "0.1.0-alpha.38"
+version = "0.1.0-alpha.42"
 dependencies = [
  "icu_normalizer",
  "regex",
@@ -3908,7 +3908,7 @@ dependencies = [
 
 [[package]]
 name = "reader-speech"
-version = "0.1.0-alpha.38"
+version = "0.1.0-alpha.42"
 dependencies = [
  "anyhow",
  "icu_normalizer",
@@ -3920,7 +3920,7 @@ dependencies = [
 
 [[package]]
 name = "reader-storage"
-version = "0.1.0-alpha.38"
+version = "0.1.0-alpha.42"
 dependencies = [
  "anyhow",
  "reader-core",
@@ -3935,7 +3935,7 @@ dependencies = [
 
 [[package]]
 name = "reader-tray"
-version = "0.1.0-alpha.38"
+version = "0.1.0-alpha.42"
 dependencies = [
  "anyhow",
  "windows-sys 0.61.2",
@@ -3943,7 +3943,7 @@ dependencies = [
 
 [[package]]
 name = "reader-versions"
-version = "0.1.0-alpha.38"
+version = "0.1.0-alpha.42"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -4519,6 +4519,7 @@ dependencies = [
  "const-field-offset",
  "i-slint-backend-linuxkms",
  "i-slint-backend-selector",
+ "i-slint-backend-winit",
  "i-slint-common",
  "i-slint-core",
  "i-slint-core-macros",
@@ -4755,7 +4756,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "story-audiobook-native"
-version = "0.1.0-alpha.38"
+version = "0.1.0-alpha.42"
 dependencies = [
  "anyhow",
  "dirs",
@@ -4790,7 +4791,7 @@ dependencies = [
 
 [[package]]
 name = "story-setup"
-version = "0.1.0-alpha.38"
+version = "0.1.0-alpha.42"
 dependencies = [
  "anyhow",
  "dirs",

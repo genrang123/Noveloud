@@ -1,83 +1,396 @@
 import { ScrollView, Palette } from "std-widgets.slint";
-import { Sk, Effects } from "sakuga.slint";
+import { Sk, Spring, Effects } from "sakuga.slint";
 import { Action } from "action.slint";
 import { CheckBox, LineEdit, ProgressIndicator, ComboBox } from "controls.slint";
-import { Info, HoverLayer } from "info.slint";
-import { ModelRow, TtsChoice } from "model-row.slint";
+import { Info, Hint, HoverLayer } from "info.slint";
 import { RemovalPanel } from "removal.slint";
-export { TtsChoice, Sk }
+export { Sk }
 
 component Heading inherits Text {
-    color: Sk.line;
-    font-weight: 750;
-    font-size: 28px;
+    color: Sk.ink;
+    font-weight: 800;
+    font-size: 27px;
     wrap: word-wrap;
 }
-component Label inherits Text {
+
+component Lead inherits Text {
     color: Sk.muted;
-    font-weight: 700;
+    font-weight: 600;
+    font-size: 15px;
+    wrap: word-wrap;
+}
+
+component FieldLabel inherits Text {
+    color: Sk.ink;
+    font-weight: 800;
     font-size: 14px;
     vertical-alignment: center;
     wrap: word-wrap;
 }
-component Notice inherits Text {
-    color: #844507; font-size: 13px; font-weight: 600; wrap: word-wrap;
+
+component Detail inherits Text {
+    color: Sk.muted;
+    font-weight: 600;
+    font-size: 14px;
+    wrap: word-wrap;
 }
 
-component DesktopShortcut inherits Rectangle {
+component KeyValue inherits HorizontalLayout {
     in property <string> label;
-    in-out property <bool> checked;
-    height: 48px;
-    border-radius: 9px;
-    border-width: 1px;
-    border-color: root.checked ? #b7a7ff : Sk.border;
-    background: root.checked ? #f3f0ff : #fafafc;
-    CheckBox {
-        x: 14px; width: parent.width - 64px; height: parent.height;
-        text: root.label; checked <=> root.checked;
+    in property <string> value;
+    in property <color> value-color: Sk.ink;
+    spacing: 12px;
+    Text {
+        text: root.label;
+        color: Sk.muted;
+        font-size: 14px;
+        font-weight: 600;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+        min-width: 0px;
+        wrap: word-wrap;
     }
-    Path {
-        x: parent.width - 39px; y: 12px; width: 24px; height: 24px;
-        viewbox-width: 24; viewbox-height: 24;
-        commands: "M4 3 H20 Q22 3 22 5 V15 Q22 17 20 17 H4 Q2 17 2 15 V5 Q2 3 4 3 Z M12 17 V21 M7 21 H17 M9 13 L15 7 M9 7 H15 V13";
-        stroke: root.checked ? Sk.violet : Sk.muted; stroke-width: 1.7px;
+    Text {
+        text: root.value;
+        color: root.value-color;
+        font-size: 14px;
+        font-weight: 800;
+        vertical-alignment: center;
+        horizontal-alignment: right;
+        wrap: char-wrap;
     }
-    TouchArea { x: parent.width - 50px; width: 50px; mouse-cursor: pointer; clicked => { root.checked = !root.checked; } }
 }
 
-component WizardBody inherits Rectangle {
-    in property <bool> compact;
-    HorizontalLayout {
-        x: 0px; y: 0px; width: root.width; height: root.height;
-        if !root.compact: Rectangle {
-            width: min(root.width - 476px, root.height * 0.5223, 345px);
-            background: Sk.rail;
-            Image { width: parent.width; height: parent.height; source: @image-url("../packaging/art/lighthouse.png"); image-fit: contain; }
-            HorizontalLayout {
-                x: 0px; width: parent.width; y: parent.height * 0.06;
-                height: 44px; alignment: center; spacing: 8px;
-                Image { width: 44px; source: @image-url("../packaging/art/studio.png"); colorize: #eee8ff; image-fit: contain; }
-                Text { text: "Noveloud"; font-family: "Nunito"; font-weight: 700; font-size: 26px; color: white; vertical-alignment: center; }
+component FolderIcon inherits Rectangle {
+    in property <color> stroke-color: #514a69;
+    width: 20px;
+    height: 20px;
+    Path {
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: "M3 18V5Q3 4 4 4H10L12 7H20Q21 7 21 8V10M3 19L6 11H22L19 19Q18.7 20 18 20H4Q3 20 3 19Z";
+        stroke: root.stroke-color;
+        stroke-width: 1.9px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
+}
+
+component FolderButton inherits Rectangle {
+    in property <string> description;
+    in property <bool> enabled: true;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: root.description;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { root.activate(); }
+    forward-focus: keys;
+    width: 44px;
+    height: 44px;
+    horizontal-stretch: 0;
+    opacity: root.enabled ? 1 : 0.52;
+    private property <bool> held: hit.pressed || self.key-down;
+    private property <bool> key-down;
+
+    function activate() {
+        if !root.enabled { return; }
+        spring.kick(0.06);
+        Sk.hit("ticks", root.absolute-position.x + root.width / 2, root.absolute-position.y + root.height / 2, 18px);
+        root.clicked();
+    }
+
+    spring := Spring { target: root.held ? 0.88 : 1; }
+
+    Rectangle {
+        width: root.width * (1 + (1 - spring.value) * 0.14);
+        height: root.height * spring.value;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 8px;
+        border-width: keys.has-focus ? 2px : 1px;
+        border-color: keys.has-focus ? Sk.violet : hit.has-hover ? Sk.muted : #dedbe9;
+        background: root.held ? #ede9fe : hit.has-hover ? #f6f3ff : white;
+        FolderIcon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            stroke-color: keys.has-focus || hit.has-hover ? #5031cb : #514a69;
+        }
+    }
+
+    Hint { hovered: hit.has-hover && !hit.pressed; detail: root.description; }
+
+    keys := FocusScope {
+        enabled: root.enabled;
+        changed has-focus => { if !self.has-focus { root.key-down = false; } }
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return { root.key-down = true; return accept; }
+            return reject;
+        }
+        key-released(e) => {
+            if root.key-down && (e.text == " " || e.text == Key.Return) {
+                root.key-down = false;
+                root.activate();
+                return accept;
             }
+            return reject;
+        }
+    }
+
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.activate(); }
+    }
+}
+
+component ReadOnlyPathField inherits Rectangle {
+    in property <string> value;
+    in property <bool> show-icon: true;
+    background: white;
+    border-width: 1px;
+    border-color: #dedbe9;
+    border-radius: 8px;
+    min-height: 44px;
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 12px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 10px;
+        Text {
+            text: root.value;
+            color: Sk.ink;
+            font-size: 14px;
+            font-weight: 500;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            wrap: char-wrap;
+        }
+        if root.show-icon: VerticalLayout {
+            alignment: center;
+            FolderIcon { stroke-color: #6b6482; }
+        }
+    }
+}
+
+component WideButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { root.activate(); }
+    forward-focus: keys;
+    min-height: 44px;
+    preferred-height: 44px;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    opacity: root.enabled ? 1 : 0.52;
+    private property <bool> held: hit.pressed || self.key-down;
+    private property <bool> key-down;
+
+    function activate() {
+        if !root.enabled { return; }
+        spring.kick(0.055);
+        Sk.hit("ticks", root.absolute-position.x + root.width / 2, root.absolute-position.y + root.height / 2, root.width * 0.38);
+        root.clicked();
+    }
+
+    spring := Spring { target: root.held ? 0.92 : 1; }
+
+    Rectangle {
+        width: root.width;
+        height: root.height * spring.value;
+        y: (parent.height - self.height) / 2;
+        border-radius: 8px;
+        border-width: keys.has-focus ? 2px : 1px;
+        border-color: keys.has-focus ? Sk.violet : hit.has-hover ? Sk.muted : #dedbe9;
+        background: root.held ? #ede9fe : hit.has-hover ? #f6f3ff : white;
+        Text {
+            x: 14px;
+            width: max(0px, parent.width - 28px);
+            text: root.label;
+            color: Sk.ink;
+            font-size: 15px;
+            font-weight: 800;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    keys := FocusScope {
+        enabled: root.enabled;
+        changed has-focus => { if !self.has-focus { root.key-down = false; } }
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return { root.key-down = true; return accept; }
+            return reject;
+        }
+        key-released(e) => {
+            if root.key-down && (e.text == " " || e.text == Key.Return) {
+                root.key-down = false;
+                root.activate();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.activate(); }
+    }
+}
+
+component DangerButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback clicked;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { root.activate(); }
+    forward-focus: keys;
+    min-height: 36px;
+    preferred-height: 44px;
+    preferred-width: max(136px, caption.preferred-width + 40px);
+    max-width: self.preferred-width;
+    min-width: 0px;
+    horizontal-stretch: 0;
+    opacity: root.enabled ? 1 : 0.52;
+    private property <bool> held: hit.pressed || self.key-down;
+    private property <bool> key-down;
+
+    function activate() {
+        if !root.enabled { return; }
+        spring.kick(0.08);
+        Sk.hit("don", root.absolute-position.x + root.width / 2, root.absolute-position.y + root.height / 2, root.width * 0.42);
+        root.clicked();
+    }
+
+    spring := Spring { target: root.held ? 0.84 : 1; }
+
+    Rectangle {
+        width: root.width * (1 + (1 - spring.value) * 0.16);
+        height: root.height * spring.value;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        border-radius: 8px;
+        border-width: keys.has-focus ? 2px : 1px;
+        border-color: keys.has-focus ? #f7b4c0 : #8b1b30;
+        background: root.held ? #731426 : hit.has-hover ? #8b1b30 : #a6223b;
+        caption := Text {
+            x: 8px;
+            width: max(0px, parent.width - 16px);
+            text: root.label;
+            color: white;
+            font-size: 14.5px;
+            font-weight: 800;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    keys := FocusScope {
+        enabled: root.enabled;
+        changed has-focus => { if !self.has-focus { root.key-down = false; } }
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return { root.key-down = true; return accept; }
+            return reject;
+        }
+        key-released(e) => {
+            if root.key-down && (e.text == " " || e.text == Key.Return) {
+                root.key-down = false;
+                root.activate();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.activate(); }
+    }
+}
+
+component VersionChip inherits Rectangle {
+    in property <string> text;
+    background: #e4f5ee;
+    border-radius: 8px;
+    min-height: 32px;
+    horizontal-stretch: 0;
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        Text {
+            text: root.text;
+            color: #116345;
+            font-size: 13.5px;
+            font-weight: 800;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component AmberCard inherits Rectangle {
+    in property <string> heading;
+    in property <string> body;
+    background: #fff3dd;
+    border-radius: 8px;
+    VerticalLayout {
+        padding: 16px;
+        spacing: 6px;
+        if root.heading != "": Text {
+            text: root.heading;
+            color: #88530b;
+            font-size: 16px;
+            font-weight: 800;
+            wrap: word-wrap;
+        }
+        if root.body != "": Text {
+            text: root.body;
+            color: #88530b;
+            font-size: 14.5px;
+            font-weight: 600;
+            wrap: word-wrap;
         }
         @children
     }
 }
 
+// Page map (Noveloud 40 · Q27):
+// 0 = G1 Language, 1 = G2 Install, 4 = G3 Installing/Updating/Repairing/Uninstalling,
+// 5 = G4 Installed, 6 = G7 Interrupted/Blocked/Downgrade, 7 = G5 Update,
+// 8 = G6 Maintenance, 10 = Existing data reuse, 11 = Separate library confirm,
+// 12 = G8 Uninstall confirm, 13 = G9 Uninstalled.
 export component Setup inherits Window {
-    preferred-width: 856px; preferred-height: 600px;
-    min-width: 560px; min-height: 410px;
-    title: "Noveloud · " + root.t("setup");
+    preferred-width: 856px;
+    preferred-height: 600px;
+    min-width: 560px;
+    min-height: 410px;
+    title: "Noveloud · " + root.t(root.page == 12 || root.page == 13 ? "uninstall_header" : "setup");
     icon: @image-url("../packaging/art/studio.png");
-    background: white;
+    background: Sk.paper;
     in property <string> locale-font: "Nunito";
-    default-font-family: root.page == 0 ? "Nunito" : root.locale-font;
+    default-font-family: root.locale-font;
     in-out property <bool> reduced <=> Sk.system-reduced;
     in-out property <int> language: 0;
+    changed language => { root.select-language(root.language); }
     in property <[string]> languages: ["English"];
     pure callback translate(int, string) -> string;
     pure function t(key: string) -> string {
-        return root.translate(root.page == 0 ? 0 : root.language, key);
+        let value = root.translate(root.language, key);
+        return value != "" ? value : key;
     }
     init => {
         Palette.color-scheme = ColorScheme.light;
@@ -87,244 +400,597 @@ export component Setup inherits Window {
     }
     changed width => { Sk.window-width = root.width; }
     changed height => { Sk.window-height = root.height; }
-    in property <int> page;
+
+    in property <int> page: 0;
     changed page => { hints.dismiss(); body.content-y = 0px; }
-    in property <string> version;
+    in property <string> version: "0.1.0.40";
     in property <string> installed-version;
     in property <string> data-path;
     in property <string> saved-data;
+    in property <string> update-summary;
+    in property <string> maintenance-summary;
+    in property <string> uninstalled-summary;
     in property <bool> upgrading;
     in property <bool> maintaining;
+    in property <bool> uninstalling;
+    in property <bool> can-retry;
     in property <bool> checking;
     in property <bool> scan-failed;
     in property <int> voice-count;
-    in property <string> installed-models;
-    in property <[int]> costs;
-    in property <int> tools-mask;
-    callback manage(string);
-    private property <bool> existing: upgrading || maintaining;
+    in property <string> installed-models: "0";
     in-out property <string> folder;
     in-out property <bool> desktop: true;
-    in-out property <bool> launch;
-    in property <[TtsChoice]> choices;
-    in property <int> count;
-    in property <string> total;
-    in property <bool> disclosure;
+    in-out property <bool> keep-existing: true;
+    in-out property <bool> keep-data-on-uninstall: true;
     in property <string> error;
     in property <bool> incomplete;
-    in property <bool> waiting-tts;
-    in property <bool> stopping;
-    in property <int> active-model: -1;
-    in property <float> fraction: -1;
-    in property <string> activity;
-    in property <string> reason;
-    in property <int> completed;
-    callback toggle(int);
+
+    callback select-language(int);
+    callback folder-edited(string);
     callback browse();
+    callback manage(string);
     callback next();
     callback back();
     callback cancel();
     callback clear-error();
-    private property <bool> step: page >= 1 && page <= 3;
+
     private property <bool> compact: self.width < 720px;
-    private property <length> pad: self.height < 520px || compact ? 19px : 32px;
-    WizardBody {
-        compact: root.compact;
-        VerticalLayout {
-            if root.step || (root.compact && (!root.waiting-tts || root.height >= 490px)): Rectangle {
-                height: 54px; background: Sk.rail;
-                HorizontalLayout {
-                    padding-left: root.pad; padding-right: root.pad; spacing: 16px;
-                    Text { text: root.compact ? "Noveloud" : root.t("setup"); color: white; font-weight: 700; font-size: 18px; vertical-alignment: center; }
-                    Rectangle { horizontal-stretch: 1; }
-                    if root.step: HorizontalLayout { spacing: 6px; alignment: center; padding-top: 24px;
-                        for i in 3: Rectangle { width: 28px; height: 5px; border-radius: 3px; background: i < root.page ? Sk.soft : #544e72; }
-                    }
-                    if root.step: Text { text: "0" + root.page + " / 03"; font-family: "IBM Plex Mono"; color: white; font-size: 13px; vertical-alignment: center; }
+    private property <bool> tight: self.height < 520px || self.compact;
+    private property <bool> show-version-chip: self.page == 5 || self.page == 7 || self.page == 8;
+    private property <string> chip-text:
+        self.page == 7 && self.installed-version != ""
+            ? self.installed-version + "  →  " + self.version
+            : self.t("version_label") + " " + self.version;
+    private property <string> header-subtitle:
+        self.page == 13 ? "" :
+        self.page == 12 ? self.t("uninstall_header") :
+        self.t("setup_windows");
+
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        Rectangle {
+            height: 60px;
+            background: Sk.rail;
+            HorizontalLayout {
+                padding-left: root.compact ? 20px : 26px;
+                padding-right: root.compact ? 20px : 26px;
+                spacing: root.compact ? 18px : 34px;
+                Text {
+                    text: "Noveloud";
+                    font-family: "Nunito";
+                    font-weight: 800;
+                    font-size: 21px;
+                    color: #fff2d5;
+                    vertical-alignment: center;
                 }
+                if root.header-subtitle != "": Text {
+                    text: root.header-subtitle;
+                    font-weight: 800;
+                    font-size: 15px;
+                    color: white;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    overflow: elide;
+                }
+                if root.header-subtitle == "": Rectangle { horizontal-stretch: 1; }
             }
-            body := ScrollView {
-                horizontal-scrollbar-policy: always-off;
-                VerticalLayout {
-                    padding-left: root.pad; padding-right: root.pad;
-                    padding-top: (root.waiting-tts || root.page == 1) && root.height < 490px ? 8px : root.page == 2 ? 12px : root.pad;
-                    padding-bottom: 12px;
-                    spacing: root.page == 2 || root.waiting-tts ? 0px : 14px;
-                    if root.page != 2 && root.page != 3: Rectangle { vertical-stretch: 1; }
-                    if root.page == 0: VerticalLayout {
-                        vertical-stretch: 0; spacing: 20px;
-                        Text { text: "Windows x64   /   " + root.version; font-family: "IBM Plex Mono"; color: Sk.violet; font-size: 13px; }
-                        Heading { text: "Language"; }
-                        ComboBox {
-                            label: "Setup language";
-                            model: root.languages;
-                            current-index <=> root.language;
+        }
+
+        HorizontalLayout {
+            vertical-stretch: 1;
+            if !root.compact: VerticalLayout {
+                width: 312px;
+                horizontal-stretch: 0;
+                padding-left: 34px;
+                padding-right: 12px;
+                padding-top: root.tight ? 22px : 38px;
+                padding-bottom: 18px;
+                spacing: 18px;
+                Rectangle {
+                    width: 266px;
+                    height: 266px;
+                    border-radius: 6px;
+                    background: Sk.rail;
+                    clip: true;
+                    Image {
+                        width: 100%;
+                        height: 100%;
+                        source: @image-url("../packaging/art/lighthouse.png");
+                        image-fit: cover;
+                    }
+                }
+                if root.show-version-chip: HorizontalLayout {
+                    VersionChip { text: root.chip-text; }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                Rectangle { vertical-stretch: 1; }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                body := ScrollView {
+                    vertical-stretch: 1;
+                    horizontal-scrollbar-policy: always-off;
+                    VerticalLayout {
+                        padding-left: root.compact ? 22px : 26px;
+                        padding-right: root.compact ? 22px : 38px;
+                        padding-top: root.tight ? 14px : 38px;
+                        padding-bottom: 14px;
+                        spacing: root.tight ? 9px : 16px;
+
+                        if root.compact && root.show-version-chip: HorizontalLayout {
+                            VersionChip { text: root.chip-text; }
+                            Rectangle { horizontal-stretch: 1; }
                         }
-                        Notice { text: "Unsigned internal preview · Test data only"; }
-                    }
-                    if root.page == 7 || root.page == 8: VerticalLayout {
-                        vertical-stretch: 0; spacing: root.height < 520px ? 9px : 13px;
-                        Heading { text: root.t(root.page == 7 ? "update_title" : "maintenance"); }
-                        Label { text: root.t("current_version") + "   " + root.installed-version; }
-                        if root.page == 7: Label { text: root.t("new_version") + "   " + root.version; color: Sk.violet; }
-                        Text { text: root.folder; wrap: char-wrap; color: Sk.ink; font-size: 15px; }
-                        if root.page == 7: Label { text: root.t("keep_data"); }
-                        Rectangle { height: 1px; background: Sk.border; }
-                        if root.page == 7: Label { text: root.t("download") + "   0 MB"; color: #216b50; }
-                        if root.page == 7: Action { label: root.t("advanced"); height: 40px; clicked => { root.manage("advanced"); } }
-                        if root.page == 8: Action { label: root.t("repair_app"); height: 40px; clicked => { root.manage("repair"); } }
-                        if root.page == 8: Action { label: root.t("manage_models"); height: 40px; clicked => { root.manage("models"); } }
-                        if root.page == 8: Action { label: root.t("uninstall_app"); height: 40px; clicked => { root.manage("remove"); } }
-                    }
-                    if root.page == 9: Heading { text: "Noveloud   " + root.version; }
-                    if root.page == 10 || root.page == 11: VerticalLayout {
-                        spacing: 12px; vertical-stretch: 0;
-                        Heading { text: root.t("reuse_title"); }
-                        if root.page == 11: Text { text: root.saved-data; wrap: char-wrap; color: Sk.ink; font-size: 15px; }
-                        if root.page == 11: Notice { text: root.t("new_data"); }
-                        if root.page == 11: Label { text: root.t("folder"); }
-                        Text { text: root.data-path; wrap: char-wrap; color: Sk.violet; font-size: 15px; }
-                        if root.page == 10: Label { text: root.t("keep_data"); }
-                        if root.page == 11: Notice { text: root.t("move_warning"); }
-                        Action { height: 39px; label: root.t("elsewhere"); clicked => { root.back(); } }
-                    }
-                    if root.page == 7 || root.page == 8 || root.page == 10: VerticalLayout {
-                        vertical-stretch: 0; spacing: 7px;
-                        if root.checking: Label { text: root.t("checking"); }
-                        if !root.checking && !root.scan-failed: Label { text: root.t("model_count") + "   " + root.installed-models; color: #216b50; }
-                        if !root.checking: Label { text: root.t("voice_count") + "   " + root.voice-count; }
-                    }
-                    if root.scan-failed && (root.page == 2 || root.page == 7 || root.page == 8 || root.page == 10): Notice { text: root.t("check_failed"); }
-                    if root.page == 1: VerticalLayout {
-                        vertical-stretch: 0; spacing: root.height < 520px ? 8px : 14px;
-                        Heading { text: root.t("install_title"); }
-                        if root.height >= 520px: Label { text: root.t("user"); }
-                        VerticalLayout { spacing: 6px;
-                            HorizontalLayout { spacing: 5px;
-                                Label { text: root.t("folder"); }
-                                Info { subject: root.t("folder"); detail: root.t("folder_tip"); }
-                                Rectangle { horizontal-stretch: 1; }
+
+                        // G1 · Language selection
+                        if root.page == 0: VerticalLayout {
+                            vertical-stretch: 0;
+                            spacing: root.tight ? 12px : 18px;
+                            Heading {
+                                text: root.t("choose_language");
+                                font-size: root.tight ? 24px : 27px;
                             }
-                            HorizontalLayout { spacing: 10px;
-                                LineEdit { text <=> root.folder; description: root.t("folder"); edited(t) => { root.clear-error(); } }
-                                Action { width: 112px; label: root.t("browse"); clicked => { root.browse(); } }
-                            }
-                        }
-                        DesktopShortcut { label: root.t("shortcut"); checked <=> root.desktop; }
-                    }
-                    if root.page == 2: VerticalLayout {
-                        spacing: 7px;
-                        Heading { text: root.t("models"); }
-                        Label { text: root.t(root.checking ? "checking" : "optional_models"); }
-                        for choice[i] in root.choices: ModelRow { height: 53px; item: choice; busy: root.checking || root.scan-failed; toggle => { root.toggle(i); } }
-                        if root.disclosure: Notice { text: root.t("license"); }
-                    }
-                    if root.page == 3: VerticalLayout {
-                        spacing: 6px;
-                        Heading { text: root.t("review"); }
-                        Label { text: root.t("folder"); }
-                        Text { text: root.folder; wrap: char-wrap; color: Sk.ink; font-size: 15px; }
-                        if !root.existing: DesktopShortcut { label: root.t("shortcut"); checked <=> root.desktop; }
-                        Rectangle { height: 1px; background: Sk.border; }
-                        Label { text: root.count == 0 ? root.t("no_models") : "TTS  ·  CPU"; }
-                        for choice in root.choices: HorizontalLayout {
-                            if choice.selected: Text { text: choice.title; font-size: 15px; color: Sk.ink; }
-                            if choice.selected: Text { text: choice.badge; horizontal-alignment: right; color: Sk.line; font-family: "IBM Plex Mono"; font-size: 14px; }
-                        }
-                        if root.disclosure: Notice { text: root.t("license"); }
-                    }
-                    if root.page == 4 && !root.waiting-tts: VerticalLayout { vertical-stretch: 0; spacing: 20px;
-                        Heading { text: root.t(root.upgrading ? "checking_update" : "installing"); }
-                        ProgressIndicator { indeterminate: true; }
-                    }
-                    if root.waiting-tts: VerticalLayout { vertical-stretch: 0; spacing: root.height < 520px ? 9px : 16px;
-                        HorizontalLayout { spacing: 12px;
-                            Heading { text: root.t(root.page == 6 ? "incomplete" : root.stopping ? "stopping" : "installing_tts"); font-size: root.compact ? 22px : 25px; horizontal-stretch: 1; }
-                            Text { text: root.completed + " / " + root.count; color: Sk.violet; font-family: "IBM Plex Mono"; font-size: 15px; vertical-alignment: center; }
-                        }
-                        if root.page == 4: VerticalLayout { spacing: 9px;
-                            HorizontalLayout { spacing: 10px;
-                                Label { text: root.activity; horizontal-stretch: 1; }
-                                if root.fraction >= 0: Text { text: floor(100 * root.fraction) + "%"; color: Sk.violet; font-size: 15px; font-weight: 750; }
-                            }
-                            ProgressIndicator { indeterminate: root.fraction < 0; progress: root.fraction; }
-                        }
-                        if root.page == 6 && root.reason != "": Notice { text: root.reason; }
-                        VerticalLayout {
-                            for row[i] in root.choices: Rectangle {
-                                height: row.selected ? (root.height < 520px ? 29px : 38px) : 0px;
-                                if row.selected: HorizontalLayout { spacing: 10px;
-                                    Rectangle { width: 18px;
-                                        Rectangle { width: 10px; height: 10px; border-radius: 5px; x: 4px; y: (parent.height - self.height) / 2;
-                                            background: row.installed ? #218657 : row.repair ? #ba4c23 : root.active-model == i ? Sk.violet : Sk.border; }
-                                    }
-                                    Label { text: row.title; font-size: 15px; color: root.active-model == i ? Sk.violet : Sk.ink; horizontal-stretch: 1; }
-                                    Text { text: row.installed ? "✓" : row.repair ? "!" : root.active-model == i ? "…" : row.badge;
-                                        color: row.installed ? #216b50 : row.repair ? #9a3412 : Sk.muted; font-size: 14px; font-weight: 700; vertical-alignment: center; }
+                            Lead { text: root.t("language_note"); }
+                            VerticalLayout {
+                                spacing: 8px;
+                                FieldLabel { text: root.t("interface_language"); }
+                                ComboBox {
+                                    label: root.t("interface_language");
+                                    model: root.languages;
+                                    current-index <=> root.language;
                                 }
                             }
                         }
-                        if root.disclosure: Notice { text: root.t("license"); }
-                    }
-                    if root.page == 5: VerticalLayout { vertical-stretch: 0; spacing: 20px;
-                        Rectangle { width: 56px; height: 56px; border-radius: 28px; background: Sk.violet;
-                            Path { width: 56px; height: 56px; viewbox-width: 56; viewbox-height: 56; commands: "M 15 28 L 24 37 L 41 19"; stroke: white; stroke-width: 4px; }
+
+                        // G2 · Install Noveloud (app-only, no model selection)
+                        if root.page == 1: VerticalLayout {
+                            vertical-stretch: 0;
+                            spacing: root.tight ? 12px : 16px;
+                            Heading {
+                                text: root.t("install_title");
+                                font-size: root.tight ? 24px : 27px;
+                            }
+                            Lead { text: root.t("optional_models"); }
+                            VerticalLayout {
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    FieldLabel { text: root.t("app_folder"); }
+                                    Info { subject: root.t("folder"); detail: root.t("folder_tip"); }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    LineEdit {
+                                        text <=> root.folder;
+                                        description: root.t("folder");
+                                        edited(value) => { root.folder-edited(value); }
+                                    }
+                                    FolderButton {
+                                        description: root.t("browse");
+                                        clicked => { root.browse(); }
+                                    }
+                                }
+                            }
+                            VerticalLayout {
+                                spacing: 6px;
+                                FieldLabel { text: root.t("data_label"); }
+                                ReadOnlyPathField { value: root.data-path; }
+                            }
+                            CheckBox {
+                                text: root.t("shortcut");
+                                checked <=> root.desktop;
+                            }
+                            if root.error != "": AmberCard {
+                                heading: root.t("failed");
+                                body: root.error;
+                            }
                         }
-                        Heading { text: root.t("installed"); }
-                        if root.incomplete: HorizontalLayout { spacing: 6px;
-                            Notice { text: root.t("incomplete"); }
-                            Info { subject: "TTS"; detail: root.t("retry_tip"); }
-                            Rectangle { horizontal-stretch: 1; }
+
+                        // G3 · Installing / Updating / Repairing / Uninstalling
+                        if root.page == 4: VerticalLayout {
+                            vertical-stretch: 0;
+                            spacing: root.tight ? 14px : 20px;
+                            Heading {
+                                text: root.uninstalling
+                                    ? root.t("uninstalling_app")
+                                    : root.upgrading
+                                        ? root.t("checking_update")
+                                        : root.maintaining
+                                            ? root.t("repairing_app")
+                                            : root.t("installing");
+                                font-size: root.tight ? 24px : 27px;
+                            }
+                            Lead {
+                                text: root.uninstalling
+                                    ? root.t("uninstalling_note")
+                                    : root.t("installing_note");
+                            }
+                            VerticalLayout {
+                                spacing: 10px;
+                                Rectangle {
+                                    height: 9px;
+                                    border-radius: 5px;
+                                    background: #eae6f5;
+                                    clip: true;
+                                    ProgressIndicator {
+                                        height: 9px;
+                                        indeterminate: true;
+                                    }
+                                }
+                                Text {
+                                    text: root.uninstalling ? root.t("uninstalling_app") : root.t("no_models");
+                                    color: Sk.ink;
+                                    font-size: 14.5px;
+                                    font-weight: 700;
+                                    wrap: word-wrap;
+                                }
+                            }
                         }
-                        CheckBox { text: root.t("open"); checked <=> root.launch; }
+
+                        // G4 · Installed / Updated / Repaired
+                        if root.page == 5: VerticalLayout {
+                            vertical-stretch: 0;
+                            spacing: root.tight ? 14px : 18px;
+                            Heading {
+                                text: root.upgrading
+                                    ? root.t("updated_title")
+                                    : root.maintaining
+                                        ? root.t("repaired_title")
+                                        : root.t("installed");
+                                font-size: root.tight ? 24px : 27px;
+                            }
+                            Lead { text: root.t("installed_note"); }
+                            HorizontalLayout {
+                                Action {
+                                    label: root.t("audio_settings");
+                                    clicked => { root.manage("audio"); }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            Detail { text: root.t("offline_single_note"); }
+                            if root.incomplete: AmberCard {
+                                heading: root.t("incomplete");
+                                body: root.t("retry_tip");
+                            }
+                            if root.error != "": AmberCard {
+                                heading: root.t("failed");
+                                body: root.error;
+                            }
+                        }
+
+                        // G7 · Interrupted / Blocked / Downgrade / Invalid version
+                        if root.page == 6: VerticalLayout {
+                            vertical-stretch: 0;
+                            spacing: root.tight ? 14px : 18px;
+                            Heading {
+                                text: root.t(root.uninstalling ? "uninstall_interrupted" : "interrupted_title");
+                                font-size: root.tight ? 24px : 27px;
+                            }
+                            Lead {
+                                text: root.error != "" ? root.error : root.t("failed");
+                            }
+                            AmberCard {
+                                heading: root.t("interrupted_heading");
+                                body: root.t("interrupted_kept");
+                            }
+                        }
+
+                        // G5 · Update Noveloud
+                        if root.page == 7: VerticalLayout {
+                            vertical-stretch: 0;
+                            spacing: root.tight ? 10px : 14px;
+                            Heading {
+                                text: root.t("update_title");
+                                font-size: root.tight ? 24px : 27px;
+                            }
+                            Lead {
+                                text: root.update-summary != "" ? root.update-summary : root.t("keep_data");
+                            }
+                            VerticalLayout {
+                                spacing: 6px;
+                                FieldLabel { text: root.t("app_folder"); }
+                                ReadOnlyPathField { value: root.folder; }
+                            }
+                            VerticalLayout {
+                                spacing: 6px;
+                                FieldLabel { text: root.t("data_label"); }
+                                ReadOnlyPathField { value: root.data-path; }
+                            }
+                            Rectangle {
+                                background: white;
+                                border-width: 1px;
+                                border-color: #dedbe9;
+                                border-radius: 8px;
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 8px;
+                                    if root.checking: Detail { text: root.t("checking"); }
+                                    if !root.checking && !root.scan-failed: KeyValue {
+                                        label: root.t("model_count");
+                                        value: root.installed-models;
+                                        value-color: #116345;
+                                    }
+                                    if !root.checking: KeyValue {
+                                        label: root.t("voice_count");
+                                        value: "" + root.voice-count;
+                                    }
+                                }
+                            }
+                            CheckBox {
+                                text: root.t("keep_shortcuts_lang");
+                                checked <=> root.keep-existing;
+                            }
+                            if root.scan-failed: AmberCard { body: root.t("check_failed"); }
+                            if root.error != "": AmberCard {
+                                heading: root.t("failed");
+                                body: root.error;
+                            }
+                        }
+
+                        // G6 · Maintain Noveloud
+                        if root.page == 8: VerticalLayout {
+                            vertical-stretch: 0;
+                            spacing: root.tight ? 12px : 14px;
+                            Heading {
+                                text: root.t("maintenance_title");
+                                font-size: root.tight ? 24px : 27px;
+                            }
+                            Lead {
+                                text: root.maintenance-summary != "" ? root.maintenance-summary : root.t("keep_data");
+                            }
+                            VerticalLayout {
+                                spacing: 10px;
+                                WideButton {
+                                    label: root.t("repair_files");
+                                    clicked => { root.manage("repair"); }
+                                }
+                                WideButton {
+                                    label: root.t("uninstall_app");
+                                    clicked => { root.manage("remove"); }
+                                }
+                            }
+                            Rectangle {
+                                background: white;
+                                border-width: 1px;
+                                border-color: #dedbe9;
+                                border-radius: 8px;
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 8px;
+                                    if root.checking: Detail { text: root.t("checking"); }
+                                    if !root.checking && !root.scan-failed: KeyValue {
+                                        label: root.t("model_count");
+                                        value: root.installed-models;
+                                        value-color: #116345;
+                                    }
+                                    if !root.checking: KeyValue {
+                                        label: root.t("voice_count");
+                                        value: "" + root.voice-count;
+                                    }
+                                }
+                            }
+                            Detail { text: root.t("repair_keeps_data"); }
+                            if root.scan-failed: AmberCard { body: root.t("check_failed"); }
+                            if root.error != "": AmberCard {
+                                heading: root.t("failed");
+                                body: root.error;
+                            }
+                        }
+
+                        // Existing marked data reuse (10) / Separate library confirmation (11)
+                        if root.page == 10 || root.page == 11: VerticalLayout {
+                            vertical-stretch: 0;
+                            spacing: root.tight ? 10px : 14px;
+                            Heading {
+                                text: root.t("reuse_title");
+                                font-size: root.tight ? 24px : 27px;
+                            }
+                            Lead { text: root.t(root.page == 10 ? "keep_data" : "new_data"); }
+                            Rectangle {
+                                background: white;
+                                border-width: 1px;
+                                border-color: #dedbe9;
+                                border-radius: 8px;
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 10px;
+                                    if root.page == 11: Text {
+                                        text: root.saved-data;
+                                        wrap: char-wrap;
+                                        color: Sk.ink;
+                                        font-size: 14px;
+                                        font-weight: 700;
+                                    }
+                                    if root.page == 11: Rectangle { height: 1px; background: #dedbe9; }
+                                    Detail { text: root.t("data_label"); }
+                                    Text {
+                                        text: root.data-path;
+                                        wrap: char-wrap;
+                                        color: #5031cb;
+                                        font-size: 14px;
+                                        font-weight: 700;
+                                    }
+                                    if root.page == 10: Rectangle { height: 1px; background: #dedbe9; }
+                                    if root.page == 10 && root.checking: Detail { text: root.t("checking"); }
+                                    if root.page == 10 && !root.checking && !root.scan-failed: KeyValue {
+                                        label: root.t("model_count");
+                                        value: root.installed-models;
+                                        value-color: #116345;
+                                    }
+                                    if root.page == 10 && !root.checking: KeyValue {
+                                        label: root.t("voice_count");
+                                        value: "" + root.voice-count;
+                                    }
+                                }
+                            }
+                            if root.page == 10: Detail { text: root.t("no_models"); }
+                            if root.page == 11: AmberCard { body: root.t("move_warning"); }
+                            if root.page == 10 && root.scan-failed: AmberCard { body: root.t("check_failed"); }
+                        }
+
+                        // G8 · Uninstall confirmation
+                        if root.page == 12: VerticalLayout {
+                            vertical-stretch: 0;
+                            spacing: root.tight ? 12px : 16px;
+                            Heading {
+                                text: root.t("uninstall_confirm_title");
+                                font-size: root.tight ? 24px : 27px;
+                            }
+                            Lead { text: root.t("uninstall_subtitle"); }
+                            CheckBox {
+                                text: root.t("keep_all_data");
+                                checked <=> root.keep-data-on-uninstall;
+                            }
+                            if root.data-path != "": ReadOnlyPathField {
+                                value: root.data-path;
+                                show-icon: false;
+                            }
+                            Detail { text: root.t("exported_outside_note"); }
+                            if !root.keep-data-on-uninstall: AmberCard {
+                                body: root.t("remove_models_wizard_note");
+                            }
+                            if root.error != "": AmberCard {
+                                heading: root.t("failed");
+                                body: root.error;
+                            }
+                        }
+
+                        // G9 · Uninstalled
+                        if root.page == 13: VerticalLayout {
+                            vertical-stretch: 0;
+                            spacing: root.tight ? 14px : 18px;
+                            Heading {
+                                text: root.t("uninstalled_title");
+                                font-size: root.tight ? 24px : 27px;
+                            }
+                            Lead {
+                                text: root.uninstalled-summary != "" ? root.uninstalled-summary : root.t("keep_data");
+                            }
+                        }
+
+                        Rectangle { vertical-stretch: 1; }
                     }
-                    Rectangle { vertical-stretch: 1; }
                 }
             }
-            if root.page == 2 || root.page == 3: HorizontalLayout { height: 40px; padding-left: root.pad; padding-right: root.pad; spacing: 6px;
-                Label { text: root.t("download"); }
-                Info { subject: root.t("download"); detail: root.t("download_tip"); }
-                Rectangle { horizontal-stretch: 1; }
-                Text { text: root.total; font-size: 16px; color: Sk.violet; font-weight: 700; vertical-alignment: center; }
-            }
-            if root.error != "": Rectangle {
-                background: #fff3f1; height: problem.preferred-height + 16px;
-                problem := Text { x: root.pad; width: parent.width - 2 * root.pad; text: root.error; wrap: word-wrap; color: #9a3029; font-size: 14px; vertical-alignment: center; }
-            }
-            if root.page != 4 || root.waiting-tts: Rectangle {
-                height: 72px; background: #f6f5fb;
+        }
+
+        // Bottom action footer
+        Rectangle {
+            height: 76px;
+            background: white;
+            VerticalLayout {
+                Rectangle { height: 1px; background: #dedbe9; }
                 HorizontalLayout {
-                    padding-left: root.pad; padding-right: root.pad; padding-top: 14px; padding-bottom: 16px; spacing: 12px;
-                    if root.page != 5: Action {
-                        width: root.page == 6 ? 178px : 114px;
-                        enabled: !root.stopping;
-                        label: root.t(root.page == 6 ? "defer" : root.page >= 7 && root.page <= 9 ? "close" : "cancel");
+                    vertical-stretch: 1;
+                    padding-left: root.compact ? 20px : 28px;
+                    padding-right: root.compact ? 20px : 28px;
+                    padding-top: 15px;
+                    padding-bottom: 15px;
+                    spacing: 12px;
+                    Text {
+                        text: root.page == 13 ? root.t("uninstalled_done") : "Noveloud · Windows 64-bit";
+                        color: Sk.muted;
+                        font-size: 14px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        overflow: elide;
+                    }
+                    if root.page == 1 || root.page == 10 || root.page == 11 || (root.page == 6 && root.can-retry): Action {
+                        label: root.t(root.page == 10 || root.page == 11 ? "elsewhere" : "back");
+                        clicked => { root.back(); }
+                    }
+                    if root.page == 12: Action {
+                        label: root.t("cancel");
+                        clicked => { root.back(); }
+                    }
+                    if root.page == 5 || root.page == 7 || root.page == 8: Action {
+                        label: root.t("close");
                         clicked => { root.cancel(); }
                     }
-                    Rectangle { horizontal-stretch: 1; }
-                    if root.step: Action { width: 96px; label: root.t("back"); clicked => { root.back(); } }
-                    if root.page != 4 && root.page != 9: Action {
-                        width: root.page >= 7 ? min(320px, root.width - 225px) : root.page == 6 ? 180px : 144px; primary: true;
-                        label: root.t(root.page == 7 ? "update_now" : root.page == 8 ? "open_app" : root.page == 10 ? "reuse" : root.page == 11 ? "separate" : root.page == 6 ? "retry" : root.page == 5 ? "finish" : root.page == 3 ? (root.upgrading ? "update_now" : root.maintaining ? "repair_app" : "install") : "next");
+                    if root.page == 0: Action {
+                        primary: true;
+                        label: root.t("next");
                         description: self.label;
                         enabled: root.language >= 0 && root.language < root.languages.length;
                         clicked => { root.next(); }
+                    }
+                    if root.page == 1: Action {
+                        primary: true;
+                        label: root.t("install");
+                        description: self.label;
+                        clicked => { root.next(); }
+                    }
+                    if root.page == 5 || root.page == 8: Action {
+                        primary: true;
+                        label: root.t("open_app");
+                        description: self.label;
+                        clicked => { root.next(); }
+                    }
+                    if root.page == 6 && root.can-retry: Action {
+                        primary: true;
+                        label: root.t("retry");
+                        description: self.label;
+                        clicked => { root.next(); }
+                    }
+                    if root.page == 6 && !root.can-retry: Action {
+                        primary: true;
+                        label: root.t("close");
+                        description: self.label;
+                        clicked => { root.cancel(); }
+                    }
+                    if root.page == 7: Action {
+                        primary: true;
+                        label: root.t("update_action");
+                        description: self.label;
+                        clicked => { root.next(); }
+                    }
+                    if root.page == 10: Action {
+                        primary: true;
+                        label: root.t("reuse");
+                        description: self.label;
+                        clicked => { root.next(); }
+                    }
+                    if root.page == 11: Action {
+                        primary: true;
+                        label: root.t("separate");
+                        description: self.label;
+                        clicked => { root.next(); }
+                    }
+                    if root.page == 12: DangerButton {
+                        label: root.t("uninstall_action");
+                        clicked => { root.next(); }
+                    }
+                    if root.page == 13: Action {
+                        primary: true;
+                        label: root.t("close");
+                        description: self.label;
+                        clicked => { root.cancel(); }
                     }
                 }
             }
         }
     }
+
     out property <bool> showing-tip: hints.shown;
     hints := HoverLayer { z: 2100; }
     Effects { z: 2000; }
 }
 
 export component Removal inherits Window {
-    preferred-width: 856px; preferred-height: 600px;
+    preferred-width: 560px; preferred-height: 490px;
     min-width: 560px; min-height: 410px;
     title: "Noveloud · " + root.message("uninstall");
     icon: @image-url("../packaging/art/studio.png");
-    background: white;
+    background: Sk.paper;
     default-font-family: root.locale-font;
     in property <string> locale-font: "Nunito";
     in-out property <bool> reduced <=> Sk.system-reduced;
@@ -342,17 +1008,14 @@ export component Removal inherits Window {
     changed width => { Sk.window-width = root.width; }
     changed height => { Sk.window-height = root.height; }
     changed status => { help.dismiss(); }
-    WizardBody {
+    RemovalPanel {
         compact: root.width < 720px;
-        RemovalPanel {
-            compact: root.width < 720px;
-            has-models: root.has-models;
-            status: root.status;
-            version: root.version;
-            t(key) => { return root.message(key); }
-            commit(models) => { root.commit(models); }
-            close => { root.dismiss(); }
-        }
+        has-models: root.has-models;
+        status: root.status;
+        version: root.version;
+        t(key) => { return root.message(key); }
+        commit(models) => { root.commit(models); }
+        close => { root.dismiss(); }
     }
     help := HoverLayer { z: 2100; }
     Effects { z: 2000; }

@@ -1,4 +1,45 @@
-# Nghiệm thu Noveloud Native 0.1.0-alpha.38
+# Nghiệm thu Noveloud Native 0.1.0-alpha.42
+
+## Bản sửa 42 · Ngày 18/12/2026
+
+- Tái hiện thao tác xóa cuốn cuối bị từ chối sau khi tác vụ đã dừng và cần xử lý. Sau khi sửa, xác nhận xóa loại bỏ cuốn sách, lịch sử tác vụ của riêng sách đó và các checkpoint hàng đợi. Quét lại không làm sách xuất hiện trở lại. Tệp gốc vẫn còn. Thử từ chối khi tác vụ còn chạy và khôi phục hàng đợi khi thao tác tệp bị từ chối.
+- Đã bỏ mục chọn giọng mặc định trong Cài đặt. Thử hai hồ sơ giả tiếng Việt và tiếng Anh, lọc theo vi-VN, en và ja. Trường hợp ja không có kết quả. Kiểm tra EPUB trong lô thay đổi ngôn ngữ và bỏ ID giọng của cuốn trước. Ô giọng của từng sách vẫn cho chọn trong các giọng tương thích.
+- Bộ kiểm thử ứng dụng đạt 136 bài, 0 lỗi, 10 bài bỏ qua theo cấu hình mặc định. Bảy kiểm thử tích hợp liên quan đến giao diện, hàng đợi và ngôn ngữ đều đạt. Chạy riêng 11 bài queue và 9 bài thư viện ứng dụng, tất cả đều đạt. Không dùng sách hoặc cơ sở dữ liệu của bản cài để kiểm thử. Kiểm tra giao diện bằng Slint testing backend và Slint Viewer.
+
+## Bản sửa 41 · Ngày 18/12/2026
+
+Ứng dụng chính đạt 133 bài, 0 lỗi. Có 10 bài bỏ qua theo cấu hình mặc định, gồm kiểm thử thiết bị, model và hành trình trên desktop. Thư viện dùng dữ liệu dev tách biệt. Các tình huống tương tác dùng backend kiểm thử Slint.
+
+- Bấm trực tiếp **Quản lý thư viện giọng** trên màn hình Nhiều giọng trước khi sửa khiến ứng dụng ở lại trang Tạo Audio và chuyển sang trạng thái bận. Sau khi sửa, thư viện mở ngay, nút Quay lại giữ sách và chế độ đọc. Mở qua Cài đặt vẫn quay về mục Audio.
+- Với 33 hồ sơ tổng hợp tại 1360×790, chiều cao nội dung cuộn tăng từ 443 lên 2.750 px. Đã cuộn bằng chuột đến hồ sơ cuối, thử Home và End, dùng End và Enter để chọn đúng giọng thứ 33 trong ô chọn giọng.
+- Kiểm trang Giới thiệu ở 640×420 và 1360×790. Đã bỏ nút Model đã cài, giữ Quản lý model ở Audio.
+- Chạy lại bằng `cargo test --offline --locked -p story-audiobook-native --bin story-audiobook-native -- ui40_tabs_missing long_voice_lists about_has` trong môi trường dev có fixture tham chiếu Python.
+
+## Bản thử 40 · Ngày 17/12/2026
+
+Giao diện và phạm vi bám theo [bản duyệt thiết kế 02](../docs/noveloud-40/README.md). Các mục bên dưới ghi lại bằng chứng thực thi. [Checklist 40](../docs/noveloud-40/03-ke-hoach.md) vẫn phân biệt kiểm tra kỹ thuật và nghiệm thu của người dùng.
+
+| Phạm vi | Kết quả | Giới hạn |
+|---|---|---|
+| Ứng dụng chính | 131 đạt trong mỗi cấu hình. Release bỏ qua 9 bài. Debug bỏ qua 10 bài sau khi bổ sung tình huống phân vai có model. Lượt kiểm 10 tình huống UI có thử nhập EPUB 19 MB. Có 64 ảnh, gồm Tạo Audio và Thư viện ở 14 ngôn ngữ. | Slint testing backend và ảnh render. Chưa thử thủ công mọi trạng thái, Narrator, IME thật và DPI vật lý. |
+| Hàng đợi và cài đặt | 19 đạt, gồm khóa phiên, lưu thay đổi phân vai, checkpoint, tạm dừng khi thoát và ngăn tự gửi lại. | Chưa đo mức sử dụng RAM khi tổng hợp hai sách dài cùng lúc. |
+| Workspace ngoài ứng dụng chính | 263 đạt, 21 bỏ qua theo mặc định. Chạy lại riêng 15 bài đạt, gồm SQLite đầy, WAL, khóa tệp, backup, khôi phục, dữ liệu cũ và dùng lại OmniVoice. | Còn 6 bài phụ thuộc môi trường hoặc trình trợ giúp. |
+| Âm thanh | Lượt cuối dùng hồ sơ tạm tạo từ mẫu xem trước trong dev. FFprobe và giải mã kiểm tra M4B 5,28 giây có hai chương và hai MP3 đánh số. Đã thử lưu hàng đợi qua lần mở lại. | Hai bài kiểm mất 316,53 giây trên OmniVoice CPU khi máy có tải biên dịch. Chưa đo máy nhàn rỗi và GPU. |
+| Phân vai | Chạy riêng với hai hồ sơ dev và máy chủ giả. Hai chương đổi từ ngôi thứ ba sang ngôi thứ nhất. Năm yêu cầu gồm khảo sát, phân tích hai chương và hai lần chọn giọng. Kiểm thiếu vai chính, khóa giọng, bổ sung và cấu hình xuất. | Chưa nghe kết quả nhiều giọng hoặc đối chiếu phân vai trên toàn cuốn. |
+| Khôi phục | Hai bài chuyển dữ liệu đạt với thư viện tổng hợp, schema v8/v11/v12, sửa tay và trạng thái chưa rõ kết quả. Thử hủy khi công bố và khôi phục dữ liệu 330.000 ký tự. | Chưa nâng cấp trên bản sao máy người dùng. |
+| Dịch trực tiếp | 10 kiểm thử Rust và 3 kiểm thử tích hợp Slint trong nhóm ứng dụng. Có chương 128, ảnh, thuật ngữ khóa, gộp và bỏ đoạn, sửa tay, xuất lại, gián đoạn, lỗi HTTP và phản hồi chưa rõ. | EPUB tổng hợp và máy chủ loopback. Không dùng dịch vụ trả phí. Chưa đánh giá chất lượng dịch và phân vai trên sách thật. |
+| Cài đặt và gỡ | Kiểm fixture Inno, cài app-only, chế độ im lặng, shortcut, đường dẫn, sửa chữa, hủy, giữ dữ liệu và ngăn gỡ sai thư mục. 70 kiểm tra đóng gói, 65 kiểm tra cập nhật portable và 13 kiểm tra Setup đạt. | Chưa thử nâng cấp cài đặt trên Windows sạch. Gói nội bộ chưa ký, chưa duyệt phát hành công khai. |
+
+### Tái hiện trong môi trường riêng
+
+Windows 11 x64, Rust GNU 1.100.1, Slint 1.19.1, FFmpeg 8.0. Cây đóng gói không chứa cấu hình Cargo của dev. SHA-256 của danh sách 388 tệp mã, kiểm thử và đóng gói là `ac49411fff25231285f66b768d0c5e1fd4d69d1ac218d06bdad6869ddd511b15`. Danh sách dùng UTF-8, mỗi dòng gồm SHA-256, hai dấu cách, đường dẫn tương đối dạng POSIX và LF, sắp xếp theo đường dẫn. Sau khi biên dịch, hai tệp kiểm thử được cập nhật, dòng trống trong `studio.slint` và kiểu xuống dòng trong `setup-locales.json` được chuẩn hóa. Nội dung JSON và mã Slint sau khi loại khoảng trắng vẫn khớp. Bản kê `source.sha256` đi cùng gói nội bộ ghi nhận cây đã chuẩn hóa.
+
+- Trong môi trường dev, chạy `Build-Dev.cmd test` rồi `Build-Dev.cmd`. Kiểm cửa sổ mở, phản hồi và thoát mã 0 qua `Noveloud-Dev.cmd`.
+- Dùng fixture tham chiếu Python biệt lập cho `cargo test --offline --locked --workspace --no-fail-fast`. Các lượt đo chia riêng crate ứng dụng, thư viện, queue, migration và phần workspace còn lại. Tạo thư viện thử bằng `tools/make_demo.py` và đặt `READER_DEMO` khi chạy các bài storage cần dữ liệu mẫu.
+- Với OmniVoice CPU trong dev, chạy riêng `queue_epub` và `ensemble_local_profiles` trên binary kiểm thử ứng dụng với `--include-ignored --test-threads=1`. Không cộng các lượt chạy lại vào kết quả mặc định.
+- Dùng `packaging/Verify-Packages.ps1 -PackageDirectory target/packaging/m6-internal-40` để kiểm bản sao đã bàn giao. Kết quả nằm ở `verification.log` trong cùng thư mục. ZIP có 725 mục. Năm EXE có phiên bản Windows 0.1.0.40. Có 49 trong 414 gói phụ thuộc cần xét giấy phép trước khi phân phối ra ngoài.
+
+## Bản 39 và các mốc trước
 
 **Quyết định hiện tại** · Dùng bản Windows x64 để thử nội bộ trên dữ liệu riêng. Chưa phát hành công khai.
 
@@ -32,6 +73,16 @@
 2. Chốt [manifest và nguồn runtime](crates/runtime/MANIFEST_AND_LICENSING_GAPS.md) cho Python x64, wheel CPU/CUDA, worker và FFmpeg/FFprobe. Tệp model khớp chưa xác nhận toàn bộ môi trường chạy. Studio đã bật cửa sổ cài model CPU. Cần rà soát nguồn tải phụ thuộc, cấp phép và thử trên máy sạch trước khi phát hành.
 3. Ký EXE, adapter, bộ cài và metadata cập nhật. Thử cài, sửa, nâng, hạ, gỡ, khóa khi ứng dụng chạy và quay lui trên máy Windows sạch. Bản thử cập nhật chỉ phục hồi thư mục ứng dụng. Thư viện và nhật ký cần bản sao riêng.
 4. Trên bản sao có quyền thử nghiệm, đối chiếu hai chiều ID, bản sửa, phân vai, công việc đã trả phí, audio, token và API chưa rõ kết quả. Không dùng bản sao lưu cũ để gửi lại nếu chưa đối soát công việc phát sinh sau đó.
+
+## Xưởng sách · 0.1.0-alpha.39
+
+Áp dụng trang Figma 69:2597 cho Studio, quản lý giọng, Setup và trình gỡ. Dùng dữ liệu thực của phiên làm việc cho tên sách, số chương, trạng thái giọng và dự toán. Màn hình hẹp thu gọn thanh điều hướng. Công cụ giọng và các lệnh biên tập vẫn có thể mở khi cần. Trình xuất nhanh xử lý toàn sách. Để giới hạn chương hoặc tập, chọn phạm vi trong Studio.
+
+- Bộ kiểm thử ứng dụng ở cấu hình release đạt 103 bài. Trong 8 bài được đánh dấu chạy riêng, bài tạo và tổng hợp bằng OmniVoice CPU đã đạt trên môi trường dev. Bảy bài còn lại cần tải model, eSpeak, VieNeu, CUDA hoặc phiên desktop với thư viện thử. Không gửi yêu cầu trả phí.
+- Thư viện thử gồm các trường hợp 0, 1 và 100 sách. Kiểm tra chọn ngôn ngữ giao diện, tìm kiếm, khôi phục vị trí nghe, sửa vai đã đổi tên, lưu bản dịch, chọn tệp và xác nhận chi phí. Kiểm tra 14 ngôn ngữ trên phần mềm kết xuất của Slint. Kiểm tra cả điều kiện ngăn gửi khi chưa xác nhận và bấm hai lần.
+- Kiểm tra bộ nhập đạt 13 bài. Bỏ qua OCR Windows riêng và mẫu MOBI ngoài dự án. Bổ sung kiểm tra khai báo NCX công khai của EPUB 2 và từ chối DTD khác hoặc khai báo thực thể. Bài `drop_book_choose_read_and_reopen` dùng biến READER_EPUB_FIXTURE để kiểm tra một bản sao EPUB qua sự kiện thả tệp, chọn đọc và mở lại thư viện. Khi không đặt biến, bài dùng TXT tổng hợp. Chưa thử kéo chuột thật từ Explorer.
+- Setup đạt 12 bài mặc định và 1 bài kiểm tra OmniVoice ngoại tuyến. Kịch bản Slint và Inno dùng thư mục tạm, bộ ghi tham số và khóa đăng ký thử riêng. Kiểm tra cài không kèm model, chọn nhiều bộ giọng, ngắt, thử lại, hủy, quay lại bước chọn khi gỡ, giữ dữ liệu và từ chối tệp trợ giúp sai mã băm.
+- Chưa nghiệm thu trên Windows sạch, chưa rà soát thủ công từng ảnh trong 84 khung với người dùng. Không dùng bản dev để phân phối. Mốc dưới đây ghi kết quả của bộ cài 38.
 
 ## Setup · m6-internal-38
 

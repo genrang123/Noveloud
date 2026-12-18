@@ -106,6 +106,10 @@ impl Shelf {
             .map(|(i, b)| {
                 let mut c = ShelfItem {
                     title: b.title.clone().into(),
+                    project: b
+                        .project_root()
+                        .map(|p| p.display().to_string().into())
+                        .unwrap_or_default(),
                     author: b.author.as_deref().unwrap_or_default().into(),
                     number: i as i32,
                     run: b.run.to_string().into(),
@@ -314,6 +318,10 @@ pub(super) enum Detail {
 
 pub(super) fn thumbnail(book: &Book) -> Option<image::RgbImage> {
     let bytes = book.cover_bytes().ok()??;
+    thumbnail_bytes(&bytes)
+}
+
+pub(super) fn thumbnail_bytes(bytes: &[u8]) -> Option<image::RgbImage> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -394,9 +402,9 @@ pub fn bind(ui: &Studio) {
                             || search_key(&c.author).contains(&q))
                             && match filter {
                                 1 => c.started,
-                                2 => c.recorded > 0,
-                                3 => c.translated > 0,
-                                4 => c.recorded == 0,
+                                2 => c.audio_output || c.recorded > 0,
+                                3 => c.has_edition || c.translated > 0,
+                                4 => !c.audio_output && c.recorded == 0,
                                 _ => true,
                             }
                     })

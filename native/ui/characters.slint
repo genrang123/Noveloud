@@ -1,8 +1,10 @@
 import { Locale } from "locale.slint";
+import { ScrollView } from "std-widgets.slint";
 import { Sk } from "sakuga.slint";
 import { Action } from "action.slint";
 import { Info, Hint } from "info.slint";
 import { ComboBox, LineEdit, TextEdit, CheckBox } from "controls.slint";
+import { LanguagePicker } from "language-picker.slint";
 
 export struct CharacterCard {
     name: string, aliases: string, gender: int, traits: string, role: string, passages: int, chapter-count: int,
@@ -31,7 +33,10 @@ export component Avatar inherits Rectangle {
 }
 
 component Label inherits Text {
-    color: Sk.line; font-weight: 700; font-size: 14px; vertical-alignment: center;
+    color: Sk.ink;
+    font-weight: 800;
+    font-size: 14px;
+    vertical-alignment: center;
 }
 
 export component Characters inherits FocusScope {
@@ -44,7 +49,12 @@ export component Characters inherits FocusScope {
     in-out property <int> destination: -1;
     in-out property <bool> confirmed;
     private property <bool> valid-target: root.destination >= 0 && root.destination < root.names.length && root.destination != root.index;
-    function cancel-merge(){root.merging=false; root.confirmed=false; root.destination=-1; root.operation("clear-profile-error");}
+    function cancel-merge() {
+        root.merging = false;
+        root.confirmed = false;
+        root.destination = -1;
+        root.operation("clear-profile-error");
+    }
     in property <string> book;
     in property <[string]> names;
     in property <[CharacterCard]> cards;
@@ -55,11 +65,15 @@ export component Characters inherits FocusScope {
     in-out property <string> traits;
     private property <bool> ready: index >= 0 && index < cards.length;
     private property <bool> writable: ready && editable && !busy && !merging;
-    private property <CharacterCard> current: ready ? cards[index] : {name:"", aliases:"", gender:0, traits:"", role:"", passages:0, chapter-count:0};
+    private property <CharacterCard> current: ready ? cards[index] : { name: "", aliases: "", gender: 0, traits: "", role: "", passages: 0, chapter-count: 0 };
     out property <bool> dirty: ready && editable && (name != current.name || gender != current.gender || aliases != current.aliases || traits != current.traits);
-    private property <bool> short: self.height < 520px;
+    private property <bool> short: self.height < 540px;
+    private property <bool> medium-short: self.height < 690px;
+    private property <bool> narrow: self.width < 700px;
+    private property <bool> show-details;
+    changed merging => { body.content-y = 0px; }
     callback operation(string);
-    public function select-person(i:int) {
+    public function select-person(i: int) {
         root.saved = false;
         root.index = i;
         root.name = root.current.name;
@@ -71,120 +85,464 @@ export component Characters inherits FocusScope {
         if root.writable && root.dirty { root.operation("save-person"); }
     }
     key-pressed(event) => {
-        if event.text == Key.Escape && root.merging && !root.busy {root.cancel-merge();return accept;}
+        if event.text == Key.Escape && root.merging && !root.busy { root.cancel-merge(); return accept; }
         if event.text == Key.Escape && !root.dirty && !root.busy { root.operation("close-directory"); return accept; }
         if event.modifiers.control && (event.text == "s" || event.text == "S") { root.save(); return accept; }
         return reject;
     }
-    Rectangle { background: #f6f6fb; }
     Rectangle {
-        width: min(860px, root.width - 36px); height: min(580px, root.height - 28px);
-        background: white; border-color: Sk.line; border-width: 2px; border-radius: 14px;
-        drop-shadow-offset-x: 4px; drop-shadow-offset-y: 5px; drop-shadow-color: Sk.soft;
+        background: Sk.paper;
         VerticalLayout {
-            x: 0px; y: 0px; width: parent.width; height: parent.height;
-            padding: root.short ? 14px : 24px; spacing: root.short ? 7px : 12px;
-            HorizontalLayout { spacing: 10px; height: 38px;
-                Action { width: 100px; enabled: !root.busy && !root.dirty && !root.merging; label: Locale.t("‹ Reader", "‹ Đọc sách"); clicked => {root.operation("close-directory");} }
-                Label { font-size: 21px; text: (Locale.t("Characters", "Nhân vật")) + "  ·  " + root.names.length; }
-                Info { subject: Locale.t("Character profiles", "Hồ sơ nhân vật");
-                    detail: Locale.t("Changes apply to this book version. Saving creates a backup. The previous name becomes an alias. Manual casting keeps the original role key. No text or recordings are regenerated.", "Thay đổi áp dụng cho bản sách này. Khi lưu, ứng dụng tạo bản sao lưu và giữ tên cũ làm bí danh. Phân vai thủ công vẫn dùng khóa vai ban đầu. Văn bản và bản ghi âm được giữ nguyên."); }
-                if root.ready && root.editable && !root.merging: VerticalLayout {
-                    alignment: center; horizontal-stretch: 0;
+            padding: 0px;
+
+            // Dark header
+            Rectangle {
+                height: 55px;
+                background: Sk.rail;
+                HorizontalLayout {
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    spacing: 20px;
+                    Text {
+                        text: "Noveloud";
+                        color: #fff2d5;
+                        font-size: 18px;
+                        font-weight: 800;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: Locale.t("Edit book", "Biên tập");
+                        color: white;
+                        font-size: 14px;
+                        font-weight: 800;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if Locale.names.length > 0: VerticalLayout {
+                        alignment: center;
+                        LanguagePicker { compact: true; dark: true; enabled: !root.busy; }
+                    }
+                    if Locale.names.length == 0: Text {
+                        text: Locale.current == 1 ? "VI" : "EN";
+                        color: #fff2d5;
+                        font-size: 12px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Scrollable workspace
+            body := ScrollView {
+                horizontal-scrollbar-policy: always-off;
+                vertical-stretch: 1;
+                content-height: content.preferred-height;
+                content := VerticalLayout {
+                    width: min(body.visible-width, 740px);
+                    x: (body.visible-width - self.width) / 2;
+                    height: self.preferred-height;
+                    padding-top: root.short ? 12px : root.medium-short ? 14px : 24px;
+                    padding-bottom: root.short ? 12px : root.medium-short ? 14px : 24px;
+                    padding-left: root.narrow ? 20px : 24px;
+                    padding-right: root.narrow ? 20px : 24px;
+                    spacing: root.short ? 12px : root.medium-short ? 14px : 20px;
+
+                    // Screen heading
+                    VerticalLayout {
+                        spacing: root.short ? 5px : 6px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: Locale.t("Edit book", "Biên tập");
+                                color: #5031cb;
+                                font-size: 12px;
+                                font-weight: 700;
+                                letter-spacing: 0.4px;
+                                vertical-alignment: center;
+                            }
+                            if !root.merging: Info {
+                                subject: Locale.t("Character profiles", "Hồ sơ nhân vật");
+                                detail: Locale.t("Changes apply to this book version. Saving creates a backup. The previous name becomes an alias. Manual casting keeps the original role key. No text or recordings are regenerated.", "Thay đổi áp dụng cho bản sách này. Khi lưu, ứng dụng tạo bản sao lưu và giữ tên cũ làm bí danh. Phân vai thủ công vẫn dùng khóa vai ban đầu. Văn bản và bản ghi âm được giữ nguyên.");
+                            }
+                            if root.merging: Info {
+                                subject: Locale.t("Merge characters", "Gộp nhân vật");
+                                detail: Locale.t("The destination keeps its ID, name and cast key. The other name becomes an alias. Speaker, listener and narrator references move together. Conflicting voices block the merge. A backup is created before saving.", "Hồ sơ giữ lại sẽ giữ ID, tên và khóa vai. Tên còn lại trở thành bí danh. Người nói, người nghe và người kể được chuyển cùng nhau. Giọng xung đột sẽ chặn thao tác. Studio sao lưu trước khi gộp.");
+                            }
+                            if !root.merging && root.ready && root.editable: VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: state-pill.preferred-width + 16px;
+                                    height: 22px;
+                                    border-radius: 11px;
+                                    background: root.dirty ? #fef3c7 : #e9f7f2;
+                                    state-pill := Text {
+                                        x: 8px;
+                                        width: parent.width - 16px;
+                                        text: root.dirty ? Locale.t("Draft", "Bản nháp") : Locale.t("Saved", "Đã lưu");
+                                        color: root.dirty ? #92400e : #25644b;
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            if !root.merging && root.names.length > 0: Text {
+                                text: Locale.t("Characters", "Nhân vật") + " · " + root.names.length;
+                                color: Sk.muted;
+                                font-size: 12px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Text {
+                            text: root.merging ? Locale.t("Merge characters", "Gộp nhân vật") : Locale.t("Character profiles", "Hồ sơ nhân vật");
+                            color: Sk.ink;
+                            font-size: root.short ? 28px : root.medium-short ? 32px : 36px;
+                            font-weight: 800;
+                            wrap: word-wrap;
+                        }
+
+                        if root.merging && !root.short: Text {
+                            text: root.book;
+                            color: Sk.muted;
+                            font-size: 16px;
+                            overflow: elide;
+                        }
+
+                        if !root.merging: HorizontalLayout {
+                            spacing: 10px;
+                            if root.ready: VerticalLayout {
+                                alignment: center;
+                                Avatar { slot: root.index; }
+                            }
+                            ComboBox {
+                                label: Locale.t("Character", "Nhân vật");
+                                enabled: !root.busy && !root.dirty;
+                                controlled: true;
+                                model: root.names;
+                                current-index: root.index;
+                                picked(i) => { root.select-person(i); }
+                            }
+                            Action {
+                                enabled: !root.busy && !root.dirty;
+                                label: Locale.t("Reload", "Tải lại");
+                                clicked => { root.operation("directory"); }
+                            }
+                        }
+
+                        if !root.merging && root.ready: HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: root.current.passages + (root.current.passages == 1 ? Locale.t(" passage", " đoạn") : Locale.t(" passages", " đoạn")) + "  ·  " + Locale.t("Chapters", "Chương") + " " + root.current.chapter-count;
+                                color: #5031cb;
+                                font-size: 12.5px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            if root.current.name != root.current.role && root.current.role != "": Text {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                text: "·  " + Locale.t("Cast key · ", "Khóa vai · ") + root.current.role;
+                                color: Sk.muted;
+                                font-size: 12.5px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+
+                    // White form card
                     Rectangle {
-                        width: state-pill.preferred-width + 18px; height: 24px; border-radius: 12px;
-                        background: root.dirty ? #fef3c7 : #e9f7f2;
-                        state-pill := Text {
-                            x: 9px; width: parent.width - 18px;
-                            text: root.dirty ? (Locale.t("Draft", "Bản nháp")) : (Locale.t("Saved", "Đã lưu"));
-                            color: root.dirty ? #92400e : #25644b;
-                            font-size: 12px; font-weight: 700; vertical-alignment: center;
+                        background: white;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: #eceaf4;
+                        VerticalLayout {
+                            padding: root.short ? 16px : root.medium-short ? 18px : 20px;
+                            spacing: root.short ? 10px : 12px;
+
+                            // Normal profile editor (Figma 21)
+                            if !root.merging: VerticalLayout {
+                                spacing: root.short ? 10px : 12px;
+
+                                VerticalLayout {
+                                    spacing: root.short ? 4px : 5px;
+                                    Label { text: Locale.t("Name", "Tên"); }
+                                    LineEdit {
+                                        description: Locale.t("Character name", "Tên nhân vật");
+                                        text <=> root.name;
+                                        enabled: root.writable;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: root.short ? 4px : 5px;
+                                    Label { text: Locale.t("Gender", "Giới tính"); }
+                                    ComboBox {
+                                        label: Locale.t("Gender", "Giới tính");
+                                        current-index <=> root.gender;
+                                        enabled: root.writable;
+                                        model: [
+                                            Locale.t("Unknown", "Chưa rõ"),
+                                            Locale.t("Male", "Nam"),
+                                            Locale.t("Female", "Nữ"),
+                                            Locale.t("Other", "Khác"),
+                                            Locale.t("Nonbinary", "Phi nhị nguyên"),
+                                        ];
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: root.short ? 4px : 5px;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        Label { text: Locale.t("Aliases", "Bí danh"); }
+                                        Info {
+                                            subject: Locale.t("Aliases", "Bí danh");
+                                            detail: Locale.t("Enter one alias per line. A name or alias belonging to a different character cannot be reused.", "Mỗi dòng một bí danh. Không dùng tên hoặc bí danh của nhân vật khác.");
+                                        }
+                                    }
+                                    TextEdit {
+                                        height: 70px;
+                                        description: Locale.t("Aliases", "Bí danh");
+                                        text <=> root.aliases;
+                                        read-only: !root.writable;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                // Traits preview when collapsed, full editable field when expanded
+                                if !root.show-details && root.traits != "": Text {
+                                    text: root.traits;
+                                    color: Sk.muted;
+                                    font-size: 15px;
+                                    wrap: word-wrap;
+                                    max-height: 46px;
+                                    overflow: elide;
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+
+                                    Rectangle { horizontal-stretch: 1; }
+                                    details-toggle := FocusScope {
+                                        width: details-row.preferred-width;
+                                        height: 44px;
+                                        accessible-role: button;
+                                        accessible-label: Locale.t("Traits", "Đặc điểm");
+                                        accessible-expandable: true;
+                                        accessible-expanded: root.show-details;
+                                        accessible-action-default => { root.show-details = !root.show-details; }
+                                        key-pressed(e) => {
+                                            if e.text == " " || e.text == Key.Return {
+                                                root.show-details = !root.show-details;
+                                                return accept;
+                                            }
+                                            return reject;
+                                        }
+                                        Rectangle {
+                                            border-radius: 8px;
+                                            border-width: details-toggle.has-focus ? 2px : 0px;
+                                            border-color: Sk.violet;
+                                            background: details-hit.has-hover ? #f3f0ff : transparent;
+                                            details-row := HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                spacing: 6px;
+                                                Text {
+                                                    text: Locale.t("Traits", "Đặc điểm");
+                                                    color: #5031cb;
+                                                    font-size: 13.5px;
+                                                    font-weight: 700;
+                                                    vertical-alignment: center;
+                                                }
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    Path {
+                                                        width: 11px;
+                                                        height: 7px;
+                                                        viewbox-width: 12;
+                                                        viewbox-height: 7;
+                                                        commands: root.show-details ? "M1 6 L6 1 L11 6" : "M1 1 L6 6 L11 1";
+                                                        stroke: #5031cb;
+                                                        stroke-width: 1.8px;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        details-hit := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                details-toggle.focus();
+                                                root.show-details = !root.show-details;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if root.show-details: VerticalLayout {
+                                    spacing: 10px;
+                                    Rectangle { height: 1px; background: #dedbe9; }
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        Label { text: Locale.t("Traits", "Đặc điểm"); }
+                                        TextEdit {
+                                            height: 82px;
+                                            description: Locale.t("Traits", "Đặc điểm");
+                                            text <=> root.traits;
+                                            read-only: !root.writable;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Merge mode (Figma 24)
+                            if root.merging: VerticalLayout {
+                                spacing: root.short ? 6px : 14px;
+
+                                VerticalLayout {
+                                    spacing: root.short ? 4px : 6px;
+                                    Label {
+                                        text: Locale.t("From · ", "Gộp từ · ") + root.current.passages + (root.current.passages == 1 ? Locale.t(" passage", " đoạn") : Locale.t(" passages", " đoạn"));
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        if root.ready: VerticalLayout {
+                                            alignment: center;
+                                            Avatar { slot: root.index; }
+                                        }
+                                        ComboBox {
+                                            label: Locale.t("Character", "Nhân vật");
+                                            model: root.names;
+                                            enabled: !root.busy;
+                                            controlled: true;
+                                            current-index: root.index;
+                                            picked(i) => {
+                                                root.select-person(i);
+                                                root.confirmed = false;
+                                                root.operation("clear-profile-error");
+                                            }
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: root.short ? 4px : 6px;
+                                    Label { text: Locale.t("Keep profile", "Giữ hồ sơ"); }
+                                    ComboBox {
+                                        label: Locale.t("Merge destination", "Nhân vật giữ lại");
+                                        model: root.names;
+                                        enabled: !root.busy;
+                                        controlled: true;
+                                        current-index: root.destination;
+                                        picked(i) => {
+                                            root.destination = i;
+                                            root.confirmed = false;
+                                            root.operation("clear-profile-error");
+                                        }
+                                    }
+                                }
+
+                                CheckBox {
+                                    text: Locale.t("Confirm permanent merge", "Xác nhận gộp vĩnh viễn");
+                                    checked <=> root.confirmed;
+                                    enabled: !root.busy && root.valid-target;
+                                }
+
+                                if root.busy || root.failed || (root.destination >= 0 && root.index == root.destination): Text {
+                                    color: root.busy && !root.failed ? #5031cb : #a32145;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    wrap: word-wrap;
+                                    text: root.busy || root.failed ? root.status : Locale.t("Choose two different characters", "Hai nhân vật phải khác nhau");
+                                }
+                            }
                         }
                     }
                 }
-                Text { horizontal-stretch: 1; min-width: 0px; text: root.book; overflow: elide; color: Sk.muted; vertical-alignment: center; horizontal-alignment: right; }
             }
-            Rectangle { height: 1px; background: Sk.border; }
-            if root.merging: VerticalLayout { spacing: root.short ? 8px : 14px;
-                HorizontalLayout { spacing: 6px; height: 28px; alignment: start;
-                    Label { text: Locale.t("Merge characters", "Gộp nhân vật"); font-size: 18px; }
-                    Info { subject: Locale.t("Merge characters", "Gộp nhân vật"); detail: Locale.t("The destination keeps its ID, name and cast key. The other name becomes an alias. Speaker, listener and narrator references move together. Conflicting voices block the merge. A backup is created before saving.", "Hồ sơ giữ lại sẽ giữ ID, tên và khóa vai. Tên còn lại trở thành bí danh. Người nói, người nghe và người kể được chuyển cùng nhau. Giọng xung đột sẽ chặn thao tác. Studio sao lưu trước khi gộp."); }
-                }
-                HorizontalLayout { spacing: 10px; height: 34px;
-                    VerticalLayout { alignment: center; horizontal-stretch: 0; Avatar { slot: root.index; size: 30px; } }
-                    Label { min-width: 0px; horizontal-stretch: 1; text: (Locale.t("From · ", "Gộp từ · ")) + root.current.name + "   ·   " + root.current.passages + (root.current.passages == 1 ? Locale.t(" passage", " đoạn") : Locale.t(" passages", " đoạn")); overflow: elide; }
-                }
-                Label { text: Locale.t("Keep profile", "Giữ hồ sơ"); }
-                ComboBox { label: Locale.t("Merge destination", "Nhân vật giữ lại"); model: root.names; enabled: !root.busy; controlled: true; current-index: root.destination;
-                    picked(i) => {root.destination=i; root.confirmed=false; root.operation("clear-profile-error");} }
-                CheckBox { text: Locale.t("Confirm permanent merge", "Xác nhận gộp vĩnh viễn"); checked <=> root.confirmed; enabled: !root.busy && root.valid-target; }
-                Text { vertical-stretch: 1; color: #a32145; wrap: word-wrap; overflow: elide; text: root.busy || root.failed ? root.status : root.index==root.destination ? (Locale.t("Choose two different characters", "Hai nhân vật phải khác nhau")) : ""; }
-                HorizontalLayout { height: 38px; spacing: 10px;
-                    Action { enabled: !root.busy; label: Locale.t("Cancel", "Hủy"); clicked => {root.cancel-merge();} }
-                    Action { primary: true; enabled: !root.busy && root.confirmed && root.valid-target; label: Locale.t("Confirm merge", "Xác nhận gộp"); clicked => {root.operation("merge-person");} }
-                }
-            }
-            if !root.merging: HorizontalLayout { spacing: 10px; height: 40px;
-                if root.ready: VerticalLayout { alignment: center; horizontal-stretch: 0; Avatar { slot: root.index; size: 34px; } }
-                ComboBox { label: Locale.t("Character", "Nhân vật"); enabled: !root.busy && !root.dirty;
-                    controlled: true; model: root.names; current-index: root.index; picked(i) => {root.select-person(i);} }
-                if root.ready: VerticalLayout {
-                    alignment: center; horizontal-stretch: 0;
-                    Rectangle {
-                        width: count-pill.preferred-width + 18px; height: 28px; border-radius: 14px;
-                        background: #f2effe; border-width: 1px; border-color: #dfd8fc;
-                        count-pill := Text {
-                            x: 9px; width: parent.width - 18px;
-                            text: root.current.passages + (root.current.passages == 1 ? Locale.t(" passage", " đoạn") : Locale.t(" passages", " đoạn")) + "  ·  " + Locale.t("Chapters","Chương") + "  " + root.current.chapter-count;
-                            color: Sk.violet; font-size: 13px; font-weight: 700; vertical-alignment: center;
+
+            // Footer divider + white action bar
+            Rectangle { height: 1px; background: #dedbe9; }
+            Rectangle {
+                background: white;
+                HorizontalLayout {
+                    padding-left: 24px;
+                    padding-right: 24px;
+                    padding-top: 12px;
+                    padding-bottom: 12px;
+                    spacing: 12px;
+
+                    feedback := Text {
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: root.merging
+                            ? (root.failed ? #a32145 : Sk.muted)
+                            : (root.failed && (root.dirty || !root.ready) ? #a32145 : root.dirty ? #5031cb : Sk.muted);
+                        text: root.merging
+                            ? (root.busy || root.failed ? root.status : Locale.t("This action cannot be undone.", "Hành động này không thể hoàn tác."))
+                            : (root.busy || (root.failed && (root.dirty || !root.ready)) ? root.status
+                                : root.dirty ? Locale.t("Unsaved changes", "Chưa lưu")
+                                : !root.editable ? Locale.t("Read only", "Chỉ đọc")
+                                : root.saved ? Locale.t("Profile saved", "Đã lưu hồ sơ")
+                                : root.book);
+                        over-status := TouchArea { }
+                        Hint { hovered: over-status.has-hover; detail: feedback.text; }
+                    }
+
+                    if !root.merging && root.editable && root.names.length > 1 && !root.dirty: Action {
+                        enabled: root.writable;
+                        label: Locale.t("Merge characters", "Gộp nhân vật") + "…";
+                        clicked => {
+                            root.confirmed = false;
+                            root.destination = -1;
+                            root.merging = true;
+                            root.operation("clear-profile-error");
                         }
                     }
-                }
-                Action { width: 108px; enabled: !root.busy && !root.dirty; label: Locale.t("Reload", "Tải lại"); clicked => { root.operation("directory"); } }
-            }
-            if !root.merging: HorizontalLayout { spacing: 16px; height: root.short ? 68px : 76px;
-                VerticalLayout { spacing: 4px; horizontal-stretch: 1;
-                    HorizontalLayout { spacing: 10px;
-                        Label { text: Locale.t("Name", "Tên"); }
-                        Text { min-width: 0px; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; color: Sk.muted; font-size: 13px;
-                            text: root.current.name == root.current.role ? "" : (Locale.t("Cast key · ", "Khóa vai · ")) + root.current.role; }
+                    if root.merging: Action {
+                        enabled: !root.busy;
+                        label: Locale.t("Cancel", "Hủy");
+                        clicked => { root.cancel-merge(); }
                     }
-                    LineEdit { description: Locale.t("Character name", "Tên nhân vật"); text <=> root.name; enabled: root.writable; }
-                }
-                VerticalLayout { width: 192px; spacing: 4px;
-                    Label { text: Locale.t("Gender", "Giới tính"); }
-                    ComboBox { label: Locale.t("Gender", "Giới tính"); current-index <=> root.gender; enabled: root.writable;
-                        model: [Locale.t("Unknown", "Chưa rõ"), Locale.t("Male", "Nam"), Locale.t("Female", "Nữ"), Locale.t("Other", "Khác"), Locale.t("Nonbinary", "Phi nhị nguyên")]; }
-                }
-            }
-            if !root.merging: HorizontalLayout { spacing: 16px;
-                VerticalLayout { spacing: 5px; width: parent.width * 0.4;
-                    HorizontalLayout { height: 26px; spacing: 6px;
-                        Label { text: Locale.t("Aliases", "Bí danh"); }
-                        Info { subject: Locale.t("Aliases", "Bí danh");
-                            detail: Locale.t("Enter one alias per line. A name or alias belonging to a different character cannot be reused.", "Mỗi dòng một bí danh. Không dùng tên hoặc bí danh của nhân vật khác."); }
-                        Rectangle { horizontal-stretch: 1; }
+                    if root.merging: Action {
+                        primary: true;
+                        enabled: !root.busy && root.confirmed && root.valid-target;
+                        label: Locale.t("Confirm merge", "Xác nhận gộp");
+                        clicked => { root.operation("merge-person"); }
                     }
-                    TextEdit { description: Locale.t("Aliases", "Bí danh"); text <=> root.aliases; read-only: !root.writable; wrap: word-wrap; }
+
+                    if !root.merging: Action {
+                        enabled: !root.busy;
+                        label: root.dirty ? Locale.t("Discard", "Bỏ sửa") : Locale.t("Back", "Quay lại");
+                        description: root.dirty ? Locale.t("Discard", "Bỏ sửa") : Locale.t("‹ Reader", "‹ Đọc sách");
+                        clicked => {
+                            if root.dirty {
+                                root.select-person(root.index);
+                                root.operation("clear-profile-error");
+                            } else {
+                                root.operation("close-directory");
+                            }
+                        }
+                    }
+                    if !root.merging && root.editable: Action {
+                        primary: true;
+                        enabled: root.writable && root.dirty;
+                        label: Locale.t("Save profile", "Lưu hồ sơ");
+                        clicked => { root.save(); }
+                    }
                 }
-                VerticalLayout { spacing: 5px;
-                    Label { height: 26px; text: Locale.t("Traits", "Đặc điểm"); }
-                    TextEdit { description: Locale.t("Traits", "Đặc điểm"); text <=> root.traits; read-only: !root.writable; wrap: word-wrap; }
-                }
-            }
-            if !root.merging: HorizontalLayout { height: 40px; spacing: 10px;
-                if root.editable && root.names.length>1 && !root.dirty: Action { width: 112px; enabled: root.writable; label: Locale.t("Merge…", "Gộp…"); clicked => {root.confirmed=false;root.destination=-1;root.merging=true;root.operation("clear-profile-error");} }
-                feedback := Text { min-width: 0px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide;
-                    color: root.failed ? #a32145 : root.dirty ? Sk.violet : Sk.muted;
-                    text: root.busy || (root.failed && (root.dirty || !root.ready)) ? root.status
-                        : root.dirty ? (Locale.t("Unsaved changes", "Chưa lưu"))
-                        : !root.editable ? (Locale.t("Read only", "Chỉ đọc"))
-                        : root.saved ? (Locale.t("Profile saved", "Đã lưu hồ sơ")) : "";
-                    over-status := TouchArea { }
-                    Hint { hovered: over-status.has-hover; detail: feedback.text; }
-                }
-                if root.editable: Action { width: 108px; enabled: root.dirty && !root.busy; label: Locale.t("Discard", "Bỏ sửa"); clicked => {root.select-person(root.index); root.operation("clear-profile-error");} }
-                if root.editable: Action { width: 135px; primary: true; enabled: root.writable && root.dirty; label: Locale.t("Save profile", "Lưu hồ sơ"); clicked => {root.save();} }
             }
         }
     }

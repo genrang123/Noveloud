@@ -28,6 +28,7 @@ mod ocr;
 mod pdf;
 mod project;
 mod rtf;
+pub mod translated_epub;
 mod txt;
 mod zip;
 

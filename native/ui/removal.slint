@@ -10,7 +10,8 @@ component Scope inherits FocusScope {
     in property <bool> selected;
     callback choose();
     callback move();
-    height: 56px;
+    min-height: 36px;
+    preferred-height: max(36px, caption.preferred-height + 12px);
     accessible-role: radio-button;
     accessible-label: label;
     accessible-description: detail;
@@ -25,28 +26,33 @@ component Scope inherits FocusScope {
         return reject;
     }
     Rectangle {
-        x: 3px; y: 3px; width: parent.width - 3px; height: parent.height - 3px;
-        background: root.selected ? Sk.soft : #eceaf4; border-radius: 10px;
-    }
-    Rectangle {
-        width: parent.width - 3px; height: parent.height - 3px;
-        border-radius: 10px; border-width: root.has-focus || root.selected ? 2px : 1px;
-        border-color: root.has-focus || hit.has-hover ? Sk.violet : root.selected ? Sk.line : Sk.border;
-        background: root.selected ? #f3f0ff : hit.has-hover ? #faf9ff : white;
-        Rectangle {
-            x: 16px; width: 19px; height: 19px; border-radius: 10px;
-            border-width: 2px; border-color: root.selected ? Sk.violet : #9792af;
-            if root.selected: Rectangle { width: 9px; height: 9px; border-radius: 5px; background: Sk.violet; }
-        }
-        Text {
-            x: 48px; width: parent.width - 60px; text: root.label;
-            color: Sk.line; font-weight: 700; font-size: 15px; wrap: word-wrap; vertical-alignment: center;
+        border-radius: 6px;
+        border-width: root.has-focus ? 2px : 0px;
+        border-color: Sk.violet;
+        background: hit.has-hover ? #f4f1fc : transparent;
+        HorizontalLayout {
+            padding-left: 2px; padding-right: 6px; padding-top: 6px; padding-bottom: 6px; spacing: 10px;
+            Rectangle {
+                width: 18px; horizontal-stretch: 0;
+                Rectangle {
+                    y: (parent.height - self.height) / 2;
+                    width: 18px; height: 18px; border-radius: 4px;
+                    background: root.selected ? Sk.violet : white;
+                    border-width: root.selected ? 0px : 1.5px;
+                    border-color: hit.has-hover ? Sk.violet : Sk.muted;
+                    if root.selected: Image { source: @image-url("selected.svg"); width: 16px; height: 16px; }
+                }
+            }
+            caption := Text {
+                horizontal-stretch: 1; min-width: 0px; text: root.label;
+                color: Sk.ink; font-weight: 600; font-size: 14px; wrap: word-wrap; vertical-alignment: center;
+            }
         }
     }
     Hint { hovered: hit.has-hover && !hit.pressed; heading: root.label; detail: root.detail; }
     hit := TouchArea {
         enabled: root.enabled; mouse-cursor: pointer;
-        clicked => { root.focus(); root.choose(); Sk.hit("ticks", root.absolute-position.x + 25px, root.absolute-position.y + 26px, 6px); }
+        clicked => { root.focus(); root.choose(); Sk.hit("ticks", root.absolute-position.x + 12px, root.absolute-position.y + root.height / 2, 6px); }
     }
 }
 
@@ -65,37 +71,51 @@ export component RemovalPanel inherits Rectangle {
     private property <bool> consent;
     private property <bool> choosing: status == "";
     private property <bool> running: status == "working";
-    private property <length> pad: self.compact || self.height < 520px ? 19px : 32px;
+    private property <bool> tight: self.height < 460px;
+    private property <length> pad: self.compact ? 24px : 36px;
     pure callback t(string) -> string;
     private property <string> only-label: t("only");
     private property <string> both-label: t("both");
     private property <string> warning: t("consent");
     private property <string> remove-tip: t(has-models ? "remove_tip" : "missing");
     private property <string> heading: t(choosing ? (review ? "confirm" : "uninstall") : running ? "working" : status == "done" || status == "partial" ? "done" : "failed");
+    background: Sk.paper;
     VerticalLayout {
-        if root.compact: Rectangle {
-            height: 46px; background: Sk.rail;
-            Text { x: root.pad; text: "Noveloud"; font-size: 18px; font-weight: 700; color: white; vertical-alignment: center; }
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        Rectangle {
+            height: 52px; background: Sk.rail;
+            HorizontalLayout {
+                padding-left: 24px; padding-right: 24px; spacing: 20px;
+                Text { text: "Noveloud"; font-family: "Nunito"; font-size: 18px; font-weight: 800; color: #fff2d5; vertical-alignment: center; }
+                Text { text: root.t("uninstall"); font-size: 14px; font-weight: 800; color: white; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                if root.version != "": Text { text: root.version; font-family: "IBM Plex Mono"; font-size: 12px; color: #c8c2df; vertical-alignment: center; }
+            }
         }
         ScrollView {
             horizontal-scrollbar-policy: always-off;
             VerticalLayout {
-                padding-left: root.pad; padding-right: root.pad; padding-top: 8px; padding-bottom: 8px;
-                spacing: root.height < 520px ? 10px : 18px;
-                Rectangle { vertical-stretch: 1; }
-                if root.choosing && !root.compact: Text { text: "Noveloud   /   " + root.version; font-family: "IBM Plex Mono"; color: Sk.violet; font-size: 13px; }
-                if root.status == "done": Rectangle {
-                    width: 56px; height: 56px; border-radius: 28px; background: Sk.violet;
-                    Path { width: 56px; height: 56px; viewbox-width: 56; viewbox-height: 56; commands: "M 15 28 L 24 37 L 41 19"; stroke: white; stroke-width: 4px; }
+                padding-left: root.pad; padding-right: root.pad;
+                padding-top: root.tight ? 18px : 28px; padding-bottom: 18px;
+                spacing: root.tight ? 12px : 16px;
+                Text {
+                    text: root.t("uninstall").to-uppercase();
+                    color: #5031cb; font-size: 12px; font-weight: 700; wrap: word-wrap;
                 }
                 HorizontalLayout {
                     spacing: 10px;
-                    Text { text: root.heading; color: Sk.line; font-weight: 750; font-size: root.compact ? 24px : 28px; wrap: word-wrap; vertical-alignment: center; }
-                    if root.choosing: Info { subject: root.t("kept_title"); detail: root.t("kept") + "\n\n" + root.both-label + "\n" + root.remove-tip; }
-                    Rectangle { horizontal-stretch: 1; }
+                    Text {
+                        text: root.heading; color: Sk.ink; font-weight: 800;
+                        font-size: root.tight ? 26px : 34px; wrap: word-wrap; vertical-alignment: center;
+                        horizontal-stretch: 1; min-width: 0px;
+                    }
+                    if root.choosing: Info {
+                        subject: root.t("kept_title");
+                        detail: root.t("kept") + "\n\n" + root.both-label + "\n" + root.remove-tip;
+                    }
                 }
                 if root.choosing && !root.review: VerticalLayout {
-                    vertical-stretch: 0; spacing: 12px;
+                    vertical-stretch: 0; spacing: root.tight ? 10px : 14px;
+                    Text { text: root.t("kept"); color: Sk.muted; font-size: root.tight ? 14px : 15px; wrap: word-wrap; }
                     only := Scope {
                         label: root.only-label; selected: !root.both;
                         detail: root.t("keep_tip");
@@ -108,37 +128,79 @@ export component RemovalPanel inherits Rectangle {
                         choose => { if root.has-models { root.both = true; } }
                         move => { only.focus(); only.choose(); }
                     }
-                    CheckBox { vertical-stretch: 0; enabled: root.both; checked <=> root.consent; text: root.warning; }
+                    Rectangle {
+                        border-radius: 6px;
+                        background: root.both ? #fff7ed : transparent;
+                        HorizontalLayout {
+                            padding-left: root.both ? 12px : 2px; padding-right: root.both ? 12px : 2px;
+                            padding-top: root.both ? 8px : 2px; padding-bottom: root.both ? 8px : 2px;
+                            CheckBox { enabled: root.both; checked <=> root.consent; text: root.warning; }
+                        }
+                    }
                 }
-                if root.choosing && root.review: Text { text: root.both ? root.both-label : root.only-label; color: Sk.ink; font-weight: 700; font-size: 17px; wrap: word-wrap; }
-                if root.choosing && root.review && root.both: Text { text: root.warning; color: #9a3412; font-weight: 700; font-size: 15px; wrap: word-wrap; }
-                if root.running: ProgressIndicator { indeterminate: true; }
-                if !root.choosing && !root.running && root.status != "done": Text {
-                    color: #9a3412; font-size: 15px; font-weight: 700; wrap: word-wrap;
-                    text: root.t(root.status);
+                if root.choosing && root.review: VerticalLayout {
+                    vertical-stretch: 0; spacing: 14px;
+                    Text { text: root.t("kept"); color: Sk.muted; font-size: root.tight ? 14px : 15px; wrap: word-wrap; }
+                    Rectangle {
+                        border-radius: 6px;
+                        background: root.both ? #fff7ed : white;
+                        VerticalLayout {
+                            padding: 18px; spacing: 10px;
+                            Text {
+                                text: root.both ? root.warning : root.only-label;
+                                color: root.both ? #934c1b : Sk.ink;
+                                font-size: 16px; font-weight: 800; wrap: word-wrap;
+                            }
+                            Text {
+                                text: root.both ? root.both-label + " · " + root.remove-tip : root.t("keep_tip");
+                                color: root.both ? Sk.ink : Sk.muted;
+                                font-size: 14px; font-weight: 600; wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+                if root.running: VerticalLayout {
+                    vertical-stretch: 0; spacing: 14px;
+                    ProgressIndicator { indeterminate: true; }
+                }
+                if !root.choosing && !root.running && root.status != "done": VerticalLayout {
+                    vertical-stretch: 0; spacing: 14px;
+                    Rectangle {
+                        border-radius: 6px; background: #fff7ed;
+                        VerticalLayout {
+                            padding: 18px; spacing: 8px;
+                            Text { text: root.heading; color: #934c1b; font-size: 16px; font-weight: 800; wrap: word-wrap; }
+                            Text { text: root.t(root.status); color: Sk.ink; font-size: 14px; font-weight: 600; wrap: word-wrap; }
+                        }
+                    }
                 }
                 Rectangle { vertical-stretch: 1; }
             }
         }
-        if !root.running: Rectangle {
-            height: 72px; background: #f6f5fb;
-            HorizontalLayout {
-                x: 0px; y: 0px; width: parent.width; height: parent.height;
-                padding-left: root.pad; padding-right: root.pad; padding-top: 14px; padding-bottom: 16px; spacing: 12px;
-                if root.choosing: Action { width: 114px; label: root.t("cancel"); clicked => { root.close(); } }
+        Rectangle {
+            height: 68px; background: white;
+            if !root.running: HorizontalLayout {
+                padding-left: 20px; padding-right: 20px; padding-top: 12px; padding-bottom: 12px; spacing: 12px;
                 Rectangle { horizontal-stretch: 1; }
-                if root.choosing && root.review: Action { width: 96px; label: root.t("back"); clicked => { root.review = false; root.consent = false; } }
                 if root.choosing && !root.review: Action {
-                    width: 144px; primary: true; label: root.t("next");
+                    label: root.t("cancel"); clicked => { root.close(); }
+                }
+                if root.choosing && root.review: Action {
+                    label: root.t("back"); clicked => { root.review = false; root.consent = false; }
+                }
+                if root.choosing && !root.review: Action {
+                    primary: true; label: root.t("next");
                     enabled: !root.both || (root.has-models && root.consent);
                     clicked => { root.review = true; }
                 }
                 if root.choosing && root.review: Action {
-                    width: 166px; primary: true; label: root.t("uninstall");
+                    primary: true; label: root.t("uninstall");
                     enabled: root.ready && (!root.both || (root.has-models && root.consent));
                     clicked => { root.commit(root.both); }
                 }
-                if !root.choosing: Action { width: 144px; primary: true; label: root.t("finish"); clicked => { root.close(); } }
+                if !root.choosing: Action {
+                    primary: true; label: root.t("finish"); clicked => { root.close(); }
+                }
             }
         }
     }

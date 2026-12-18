@@ -1,4 +1,15 @@
 import { Locale } from "locale.slint";
+import { VoiceProfiles, VoiceProfileItem, VoiceEmotionSlot } from "voice-profiles.slint";
+export { VoiceProfileItem, VoiceEmotionSlot }
+import { Ensemble, CastMember } from "ensemble.slint";
+export { CastMember, MissingVoiceGroup }
+import { CreateAudio, AudioChapterItem, MissingVoiceGroup } from "create-audio.slint";
+export { AudioChapterItem }
+import { Tasks, TaskRow } from "tasks.slint";
+import { Preferences } from "preferences.slint";
+import { Connections } from "connect.slint";
+import { Translation } from "translate.slint";
+export { TaskRow }
 import { Shelf, Cover, ShelfItem, Navigation } from "shelf.slint";
 export { ShelfItem }
 import { Sk, Effects } from "sakuga.slint";
@@ -14,7 +25,7 @@ import { DirectionEditor, DirectionValues, AddressValues, PauseItem } from "dire
 export { DirectionValues, PauseItem }
 import { Production, TokenEstimate } from "production.slint";
 export { TokenEstimate }
-import { PlaybackBar } from "playback.slint";
+
 
 export { ModelSetup, TtsChoice } from "model-setup.slint";
 
@@ -22,6 +33,7 @@ export struct Passage {
     source: string,
     translation: string,
     speaker: string,
+    role-key: string,
     edited: bool,
     stale: bool,
     editable: bool,
@@ -42,7 +54,7 @@ component CopyText inherits Rectangle {
 }
 
 export component Studio inherits Window {
-    title: "Noveloud  ·  Studio";
+    title: "Noveloud";
     icon: @image-url("../packaging/art/studio.png");
     in-out property <int> panel;
     changed panel => { hints.dismiss(); }
@@ -53,15 +65,14 @@ export component Studio inherits Window {
     in-out property <bool> full-player;
     changed full-player => {root.maximize-player(root.full-player);}
     callback maximize-player(bool);
-    in-out property <int> reader-mode: root.demo ? 2 : 0;
-    in-out property <bool> sepia;
+    in-out property <int> reader-mode: 2;
+    in-out property <bool> sepia: true;
     in-out property <string> shelf-query;
     in-out property <int> shelf-filter;
     in-out property <bool> shelf-list;
     private property <bool> options;
     private property <bool> voice-page;
-    private property <bool> on-shelf: root.panel == 8 || root.panel == 9;
-    private property <bool> mini: root.playable && (root.playing || root.position > 0) && (root.on-shelf || (root.panel > 0 && root.panel <= 4));
+    private property <bool> on-shelf: root.panel == 9;
     out property <bool> readable: root.rows.length > 0 && (!root.compact || !root.library-visible);
     out property <float> read-scroll: clamp(-reader.content-y / max(1px,reader.content-height - reader.visible-height),0,1);
     public function restore-scroll(fraction: float) {
@@ -70,55 +81,99 @@ export component Studio inherits Window {
     callback show-shelf();
     pure callback match-books([ShelfItem],[int],string,int) -> [int];
     out property <[int]> shelf-matches: root.match-books(root.shelf-items,root.shelf-order,root.panel==8 ? "" : root.shelf-query,root.panel==8 ? 0 : root.shelf-filter);
-    public function navigate(i:int) {
-        if root.busy || root.profile-dirty || root.editing {return;}
-        if i == 0 || i == 1 {root.studio-page(i==0 ? 8 : 9);}
-        if i == 2 {root.studio-page(root.books.length == 0 ? 9 : 0);root.show-reader();}
-        if i == 3 {root.studio-page(root.books.length == 0 ? 1 : 2);}
-        if i == 4 {
-            if root.books.length > 0 {root.assign-voices();} else {root.studio-page(3);}
-            root.voice-page=true;
+    in-out property <int> settings-section;
+    in property <int> pending-count;
+    in property <int> recover-count;
+    in-out property <bool> close-prompt;
+    in property <bool> tray-ready;
+    in-out property <bool> remember-close;
+    if root.close-prompt || root.recover-count>0 || root.need-api: Rectangle {
+        z:2010; background:root.need-api ? transparent : #15112c66;
+        TouchArea { clicked=>{if root.need-api {root.need-api=false;}} }
+        Rectangle {width:min(570px,root.width - 32px);height:root.need-api?174px:256px; background:white; border-radius:12px;
+            x:root.need-api?root.width - self.width - 24px:(root.width - self.width)/2;
+            y:root.need-api?root.height - self.height - 90px:(root.height - self.height)/2;
+            drop-shadow-blur:22px;drop-shadow-color:#211b3b35;
+            VerticalLayout {padding:24px;spacing:10px;
+                Text {font-size:21px;color:#211b3b;font-weight:800;wrap:word-wrap;text:root.need-api?Locale.t("Set up an API connection","Chưa thiết lập API"):root.close-prompt?Locale.t("Tasks in progress","Tác vụ đang chạy"):Locale.t("Unfinished tasks","Có tác vụ chưa hoàn thành");}
+                Text {color:#514a69;wrap:word-wrap;text:root.need-api?Locale.t("Your book and current choices will be kept.","Sách và các lựa chọn của bạn sẽ được giữ nguyên."):root.close-prompt?root.progress-text:root.recover-count+" · "+Locale.t("Resume saved progress?","Tiếp tục từ tiến độ đã lưu?");}
+                if root.close-prompt: CheckBox {text:Locale.t("Remember my choice","Ghi nhớ lựa chọn");checked <=> root.remember-close;}
+                HorizontalLayout {height:44px; alignment:end; spacing:10px;
+                    if root.need-api: Action {label:Locale.t("Close","Đóng");clicked=>{root.need-api=false;}}
+                    if root.need-api: Action {primary:true; label:Locale.t("Set up API","Thiết lập API"); clicked=>{root.need-api=false;root.return-page=root.panel;root.navigate(7);}}
+                    if root.close-prompt: Action {label:Locale.t("Back","Quay lại");clicked=>{root.close-prompt=false;}}
+                    if root.close-prompt: Action {label:Locale.t("Pause and quit","Tạm dừng và thoát");clicked=>{root.operation("pause-exit");}}
+                    if root.close-prompt && root.tray-ready: Action {primary:true;label:Locale.t("Run in tray","Chạy dưới khay");clicked=>{root.operation("to-tray");}}
+                    if root.recover-count>0 && !root.close-prompt: Action {label:Locale.t("Later","Để sau");clicked=>{root.operation("queue-defer");}}
+                    if root.recover-count>0 && !root.close-prompt: Action {primary:true;label:Locale.t("Resume","Tiếp tục");clicked=>{root.operation("queue-recover");}}
+                }
+            }
         }
-        if i == 5 {root.studio-page(3);}
+    }
+    in-out property <string> project-title;
+    in-out property <string> project-author;
+    out property <string> confirmed-project: shelf.confirmed-project;
+    in property <string> shelf-error;
+    in-out property <bool> multi;
+    in-out property <bool> creating;
+    in-out property <bool> previewing;
+    in property <image> import-cover;
+    in property <string> import-author;
+    in property <int> import-characters;
+    in-out property <bool> need-api;
+    in-out property <int> return-page;
+    public function navigate(i:int) {
+        if root.profile-dirty || root.editing || root.translation-dirty {return;}
+        if root.busy {
+            if i == 3 {root.panel=11;} else if i == 0 && root.creating {root.panel=1;}
+            else if i==1 {root.panel=9;}
+            return;
+        }
+        if i==0 {root.studio-page(1);}
+        if i==1 {root.studio-page(9);}
+        if i==2 {root.studio-page(4);}
+        if i==3 {root.studio-page(11);}
+        if i == 4 {
+            root.profile-from-audio = root.panel == 1;
+            root.settings-section = 1;
+            root.operation("profile-open");
+        }
+        if i>=5 {root.studio-page(3);root.settings-section=i - 5;}
     }
     Navigation {
         x: 0px; y: 0px; width: root.width; z: 5;
-        visible: !root.editing && !root.full-player && root.panel != 5 && root.panel != 6;
-        page: root.voice-page ? 10 : root.panel; busy: root.busy; has-book: root.books.length>0;
+        visible: !root.editing && root.panel != 5 && root.panel != 6;
+        page: root.panel==13 ? 3 : root.voice-page ? 10 : root.panel; busy: root.busy; has-book: root.books.length>0;
+        pending-count: root.pending-count; settings-section: root.settings-section;
+        narrating: root.import-step >= 2;
         route(i) => {root.navigate(i);}
     }
     shelf := Shelf {
         x: 0px; width: root.width;
         visible: root.on-shelf; enabled: self.visible && !root.busy;
-        y: 54px; height: root.height - 54px - (root.mini ? 54px : 0px);
-        home: root.panel == 8; items: root.shelf-items; current: root.book-index; state: root.library-state;
+        y: 64px; height: root.height - 64px;
+        home: false; items: root.shelf-items; current: root.book-index; state: root.library-state;
+        project-title <=> root.project-title; project-author <=> root.project-author;
+        action-error: root.shelf-error;
         demo: root.demo; native-book: root.native-book; has-characters: root.has-characters;
         matches: root.shelf-matches; query <=> root.shelf-query; filter <=> root.shelf-filter; list <=> root.shelf-list; options <=> root.options;
         select-book(i,more) => {
-            if i != root.book-index && !root.cast-dirty {root.open-book(i);}
             if i != root.book-index && root.cast-dirty {root.assign-voices();return;}
+            if i != root.book-index {root.open-book(i);}
             root.options=more;
-            if !more {root.navigate(2);}
+            if !more {root.operation("project-audio");}
         }
         command(name) => {
-            if name == "import" {root.studio-page(1);}
-            if name == "sample" {root.studio-page(7);}
-            if name == "library" {root.studio-page(9);}
+            if name == "import" {root.navigate(0);}
+            if name == "choose" {root.navigate(0);root.operation("source");}
             if name == "browse" {root.browse();}
             if name == "refresh" {root.refresh();}
             if name == "translate" {root.studio-page(4);root.operation("ai-project");}
-            if name == "audio" {root.open-audio(false);}
-            if name == "cast" {root.navigate(4);}
-            if name == "versions" {root.studio-page(3);root.operation("version-list");}
-            if name == "append" {root.studio-page(3);root.operation("append-demo");}
-        }
-    }
-    if root.mini: Rectangle { x: 0px; width: root.width; y: root.height - 54px; height: 54px; background: #eeeafd;
-        HorizontalLayout { padding: 8px; spacing: 9px;
-            Text { text: root.book-name + "   ·   " + root.chapter-name; font-weight: 700; vertical-alignment: center; overflow: elide; min-width: 0px; color: Sk.ink; horizontal-stretch: 1; }
-            Text { text: root.elapsed + " / " + root.duration; color: Sk.ink; vertical-alignment: center; }
-            Action { width: 105px; primary: true; enabled: !root.busy; label: root.playing ? Locale.t("Pause","Tạm dừng") : Locale.t("Play","Phát"); clicked => {root.toggle();} }
-            Action { width: 130px; enabled: !root.busy; label: Locale.t("Open player","Mở trình phát"); clicked => {root.navigate(2);root.reader-mode=1;} }
+            if name == "audio" {root.operation("project-audio");}
+            if name == "add-voices" {root.operation("project-add-voices");}
+            if name == "edit" {root.studio-page(0);root.show-reader();}
+            if name == "cast" {root.operation("project-cast");}
+            if name == "results" || name == "delete" || name == "rename" {root.operation("project-"+name);}
         }
     }
 
@@ -141,7 +196,7 @@ export component Studio inherits Window {
     in-out property <bool> merging;
     in-out property <bool> merge-confirmed;
     in-out property <int> merge-target: -1;
-    in-out property <int> append-language;
+
     in property <bool> is-dialogue;
     in property <[string]> actor-names;
     in property <[string]> listener-names;
@@ -157,7 +212,7 @@ export component Studio inherits Window {
     in property <[int]> direction-passage-ends;
     in property <[PauseItem]> saved-direction-pauses;
     in-out property <[PauseItem]> direction-pauses;
-    out property <bool> profile-dirty: (root.panel == 5 && directory.dirty) || (root.panel == 6 && director.dirty);
+    out property <bool> profile-dirty: (root.panel==13 && root.profile-unsaved) || (root.panel == 5 && directory.dirty) || (root.panel == 6 && director.dirty);
     public function show-person(i: int) { directory.select-person(i); }
     in property <string> cast-status;
     in property <bool> cast-error;
@@ -276,17 +331,23 @@ export component Studio inherits Window {
     in property <bool> language-detected;
     in property <bool> can-translate-files;
     in property <string> direct-file;
+    in-out property <string> quick-destination;
+    in property <bool> dropping;
+    in-out property <bool> save-source;
+    in property <bool> source-saved;
+    in-out property <int> import-step;
+    in property <bool> audio-cancelled;
+    in-out property <bool> translation-open;
     in property <bool> batch-saved;
     in-out property <int> quick-engine-index;
     in-out property <[string]> quick-labels;
     in-out property <[string]> quick-ids;
     pure callback quick-choices([string], int) -> [string];
     out property <[string]> quick-engines: root.quick-choices(root.engines, root.source-index);
-    changed quick-engines => { root.quick-engine-index = 0; root.quick-voice = ""; root.quick-labels = []; root.quick-ids = []; }
-    changed quick-engine-index => { root.quick-voice = ""; root.quick-labels = []; root.quick-ids = []; }
+    // Only explicit changes reset the voice. Rust also restores per-language defaults.
     in-out property <bool> quick-markup;
     in-out property <bool> quick-audio;
-    in-out property <int> quick-format;
+    in-out property <int> quick-format: 1;
     in-out property <string> quick-voice;
     in-out property <bool> pasting;
     in-out property <string> pasted-text;
@@ -299,14 +360,14 @@ export component Studio inherits Window {
     in property <string> library-path;
     in property <string> summary;
     callback operation(string);
-    function assign-voices() {
+    public function assign-voices() {
         production.focus-casting = true;
         root.open-audio(false);
     }
     function open-audio(merge: bool) {
         root.preview-row = -1;
         root.reuse = merge;
-        root.format-index = merge ? 1 : 0;
+        root.format-index = 1;
         if merge { root.scope-index = 1; }
         root.studio-page(2);
     }
@@ -315,8 +376,11 @@ export component Studio inherits Window {
         root.ai-consent = false; root.retry-label = ""; root.retry-once = false; root.start-mode = 0; root.confirm-rerun = false;
         root.copy-edits = false; root.copy-directions = false;
         root.full-player=false;root.voice-page=false;root.options=false;
-        root.panel = page;
-        if page == 8 || page == 9 {root.show-shelf();shelf.focus();return;}
+        root.translation-open = false;
+        root.panel = page==7 || page==8 ? 1 : page;
+        if page==13 {voice-profiles.focus();return;}
+        if page == 9 {root.show-shelf();shelf.focus();return;}
+        if root.panel==1 {root.show-shelf();return;}
         if page == 0 { shortcuts.focus(); } else if page == 5 { directory.focus(); } else if page == 6 { director.focus(); } else { production.focus(); }
     }
     preferred-width: 1360px;
@@ -448,17 +512,23 @@ export component Studio inherits Window {
         if root.compact { root.library-open = false; }
         shortcuts.focus();
     }
+    private property <bool> reader-tools;
+    private property <bool> voice-tools;
+    private property <bool> bilingual: !root.original && root.show-source;
+    private property <string> current-edition: root.edition-index >= 0 && root.edition-index < root.editions.length ? root.editions[root.edition-index] : "";
+    private property <string> locale-badge: Locale.abbreviation(Locale.current) != "" ? Locale.abbreviation(Locale.current) : (Locale.current == 1 ? "VI" : "EN");
+    private property <string> footer-summary: root.book-name == "" ? "Noveloud" : root.chapter-name != "" && root.chapter-name != root.book-name ? root.book-name + "  ·  " + root.chapter-name : root.book-name;
     help := PopupWindow {
         width: 420px; height: 392px;
         x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
         Rectangle {
-            background: white; border-width: 1px; border-color: #d8d4ed; border-radius: 12px;
+            background: white; border-width: 1px; border-color: #dedbe9; border-radius: 12px;
             VerticalLayout {
                 padding: 20px; spacing: 8px;
                 HorizontalLayout {
-                    Text { text: Locale.t("Keyboard shortcuts", "Phím tắt"); color: #211b3b; font-size: 18px; font-weight: 700; }
+                    Text { text: Locale.t("Keyboard shortcuts", "Phím tắt"); color: Sk.ink; font-size: 18px; font-weight: 800; vertical-alignment: center; }
                     Rectangle { horizontal-stretch: 1; }
-                    Action { width: 68px; label: Locale.t("Close", "Đóng"); clicked => { help.close(); } }
+                    Action { height: 36px; label: Locale.t("Close", "Đóng"); clicked => { help.close(); } }
                 }
                 for item in [
                     { keys: "Ctrl + F", label: Locale.t("Find a chapter", "Tìm chương") },
@@ -469,10 +539,10 @@ export component Studio inherits Window {
                     { keys: "Ctrl + − / + / 0", label: Locale.t("Adjust or reset text size", "Đổi hoặc đặt lại cỡ chữ") },
                     { keys: "F1", label: Locale.t("Keyboard shortcuts", "Xem phím tắt") },
                 ]: HorizontalLayout {
-                    Text { width: 156px; text: item.keys; color: #5032ca; font-weight: 600; }
-                    Text { text: item.label; color: #332c59; }
+                    Text { width: 156px; text: item.keys; color: #5031cb; font-weight: 700; }
+                    Text { text: item.label; color: Sk.muted; }
                 }
-                Rectangle { height: 1px; background: #e7e7ef; }
+                Rectangle { height: 1px; background: #dedbe9; }
                 AboutSlint { height: 110px; }
             }
         }
@@ -494,339 +564,723 @@ export component Studio inherits Window {
                 if e.text == "+" || e.text == "=" { root.body-size = min(23px, root.body-size + 1px); return accept; }
                 if e.text == "-" { root.body-size = max(13px, root.body-size - 1px); return accept; }
                 if e.text == "0" { root.body-size = 16px; return accept; }
-                if e.text == " " && root.playable && !search.has-focus { root.toggle(); return accept; }
-            }
-            if root.playable && e.modifiers.alt && !e.modifiers.control && !search.has-focus {
-                if e.text == Key.LeftArrow { root.skip(-15); return accept; }
-                if e.text == Key.RightArrow { root.skip(15); return accept; }
             }
             return reject;
         }
-        HorizontalLayout {
-            x: 0px; y: root.full-player ? 0px : 54px; width: root.width; height: root.height - self.y;
-            if !root.full-player: Rectangle {
-                width: 66px; background: #1e193b;
-                VerticalLayout {
-                    padding: 11px; spacing: 12px;
-                    Rectangle {
-                        height: root.wide ? 72px : 52px;
-                        Image { x: 1px; y: 3px; width: 42px; height: 42px; source: @image-url("../packaging/art/studio.png"); colorize: #eee8ff; image-fit: contain; }
-                        if root.wide: Text { y: 46px; x: -9px; width: 62px; text: "Noveloud"; color: white; font-size: 12px; font-weight: 700; horizontal-alignment: center; }
-                    }
-                    Action {
-                        height: 43px; primary: root.library-visible; dark: true;
-                        description: Locale.t("Toggle library", "Ẩn hoặc hiện thư viện");
-                        clicked => { root.library-open = !root.library-open; }
-                        Image { width: 24px; height: 24px; source: @image-url("library.svg"); colorize: white; }
-                    }
-                    Action {
-                        height: 43px; dark: true;
-                        description: Locale.t("Production", "Sản xuất");
-                        Image { width: 24px; height: 24px; source: @image-url("wave.svg"); colorize: white; }
-                        clicked => { root.studio-page(root.books.length == 0 ? 1 : 2); }
-                    }
-                    if root.has-characters: Action {
-                        height: 43px; dark: true; enabled: root.rows.length > 0; description: Locale.t("Characters", "Nhân vật");
-                        clicked => {root.operation("directory");}
-                        Path { x: 9px; y: 9px; width: 25px; height: 25px; viewbox-width: 24; viewbox-height: 24; stroke: white; stroke-width: 1.8px;
-                            commands: "M13 8 A4 4 0 1 1 5 8 A4 4 0 1 1 13 8 M2 21 V19 Q2 15 9 15 Q16 15 16 19 V21 M16 4 Q22 8 16 12 M18 15 Q22 16 22 20"; }
-                    }
-                    Action {
-                        height: 43px; dark: true;
-                        description: Locale.t("Reload library", "Tải lại thư viện");
-                        clicked => {root.refresh();}
-                        Path {
-                            x: 10px; y: 10px; width: 24px; height: 24px;
-                            viewbox-width: 24; viewbox-height: 24; stroke: white; stroke-width: 2px;
-                            commands: "M20 11 C19 4 11 1 6 6 C1 11 4 20 12 20 C16 20 19 17 20 14 M14 10 L20 11 L21 5";
-                        }
-                    }
-                    Rectangle { vertical-stretch: 1; }
-                    Action { dark: true; height: 38px; label: "?"; description: Locale.t("Keyboard shortcuts", "Phím tắt"); clicked => { help.show(); } }
+        Rectangle {
+            x: 0px; y: 64px; width: root.width; height: root.height - self.y;
+            background: Sk.paper;
+            VerticalLayout {
+                width: parent.width; height: parent.height;
 
-                }
-            }
-            Rectangle {
-                visible: root.library-visible;
-                width: !root.library-visible ? 0px : root.compact ? 250px : clamp(root.width * 0.21, 210px, 270px);
-                clip: true;
-                VerticalLayout {
-                    spacing: 10px; padding: 14px;
-                    HorizontalLayout { height: 32px;
-                        Text { text: Locale.t("Library", "Thư viện"); color: #211b3b; font-size: 19px; font-weight: 700; vertical-alignment: center; }
-                        Rectangle { horizontal-stretch: 1; }
-                        if !root.demo: Action { width: 74px; primary: true; label: Locale.t("+ Add", "+ Nhập"); clicked => { root.studio-page(1); } }
-                    }
-                    ComboBox { label: Locale.t("Book", "Sách"); model: root.books; current-index <=> root.book-index; enabled: root.books.length > 0; selected(v) => { root.open-book(self.current-index); } }
-                    if !root.demo: Action { height: 33px; label: Locale.t("Open library folder…", "Chọn thư mục thư viện…"); clicked => {root.browse();} }
-                    Rectangle { height: 1px; background: #e7e7ef; }
-                    Text { text: Locale.t("Chapters", "Chương"); color: #252039; font-weight: 600; }
-                    search := LineEdit {
-                        placeholder-text: Locale.t("Find chapter", "Tìm chương");
-                        Tooltip { text: @markdown("Ctrl+F"); }
-                        edited(v) => { root.find(v); }
-                        accepted(v) => { root.open-chapter(0); }
-                        key-pressed(e) => {
-                            if e.text == Key.Escape {
-                                root.reset-filter(); root.find(""); root.show-reader(); return accept;
-                            }
-                            return reject;
-                        }
-                    }
-                    if root.chapters.length == 0 && search.text != "": Text {
-                        text: Locale.t("No matching chapters", "Không tìm thấy chương");
-                        color: #626078; wrap: word-wrap;
-                    }
-                    chapters-list := ListView {
-                        for title[i] in root.chapters: Rectangle {
-                            height: 61px;
-                            Rectangle {
-                                x: 1px; y: 1px; width: parent.width - 6px; height: parent.height - 9px; border-radius: 10px;
-                                background: area.has-hover ? Sk.paper : white;
-                                drop-shadow-color: root.chapter-index == i ? Sk.soft : transparent;
-                                drop-shadow-offset-x: 3px; drop-shadow-offset-y: 4px;
-                                border-width: chapter-keys.has-focus ? 2px : 1px;
-                                border-color: chapter-keys.has-focus ? Sk.violet : root.chapter-index == i ? Sk.line : transparent;
-                                Rectangle {
-                                    x: 10px; y: 16px; width: 16px; height: 16px; border-radius: 8px; border-width: 2px; border-color: Sk.line;
-                                    if root.chapter-index == i: Rectangle { width: 9px; height: 9px; border-radius: 5px; background: #908cdb; }
-                                }
-                                Text { x: 36px; width: parent.width - 46px; text: title; color: Sk.ink; font-size: 13px; font-weight: i == root.chapter-index ? 700 : 500; wrap: word-wrap; overflow: elide; vertical-alignment: center; }
-                                chapter-keys := FocusScope {
-                                    key-pressed(e) => {
-                                        if e.text == Key.Return || e.text == " " {root.open-chapter(i); return accept;}
-                                        return reject;
-                                    }
-                                }
-                                area := TouchArea { mouse-cursor: pointer; clicked => {Sk.hit("ticks", self.absolute-position.x + 17px, self.absolute-position.y + 24px, 4px);root.open-chapter(i);} }
-                                accessible-role: button; accessible-label: title; accessible-action-default => {root.open-chapter(i);}
-                            }
-                        }
-                    }
-                    if root.warning != "": Text { text: root.warning; color: #9b4517; font-size: 12px; wrap: word-wrap; max-height: 86px; overflow: elide; }
-                    if !root.wide: Action { height: 36px; primary: true; enabled: root.books.length > 0; label: Locale.t("Create audiobook", "Tạo sách nói"); clicked => { root.studio-page(2); } }
-                    Status { text: root.demo ? (Locale.t("Sample book", "Sách mẫu")) : root.can-edit ? (Locale.t("Editable translation", "Có thể sửa bản dịch")) : (Locale.t("Read-only preview", "Bản thử chỉ đọc")); }
-                }
-            }
-            Rectangle { width: 1px; background: #e7e7ef; }
-            Rectangle {
-                horizontal-stretch: 1;
-                if root.compact && root.library-visible: Rectangle {
-                    background: #f8f8fc;
-                    VerticalLayout { alignment: center; padding: 20px; spacing: 16px;
-                        Text { text: root.book-name; font-size: 17px; color: #332c59; font-weight: 600; wrap: word-wrap; max-height: 80px; overflow: elide; horizontal-alignment: center; }
-                        Text { text: root.message != "" ? root.message : root.chapter-name; color: #626078; wrap: word-wrap; max-height: 122px; overflow: elide; horizontal-alignment: center; }
-                        if root.books.length > 0: Action { height: 40px; primary: true; label: Locale.t("Back to reader", "Quay lại đọc"); clicked => { root.show-reader(); } }
-                    }
-                }
-                reader-panel := VerticalLayout {
-                    visible: !root.compact || !root.library-visible;
-                    x: 0px; y: 0px; width: parent.width; height: parent.height;
-                    HorizontalLayout {
-                        height: root.short ? 64px : 87px; padding-left: 22px; padding-right: 22px; spacing: 10px;
-                        VerticalLayout {
-                            horizontal-stretch: 1; alignment: center; spacing: 4px;
-                            Text { text: root.book-name == "" ? "Noveloud" : root.book-name + "  ·  " + root.book-info; color: #626078; font-size: 13px; overflow: elide; min-width: 0px; }
-                            Text { text: root.chapter-name; color: #1c1931; font-size: 20px; font-weight: 700; overflow: elide; min-width: 0px; }
-                        }
-                        VerticalLayout { alignment: center;
-                            HorizontalLayout { spacing: 6px;
-                                if root.playable: Action { width: 38px; description: Locale.t("Save playback position", "Lưu vị trí nghe"); clicked => {root.operation("mark");}
-                                    Path { width: 16px; height: 18px; viewbox-width: 16; viewbox-height: 18; commands: "M2 2 H14 V16 L8 12 L2 16 Z"; fill: root.mark-time == "" ? white : Sk.soft; stroke: Sk.line; stroke-width: 1.6px; }
-                                }
-                                if root.playable && root.mark-time != "": Action { width: 78px; label: root.mark-time; description: Locale.t("Jump to bookmark", "Tới dấu trang"); clicked => {root.operation("recall");} }
-                                Action { width: 38px; label: "A−"; enabled: root.body-size > 13px; clicked => {root.body-size -= 1px;} }
-                                Action { width: 38px; label: "A+"; enabled: root.body-size < 23px; clicked => {root.body-size += 1px;} }
-                                ComboBox { label: Locale.t("Edition", "Bản đọc"); width: 162px; model: root.editions; current-index <=> root.edition-index; enabled: root.editions.length > 0; selected(v) => {root.change-edition(self.current-index);} }
-                            }
-                        }
-                    }
-                    if root.warning != "" && !root.library-visible: Text { height: 32px; text: root.warning; color: #8c401a; horizontal-alignment: center; wrap: word-wrap; overflow: elide; }
-                    if root.rows.length > 0: HorizontalLayout {
-                        height: 36px; spacing: 6px; padding-left: 14px; padding-right: 14px;
-                        for name[i] in [Locale.t("Read","Đọc"), Locale.t("Listen","Nghe"), Locale.t("Edit book","Biên tập")]: Action {
-                            label: name; primary: root.reader-mode == i;
-                            clicked => {root.reader-mode=i; if i!=0 {root.continuous=false;} if i!=1 {root.full-player=false;}}
-                        }
-                        if root.reader-mode == 0: Action { primary: root.sepia; label: Locale.t("Paper tint","Màu giấy"); clicked => {root.sepia=!root.sepia;} }
-                        if root.reader-mode == 1: Action { label: root.full-player ? Locale.t("Exit full screen","Thoát toàn màn hình") : Locale.t("Full screen","Toàn màn hình"); clicked => { root.full-player=!root.full-player; } }
-                        if root.reader-mode == 2 && root.has-characters: Action { label: Locale.t("Characters","Nhân vật"); clicked => {root.operation("directory");} }
-                    }
-                    if root.rows.length > 0 && root.reader-mode != 1: Rectangle {
-                        height: root.wide ? 48px : 40px; background: #f8f8fc;
-                        HorizontalLayout { padding-left: 22px; padding-right: 22px; spacing: 12px;
-                            Text { text: root.original ? (Locale.t("Original", "Nguyên tác")) + "  ·  " + root.source-code : (Locale.t("Bilingual reader", "Đọc đối chiếu")); color: #433e60; font-weight: 600; vertical-alignment: center; }
-                            if !root.original: CheckBox { switch: true; text: Locale.t("Show original", "Hiện nguyên tác"); checked <=> root.show-source; }
-                            Rectangle { horizontal-stretch: 1; }
-                            CheckBox { switch: true; text: Locale.t("Continuous text", "Đọc liền mạch"); checked <=> root.continuous; }
-                            if !root.compact: Text { text: root.rows.length + (Locale.t(" passages", " đoạn")); color: #646078; vertical-alignment: center; }
-                        }
-                    }
-                    if root.wide && root.height >= 640px: HorizontalLayout {
-                        padding-left: 20px; padding-right: 20px; padding-top: 12px; padding-bottom: 10px;
-                        height: 63px;
-                        if !root.demo: Action { tab: true; label: Locale.t("Analyze", "Phân tích"); clicked => {root.studio-page(4);} }
-                        Action { tab: true; label: Locale.t("Assign voices", "Phân vai"); clicked => {root.assign-voices();} }
-                        Action { tab: true; label: Locale.t("Audio", "Âm thanh"); clicked => {root.open-audio(false);} }
-                        Action { tab: true; label: Locale.t("Merge", "Ghép audio"); clicked => {root.open-audio(true);} }
-                    }
+                HorizontalLayout {
+                    vertical-stretch: 1; min-height: 0px;
+                    padding-left: root.compact ? 16px : root.width >= 1080px ? 40px : 24px;
+                    padding-right: root.compact ? 16px : root.width >= 1080px ? 40px : 24px;
+                    padding-top: root.short ? 8px : 20px;
+                    padding-bottom: root.short ? 6px : 16px;
+                    spacing: !root.compact && root.library-visible ? 24px : 0px;
+
+                    // Sidebar (desktop: 216px card) / Compact full-panel Chapters view (Frame 42)
                     Rectangle {
-                        vertical-stretch: 1;
-                        background: root.sepia && root.reader-mode==0 ? #faf2df : white;
-                        if root.full-player && root.book-index >= 0 && root.book-index < root.shelf-items.length: Cover { x: 24px; y: 12px; height: min(parent.height - 24px,root.width * 0.4); width: self.height * 0.70; book: root.shelf-items[root.book-index]; }
-                        if root.message != "": Text { x: 30px; width: parent.width - 60px; text: root.message; color: #55526d; font-size: 17px; wrap: word-wrap; horizontal-alignment: center; vertical-alignment: center; }
-                        if root.continuous && root.rows.length > 0: HorizontalLayout {
-                            padding: 16px; spacing: 16px;
-                            if root.original || root.show-source: TextEdit { description: Locale.t("Original", "Nguyên tác"); text: root.full-source; read-only: true; wrap: word-wrap; font-size: root.body-size; }
-                            if !root.original: TextEdit { description: Locale.t("Translation", "Bản dịch"); text: root.full-translation; read-only: true; wrap: word-wrap; font-size: root.body-size; }
-                        }
-                        reader := ListView {
-                            x: root.full-player ? root.width * 0.32 : 0px; width: parent.width - self.x;
-                            visible: !root.continuous;
-                            for row[i] in root.rows: Rectangle {
-                                height: content.preferred-height + 33px;
-                                if root.current == i: Rectangle {
-                                    x: 9px; y: 3px; width: parent.width - 21px; height: parent.height - 10px;
-                                    border-radius: 11px; border-width: 1px; border-color: Sk.line; background: Sk.paper;
-                                    drop-shadow-color: Sk.soft; drop-shadow-offset-x: 3px; drop-shadow-offset-y: 4px;
+                        visible: root.library-visible;
+                        min-width: !root.library-visible ? 0px : root.compact ? 0px : 216px;
+                        max-width: !root.library-visible ? 0px : root.compact ? 9999px : 216px;
+                        horizontal-stretch: root.compact && root.library-visible ? 1 : 0;
+                        background: root.compact ? transparent : white;
+                        clip: true;
+                        VerticalLayout {
+                            padding: root.compact ? 0px : (root.short ? 12px : 16px);
+                            spacing: root.compact ? (root.short ? 8px : 14px) : (root.short ? 8px : 12px);
+                            if root.compact: VerticalLayout {
+                                spacing: root.short ? 2px : 6px; vertical-stretch: 0;
+                                Text {
+                                    text: root.book-name == "" ? "Noveloud" : root.book-name;
+                                    color: #5031cb; font-size: 12px; font-weight: 700; overflow: elide; min-width: 0px;
                                 }
+                                Text {
+                                    text: Locale.t("Chapters", "Mục lục");
+                                    color: Sk.ink; font-size: root.short ? 24px : 34px; font-weight: 800; overflow: elide; min-width: 0px;
+                                }
+                            }
+                            if !root.compact: Text {
+                                text: Locale.t("Chapters", "Mục lục");
+                                color: Sk.ink; font-size: 16px; font-weight: 800; overflow: elide; min-width: 0px;
+                            }
+                            Rectangle {
+                                vertical-stretch: 1; min-height: 0px;
+                                background: white;
                                 VerticalLayout {
-                                    spacing: 9px; padding: 16px; padding-left: 22px; padding-right: 22px;
-                                    content := VerticalLayout {
-                                        spacing: 7px;
-                                        if root.reader-mode != 0: HorizontalLayout { height: 32px; spacing: reader.width < 600px ? 5px : 10px;
-                                            if root.playable && i < root.times.length && root.times[i] != "": Action { label: "▶"; width: 34px; description: (Locale.t("Play passage only · ", "Chỉ nghe đoạn · ")) + (i + 1); clicked => {root.play-passage(i);} }
-                                            if root.playable && i < root.times.length && root.times[i] != "": Action { label: root.times[i]; width: 72px; size: 12px; description: (Locale.t("Play from ", "Nghe từ ")) + root.times[i]; primary: root.current == i; clicked => {root.jump(i);} }
-                                            if row.directable && root.reader-mode == 2: Action {
-                                                width: min(144px, max(72px, reader.width * 0.23));
-                                                label: (row.speaker == "" ? (Locale.t("Role", "Vai đọc")) : row.speaker) + "  ›";
-                                                description: (Locale.t("Passage settings · ", "Thiết lập đoạn · ")) + (i + 1);
-                                                clicked => { root.direction-index = i; root.operation("direction"); }
+                                    padding: root.compact ? (root.short ? 12px : 20px) : 0px;
+                                    spacing: root.short ? 8px : 12px;
+                                    if root.compact: Text {
+                                        text: Locale.t("Find chapter", "Tìm chương");
+                                        color: Sk.ink; font-size: 14px; font-weight: 800;
+                                    }
+                                    search := LineEdit {
+                                        height: root.short ? 36px : 44px;
+                                        placeholder-text: Locale.t("Find chapter", "Tìm chương");
+                                        Tooltip { text: @markdown("Ctrl+F"); }
+                                        edited(v) => { root.find(v); }
+                                        accepted(v) => { root.open-chapter(0); }
+                                        key-pressed(e) => {
+                                            if e.text == Key.Escape {
+                                                root.reset-filter(); root.find(""); root.show-reader(); return accept;
                                             }
-                                            if !row.directable || root.reader-mode == 1: Rectangle {
-                                                width: min(speaker.preferred-width + 18px, max(70px, reader.width * 0.3)); height: 25px;
-                                                background: root.current == i ? white : #f2effe; border-radius: 6px; border-width: 1px; border-color: root.current == i ? Sk.line : transparent;
-                                                speaker := Text { x: 8px; width: max(0px, parent.width - 16px); text: row.speaker == "" ? (Locale.t("Passage ", "Đoạn ")) + (i + 1) : row.speaker; color: Sk.line; font-size: 13px; font-weight: 700; vertical-alignment: center; overflow: elide; }
-                                            }
-                                            Rectangle { horizontal-stretch: 1; }
-                                            if root.reader-mode == 2 && root.engines.length > 0 && (root.original || row.translation != ""): Action {
-                                                width: 74px; label: Locale.t("Sample", "Đọc thử");
-                                                clicked => { root.preview-row = i; root.format-index = 0; root.reuse = false; root.studio-page(2); }
-                                            }
-                                            if root.reader-mode == 2 && row.editable: Action {
-                                                width: 72px; label: Locale.t("Edit", "Sửa câu");
-                                                clicked => { root.start-edit(i); }
-                                            }
-                                            if row.edited || row.stale: Text { text: row.stale ? (Locale.t("Needs review", "Cần duyệt")) : (Locale.t("Edited", "Đã sửa")); color: row.stale ? #92400e : #386754; font-size: 12px; vertical-alignment: center; }
+                                            return reject;
                                         }
-                                        HorizontalLayout { spacing: 24px;
-                                            if root.original || root.show-source: CopyText { value: row.source; ink: root.original ? #221f33 : #53516b; size: root.body-size; }
-                                            if !root.original: CopyText { value: row.translation == "" ? (Locale.t("No translation yet", "Chưa có bản dịch")) : row.translation; ink: row.translation == "" ? #69667e : #171528; size: root.body-size; }
+                                    }
+                                    if !root.compact: Rectangle { height: 1px; background: #dedbe9; }
+                                    if root.chapters.length == 0 && search.text != "": Text {
+                                        text: Locale.t("No matching chapters", "Không tìm thấy chương");
+                                        color: Sk.muted; font-size: 13px; wrap: word-wrap;
+                                    }
+                                    chapters-list := ListView {
+                                        vertical-stretch: 1; min-height: 44px;
+                                        for title[i] in root.chapters: Rectangle {
+                                            height: max(root.compact ? 42px : 34px, chap-label.preferred-height + (root.compact ? 18px : 12px));
+                                            Rectangle {
+                                                x: 0px; y: 1px; width: max(0px, parent.width - 4px); height: max(0px, parent.height - 3px);
+                                                border-radius: 6px;
+                                                background: area.has-hover ? #f4f1ff : transparent;
+                                                border-width: chapter-keys.has-focus ? 2px : 0px;
+                                                border-color: Sk.violet;
+                                                chap-label := Text {
+                                                    x: 6px; width: max(0px, parent.width - 12px); height: parent.height;
+                                                    text: title;
+                                                    color: root.chapter-index == i ? #5031cb : Sk.ink;
+                                                    font-size: root.compact && root.chapter-index == i ? 16px : 14px;
+                                                    font-weight: root.chapter-index == i ? 800 : 600;
+                                                    wrap: word-wrap; overflow: elide; vertical-alignment: center;
+                                                }
+                                                chapter-keys := FocusScope {
+                                                    key-pressed(e) => {
+                                                        if e.text == Key.Return || e.text == " " { root.open-chapter(i); return accept; }
+                                                        return reject;
+                                                    }
+                                                }
+                                                area := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => {
+                                                        Sk.hit("ticks", self.absolute-position.x + 14px, self.absolute-position.y + parent.height / 2, 4px);
+                                                        root.open-chapter(i);
+                                                    }
+                                                }
+                                                accessible-role: button; accessible-label: title; accessible-action-default => { root.open-chapter(i); }
+                                            }
+                                            if root.compact && i + 1 < root.chapters.length: Rectangle {
+                                                x: 0px; y: parent.height - 1px; width: parent.width; height: 1px; background: #dedbe9;
+                                            }
+                                        }
+                                    }
+                                    if root.warning != "": Text {
+                                        text: root.warning; color: #9b4517; font-size: 12px;
+                                        wrap: word-wrap; max-height: 60px; overflow: elide;
+                                    }
+                                    if !root.compact: HorizontalLayout {
+                                        height: 28px; spacing: 8px;
+                                        collapse-btn := FocusScope {
+                                            horizontal-stretch: 1; min-width: 0px;
+                                            accessible-role: button;
+                                            accessible-label: Locale.t("Collapse contents", "Thu gọn mục lục");
+                                            accessible-action-default => { root.library-open = false; }
+                                            key-pressed(e) => {
+                                                if e.text == Key.Return || e.text == " " { root.library-open = false; return accept; }
+                                                return reject;
+                                            }
+                                            Rectangle {
+                                                border-radius: 6px; border-width: collapse-btn.has-focus ? 2px : 0px; border-color: Sk.violet;
+                                                background: collapse-ta.has-hover ? #f4f1ff : transparent;
+                                                Text {
+                                                    x: 4px; width: max(0px, parent.width - 8px); height: parent.height;
+                                                    text: Locale.t("Collapse contents", "Thu gọn mục lục");
+                                                    color: collapse-ta.has-hover ? #5031cb : Sk.muted;
+                                                    font-size: 13px; font-weight: 600; vertical-alignment: center; overflow: elide;
+                                                }
+                                            }
+                                            collapse-ta := TouchArea { mouse-cursor: pointer; clicked => { root.library-open = false; } }
+                                        }
+                                        tools-btn := FocusScope {
+                                            width: 28px; horizontal-stretch: 0;
+                                            accessible-role: button;
+                                            accessible-label: Locale.t("Options", "Tùy chọn");
+                                            accessible-action-default => { root.reader-tools = !root.reader-tools; }
+                                            key-pressed(e) => {
+                                                if e.text == Key.Return || e.text == " " { root.reader-tools = !root.reader-tools; return accept; }
+                                                return reject;
+                                            }
+                                            Rectangle {
+                                                border-radius: 6px; border-width: tools-btn.has-focus ? 2px : 0px; border-color: Sk.violet;
+                                                background: root.reader-tools || tools-ta.has-hover ? #f4f1ff : transparent;
+                                                HorizontalLayout {
+                                                    alignment: center; spacing: 3px;
+                                                    for _ in 3: VerticalLayout {
+                                                        alignment: center;
+                                                        Rectangle {
+                                                            width: 3.5px; height: 3.5px; border-radius: 2px;
+                                                            background: root.reader-tools || tools-ta.has-hover ? #5031cb : Sk.muted;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            tools-ta := TouchArea { mouse-cursor: pointer; clicked => { root.reader-tools = !root.reader-tools; } }
+                                        }
+                                    }
+                                    if root.reader-tools || root.books.length == 0: VerticalLayout {
+                                        spacing: 8px;
+                                        Rectangle { height: 1px; background: #dedbe9; }
+                                        ComboBox {
+                                            height: 36px; label: Locale.t("Book", "Sách");
+                                            model: root.books; current-index <=> root.book-index;
+                                            enabled: root.books.length > 0;
+                                            selected(v) => { root.open-book(self.current-index); }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 6px; height: 34px;
+                                            if !root.demo: Action {
+                                                height: 34px; primary: true; horizontal-stretch: 1; max-width: 9999px;
+                                                label: Locale.t("+ Add", "+ Nhập"); clicked => { root.studio-page(1); }
+                                            }
+                                            Action {
+                                                height: 34px; horizontal-stretch: 1; max-width: 9999px;
+                                                label: Locale.t("Reload library", "Tải lại thư viện"); clicked => { root.refresh(); }
+                                            }
+                                        }
+                                        if !root.demo: Action {
+                                            height: 34px; horizontal-stretch: 1; max-width: 9999px;
+                                            label: Locale.t("Open library folder…", "Chọn thư mục thư viện…"); clicked => { root.browse(); }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 6px; height: 34px;
+                                            Action {
+                                                height: 34px; horizontal-stretch: 1; max-width: 9999px;
+                                                label: Locale.t("Keyboard shortcuts", "Phím tắt"); clicked => { help.show(); }
+                                            }
+                                        }
+                                        Status {
+                                            text: root.demo ? Locale.t("Sample book", "Sách mẫu")
+                                                : root.can-edit ? Locale.t("Editable translation", "Có thể sửa bản dịch")
+                                                : Locale.t("Read-only preview", "Bản thử chỉ đọc");
                                         }
                                     }
                                 }
-                                Rectangle { x: 22px; y: parent.height - 1px; width: parent.width - 44px; height: 1px; background: #ececf2; }
                             }
                         }
                     }
-                    Rectangle { height: 1px; background: #e6e5ee; }
-                    PlaybackBar {
-                        short: root.short;
-                        playable: root.playable;
-                        playing: root.playing;
-                        locked: root.busy || root.editing;
-                        continuous: root.continuous;
-                        note: root.note;
-                        playback-status: root.playback-status;
-                        peaks: root.peaks;
-                        position: root.position;
-                        elapsed: root.elapsed;
-                        duration: root.duration;
-                        follow <=> root.follow;
-                        volume: root.volume;
-                        muted: root.muted;
-                        speed-label: root.speed-label;
-                        speed-index: root.speed-index;
-                        auto-next: root.auto-next;
-                        sleep-mode: root.sleep-mode;
-                        sleep-remaining: root.sleep-remaining;
-                        can-prev: root.can-prev-chapter;
-                        can-next: root.can-next-chapter;
-                        toggle => { root.toggle(); }
-                        seek(value) => { root.seek(value); }
-                        skip(seconds) => { root.skip(seconds); }
-                        adjacent(delta) => { root.adjacent(delta); }
-                        set-volume(value) => { root.set-volume(value); }
-                        toggle-mute => { root.toggle-mute(); }
-                        set-speed(value) => { root.set-speed(value); }
-                        set-auto-next(enabled) => { root.set-auto-next(enabled); }
-                        set-sleep-mode(mode) => { root.set-sleep-mode(mode); }
+
+                    // Reader Column (Frames 16, 17, 18, 39, 40, 43)
+                    reader-panel := Rectangle {
+                        visible: !root.compact || !root.library-visible;
+                        min-width: 0px;
+                        max-width: !root.compact || !root.library-visible ? 9999px : 0px;
+                        horizontal-stretch: !root.compact || !root.library-visible ? 1 : 0;
+                        clip: true;
+                        VerticalLayout {
+                            width: parent.width; height: parent.height;
+                            spacing: root.short ? 6px : 12px;
+
+                            // Screen Header (Tiêu đề màn)
+                            VerticalLayout {
+                                spacing: root.short ? 1px : 4px; vertical-stretch: 0;
+                                Text {
+                                    text: root.book-name == "" ? "Noveloud" : root.book-name + (root.book-info != "" ? "  ·  " + root.book-info : "");
+                                    color: #5031cb; font-size: 12px; font-weight: 700;
+                                    overflow: elide; min-width: 0px;
+                                }
+                                if root.chapter-name != "" || root.book-name != "": Text {
+                                    text: root.chapter-name != "" ? root.chapter-name : root.book-name;
+                                    color: Sk.ink; font-size: root.short ? 20px : root.compact ? 26px : 34px;
+                                    font-weight: 800; overflow: elide; min-width: 0px;
+                                }
+                            }
+                            if root.warning != "" && !root.library-visible: Text {
+                                text: root.warning; color: #9b4517; font-size: 12.5px; font-weight: 600;
+                                wrap: word-wrap; max-height: 36px; overflow: elide;
+                            }
+
+                            // Mode & Typography Strip (Chế độ đọc và nghe)
+                            HorizontalLayout {
+                                height: 32px; spacing: root.compact ? 6px : 10px; vertical-stretch: 0;
+                                if !root.library-visible && !root.full-player: FocusScope {
+                                    width: open-toc-t.preferred-width + 10px; height: 30px; horizontal-stretch: 0;
+                                    accessible-role: button;
+                                    accessible-label: Locale.t("Chapters", "Mục lục");
+                                    accessible-action-default => { root.library-open = true; }
+                                    key-pressed(e) => { if e.text == Key.Return || e.text == " " { root.library-open = true; return accept; } return reject; }
+                                    Rectangle {
+                                        border-radius: 6px; border-width: parent.has-focus ? 2px : 0px; border-color: Sk.violet;
+                                        background: open-toc-ta.has-hover ? #f1eeff : transparent;
+                                        open-toc-t := Text {
+                                            text: Locale.t("Chapters", "Mục lục");
+                                            color: open-toc-ta.has-hover ? #5031cb : Sk.muted;
+                                            font-size: 13.5px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center;
+                                        }
+                                    }
+                                    open-toc-ta := TouchArea { mouse-cursor: pointer; clicked => { root.library-open = true; } }
+                                }
+                                if !root.library-visible && !root.full-player && root.rows.length > 0: Text {
+                                    text: "·"; color: #b9b2d6; font-size: 14px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 0;
+                                }
+                                if root.rows.length > 0: HorizontalLayout {
+                                    spacing: 4px; horizontal-stretch: 0;
+                                    Text { text: Locale.t("Edit book", "Biên tập"); font-size: 17px; font-weight: 700; color: Sk.ink; vertical-alignment: center; }
+                                    if root.has-characters: Text { text: "·"; color: #b9b2d6; font-size: 14px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 0; }
+                                    if root.has-characters: FocusScope {
+                                        width: ch-t.preferred-width + 10px; height: 30px; horizontal-stretch: 0;
+                                        accessible-role: button;
+                                        accessible-label: Locale.t("Characters", "Nhân vật");
+                                        accessible-action-default => { root.operation("directory"); }
+                                        key-pressed(e) => { if e.text == Key.Return || e.text == " " { root.operation("directory"); return accept; } return reject; }
+                                        Rectangle {
+                                            border-radius: 6px; border-width: parent.has-focus ? 2px : 0px; border-color: Sk.violet;
+                                            background: ch-ta.has-hover ? #f1eeff : transparent;
+                                            ch-t := Text {
+                                                text: Locale.t("Characters", "Nhân vật");
+                                                color: ch-ta.has-hover ? #5031cb : Sk.muted; font-size: 13.5px; font-weight: 700;
+                                                horizontal-alignment: center; vertical-alignment: center;
+                                            }
+                                        }
+                                        ch-ta := TouchArea { mouse-cursor: pointer; clicked => { root.operation("directory"); } }
+                                    }
+                                }
+                                Rectangle { horizontal-stretch: 1; min-width: 2px; }
+                                // Right reading tools: A- A+ · Paper tint / Full screen / Edition / Bookmark
+                                HorizontalLayout {
+                                    spacing: root.compact ? 4px : 6px; horizontal-stretch: 0;
+                                    dec-font := FocusScope {
+                                        width: 28px; height: 30px; horizontal-stretch: 0;
+                                        enabled: root.body-size > 13px;
+                                        accessible-role: button; accessible-label: "A−"; accessible-enabled: self.enabled;
+                                        accessible-action-default => { if root.body-size > 13px { root.body-size -= 1px; } }
+                                        key-pressed(e) => { if e.text == Key.Return || e.text == " " { if root.body-size > 13px { root.body-size -= 1px; } return accept; } return reject; }
+                                        Rectangle {
+                                            border-radius: 6px; border-width: dec-font.has-focus ? 2px : 0px; border-color: Sk.violet;
+                                            background: dec-ta.has-hover && dec-font.enabled ? #f1eeff : transparent;
+                                            Text { text: "A−"; color: dec-font.enabled ? Sk.ink : #a1a1aa; font-size: 14px; font-weight: 800; horizontal-alignment: center; vertical-alignment: center; }
+                                        }
+                                        dec-ta := TouchArea { enabled: dec-font.enabled; mouse-cursor: pointer; clicked => { root.body-size -= 1px; } }
+                                    }
+                                    inc-font := FocusScope {
+                                        width: 28px; height: 30px; horizontal-stretch: 0;
+                                        enabled: root.body-size < 23px;
+                                        accessible-role: button; accessible-label: "A+"; accessible-enabled: self.enabled;
+                                        accessible-action-default => { if root.body-size < 23px { root.body-size += 1px; } }
+                                        key-pressed(e) => { if e.text == Key.Return || e.text == " " { if root.body-size < 23px { root.body-size += 1px; } return accept; } return reject; }
+                                        Rectangle {
+                                            border-radius: 6px; border-width: inc-font.has-focus ? 2px : 0px; border-color: Sk.violet;
+                                            background: inc-ta.has-hover && inc-font.enabled ? #f1eeff : transparent;
+                                            Text { text: "A+"; color: inc-font.enabled ? Sk.ink : #a1a1aa; font-size: 14px; font-weight: 800; horizontal-alignment: center; vertical-alignment: center; }
+                                        }
+                                        inc-ta := TouchArea { enabled: inc-font.enabled; mouse-cursor: pointer; clicked => { root.body-size += 1px; } }
+                                    }
+
+                                    if root.editions.length > 0 && !root.compact: ComboBox {
+                                        label: Locale.t("Edition", "Bản đọc");
+                                        width: 126px; height: 32px; horizontal-stretch: 0;
+                                        model: root.editions; current-index <=> root.edition-index;
+                                        enabled: root.editions.length > 0;
+                                        selected(v) => { root.change-edition(self.current-index); }
+                                    }
+                                    if root.playable: Action {
+                                        width: 30px; height: 30px;
+                                        description: Locale.t("Save playback position", "Lưu vị trí nghe");
+                                        clicked => { root.operation("mark"); }
+                                        Path {
+                                            width: 13px; height: 15px; viewbox-width: 16; viewbox-height: 18;
+                                            commands: "M2 2 H14 V16 L8 12 L2 16 Z";
+                                            fill: root.mark-time == "" ? white : Sk.soft; stroke: Sk.line; stroke-width: 1.6px;
+                                        }
+                                    }
+                                    if root.playable && root.mark-time != "": Action {
+                                        height: 30px; label: root.mark-time; size: 12px;
+                                        description: Locale.t("Jump to bookmark", "Tới dấu trang");
+                                        clicked => { root.operation("recall"); }
+                                    }
+                                }
+                            }
+
+                            // Compact edition strip (only when compact and multiple editions exist)
+                            if root.compact && root.editions.length > 1: HorizontalLayout {
+                                height: 32px; spacing: 6px; vertical-stretch: 0;
+                                ComboBox {
+                                    label: Locale.t("Edition", "Bản đọc");
+                                    width: 144px; height: 32px; horizontal-stretch: 0;
+                                    model: root.editions; current-index <=> root.edition-index;
+                                    enabled: root.editions.length > 0;
+                                    selected(v) => { root.change-edition(self.current-index); }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+
+                            Rectangle { height: 1px; background: #dedbe9; vertical-stretch: 0; }
+
+                            if root.wide && root.voice-tools && root.height >= 640px: HorizontalLayout {
+                                spacing: 8px; height: 42px; vertical-stretch: 0;
+                                if !root.demo: Action { tab: true; height: 38px; label: Locale.t("Analyze", "Phân tích"); clicked => { root.studio-page(4); } }
+                                Action { tab: true; height: 38px; label: Locale.t("Assign voices", "Phân vai"); clicked => { root.assign-voices(); } }
+                                Action { tab: true; height: 38px; label: Locale.t("Audio", "Âm thanh"); clicked => { root.open-audio(false); } }
+                                Action { tab: true; height: 38px; label: Locale.t("Merge", "Ghép audio"); clicked => { root.open-audio(true); } }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+
+                            // Paper Surface (Nội dung — 680px single-column, full-width bilingual)
+                            Rectangle {
+                                vertical-stretch: 1; min-height: 0px;
+                                Rectangle {
+                                    x: 0px; y: 0px;
+                                    width: root.bilingual && root.reader-mode != 1 ? parent.width : min(parent.width, 680px);
+                                    height: parent.height;
+                                    background: root.sepia && root.reader-mode != 2 ? #faf2df : white;
+                                    VerticalLayout {
+                                        padding: root.short ? 10px : 20px;
+                                        spacing: root.short ? 6px : 12px;
+
+                                        // Paper Eyebrow + Inline View Toggles
+                                        if root.rows.length > 0: HorizontalLayout {
+                                            spacing: 10px; vertical-stretch: 0;
+                                            Text {
+                                                horizontal-stretch: 1; min-width: 0px;
+                                                text: root.continuous ? Locale.t("Continuous text", "Đọc liền mạch")
+                                                    : root.reader-mode == 1 ? Locale.t("Now listening", "Đang nghe")
+                                                    : root.original ? Locale.t("Reading original", "Đọc nguyên tác") + (root.source-code != "" ? " · " + root.source-code : "")
+                                                    : root.bilingual ? Locale.t("Bilingual reader", "Đọc đối chiếu")
+                                                    : Locale.t("Translation", "Bản dịch") + (root.current-edition != "" ? " · " + root.current-edition : "");
+                                                color: #5031cb; font-size: 12px; font-weight: 700;
+                                                vertical-alignment: center; overflow: elide;
+                                            }
+                                            if root.reader-mode != 1 && !root.original: CheckBox {
+                                                switch: true; horizontal-stretch: 0;
+                                                text: Locale.t("Show original", "Hiện nguyên tác");
+                                                checked <=> root.show-source;
+                                            }
+                                            if root.reader-mode != 1: CheckBox {
+                                                switch: true; horizontal-stretch: 0;
+                                                text: Locale.t("Continuous text", "Đọc liền mạch");
+                                                checked <=> root.continuous;
+                                            }
+                                            if !root.compact && root.reader-mode == 2: Text {
+                                                horizontal-stretch: 0;
+                                                text: root.rows.length + Locale.t(" passages", " đoạn");
+                                                color: Sk.muted; font-size: 12px; font-weight: 600;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        // Aligned Bilingual Column Headers (Frame 39)
+                                        if root.rows.length > 0 && root.bilingual && !root.continuous && root.reader-mode != 1: HorizontalLayout {
+                                            padding-right: 16px; spacing: 24px; vertical-stretch: 0;
+                                            Text {
+                                                horizontal-stretch: 1; min-width: 0px;
+                                                text: Locale.t("Original", "Nguyên tác") + (root.source-code != "" ? " · " + root.source-code : "");
+                                                color: #5031cb; font-size: 12px; font-weight: 700;
+                                                vertical-alignment: center; overflow: elide;
+                                            }
+                                            Text {
+                                                horizontal-stretch: 1; min-width: 0px;
+                                                text: Locale.t("Translation", "Bản dịch") + (root.current-edition != "" ? " · " + root.current-edition : "");
+                                                color: #5031cb; font-size: 12px; font-weight: 700;
+                                                vertical-alignment: center; overflow: elide;
+                                            }
+                                        }
+
+                                        // Body Stack (single full-height slot so Continuous TextEdit and Passage ListView never split height)
+                                        Rectangle {
+                                            vertical-stretch: 1; min-height: 0px;
+                                            if root.message != "" && root.rows.length == 0: Text {
+                                                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                                text: root.message; color: Sk.muted; font-size: 16px;
+                                                wrap: word-wrap; horizontal-alignment: center; vertical-alignment: center;
+                                            }
+
+                                            // Continuous Reading View (Frame 40)
+                                            if root.continuous && root.rows.length > 0: HorizontalLayout {
+                                                x: 0px; y: 0px; width: parent.width; height: parent.height; spacing: 24px;
+                                                if root.original || root.show-source: TextEdit {
+                                                    description: Locale.t("Original", "Nguyên tác");
+                                                    text: root.full-source; read-only: true; wrap: word-wrap;
+                                                    font-size: root.bilingual ? root.body-size : root.body-size + 2px;
+                                                }
+                                                if !root.original: TextEdit {
+                                                    description: Locale.t("Translation", "Bản dịch");
+                                                    text: root.full-translation; read-only: true; wrap: word-wrap;
+                                                    font-size: root.bilingual ? root.body-size : root.body-size + 2px;
+                                                }
+                                            }
+
+                                            // Passage ListView (Frames 16, 17, 18, 39, 43 + Edit mode)
+                                            reader := ListView {
+                                                x: 0px; y: 0px; width: parent.width; height: parent.height;
+                                                visible: !root.continuous && root.rows.length > 0;
+                                                for row[i] in root.rows: row-box := Rectangle {
+                                                    property <string> role-key: row.role-key != "" ? row.role-key : row.speaker;
+                                                    property <int> role-slot: root.voice-index(root.speakers, self.role-key) - 1;
+                                                    property <bool> listen-per-passage: root.reader-mode == 1 && root.playable && i < root.times.length && root.times[i] != "";
+                                                    height: content.preferred-height + (root.reader-mode == 0 ? 16px : 24px);
+                                                    if root.current == i: Rectangle {
+                                                        x: 0px; y: 2px; width: max(0px, parent.width - 14px); height: max(0px, parent.height - 6px);
+                                                        border-radius: 6px;
+                                                        background: root.sepia && root.reader-mode != 2 ? #f3e6c8 : #f5f2ff;
+                                                        border-width: 1px; border-color: #dedbe9;
+                                                        Rectangle { x: 0px; y: 0px; width: 3px; height: parent.height; border-radius: 2px; background: #5031cb; }
+                                                    }
+                                                    VerticalLayout {
+                                                        padding-left: root.current == i ? 12px : 0px;
+                                                        padding-right: 18px;
+                                                        padding-top: root.reader-mode == 0 ? 6px : 10px;
+                                                        padding-bottom: root.reader-mode == 0 ? 8px : 12px;
+                                                        content := VerticalLayout {
+                                                            spacing: 6px;
+
+                                                            // Mode 2 (Edit book): full authoring & direction controls
+                                                            if root.reader-mode == 2: HorizontalLayout {
+                                                                height: 34px; spacing: 8px;
+                                                                if root.playable && i < root.times.length && root.times[i] != "": Action {
+                                                                    width: 34px; height: 32px; label: "▶";
+                                                                    description: (Locale.t("Play passage only · ", "Chỉ nghe đoạn · ")) + (i + 1);
+                                                                    clicked => { root.play-passage(i); }
+                                                                }
+                                                                if root.playable && i < root.times.length && root.times[i] != "": Action {
+                                                                    height: 32px; label: root.times[i]; size: 12px;
+                                                                    description: (Locale.t("Play from ", "Nghe từ ")) + root.times[i];
+                                                                    primary: root.current == i;
+                                                                    clicked => { root.jump(i); }
+                                                                }
+                                                                if row.directable: Action {
+                                                                    height: 32px; max-width: min(176px, max(80px, reader.width * 0.28));
+                                                                    label: (row.speaker == "" ? Locale.t("Role", "Vai đọc") : row.speaker) + "  ›";
+                                                                    description: (Locale.t("Passage settings · ", "Thiết lập đoạn · ")) + (i + 1);
+                                                                    clicked => { root.direction-index = i; root.operation("direction"); }
+                                                                }
+                                                                if !row.directable: Text {
+                                                                    text: row.speaker == "" ? (Locale.t("Passage ", "Đoạn ")) + (i + 1) : row.speaker;
+                                                                    color: #5031cb; font-size: 12px; font-weight: 700; vertical-alignment: center; overflow: elide;
+                                                                }
+                                                                Rectangle { horizontal-stretch: 1; min-width: 4px; }
+                                                                if !(root.wide && root.voice-tools) && root.voices.length > 0 && row-box.role-slot >= 0 && row-box.role-slot < root.assigned.length: ComboBox {
+                                                                    width: root.compact ? 112px : 148px; height: 34px;
+                                                                    label: Locale.t("Voice · ", "Giọng · ") + row.speaker;
+                                                                    controlled: true; enabled: !root.busy && !root.lock-cast && root.assigned.length == root.speakers.length;
+                                                                    model: root.choices; placeholder: root.assigned[row-box.role-slot];
+                                                                    current-index: root.voice-index(root.voices, root.assigned[row-box.role-slot]);
+                                                                    picked(index) => { root.assign-role(row-box.role-key, index); }
+                                                                }
+                                                                if row.edited || row.stale: Text {
+                                                                    text: row.stale ? Locale.t("Needs review", "Cần duyệt") : Locale.t("Edited", "Đã sửa");
+                                                                    color: row.stale ? #92400e : #386754; font-size: 12px; font-weight: 700; vertical-alignment: center;
+                                                                }
+                                                                if root.engines.length > 0 && (root.original || row.translation != ""): Action {
+                                                                    height: 32px; label: Locale.t("Sample", "Đọc thử");
+                                                                    clicked => { root.preview-row = i; root.format-index = 0; root.reuse = false; root.studio-page(2); }
+                                                                }
+                                                                if row.editable: Action {
+                                                                    height: 32px; label: Locale.t("Edit", "Sửa câu");
+                                                                    clicked => { root.start-edit(i); }
+                                                                }
+                                                            }
+
+                                                            // Mode 1 (Listen) per-passage row (Frame 43)
+                                                            if row-box.listen-per-passage: HorizontalLayout {
+                                                                spacing: 12px;
+                                                                VerticalLayout {
+                                                                    horizontal-stretch: 1; spacing: 4px;
+                                                                    HorizontalLayout {
+                                                                        spacing: 8px;
+                                                                        Text {
+                                                                            text: row.speaker == "" ? (Locale.t("Passage ", "Đoạn ")) + (i + 1) : row.speaker;
+                                                                            color: #5031cb; font-size: 12px; font-weight: 700; vertical-alignment: center; overflow: elide;
+                                                                        }
+                                                                        jump-chip := FocusScope {
+                                                                            width: jc-t.preferred-width + 10px; height: 22px; horizontal-stretch: 0;
+                                                                            accessible-role: button;
+                                                                            accessible-label: (Locale.t("Play from ", "Nghe từ ")) + root.times[i];
+                                                                            accessible-action-default => { root.jump(i); }
+                                                                            key-pressed(e) => { if e.text == Key.Return || e.text == " " { root.jump(i); return accept; } return reject; }
+                                                                            Rectangle {
+                                                                                border-radius: 4px; border-width: jump-chip.has-focus ? 2px : 0px; border-color: Sk.violet;
+                                                                                background: root.current == i ? #ebe6ff : jc-ta.has-hover ? #f4f1ff : transparent;
+                                                                                jc-t := Text {
+                                                                                    text: root.times[i]; font-family: "IBM Plex Mono"; font-size: 11.5px; font-weight: 600;
+                                                                                    color: root.current == i ? #5031cb : Sk.muted;
+                                                                                    horizontal-alignment: center; vertical-alignment: center;
+                                                                                }
+                                                                            }
+                                                                            jc-ta := TouchArea { mouse-cursor: pointer; clicked => { root.jump(i); } }
+                                                                        }
+                                                                        Rectangle { horizontal-stretch: 1; }
+                                                                    }
+                                                                    CopyText {
+                                                                        value: root.original ? row.source : (row.translation == "" ? Locale.t("No translation yet", "Chưa có bản dịch") : row.translation);
+                                                                        ink: !root.original && row.translation == "" ? Sk.muted : Sk.ink;
+                                                                        size: root.body-size;
+                                                                    }
+                                                                }
+                                                                VerticalLayout {
+                                                                    alignment: center; horizontal-stretch: 0;
+                                                                    Action {
+                                                                        height: root.short ? 34px : 44px;
+                                                                        primary: root.current == i && root.playing;
+                                                                        label: Locale.t("Sample", "Đọc thử");
+                                                                        description: (Locale.t("Play passage only · ", "Chỉ nghe đoạn · ")) + (i + 1);
+                                                                        clicked => { root.play-passage(i); }
+                                                                    }
+                                                                }
+                                                            }
+
+                                                            // Standard Read (Frames 16, 39), Listen without timestamps (Frames 17, 18), and Edit text columns
+                                                            if !row-box.listen-per-passage: HorizontalLayout {
+                                                                spacing: 24px;
+                                                                if root.original || root.show-source: CopyText {
+                                                                    value: row.source;
+                                                                    ink: root.original || root.bilingual ? Sk.ink : Sk.muted;
+                                                                    size: root.bilingual || root.reader-mode == 2 ? root.body-size : root.body-size + 2px;
+                                                                }
+                                                                if !root.original: CopyText {
+                                                                    value: row.translation == "" ? Locale.t("No translation yet", "Chưa có bản dịch") : row.translation;
+                                                                    ink: row.translation == "" ? Sk.muted : Sk.ink;
+                                                                    size: root.bilingual || root.reader-mode == 2 ? root.body-size : root.body-size + 2px;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    if root.reader-mode != 0 && i + 1 < root.rows.length: Rectangle {
+                                                        x: 0px; y: parent.height - 1px; width: max(0px, parent.width - 14px); height: 1px; background: #dedbe9;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+
+                        }
+                    }
+
+                    // Right Cast & Export Panel (Edit book wide mode)
+                    if root.wide && root.voice-tools && !root.library-visible: Rectangle { width: 24px; horizontal-stretch: 0; }
+                    if root.wide && root.voice-tools: Rectangle {
+                        width: clamp(root.width * 0.2, 240px, 296px);
+                        horizontal-stretch: 0; background: white;
+                        VerticalLayout {
+                            padding: root.short ? 10px : 16px; spacing: root.short ? 6px : 10px;
+                            Action {
+                                height: root.short ? 36px : 44px; primary: true; horizontal-stretch: 1; max-width: 9999px;
+                                enabled: !root.busy; label: Locale.t("Create audiobook", "Tạo sách nói");
+                                clicked => { root.open-audio(false); }
+                            }
+                            Action {
+                                height: 36px; horizontal-stretch: 1; max-width: 9999px;
+                                enabled: !root.busy; label: Locale.t("Export M4B…", "Xuất M4B…");
+                                clicked => { root.open-audio(true); }
+                            }
+                            Action {
+                                height: 36px; horizontal-stretch: 1; max-width: 9999px;
+                                enabled: !root.busy; label: Locale.t("Export text…", "Xuất văn bản…");
+                                clicked => { root.preview-row = -1; root.format-index = 2; root.studio-page(2); }
+                            }
+                            Rectangle { height: 1px; background: #dedbe9; }
+                            HorizontalLayout {
+                                height: 34px; spacing: 4px;
+                                Text { text: Locale.t("Voices", "Giọng đọc"); color: Sk.ink; font-weight: 800; font-size: 16px; vertical-alignment: center; }
+                                Info {
+                                    subject: Locale.t("Assignments", "Giọng theo vai");
+                                    detail: Locale.t("Load voices to reopen a saved cast in an empty draft, then select a voice per speaker. Default removes the override. Save the cast to reuse it for this book, edition and engine.", "Lấy giọng sẽ mở phân vai đã lưu nếu bản nháp trống. Chọn giọng cho từng vai. Mặc định bỏ giọng riêng. Lưu phân vai để dùng lại cho sách, bản đọc và bộ đọc này.");
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                Action { height: 34px; enabled: !root.busy; label: Locale.t("Manage…", "Phân vai…"); clicked => { root.assign-voices(); } }
+                            }
+                            if root.engines.length > 0: ComboBox {
+                                height: 38px; label: Locale.t("Speech engine", "Bộ đọc");
+                                model: root.engines; current-index <=> root.engine-index; enabled: !root.busy;
+                            }
+                            if root.engines.length == 0: Action {
+                                height: 36px; horizontal-stretch: 1; max-width: 9999px;
+                                label: Locale.t("Install TTS models…", "Cài model TTS…"); clicked => { root.operation("install-models"); }
+                            }
+                            if root.engines.length > 0 && root.speakers.length > 0: HorizontalLayout {
+                                spacing: 6px; height: 36px;
+                                Action { height: 36px; horizontal-stretch: 1; max-width: 9999px; enabled: !root.busy; label: Locale.t("Load voices", "Lấy giọng"); clicked => { root.operation("voices"); } }
+                                Action { height: 36px; horizontal-stretch: 1; max-width: 9999px; enabled: root.cast-dirty && !root.busy && !root.lock-cast && root.assigned.length == root.speakers.length; label: Locale.t("Save cast", "Lưu vai"); clicked => { root.operation("save-cast"); } }
+                            }
+                            if root.voices.length > 0 || root.lock-cast || root.cast-dirty || root.assigned.length != root.speakers.length || root.cast-status != "": Status {
+                                failed: root.cast-error || root.assigned.length != root.speakers.length;
+                                text: root.assigned.length != root.speakers.length ? (Locale.t("Invalid cast", "Phân vai không hợp lệ"))
+                                    : root.cast-error && root.cast-status != "" ? root.cast-status : root.lock-cast ? (Locale.t("Locked", "Đã khóa"))
+                                    : root.cast-dirty ? (Locale.t("Unsaved cast", "Phân vai chưa lưu"))
+                                    : root.cast-status != "" ? root.cast-status : root.voices.length + (Locale.t(" voices", " giọng"));
+                            }
+                            ListView {
+                                vertical-stretch: 1; min-height: 44px;
+                                for name[i] in root.speakers: Rectangle {
+                                    property <string> display-name: i < root.speaker-labels.length ? root.speaker-labels[i] : name;
+                                    property <string> assigned-id: i < root.assigned.length ? root.assigned[i] : "";
+                                    property <bool> inline-voice: root.short && root.voices.length > 0;
+                                    height: self.inline-voice ? 52px : root.voices.length > 0 ? 78px : 52px;
+                                    if !self.inline-voice: Rectangle {
+                                        x: 0px; y: 6px; width: 34px; height: 34px; border-radius: 17px; background: mod(i, 2) == 0 ? #eeeaff : #e9f7f2;
+                                        Path {
+                                            width: 19px; height: 21px; viewbox-width: 20; viewbox-height: 22; fill: mod(i, 2) == 0 ? #5031cb : #406756;
+                                            commands: "M15 6 A5 5 0 1 1 5 6 A5 5 0 1 1 15 6 M1 21 Q1 13 10 13 Q19 13 19 21 Z";
+                                        }
+                                    }
+                                    speaker-name := Text {
+                                        x: parent.inline-voice ? 2px : 43px; y: 3px; height: parent.inline-voice ? 42px : 24px;
+                                        width: parent.inline-voice ? parent.width * 0.4 - 6px : parent.width - 48px;
+                                        text: parent.display-name; color: Sk.ink; font-weight: 700; font-size: 13.5px; vertical-alignment: center; overflow: elide;
+                                        over-name := TouchArea { }
+                                        Hint { hovered: over-name.has-hover; detail: speaker-name.text; }
+                                    }
+                                    if root.voices.length == 0: Text {
+                                        x: 43px; y: 25px; height: 19px; width: parent.width - 48px;
+                                        text: parent.assigned-id != "" ? parent.assigned-id : root.voice-id != "" ? root.voice-id : (Locale.t("Default", "Mặc định"));
+                                        color: Sk.muted; font-size: 12px; overflow: elide;
+                                    }
+                                    if root.voices.length > 0: ComboBox {
+                                        x: parent.inline-voice ? parent.width * 0.4 : 43px; y: parent.inline-voice ? 6px : 29px;
+                                        width: parent.width - self.x - 5px; height: 38px;
+                                        label: (Locale.t("Voice · ", "Giọng · ")) + parent.display-name;
+                                        controlled: true; enabled: !root.busy && !root.lock-cast && root.assigned.length == root.speakers.length;
+                                        model: root.choices; placeholder: parent.assigned-id;
+                                        current-index: root.voice-index(root.voices, parent.assigned-id);
+                                        picked(index) => { root.assign-role(name, index); }
+                                    }
+                                    Rectangle { y: parent.height - 1px; height: 1px; background: #dedbe9; }
+                                }
+                            }
+                        }
                     }
                 }
-            }
-            if root.wide: Rectangle {
-                width: clamp(root.width * 0.2, 238px, 300px); background: white;
-                Rectangle { x: 0; width: 1px; background: #e7e9eb; }
-                VerticalLayout {
-                    padding: root.short ? 9px : 16px; spacing: root.short ? 5px : 12px;
-                    Action { height: 44px; primary: true; enabled: !root.busy; label: Locale.t("Create audiobook", "Tạo sách nói");
-                        clicked => { root.open-audio(false); } }
-                    Action { height: 36px; enabled: !root.busy; label: Locale.t("Export M4B…", "Xuất M4B…");
-                        clicked => { root.open-audio(true); } }
-                    Action { height: 36px; enabled: !root.busy; label: Locale.t("Export text…", "Xuất văn bản…");
-                        clicked => { root.preview-row = -1; root.format-index = 2; root.studio-page(2); } }
-                    Rectangle { height: 1px; background: #eceef0; }
-                    HorizontalLayout { height: 34px; spacing: 4px;
-                        Text { text: Locale.t("Voices", "Giọng đọc"); color: Sk.ink; font-weight: 700; font-size: 16px; vertical-alignment: center; }
-                        Info { subject: Locale.t("Assignments", "Giọng theo vai");
-                            detail: Locale.t("Load voices to reopen a saved cast in an empty draft, then select a voice per speaker. Default removes the override. Save the cast to reuse it for this book, edition and engine.", "Lấy giọng sẽ mở phân vai đã lưu nếu bản nháp trống. Chọn giọng cho từng vai. Mặc định bỏ giọng riêng. Lưu phân vai để dùng lại cho sách, bản đọc và bộ đọc này."); }
-                        Rectangle { horizontal-stretch: 1; }
-                        Action { width: 92px; enabled: !root.busy; label: Locale.t("Manage…", "Phân vai…"); clicked => {root.assign-voices();} }
-                    }
-                    if root.engines.length > 0: ComboBox { label: Locale.t("Speech engine", "Bộ đọc"); model: root.engines; current-index <=> root.engine-index; enabled: !root.busy; }
-                    if root.engines.length == 0: Action { height: 36px; label: Locale.t("Install TTS models…", "Cài model TTS…"); clicked => {root.operation("install-models");} }
-                    if root.engines.length > 0 && root.speakers.length > 0: HorizontalLayout { spacing: 6px; height: 36px;
-                        Action { enabled: !root.busy; label: Locale.t("Load voices", "Lấy giọng"); clicked => { root.operation("voices"); } }
-                        Action { enabled: root.cast-dirty && !root.busy && !root.lock-cast && root.assigned.length == root.speakers.length; label: Locale.t("Save cast", "Lưu vai"); clicked => {root.operation("save-cast");} }
-                    }
-                    if root.voices.length > 0 || root.lock-cast || root.cast-dirty || root.assigned.length != root.speakers.length || root.cast-status != "": Status {
-                        failed: root.cast-error || root.assigned.length != root.speakers.length;
-                        text: root.assigned.length != root.speakers.length ? (Locale.t("Invalid cast", "Phân vai không hợp lệ"))
-                            : root.cast-error && root.cast-status != "" ? root.cast-status : root.lock-cast ? (Locale.t("Locked", "Đã khóa"))
-                            : root.cast-dirty ? (Locale.t("Unsaved cast", "Phân vai chưa lưu"))
-                            : root.cast-status != "" ? root.cast-status : root.voices.length + (Locale.t(" voices", " giọng"));
-                    }
-                    ListView {
-                        for name[i] in root.speakers: Rectangle {
-                            property <string> display-name: i < root.speaker-labels.length ? root.speaker-labels[i] : name;
-                            property <string> assigned-id: i < root.assigned.length ? root.assigned[i] : "";
-                            property <bool> inline-voice: root.short && root.voices.length > 0;
-                            height: self.inline-voice ? 52px : root.voices.length > 0 ? 78px : 52px;
-                            if !self.inline-voice: Rectangle { x: 0; y: 6px; width: 34px; height: 34px; border-radius: 17px; background: mod(i, 2) == 0 ? #eeeaff : #e9f7f2;
-                                Path { width: 19px; height: 21px; viewbox-width: 20; viewbox-height: 22; fill: mod(i,2) == 0 ? #6855b4 : #406756;
-                                    commands: "M15 6 A5 5 0 1 1 5 6 A5 5 0 1 1 15 6 M1 21 Q1 13 10 13 Q19 13 19 21 Z"; }
-                            }
-                            speaker-name := Text {
-                                x: parent.inline-voice ? 2px : 43px; y: 3px; height: parent.inline-voice ? 42px : 24px;
-                                width: parent.inline-voice ? parent.width * 0.4 - 6px : parent.width - 48px;
-                                text: parent.display-name; color: Sk.ink; font-weight: 700; font-size: 13.5px; vertical-alignment: center; overflow: elide;
-                                over-name := TouchArea { }
-                                Hint { hovered: over-name.has-hover; detail: speaker-name.text; }
-                            }
-                            if root.voices.length == 0: Text {
-                                x: 43px; y: 25px; height: 19px; width: parent.width - 48px;
-                                text: parent.assigned-id != "" ? parent.assigned-id : root.voice-id != "" ? root.voice-id : (Locale.t("Default", "Mặc định")); color: Sk.muted; font-size: 12px; overflow: elide;
-                            }
-                            if root.voices.length > 0: ComboBox {
-                                x: parent.inline-voice ? parent.width * 0.4 : 43px; y: parent.inline-voice ? 6px : 29px; width: parent.width - self.x - 5px;
-                                label: (Locale.t("Voice · ", "Giọng · ")) + parent.display-name;
-                                controlled: true; enabled: !root.busy && !root.lock-cast && root.assigned.length == root.speakers.length;
-                                model: root.choices; placeholder: parent.assigned-id;
-                                current-index: root.voice-index(root.voices, parent.assigned-id);
-                                picked(index) => { root.assign-role(name, index); }
-                            }
-                            Rectangle { y: parent.height - 1px; height: 1px; background: #eceef0; }
+
+                // Footer Action Bar (Thanh thao tác — Frames 16, 17, 18, 39, 40, 42, 43)
+                Rectangle {
+                    height: root.short ? 52px : 68px; background: white; vertical-stretch: 0;
+                    Rectangle { x: 0px; y: 0px; width: parent.width; height: 1px; background: #dedbe9; }
+                    HorizontalLayout {
+                        padding-left: root.compact ? 16px : 24px; padding-right: root.compact ? 16px : 24px;
+                        padding-top: root.short ? 7px : 12px; padding-bottom: root.short ? 7px : 12px;
+                        spacing: 12px;
+                        Text {
+                            horizontal-stretch: 1; min-width: 0px;
+                            text: root.reader-mode == 2 && root.cast-status != "" ? root.cast-status : root.footer-summary;
+                            color: root.reader-mode == 2 && root.cast-error ? #a32145 : Sk.muted; font-size: 13px; font-weight: 600;
+                            vertical-alignment: center; overflow: elide;
                         }
+                        if root.compact && root.library-visible && root.books.length > 0: Action {
+                            height: root.short ? 38px : 44px; primary: true;
+                            label: Locale.t("Back to reader", "Quay lại đọc");
+                            clicked => { root.show-reader(); }
+                        }
+                        if root.reader-mode == 2 && (!root.compact || !root.library-visible): HorizontalLayout {
+                            spacing: 8px; alignment: end;
+                            Action { label: Locale.t("Voices", "Giọng đọc"); primary: root.wide && root.voice-tools;
+                                clicked => {if root.wide {root.voice-tools = !root.voice-tools;} else {root.assign-voices();}} }
+                            Action { label: Locale.t("Export text…", "Xuất văn bản…"); enabled: !root.busy;
+                                clicked => {root.preview-row = -1; root.format-index = 2; root.studio-page(2);} }
+                            Action { primary: true; label: Locale.t("Save cast", "Lưu phân vai");
+                                enabled: root.cast-dirty && !root.busy && !root.lock-cast && root.assigned.length == root.speakers.length;
+                                clicked => {root.operation("save-cast");} }
+                        }
+
                     }
                 }
             }
@@ -839,14 +1293,15 @@ export component Studio inherits Window {
             if e.text == Key.Escape && root.interruptible { root.operation("cancel"); return accept; }
             return reject;
         }
-        Rectangle { background: #1e193b55; }
+        Rectangle { background: #211b3b66; }
         TouchArea { }
         Rectangle {
-            width: 370px; height: 84px; border-radius: 10px; border-width: 2px; border-color: Sk.line; background: white;
-            drop-shadow-color: Sk.soft; drop-shadow-offset-x: 3px; drop-shadow-offset-y: 4px;
-            HorizontalLayout { padding: 18px; spacing: 12px;
-                Text { text: root.progress-text; vertical-alignment: center; color: Sk.line; overflow: elide; }
-                if root.interruptible: Action { width: 92px; label: Locale.t("Cancel", "Hủy"); clicked => {root.operation("cancel");} }
+            width: min(380px, root.width - 32px); height: 84px;
+            border-radius: 10px; border-width: 1px; border-color: #dedbe9; background: white;
+            HorizontalLayout {
+                padding: 18px; spacing: 12px;
+                Text { text: root.progress-text; vertical-alignment: center; color: Sk.ink; font-weight: 600; overflow: elide; horizontal-stretch: 1; min-width: 0px; }
+                if root.interruptible: Action { height: 38px; label: Locale.t("Cancel", "Hủy"); clicked => { root.operation("cancel"); } }
             }
         }
     }
@@ -876,11 +1331,336 @@ export component Studio inherits Window {
         gender <=> root.person-gender; traits <=> root.person-traits;
         operation(action) => {root.operation(action);}
     }
+    in property <string> duplicate-title;
+    in property <string> source-format;
+    in property <string> duration-estimate;
+    in property <string> token-estimate;
+    in property <int> saved-chapters;
+    in property <string> saved-chapters-detail;
+    in property <[AudioChapterItem]> result-chapters;
+    in-out property <int> audio-speed: 3;
+    in-out property <int> audio-pause: 2;
+    in-out property <bool> include-intro;
+    in-out property <bool> include-author-notes;
+    in-out property <bool> include-preface: true;
+    in-out property <int> missing-policy;
+
+    out property <bool> profile-from-audio;
+    in-out property <int> profile-view: 0;
+    in property <[VoiceProfileItem]> profile-items;
+    in property <int> profile-total-count;
+    in-out property <int> profile-filter-lang: 0;
+    in-out property <string> profile-query;
+
+    in-out property <bool> profile-creating;
+    in-out property <string> profile-id;
+    in-out property <string> profile-revision;
+    in-out property <string> profile-name;
+    in-out property <int> profile-gender: 0;
+    in-out property <[bool]> profile-tone-flags;
+    in-out property <string> profile-tone-note;
+    in-out property <[VoiceEmotionSlot]> profile-emotions;
+    in-out property <int> profile-language-index: 0;
+    in-out property <[bool]> profile-lang-flags;
+    in-out property <bool> profile-unsaved;
+
+    in property <[string]> profile-voice-labels;
+    in-out property <int> profile-preview-voice: 0;
+    in-out property <int> profile-preview-emotion: 0;
+    in-out property <string> profile-preview-text;
+
+    in-out property <string> profile-status;
+    in-out property <bool> profile-status-error;
+
+    // --- 3. Component instance inside Studio (panel 13) -------------------------
+    voice-profiles := VoiceProfiles {
+        visible: root.panel == 13;
+        enabled: self.visible;
+        x: 0px;
+        y: 64px;
+        width: root.width;
+        height: root.height - 64px;
+
+        view <=> root.profile-view;
+        busy: root.busy;
+        interruptible: root.interruptible;
+        progress: root.progress;
+        progress-text: root.progress-text;
+        status-text: root.profile-status != "" ? root.profile-status : root.progress-text;
+        status-error: root.profile-status != "" ? root.profile-status-error : root.failed;
+
+        items: root.profile-items;
+        total-count: root.profile-total-count;
+        language-list: root.language-list;
+        filter-languages: root.voice-choices(root.language-list, Locale.t("All languages", "Tất cả ngôn ngữ"));
+        filter-lang <=> root.profile-filter-lang;
+        query <=> root.profile-query;
+
+        creating <=> root.profile-creating;
+        active-id: root.profile-id;
+        revision: root.profile-revision;
+        name <=> root.profile-name;
+        gender <=> root.profile-gender;
+        tone-flags: root.profile-tone-flags;
+        tone-note <=> root.profile-tone-note;
+        emotions: root.profile-emotions;
+        language-index <=> root.profile-language-index;
+        lang-flags: root.profile-lang-flags;
+        unsaved <=> root.profile-unsaved;
+
+        voice-labels: root.profile-voice-labels;
+        preview-voice <=> root.profile-preview-voice;
+        preview-emotion <=> root.profile-preview-emotion;
+        preview-text <=> root.profile-preview-text;
+
+        operation(name) => { root.operation(name); }
+    }
+
+    in-out property <bool> cast-review;
+    in property <[CastMember]> cast-members;
+    in property <[string]> cast-voices;
+    in property <[MissingVoiceGroup]> missing-groups;
+    in property <bool> missing-lead;
+    if root.panel==1 && root.cast-review: Ensemble {
+        y:64px; x:0px; width:root.width; height:root.height - 64px;
+        roles:root.cast-members; voices:root.cast-voices; busy:root.busy; missing:root.missing-groups.length; title:root.import-title;
+        operation(name)=>{root.operation(name);}
+    }
+    create-audio := CreateAudio {
+        visible: root.panel == 1 && !root.cast-review;
+        missing-voice-groups:root.missing-groups;
+        missing-lead-role:root.missing-lead;
+        enabled: self.visible;
+        x: 0px;
+        y: 64px;
+        width: root.width;
+        height: root.height - self.y;
+
+        import-step <=> root.import-step;
+        quick-engines: root.quick-engines;
+        quick-engine-index <=> root.quick-engine-index;
+        quick-labels: root.voice-choices(root.quick-labels, Locale.t("Automatic", "Tự chọn"));
+        quick-ids: root.quick-ids;
+        quick-voice-index: root.voice-index(root.quick-ids, root.quick-voice);
+        quick-voice <=> root.quick-voice;
+        quick-format <=> root.quick-format;
+        quick-destination <=> root.quick-destination;
+        quick-markup <=> root.quick-markup;
+        stereo <=> root.stereo;
+
+        import-cover: root.import-cover;
+        import-title: root.import-title;
+        import-author: root.import-author;
+        import-chapters: root.import-chapters;
+        import-characters: root.import-characters;
+        import-names: root.import-names;
+        import-path: root.import-path;
+        import-errors: root.import-errors;
+        language-list: root.language-list;
+        source-index <=> root.source-index;
+        language-detected: root.language-detected;
+        has-pdf: root.has-pdf;
+        ocr-pdf <=> root.ocr-pdf;
+        dropping: root.dropping;
+
+        recent: root.shelf-items;
+        recent-order: root.shelf-order;
+        multi <=> root.multi;
+        previewing <=> root.previewing;
+        creating <=> root.creating;
+
+        busy: root.busy;
+        paused: root.paused;
+        interruptible: root.interruptible;
+        progress: root.progress;
+        progress-text: root.progress-text;
+        technical-error: root.technical-error;
+        failed: root.failed;
+        audio-cancelled: root.audio-cancelled;
+        direct-file: root.direct-file;
+        batch-saved: root.batch-saved;
+
+        duplicate-title: root.duplicate-title;
+        result-chapters: root.result-chapters;
+        saved-chapters: root.saved-chapters;
+        saved-chapters-detail: root.saved-chapters-detail;
+        source-format: root.source-format;
+        duration-estimate: root.duration-estimate;
+        token-estimate: root.token-estimate;
+        speed-index <=> root.audio-speed; pause-index <=> root.audio-pause;
+        include-intro <=> root.include-intro; include-preface <=> root.include-preface; include-author-notes <=> root.include-author-notes;
+        missing-voice-policy <=> root.missing-policy;
+        can-edit-content: root.import-names.length==1;
+        can-remove-input: root.import-names.length>1;
+        operation(name) => {
+            if name=="tasks" {root.navigate(3);}
+            else if name=="library" {root.navigate(1);}
+            else if name=="voices-page" {root.navigate(4);}
+            else {root.operation(name);}
+        }
+    }
+    in property <string> translation-title;
+    in property <string> translation-tokens;
+    in property <string> translation-provider;
+    in property <string> translation-file;
+    in property <string> translation-source;
+    in property <string> translation-saved;
+    in-out property <string> translation-draft;
+    in property <string> translation-reason;
+    in property <string> translation-location;
+    in property <bool> translation-ready;
+    in property <bool> translation-rebuild;
+    in property <bool> translation-prev;
+    in property <bool> translation-next;
+    in property <bool> translation-retry;
+    in-out property <bool> export-epub:true;
+    in-out property <int> style-index;
+    in-out property <string> style-prompt;
+    in-out property <string> glossary;
+    in-out property <bool> translation-multi;
+    out property <bool> translation-dirty: translator.dirty;
+    translator := Translation {
+        visible:root.panel==4;enabled:self.visible;x:0px;y:64px;width:root.width;height:root.height - 64px;
+        busy:root.busy;paused:root.paused;interruptible:root.interruptible;failed:root.failed;dropping:root.dropping;
+        progress:root.progress;status:root.progress-text;title:root.translation-title;provider:root.translation-provider;
+        tokens:root.translation-tokens;languages:root.language-list;source <=> root.source-index;target <=> root.target-index;
+        auto-audio <=> root.auto-audio;multi <=> root.translation-multi;epub <=> root.export-epub;preset <=> root.style-index;
+        prompt <=> root.style-prompt;glossary <=> root.glossary;output:root.prefs-output-dir;file:root.translation-file;
+        ready:root.translation-ready;rebuild:root.translation-rebuild;original:root.translation-source;reason:root.translation-reason;
+        location:root.translation-location;saved:root.translation-saved;draft <=> root.translation-draft;can-prev:root.translation-prev;can-next:root.translation-next;retry:root.translation-retry;
+        operation(name)=>{if name=="library" {root.navigate(1);}else if name=="audio-settings" {root.navigate(6);} else if name=="connection" {root.need-api=false;root.return-page=4;root.navigate(7);}else{root.operation(name);}}
+    }
+    in property <[TaskRow]> tasks;
+    in-out property <string> api-name;
+    in property <[string]> api-profiles;
+    in-out property <int> api-index: -1;
+    in-out property <int> api-usage;
+    in-out property <int> default-source;
+    in-out property <int> default-target;
+    in-out property <int> default-format:1;
+    in-out property <int> default-pause:2;
+    in-out property <bool> default-stereo;
+    in-out property <bool> default-auto;
+
+    Tasks {
+        visible:root.panel==11;enabled:self.visible; y:64px; x:0px; width:root.width; height:root.height - 64px;
+        rows:root.tasks;busy:root.busy;paused:root.paused;interruptible:root.interruptible;progress:root.progress;message:root.progress-text;count:root.pending-count;failed:root.failed;
+        operation(name)=>{if name=="new" {root.navigate(0);root.operation("source");}else if name=="settings" {root.navigate(10);}else{root.operation("queue-"+name);}}
+    }
+    in-out property <int> prefs-audio-view: 0;
+
+    in property <string> prefs-app-version;
+
+    in-out property <int> prefs-motion-mode: 0;
+    in-out property <int> prefs-close-behavior: 0;
+    in-out property <bool> prefs-notify-on-finish: true;
+
+    in property <string> prefs-models-summary;
+
+    in-out property <int> prefs-bitrate-index: 0;
+    in-out property <string> prefs-output-dir;
+    in-out property <int> prefs-speed-index: 3;
+    in-out property <int> prefs-chapter-pause-index: 2;
+    in-out property <int> prefs-title-pause-index: 2;
+    in-out property <int> prefs-device-mode: 0;
+    in-out property <int> prefs-missing-voice-policy: 0;
+    in-out property <bool> prefs-include-preface-extras: true;
+    in-out property <bool> prefs-include-introduction: false;
+    in-out property <bool> prefs-include-author-notes: false;
+
+    in-out property <int> prefs-translation-style: 0;
+    in-out property <string> prefs-glossary-name;
+    in-out property <string> prefs-translation-prompt;
+    in-out property <bool> prefs-export-epub: true;
+
+    in property <string> prefs-cache-usage-label;
+    in property <float> prefs-cache-usage-ratio;
+    in property <string> prefs-cache-reclaimable-label;
+    in property <string> prefs-cache-note;
+    in-out property <int> prefs-cache-days-index: 2;
+    in-out property <int> prefs-cache-limit-index: 3;
+
+    in-out property <bool> prefs-parallel-books: false;
+
+    preferences := Preferences {
+        visible: root.panel == 3 && !root.voice-page;
+        enabled: self.visible;
+        x: 0px;
+        y: 64px;
+        width: root.width;
+        height: root.height - 64px;
+
+        section <=> root.settings-section;
+        audio-view <=> root.prefs-audio-view;
+        has-api-slot: true; api-returning:root.return-page>0; api-ready:root.ai-url!="" && root.ai-model!="";
+        busy: root.busy;
+        status-text: root.progress-text;
+        status-error: root.failed;
+        app-version: root.prefs-app-version;
+        summary: root.summary;
+
+        reduce-motion <=> root.reduce-motion;
+        language-list: root.language-list;
+
+        target-index <=> root.default-target;
+        engines: root.engines;
+
+        quick-format <=> root.default-format;
+        use-cover <=> root.use-cover;
+        stereo <=> root.default-stereo;
+        pause-index <=> root.default-pause;
+        cuda <=> root.cuda;
+        auto-audio <=> root.default-auto;
+        library-path: root.active-library != "" ? root.active-library : root.library-path;
+        bridge-enabled: root.bridge-enabled;
+        allow-controls <=> root.allow-controls;
+        allow-text <=> root.allow-text;
+
+        motion-mode <=> root.prefs-motion-mode;
+        close-behavior <=> root.prefs-close-behavior;
+        notify-on-finish <=> root.prefs-notify-on-finish;
+
+        models-summary: root.prefs-models-summary;
+
+        bitrate-index <=> root.prefs-bitrate-index;
+        default-output-dir <=> root.prefs-output-dir;
+        speed-index <=> root.prefs-speed-index;
+        chapter-pause-index <=> root.prefs-chapter-pause-index;
+        title-pause-index <=> root.prefs-title-pause-index;
+        device-mode <=> root.prefs-device-mode;
+        missing-voice-policy <=> root.prefs-missing-voice-policy;
+        include-preface-extras <=> root.prefs-include-preface-extras;
+        include-introduction <=> root.prefs-include-introduction;
+        include-author-notes <=> root.prefs-include-author-notes;
+
+        translation-style <=> root.prefs-translation-style;
+        glossary-name <=> root.prefs-glossary-name;
+        translation-prompt <=> root.prefs-translation-prompt;
+        export-epub-after-translate <=> root.prefs-export-epub;
+
+        cache-usage-label: root.prefs-cache-usage-label;
+        cache-usage-ratio: root.prefs-cache-usage-ratio;
+        cache-reclaimable-label: root.prefs-cache-reclaimable-label;
+        cache-note: root.prefs-cache-note;
+        cache-days-index <=> root.prefs-cache-days-index;
+        cache-limit-index <=> root.prefs-cache-limit-index;
+
+        parallel-books <=> root.prefs-parallel-books;
+
+        operation(name) => { if name=="voices-page" {root.navigate(4);} else if name=="browse" {root.browse();} else if name=="prefs-back" {root.navigate(0);} else { root.operation(name); } }
+        Connections {
+            visible: root.settings-section==2; enabled: self.visible;
+            api-name <=> root.api-name; url <=> root.ai-url; model-name <=> root.ai-model; secret <=> root.key-input;
+            stored <=> root.ai-credential; streaming <=> root.ai-stream; schema <=> root.ai-schema;
+            usage <=> root.api-usage; profiles:root.api-profiles;index <=> root.api-index;
+            status:root.progress-text; failed: root.failed; busy:root.busy; history: root.history;
+            operation(name)=>{if name=="probe-ai" {root.confirm-probe=true;} if name=="delete-key" {root.key-input="";root.confirm-key=true;}root.operation(name);}
+        }
+    }
     production := Production {
-        visible: (root.panel > 0 && root.panel < 5) || root.panel == 7; enabled: self.visible;
-        x: 0px; y: 54px; width: root.width; height: root.height - 54px - (root.mini ? 54px : 0px);
-        append-language <=> root.append-language;
-        page: root.panel; sample: root.demo; native-book: root.native-book; voice-page: root.voice-page;
+        visible: root.panel == 2 || (root.panel == 3 && root.voice-page) || root.panel==12; enabled: self.visible;
+        x: 0px; y: 64px; width: root.width; height: root.height - 64px;
+        page: root.panel==12 ? 3 : root.panel; sample: root.demo; native-book: root.native-book; voice-page: root.voice-page;
         speakers: root.speakers; speaker-labels: root.speaker-labels;
         cast-choices: root.choices; cast-assigned: root.assigned;
         cast-dirty: root.cast-dirty; cast-status: root.cast-status; cast-error: root.cast-error;
@@ -902,6 +1682,10 @@ export component Studio inherits Window {
         has-pdf: root.has-pdf; ocr-pdf <=> root.ocr-pdf; import-names: root.import-names;
         import-title: root.import-title; import-chapters: root.import-chapters; language-detected: root.language-detected;
         can-translate-files: root.can-translate-files; direct-file: root.direct-file; batch-saved: root.batch-saved;
+        translation-open: root.translation-open;
+        quick-destination <=> root.quick-destination; dropping: root.dropping;
+        import-step <=> root.import-step; audio-cancelled: root.audio-cancelled;
+        save-source <=> root.save-source; source-saved: root.source-saved;
         quick-engines: root.quick-engines; quick-engine-index <=> root.quick-engine-index;
         quick-labels: root.voice-choices(root.quick-labels, Locale.t("Automatic", "Tự chọn")); quick-ids: root.quick-ids;
         quick-voice-index: root.voice-index(root.quick-ids, root.quick-voice);
@@ -932,7 +1716,7 @@ export component Studio inherits Window {
         retry-once <=> root.retry-once; retry-label <=> root.retry-label; use-cover <=> root.use-cover;
         pause-index <=> root.pause-index; lock-cast <=> root.lock-cast;
         summary: root.summary; history: root.history; edition: root.edition-index >= 0 && root.edition-index < root.editions.length ? root.editions[root.edition-index] : "";
-        show-page(index) => { root.studio-page(index); }
+        show-page(index) => { if index == 10 {root.navigate(4);} else {root.studio-page(index);} }
         operation(name) => { root.operation(name); }
     }
     editor := FocusScope {
@@ -945,53 +1729,131 @@ export component Studio inherits Window {
         }
         Rectangle {
             x: 0px; y: 0px; width: root.width; height: root.height;
-            background: #f8f8fc;
+            background: Sk.paper;
             VerticalLayout {
-                width: min(parent.width - 48px, 760px);
-                height: min(parent.height - 32px, 570px);
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                spacing: root.short ? 6px : 12px;
-                HorizontalLayout { height: 32px; spacing: 12px;
-                    Text { text: (Locale.t("Edit translation", "Sửa bản dịch")) + "  ·  " + (root.edit-index + 1); color: #211b3b; font-size: 21px; font-weight: 700; }
-                    Rectangle { horizontal-stretch: 1; }
-                    if root.demo: Text { text: Locale.t("Sample book", "Sách mẫu"); color: #5032ca; vertical-alignment: center; font-weight: 600; }
-                }
-                Text { text: root.chapter-name; color: #626078; overflow: elide; height: 20px; }
-                Text { text: Locale.t("Original", "Nguyên tác"); font-weight: 600; color: #332c59; height: 20px; }
-                TextEdit { description: Locale.t("Original", "Nguyên tác"); text: root.sentence.source; read-only: true; wrap: word-wrap; font-size: 16px; min-height: 48px; }
-                Text { text: Locale.t("Translation", "Bản dịch"); font-weight: 600; color: #332c59; height: 20px; }
-                draft-input := TextEdit {
-                    text <=> root.draft; read-only: root.saving; wrap: word-wrap;
-                    edited(text) => {root.edit-error = "";}
-                    font-size: 17px; min-height: 62px; vertical-stretch: 2;
-                    description: Locale.t("Translation", "Bản dịch");
-                }
-                if root.sentence.generated != "" && (root.sentence.edited || root.sentence.stale): Text {
-                    text: (Locale.t("Generated · ", "Bản dịch máy · ")) + root.sentence.generated;
-                    color: #53516b; wrap: word-wrap; overflow: elide; max-height: root.short ? 32px : 64px;
-                }
-                if root.edit-error != "" || root.saving: HorizontalLayout {
-                    height: 38px; spacing: 6px; alignment: start;
-                    Text {
-                        text: root.edit-error != "" ? root.edit-error : (Locale.t("Saving…", "Đang lưu…"));
-                        color: root.edit-error != "" ? #9b4517 : #626078; wrap: word-wrap; vertical-alignment: center;
+                width: parent.width; height: parent.height;
+                // Context Header (55px — Frame 41)
+                Rectangle {
+                    height: 55px; background: Sk.rail; vertical-stretch: 0;
+                    HorizontalLayout {
+                        padding-left: root.compact ? 20px : 32px; padding-right: root.compact ? 20px : 32px; spacing: 20px;
+                        Text { text: "Noveloud"; color: #fff2d5; font-size: 18px; font-weight: 800; vertical-alignment: center; horizontal-stretch: 0; }
+                        Text { text: Locale.t("Edit book", "Biên tập"); color: white; font-size: 14px; font-weight: 800; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; min-width: 0px; }
+                        if root.demo: Text { text: Locale.t("Sample book", "Sách mẫu"); color: #c4b5fd; font-size: 12px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 0; }
+                        Text { text: root.locale-badge; color: #fff2d5; font-size: 12px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 0; }
                     }
-                    if root.edit-error != "": Info {subject: Locale.t("Save", "Lưu"); detail: Locale.t("Save or cancel before closing. If the text changed, copy your draft before reloading. Check other open projects, write access and free space.", "Lưu hoặc hủy trước khi đóng. Nếu câu đã thay đổi, sao chép bản nháp trước khi tải lại. Kiểm tra cửa sổ khác đang mở dự án, quyền ghi và dung lượng ổ đĩa.");}
                 }
-                HorizontalLayout { spacing: 8px; height: 40px;
-                    Action { width: 88px; enabled: !root.saving; label: Locale.t("Cancel", "Hủy"); clicked => { root.finish-edit(); } }
-                    Rectangle { horizontal-stretch: 1; }
-                    if root.sentence.edited && root.sentence.stale: Action {
-                        width: 120px; label: Locale.t("Keep edit", "Giữ bản sửa"); enabled: !root.saving && root.draft == root.sentence.translation;
-                        clicked => { root.submit-edit("keep"); }
+                // Workspace (Tiêu đề màn + Form biên tập)
+                VerticalLayout {
+                    vertical-stretch: 1; min-height: 0px;
+                    padding-left: root.compact ? 16px : 24px; padding-right: root.compact ? 16px : 24px;
+                    padding-top: root.short ? 12px : 24px; padding-bottom: root.short ? 10px : 20px;
+                    spacing: root.short ? 10px : 18px;
+                    VerticalLayout {
+                        spacing: root.short ? 2px : 6px; vertical-stretch: 0;
+                        Text {
+                            text: Locale.t("Edit book", "Biên tập") + "  ·  #" + (root.edit-index + 1);
+                            color: #5031cb; font-size: 12px; font-weight: 700; overflow: elide; min-width: 0px;
+                        }
+                        Text {
+                            text: Locale.t("Edit translation", "Sửa bản dịch");
+                            color: Sk.ink; font-size: root.short ? 24px : 34px; font-weight: 800; overflow: elide; min-width: 0px;
+                        }
+                        if root.chapter-name != "": Text {
+                            text: root.chapter-name; color: Sk.muted; font-size: 15px; overflow: elide; min-width: 0px;
+                        }
                     }
-                    if root.sentence.generated != "" && (root.sentence.edited || root.sentence.stale): Action {
-                        width: 166px; label: Locale.t("Use generated", "Dùng bản dịch máy"); enabled: !root.saving && root.draft == root.sentence.translation;
-                        clicked => { root.submit-edit("generated"); }
+                    Rectangle {
+                        vertical-stretch: 1; min-height: 0px; background: white;
+                        VerticalLayout {
+                            padding: root.short ? 12px : 20px; spacing: root.short ? 8px : 12px;
+                            CopyText {
+                                value: Locale.t("Original", "Nguyên tác") + "  ·  " + root.sentence.source;
+                                ink: Sk.ink; size: 16px;
+                                max-height: root.short ? 56px : 96px;
+                            }
+                            VerticalLayout {
+                                vertical-stretch: 1; min-height: 0px; spacing: 6px;
+                                Text {
+                                    text: Locale.t("Translation", "Bản dịch");
+                                    color: Sk.ink; font-size: 14px; font-weight: 800;
+                                }
+                                draft-input := TextEdit {
+                                    text <=> root.draft; read-only: root.saving; wrap: word-wrap;
+                                    edited(text) => { root.edit-error = ""; }
+                                    font-size: 16px; min-height: root.short ? 48px : 64px;
+                                    description: Locale.t("Translation", "Bản dịch");
+                                }
+                            }
+                            if root.sentence.generated != "" && (root.sentence.edited || root.sentence.stale): Text {
+                                text: (Locale.t("Generated · ", "Bản dịch máy · ")) + root.sentence.generated;
+                                color: Sk.muted; font-size: 13px; font-weight: 600;
+                                wrap: word-wrap; overflow: elide; max-height: root.short ? 32px : 52px;
+                            }
+                            if (root.sentence.generated != "" && (root.sentence.edited || root.sentence.stale)) || (root.sentence.edited && root.sentence.stale): HorizontalLayout {
+                                height: root.short ? 36px : 44px; spacing: 8px; vertical-stretch: 0;
+                                if root.sentence.generated != "" && (root.sentence.edited || root.sentence.stale): Action {
+                                    height: root.short ? 36px : 44px;
+                                    label: Locale.t("Use generated", "Dùng bản dịch máy");
+                                    enabled: !root.saving && root.draft == root.sentence.translation;
+                                    clicked => { root.submit-edit("generated"); }
+                                }
+                                if root.sentence.edited && root.sentence.stale: Action {
+                                    height: root.short ? 36px : 44px;
+                                    label: Locale.t("Keep edit", "Giữ bản sửa");
+                                    enabled: !root.saving && root.draft == root.sentence.translation;
+                                    clicked => { root.submit-edit("keep"); }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            if root.edit-error != "" || root.saving: HorizontalLayout {
+                                height: 32px; spacing: 6px; alignment: start; vertical-stretch: 0;
+                                Text {
+                                    text: root.edit-error != "" ? root.edit-error : (Locale.t("Saving…", "Đang lưu…"));
+                                    color: root.edit-error != "" ? #9b4517 : Sk.muted; font-size: 13px; font-weight: 600;
+                                    wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px;
+                                }
+                                if root.edit-error != "": Info {
+                                    subject: Locale.t("Save", "Lưu");
+                                    detail: Locale.t("Save or cancel before closing. If the text changed, copy your draft before reloading. Check other open projects, write access and free space.", "Lưu hoặc hủy trước khi đóng. Nếu câu đã thay đổi, sao chép bản nháp trước khi tải lại. Kiểm tra cửa sổ khác đang mở dự án, quyền ghi và dung lượng ổ đĩa.");
+                                }
+                            }
+                        }
                     }
-                    Info {subject: Locale.t("Backup", "Sao lưu"); detail: Locale.t("A backup is made before each change.", "Ứng dụng sao lưu trước mỗi lần thay đổi."); }
-                    Action { width: 148px; primary: true; enabled: !root.saving; label: Locale.t("Save  ·  Ctrl+S", "Lưu  ·  Ctrl+S"); clicked => { root.submit-edit("save"); } }
+                }
+                // Footer Action Bar (Thanh thao tác — Frame 41)
+                Rectangle {
+                    height: root.short ? 52px : 68px; background: white; vertical-stretch: 0;
+                    Rectangle { x: 0px; y: 0px; width: parent.width; height: 1px; background: #dedbe9; }
+                    HorizontalLayout {
+                        padding-left: root.compact ? 16px : 24px; padding-right: root.compact ? 16px : 24px;
+                        padding-top: root.short ? 7px : 12px; padding-bottom: root.short ? 7px : 12px;
+                        spacing: 12px;
+                        Text {
+                            horizontal-stretch: 1; min-width: 0px;
+                            text: root.book-name != "" ? root.book-name : root.chapter-name;
+                            color: Sk.muted; font-size: 13px; font-weight: 600;
+                            vertical-alignment: center; overflow: elide;
+                        }
+                        VerticalLayout {
+                            alignment: center; horizontal-stretch: 0;
+                            Info {
+                                subject: Locale.t("Backup", "Sao lưu");
+                                detail: Locale.t("A backup is made before each change.", "Ứng dụng sao lưu trước mỗi lần thay đổi.");
+                            }
+                        }
+                        Action {
+                            height: root.short ? 38px : 44px; enabled: !root.saving;
+                            label: Locale.t("Cancel", "Hủy");
+                            clicked => { root.finish-edit(); }
+                        }
+                        Action {
+                            height: root.short ? 38px : 44px; primary: true; enabled: !root.saving;
+                            label: Locale.t("Save", "Lưu");
+                            description: Locale.t("Save  ·  Ctrl+S", "Lưu  ·  Ctrl+S");
+                            clicked => { root.submit-edit("save"); }
+                        }
+                    }
                 }
             }
         }

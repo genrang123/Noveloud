@@ -29,7 +29,7 @@ tempfile = "3"
 dirs = "6"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 rodio = { version = "0.21.1", default-features = false, features = ["playback", "mp3", "wav"] }
-slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "software-renderer-systemfonts"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "unstable-winit-030", "renderer-software", "software-renderer-systemfonts"] }
 
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.16", default-features = false }

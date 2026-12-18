@@ -250,8 +250,8 @@ fn exercise_adoption(source: &Path, root: &Path, expected: &Value) -> Result<()>
 #[test]
 fn python_library_preserves_edits_uncertainty_and_usage_through_restore() -> Result<()> {
     let app = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repo = app.ancestors().nth(3).unwrap();
-    let tmp = tempfile::tempdir_in(repo.join("native/target"))?;
+    let workspace = app.ancestors().nth(2).unwrap();
+    let tmp = tempfile::tempdir_in(workspace.join("target"))?;
     let source = tmp.path().join("Thư viện 日本");
     let backup = tmp.path().join("backup");
     let python = |script: &str, args: &[&Path]| -> Result<()> {

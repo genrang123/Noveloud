@@ -3,15 +3,80 @@ import { ScrollView } from "std-widgets.slint";
 import { Sk } from "sakuga.slint";
 import { Action } from "action.slint";
 import { ComboBox, CheckBox, TextEdit, LineEdit } from "controls.slint";
-import { Info } from "info.slint";
+import { Info, Hint } from "info.slint";
 import { CharacterCard, Avatar } from "characters.slint";
+import { LanguagePicker } from "language-picker.slint";
 
 export struct AddressValues { scope: int, first: string, second: string, note: string, approved: bool, present: bool, remove: bool, start: int, end: int, from: int, to: int }
 export struct DirectionValues { actor: int, listener: int, emotion: int, pause: int, changed-pauses: int, chapter: bool }
 export struct PauseItem { offset: int, level: int, label: string }
+
 component Label inherits Text {
-    color: Sk.line; font-size: 14px; font-weight: 700; vertical-alignment: center;
+    color: Sk.ink;
+    font-size: 14px;
+    font-weight: 800;
+    vertical-alignment: center;
+    min-width: 0px;
+    overflow: elide;
 }
+
+component DetailsToggle inherits FocusScope {
+    in property <string> label;
+    in property <bool> expanded;
+    callback toggled;
+    width: row.preferred-width;
+    height: 44px;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-expandable: true;
+    accessible-expanded: root.expanded;
+    accessible-action-default => { root.toggled(); }
+    key-pressed(e) => {
+        if e.text == " " || e.text == Key.Return {
+            root.toggled();
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        border-radius: 8px;
+        border-width: root.has-focus ? 2px : 0px;
+        border-color: Sk.violet;
+        background: hit.has-hover ? #f3f0ff : transparent;
+        row := HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 6px;
+            Text {
+                text: root.label;
+                color: #5031cb;
+                font-size: 13.5px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+            VerticalLayout {
+                alignment: center;
+                Path {
+                    width: 11px;
+                    height: 7px;
+                    viewbox-width: 12;
+                    viewbox-height: 7;
+                    commands: root.expanded ? "M1 6 L6 1 L11 6" : "M1 1 L6 6 L11 1";
+                    stroke: #5031cb;
+                    stroke-width: 1.8px;
+                }
+            }
+        }
+    }
+    hit := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.focus();
+            root.toggled();
+        }
+    }
+}
+
 export component DirectionEditor inherits FocusScope {
     in property <bool> busy;
     in property <bool> failed;
@@ -47,210 +112,715 @@ export component DirectionEditor inherits FocusScope {
     private property <[string]> resolved-voices: root.active-role-key != "" ? root.assigned-voices([root.active-role-key], root.casting) : [];
     private property <string> active-voice: root.resolved-voices.length > 0 && root.resolved-voices[0] != "" ? root.resolved-voices[0] : root.default-voice != "" ? root.default-voice : Locale.t("Automatic", "Tự chọn");
     private property <bool> rules: root.saved-address.scope >= 0 && root.can-address;
+    private property <string> address-pair:
+        (root.saved.actor >= 0 && root.saved.actor < root.actors.length ? root.actors[root.saved.actor] : "")
+        + " → "
+        + (root.saved.listener >= 0 && root.saved.listener < root.listeners.length ? root.listeners[root.saved.listener] : "");
+    private property <string> scope-label:
+        root.address.scope == 0 ? Locale.t("Default", "Mặc định")
+        : root.address.scope == 1 ? Locale.t("From here on", "Từ đây trở đi")
+        : Locale.t("Scene", "Cảnh");
     out property <bool> dirty: root.rules ? root.address != root.saved-address : root.draft != root.saved;
     callback operation(string);
     private property <bool> short: self.height < 540px;
+    private property <bool> narrow: self.width < 700px;
     private property <bool> ready: !root.busy && root.actors.length > 0;
-    function save() { if root.ready && root.dirty {root.operation(root.rules ? "save-address" : "save-direction");} }
+    private property <bool> direction-details;
+    private property <bool> address-details;
+    function save() {
+        if root.ready && root.dirty {
+            root.operation(root.rules ? "save-address" : "save-direction");
+        }
+    }
     key-pressed(e) => {
-        if e.text == Key.Escape && root.busy && root.interruptible {root.operation("cancel"); return accept;}
-        if e.text == Key.Escape && !root.busy && !root.dirty {root.operation("cancel-direction"); return accept;}
-        if e.modifiers.control && (e.text == "s" || e.text == "S") {root.save(); return accept;}
+        if e.text == Key.Escape && root.busy && root.interruptible { root.operation("cancel"); return accept; }
+        if e.text == Key.Escape && !root.busy && !root.dirty { root.operation("cancel-direction"); return accept; }
+        if e.modifiers.control && (e.text == "s" || e.text == "S") { root.save(); return accept; }
         return reject;
     }
-    Rectangle { background: #f6f6fb; }
+
     Rectangle {
-        width: min(810px, root.width - 36px); height: min(!root.rules && root.pauses.length > 0 ? 656px : 590px, root.height - 30px);
-        background: white; border-color: Sk.line; border-width: 2px; border-radius: 14px;
-        drop-shadow-offset-x: 4px; drop-shadow-offset-y: 5px; drop-shadow-color: Sk.soft;
+        background: Sk.paper;
         VerticalLayout {
-            x: 0px; y: 0px; width: parent.width; height: parent.height;
-            padding: root.short ? 10px : 24px; spacing: root.short ? 4px : 14px;
-            HorizontalLayout { height: 34px; spacing: 8px;
-                Label { text: (Locale.t("Passage ", "Đoạn ")) + root.number + (root.passage-names.length > 0 ? " / " + root.passage-names.length : ""); font-size: 21px; }
-                Info { subject: Locale.t("Passage settings", "Thiết lập đoạn");
-                    detail: Locale.t("Changes to speaker and listener apply to every edition. Affected machine translations need review. Saving creates a backup and keeps manual text.", "Thay đổi người nói và người nghe áp dụng cho mọi bản đọc. Bản dịch máy liên quan cần được duyệt lại. Khi lưu, Studio sao lưu và giữ nguyên lời đã sửa tay."); }
-                VerticalLayout {
-                    alignment: center; horizontal-stretch: 0;
-                    Rectangle {
-                        width: draft-pill.preferred-width + 16px; height: 24px; border-radius: 12px;
-                        background: root.dirty ? #fef3c7 : #e9f7f2;
-                        draft-pill := Text {
-                            x: 8px; width: parent.width - 16px;
-                            text: root.dirty ? (Locale.t("Draft", "Bản nháp")) : (Locale.t("Saved", "Đã lưu"));
-                            color: root.dirty ? #92400e : #25644b;
-                            font-size: 12px; font-weight: 700; vertical-alignment: center;
-                        }
-                    }
-                }
-                if root.can-address: Action { width: 135px; enabled: root.ready && !root.dirty;
-                    label: root.rules ? (Locale.t("Direction", "Lời thoại")) : (Locale.t("Address terms", "Xưng hô"));
-                    clicked => { root.operation(root.rules ? "address-close" : "address-passage"); }
-                }
-                Text { horizontal-stretch: 1; min-width: 0px; text: root.short && !root.rules && root.pauses.length>0 ? root.active-actor-name + " · " + root.active-voice : root.chapter-name; color: Sk.muted; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
-            }
-            if !root.rules && root.active-actor-name != "" && (!root.short || root.pauses.length==0): Rectangle {
-                height: root.short ? 34px : 42px;
-                border-radius: 10px;
-                background: #f8f7fe;
-                border-width: 1px;
-                border-color: #e4e1f5;
+            padding: 0px;
+
+            // Dark header
+            Rectangle {
+                height: 55px;
+                background: Sk.rail;
                 HorizontalLayout {
-                    padding-left: 10px; padding-right: 12px; spacing: 10px;
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    spacing: 20px;
+                    Text {
+                        text: "Noveloud";
+                        color: #fff2d5;
+                        font-size: 18px;
+                        font-weight: 800;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: Locale.t("Edit book", "Biên tập");
+                        color: white;
+                        font-size: 14px;
+                        font-weight: 800;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if Locale.names.length > 0: VerticalLayout {
+                        alignment: center;
+                        LanguagePicker { compact: true; dark: true; enabled: !root.busy; }
+                    }
+                    if Locale.names.length == 0: Text {
+                        text: Locale.current == 1 ? "VI" : "EN";
+                        color: #fff2d5;
+                        font-size: 12px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // Scrollable workspace
+            body := ScrollView {
+                horizontal-scrollbar-policy: always-off;
+                vertical-stretch: 1;
+                content-height: content.preferred-height;
+                content := VerticalLayout {
+                    width: min(body.visible-width, 740px);
+                    x: (body.visible-width - self.width) / 2;
+                    height: self.preferred-height;
+                    padding-top: root.short ? 10px : 24px;
+                    padding-bottom: root.short ? 10px : 24px;
+                    padding-left: root.narrow ? 20px : 24px;
+                    padding-right: root.narrow ? 20px : 24px;
+                    spacing: root.short ? 10px : 20px;
+
+                    // Screen heading
                     VerticalLayout {
-                        alignment: center; horizontal-stretch: 0;
-                        Avatar { slot: root.has-profile ? root.profile-index : -1; size: root.short ? 24px : 28px; }
+                        spacing: root.short ? 4px : 8px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: Locale.t("Edit book", "Biên tập");
+                                color: #5031cb;
+                                font-size: 12px;
+                                font-weight: 700;
+                                letter-spacing: 0.4px;
+                                vertical-alignment: center;
+                            }
+                            if root.number > 0: Text {
+                                text: "·  " + Locale.t("Passage ", "Đoạn ") + root.number + (root.passage-names.length > 0 ? " / " + root.passage-names.length : "");
+                                color: Sk.muted;
+                                font-size: 12px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            if !root.rules: Info {
+                                subject: Locale.t("Passage settings", "Thiết lập đoạn");
+                                detail: Locale.t("Changes to speaker and listener apply to every edition. Affected machine translations need review. Saving creates a backup and keeps manual text.", "Thay đổi người nói và người nghe áp dụng cho mọi bản đọc. Bản dịch máy liên quan cần được duyệt lại. Khi lưu, Studio sao lưu và giữ nguyên lời đã sửa tay.");
+                            }
+                            if root.rules: Info {
+                                subject: Locale.t("Address terms", "Xưng hô");
+                                detail: Locale.t("Edit this speaker’s terms for this listener in the current translation. Approved scene rules take priority over the latest marker, then the default; narrower overlapping scenes win. Changes flag affected machine translations for review and keep manual text.", "Quy tắc chỉ áp dụng theo chiều mũi tên trong bản dịch này. Studio ưu tiên quy tắc đã duyệt cho cảnh, rồi đến mốc gần nhất và mặc định; cảnh hẹp hơn thắng khi chồng nhau. Khi đổi quy tắc, bản dịch máy liên quan cần duyệt lại. Lời sửa tay được giữ nguyên.");
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: draft-pill.preferred-width + 16px;
+                                    height: 22px;
+                                    border-radius: 11px;
+                                    background: root.dirty ? #fef3c7 : #e9f7f2;
+                                    draft-pill := Text {
+                                        x: 8px;
+                                        width: parent.width - 16px;
+                                        text: root.dirty ? Locale.t("Draft", "Bản nháp") : Locale.t("Saved", "Đã lưu");
+                                        color: root.dirty ? #92400e : #25644b;
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Text {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                text: root.rules
+                                    ? Locale.t("Address terms", "Quy tắc xưng hô")
+                                    : root.dialogue
+                                        ? Locale.t("Dialogue direction", "Chỉ dẫn lời thoại")
+                                        : Locale.t("Narrator", "Người kể chuyện");
+                                color: Sk.ink;
+                                font-size: root.short ? 28px : 36px;
+                                font-weight: 800;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                            }
+                            if root.can-address: VerticalLayout {
+                                alignment: center;
+                                Action {
+                                    enabled: root.ready && !root.dirty;
+                                    label: root.rules ? Locale.t("Direction", "Lời thoại") : Locale.t("Address terms", "Xưng hô");
+                                    clicked => { root.operation(root.rules ? "address-close" : "address-passage"); }
+                                }
+                            }
+                        }
+
+                        subtitle := Text {
+                            text: root.rules ? root.address-pair : root.passage;
+                            color: Sk.muted;
+                            font-size: 16px;
+                            wrap: word-wrap;
+                            max-height: 48px;
+                            overflow: elide;
+                            over-sub := TouchArea { }
+                            Hint { hovered: over-sub.has-hover; detail: subtitle.text; }
+                        }
                     }
-                    Text {
-                        min-width: 0px; horizontal-stretch: 1;
-                        text: root.active-actor-name;
-                        color: Sk.ink; font-size: 14px; font-weight: 700;
-                        vertical-alignment: center; overflow: elide;
-                    }
-                    if root.has-profile && root.active-profile.passages > 0: VerticalLayout {
-                        alignment: center; horizontal-stretch: 0;
-                        Rectangle {
-                            width: role-count.preferred-width + 14px; height: 22px; border-radius: 11px;
-                            background: #eeeaff;
-                            role-count := Text {
-                                x: 7px; width: parent.width - 14px;
-                                text: root.active-profile.passages + (root.active-profile.passages == 1 ? Locale.t(" passage", " đoạn") : Locale.t(" passages", " đoạn")) + "  ·  " + Locale.t("Chapters","Chương") + "  " + root.active-profile.chapter-count;
-                                color: Sk.violet; font-size: 12px; font-weight: 700; vertical-alignment: center;
+
+                    // White form card
+                    Rectangle {
+                        background: white;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: #eceaf4;
+                        VerticalLayout {
+                            padding: root.short ? 16px : 20px;
+                            spacing: root.short ? 10px : 14px;
+
+                            // Dialogue mode (Figma 22)
+                            if !root.rules && root.dialogue: VerticalLayout {
+                                spacing: root.short ? 10px : 14px;
+
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    VerticalLayout {
+                                        preferred-width: 1px;
+                                        horizontal-stretch: 1;
+                                        spacing: root.short ? 4px : 6px;
+                                        Label { text: Locale.t("Speaker", "Người nói"); }
+                                        ComboBox {
+                                            enabled: root.ready;
+                                            label: Locale.t("Speaker", "Người nói");
+                                            model: root.actors;
+                                            controlled: true;
+                                            current-index: root.draft.actor;
+                                            picked(i) => { root.draft.actor = i; }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        preferred-width: 1px;
+                                        horizontal-stretch: 1;
+                                        spacing: root.short ? 4px : 6px;
+                                        Label { text: Locale.t("Listener", "Người nghe"); }
+                                        ComboBox {
+                                            enabled: root.ready;
+                                            label: Locale.t("Listener", "Người nghe");
+                                            model: root.listeners;
+                                            controlled: true;
+                                            current-index: root.draft.listener;
+                                            picked(i) => { root.draft.listener = i; }
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    VerticalLayout {
+                                        preferred-width: 1px;
+                                        horizontal-stretch: 1;
+                                        spacing: root.short ? 4px : 6px;
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            alignment: start;
+                                            Label { text: Locale.t("Emotion", "Cảm xúc"); }
+                                            Info {
+                                                subject: Locale.t("Emotion", "Cảm xúc");
+                                                detail: Locale.t("OmniVoice uses a matching voice sample if available, then neutral or the base voice. An explicit emotion tag takes priority.", "OmniVoice ưu tiên mẫu cùng cảm xúc. Nếu thiếu, Studio dùng mẫu trung tính hoặc giọng gốc. Thẻ cảm xúc trong văn bản được ưu tiên.");
+                                            }
+                                        }
+                                        ComboBox {
+                                            enabled: root.ready;
+                                            label: Locale.t("Emotion", "Cảm xúc");
+                                            model: [
+                                                Locale.t("Neutral", "Trung tính"),
+                                                Locale.t("Happy", "Vui"),
+                                                Locale.t("Sad", "Buồn"),
+                                                Locale.t("Angry", "Giận"),
+                                            ];
+                                            controlled: true;
+                                            current-index: root.draft.emotion;
+                                            picked(i) => { root.draft.emotion = i; }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        preferred-width: 1px;
+                                        horizontal-stretch: 1;
+                                        spacing: root.short ? 4px : 6px;
+                                        HorizontalLayout {
+                                            spacing: 6px;
+                                            alignment: start;
+                                            Label { text: Locale.t("Pause after passage", "Nghỉ sau đoạn"); }
+                                            Info {
+                                                subject: Locale.t("Reading pause", "Khoảng nghỉ");
+                                                detail: Locale.t("Adjust the gap before the next spoken passage in this edition. The minimum pause in Production still applies.", "Điều chỉnh khoảng nghỉ trước đoạn tiếp theo ở bản đọc này. Mức nghỉ tối thiểu trong Sản xuất vẫn áp dụng.");
+                                            }
+                                        }
+                                        ComboBox {
+                                            enabled: root.ready;
+                                            label: Locale.t("Pause", "Khoảng nghỉ");
+                                            model: [
+                                                Locale.t("Automatic", "Tự động"),
+                                                Locale.t("Shorter", "Ngắn hơn"),
+                                                Locale.t("Longer", "Dài hơn"),
+                                            ];
+                                            controlled: true;
+                                            current-index: root.draft.pause;
+                                            picked(i) => { root.draft.pause = i; }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Narrator mode (Figma 47)
+                            if !root.rules && !root.dialogue: VerticalLayout {
+                                spacing: root.short ? 10px : 14px;
+
+                                VerticalLayout {
+                                    spacing: root.short ? 4px : 6px;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Label { text: Locale.t("Narrator", "Người kể"); }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        CheckBox {
+                                            horizontal-stretch: 0;
+                                            enabled: root.ready;
+                                            text: Locale.t("Whole chapter", "Cả chương");
+                                            checked: root.draft.chapter;
+                                            controlled: true;
+                                            toggled => { root.draft.chapter = !root.draft.chapter; }
+                                        }
+                                        Info {
+                                            subject: Locale.t("Narrator scope", "Phạm vi người kể");
+                                            detail: Locale.t("Set the narrator for narration and inner thoughts in this chapter. Dialogue and manual overrides keep their speakers.", "Áp dụng cho lời kể và độc thoại nội tâm trong chương. Lời thoại và các đoạn đã chỉnh vai thủ công được giữ nguyên.");
+                                        }
+                                    }
+                                    ComboBox {
+                                        enabled: root.ready;
+                                        label: Locale.t("Narrator", "Người kể");
+                                        model: root.actors;
+                                        controlled: true;
+                                        current-index: root.draft.actor;
+                                        picked(i) => { root.draft.actor = i; }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: root.short ? 4px : 6px;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        Label { text: Locale.t("Pause after passage", "Nghỉ sau đoạn"); }
+                                        Info {
+                                            subject: Locale.t("Reading pause", "Khoảng nghỉ");
+                                            detail: Locale.t("Adjust the gap before the next spoken passage in this edition. The minimum pause in Production still applies.", "Điều chỉnh khoảng nghỉ trước đoạn tiếp theo ở bản đọc này. Mức nghỉ tối thiểu trong Sản xuất vẫn áp dụng.");
+                                        }
+                                    }
+                                    ComboBox {
+                                        enabled: root.ready;
+                                        label: Locale.t("Pause", "Khoảng nghỉ");
+                                        model: [
+                                            Locale.t("Automatic", "Tự động"),
+                                            Locale.t("Shorter", "Ngắn hơn"),
+                                            Locale.t("Longer", "Dài hơn"),
+                                        ];
+                                        controlled: true;
+                                        current-index: root.draft.pause;
+                                        picked(i) => { root.draft.pause = i; }
+                                    }
+                                }
+                            }
+
+                            // Shared preview + progressive details bar for Direction (Dialogue & Narrator)
+                            if !root.rules: HorizontalLayout {
+                                spacing: 12px;
+                                if !root.busy: Action {
+                                    enabled: root.ready && root.can-preview;
+                                    label: root.dirty ? Locale.t("Preview draft", "Nghe thử nháp") : Locale.t("Preview", "Nghe thử");
+                                    clicked => { root.operation("preview-direction"); }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                DetailsToggle {
+                                    label: Locale.t("Advanced details", "Chi tiết nâng cao") + (root.pauses.length > 0 ? " · " + root.pauses.length : "");
+                                    expanded: root.direction-details;
+                                    toggled => { root.direction-details = !root.direction-details; }
+                                }
+                            }
+
+                            // Progressive details drawer for Direction (speaker voice card, full passage text, interior pauses)
+                            if !root.rules && root.direction-details: VerticalLayout {
+                                spacing: 14px;
+                                Rectangle { height: 1px; background: #dedbe9; }
+
+                                if root.active-actor-name != "": Rectangle {
+                                    border-radius: 8px;
+                                    background: #f8f7fe;
+                                    border-width: 1px;
+                                    border-color: #e4e1f5;
+                                    HorizontalLayout {
+                                        padding-left: 12px;
+                                        padding-right: 12px;
+                                        padding-top: 8px;
+                                        padding-bottom: 8px;
+                                        spacing: 10px;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Avatar { slot: root.has-profile ? root.profile-index : -1; size: 28px; }
+                                        }
+                                        Text {
+                                            min-width: 0px;
+                                            horizontal-stretch: 1;
+                                            text: root.active-actor-name;
+                                            color: Sk.ink;
+                                            font-size: 14px;
+                                            font-weight: 700;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        if root.has-profile && root.active-profile.passages > 0: VerticalLayout {
+                                            alignment: center;
+                                            Rectangle {
+                                                width: role-count.preferred-width + 14px;
+                                                height: 22px;
+                                                border-radius: 11px;
+                                                background: #eeeaff;
+                                                role-count := Text {
+                                                    x: 7px;
+                                                    width: parent.width - 14px;
+                                                    text: root.active-profile.passages + (root.active-profile.passages == 1 ? Locale.t(" passage", " đoạn") : Locale.t(" passages", " đoạn")) + "  ·  " + Locale.t("Chapters", "Chương") + " " + root.active-profile.chapter-count;
+                                                    color: #5031cb;
+                                                    font-size: 12px;
+                                                    font-weight: 700;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                        Text {
+                                            min-width: 0px;
+                                            max-width: 220px;
+                                            text: Locale.t("Voice · ", "Giọng · ") + root.active-voice;
+                                            color: Sk.muted;
+                                            font-size: 12.5px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                            horizontal-alignment: right;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 6px;
+                                    Label { text: Locale.t("Passage text", "Nội dung đoạn"); }
+                                    TextEdit {
+                                        height: 84px;
+                                        description: Locale.t("Passage text", "Nội dung đoạn");
+                                        text: root.passage;
+                                        read-only: true;
+                                        font-size: 15px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+
+                                if root.pauses.length > 0: VerticalLayout {
+                                    spacing: 8px;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        Label { text: Locale.t("Pauses inside passage", "Nghỉ trong đoạn"); }
+                                        Info {
+                                            subject: Locale.t("Interior pauses", "Nghỉ trong đoạn");
+                                            detail: Locale.t("Choose a gap between spoken phrases in this edition. The marker shows the break. Automatic removes the custom gap. The minimum pause in Production still applies.", "Chọn nhịp nghỉ giữa các cụm lời đọc trong bản này. Dấu ▸ cho biết vị trí. Tự động sẽ bỏ khoảng nghỉ tùy chỉnh. Mức nghỉ tối thiểu trong Sản xuất vẫn áp dụng.");
+                                        }
+                                    }
+                                    for p[i] in root.pauses: VerticalLayout {
+                                        spacing: 8px;
+                                        if i > 0: Rectangle { height: 1px; background: #dedbe9; }
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            pause-text := Text {
+                                                min-width: 0px;
+                                                horizontal-stretch: 1;
+                                                text: p.label;
+                                                color: Sk.muted;
+                                                font-size: 13.5px;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                                over-pause := TouchArea { }
+                                                Hint { hovered: over-pause.has-hover; detail: pause-text.text; }
+                                            }
+                                            ComboBox {
+                                                width: 140px;
+                                                horizontal-stretch: 0;
+                                                label: Locale.t("Interior pause ", "Nghỉ trong đoạn ") + (i + 1);
+                                                model: [
+                                                    Locale.t("Automatic", "Tự động"),
+                                                    Locale.t("Shorter", "Ngắn hơn"),
+                                                    Locale.t("Longer", "Dài hơn"),
+                                                ];
+                                                enabled: root.ready;
+                                                controlled: true;
+                                                current-index: p.level;
+                                                picked(level) => {
+                                                    if i >= 0 && i < root.saved-pauses.length && i < root.pauses.length {
+                                                        root.draft.changed-pauses += (level != root.saved-pauses[i].level ? 1 : 0) - (root.pauses[i].level != root.saved-pauses[i].level ? 1 : 0);
+                                                        root.pauses[i].level = level;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Address terms mode (Figma 23)
+                            if root.rules: VerticalLayout {
+                                spacing: root.short ? 10px : 14px;
+
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    VerticalLayout {
+                                        preferred-width: 1px;
+                                        horizontal-stretch: 1;
+                                        spacing: root.short ? 4px : 6px;
+                                        Label { text: Locale.t("Self-reference", "Tự xưng"); }
+                                        LineEdit {
+                                            enabled: root.ready && !root.address.remove;
+                                            description: Locale.t("Self-reference", "Tự xưng");
+                                            text: root.address.first;
+                                            edited(s) => { root.address.first = s; }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        preferred-width: 1px;
+                                        horizontal-stretch: 1;
+                                        spacing: root.short ? 4px : 6px;
+                                        Label { text: Locale.t("Address listener as", "Từ gọi"); }
+                                        LineEdit {
+                                            enabled: root.ready && !root.address.remove;
+                                            description: Locale.t("Address listener as", "Từ gọi");
+                                            text: root.address.second;
+                                            edited(s) => { root.address.second = s; }
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: root.short ? 4px : 6px;
+                                    Label { text: Locale.t("Note", "Ghi chú"); }
+                                    LineEdit {
+                                        enabled: root.ready && !root.address.remove;
+                                        description: Locale.t("Note", "Ghi chú");
+                                        text: root.address.note;
+                                        edited(s) => { root.address.note = s; }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    if root.saved-address.present: Action {
+                                        primary: root.address.remove;
+                                        enabled: root.ready && root.address.start == root.saved-address.start && root.address.end == root.saved-address.end;
+                                        label: Locale.t("Delete this rule", "Xóa quy tắc này");
+                                        description: root.address.remove
+                                            ? Locale.t("Cancel", "Hủy") + " · " + Locale.t("Delete this rule", "Xóa quy tắc này")
+                                            : Locale.t("Delete this rule", "Xóa quy tắc này");
+                                        clicked => { root.address.remove = !root.address.remove; }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Text {
+                                        text: root.scope-label + (root.address.approved ? " · " + Locale.t("Approved", "Đã duyệt") : "");
+                                        color: Sk.muted;
+                                        font-size: 12.5px;
+                                        font-weight: 700;
+                                        vertical-alignment: center;
+                                    }
+                                    DetailsToggle {
+                                        label: Locale.t("Advanced details", "Chi tiết nâng cao");
+                                        expanded: root.address-details;
+                                        toggled => { root.address-details = !root.address-details; }
+                                    }
+                                }
+
+                                // Progressive details drawer for Address terms (Rule scope, Scene range, Approved, Passage text)
+                                if root.address-details: VerticalLayout {
+                                    spacing: 14px;
+                                    Rectangle { height: 1px; background: #dedbe9; }
+
+                                    HorizontalLayout {
+                                        spacing: 16px;
+                                        VerticalLayout {
+                                            preferred-width: 1px;
+                                            horizontal-stretch: 1;
+                                            spacing: 6px;
+                                            Label { text: Locale.t("Rule scope", "Phạm vi xưng hô"); }
+                                            ComboBox {
+                                                label: Locale.t("Rule scope", "Phạm vi xưng hô");
+                                                model: [
+                                                    Locale.t("Default", "Mặc định"),
+                                                    Locale.t("From here on", "Từ đây trở đi"),
+                                                    Locale.t("Scene", "Cảnh"),
+                                                ];
+                                                enabled: root.ready && !root.dirty;
+                                                controlled: true;
+                                                current-index: root.saved-address.scope;
+                                                picked(i) => {
+                                                    root.operation(i == 0 ? "address-default" : i == 1 ? "address-marker" : "address-passage");
+                                                }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            alignment: end;
+                                            padding-bottom: 6px;
+                                            CheckBox {
+                                                horizontal-stretch: 0;
+                                                enabled: root.ready && !root.address.remove;
+                                                text: Locale.t("Approved", "Đã duyệt");
+                                                controlled: true;
+                                                checked: root.address.approved;
+                                                toggled => { root.address.approved = !root.address.approved; }
+                                            }
+                                        }
+                                    }
+
+                                    if root.address.scope == 2: VerticalLayout {
+                                        spacing: 6px;
+                                        Label { text: Locale.t("Scene range", "Phạm vi cảnh"); }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            ComboBox {
+                                                preferred-width: 1px;
+                                                label: Locale.t("From passage", "Từ đoạn");
+                                                placeholder: Locale.t("Custom range", "Phạm vi tùy chỉnh");
+                                                model: root.passage-names;
+                                                enabled: root.ready && !root.address.remove && root.passage-names.length > 0;
+                                                controlled: true;
+                                                current-index: root.address.from;
+                                                picked(i) => {
+                                                    if i >= 0 && i < root.passage-starts.length && i < root.passage-ends.length {
+                                                        root.address.from = i;
+                                                        root.address.start = root.passage-starts[i];
+                                                        if root.address.to <= i || root.address.end <= root.address.start {
+                                                            root.address.to = i;
+                                                            root.address.end = root.passage-ends[i];
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Text {
+                                                text: "→";
+                                                color: Sk.muted;
+                                                font-size: 15px;
+                                                font-weight: 700;
+                                                vertical-alignment: center;
+                                            }
+                                            ComboBox {
+                                                preferred-width: 1px;
+                                                label: Locale.t("To passage", "Đến đoạn");
+                                                placeholder: Locale.t("Custom range", "Phạm vi tùy chỉnh");
+                                                model: root.passage-names;
+                                                enabled: root.ready && !root.address.remove && root.passage-names.length > 0;
+                                                controlled: true;
+                                                current-index: root.address.to;
+                                                picked(i) => {
+                                                    if i >= 0 && i < root.passage-starts.length && i < root.passage-ends.length {
+                                                        root.address.to = i;
+                                                        root.address.end = root.passage-ends[i];
+                                                        if root.address.from < 0 || root.address.start >= root.address.end {
+                                                            root.address.from = i;
+                                                            root.address.start = root.passage-starts[i];
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if root.passage != "": VerticalLayout {
+                                        spacing: 6px;
+                                        Label { text: Locale.t("Passage text", "Nội dung đoạn"); }
+                                        TextEdit {
+                                            height: 76px;
+                                            description: Locale.t("Passage text", "Nội dung đoạn");
+                                            text: root.passage;
+                                            read-only: true;
+                                            font-size: 15px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                    Text {
-                        min-width: 0px; max-width: root.short ? 180px : 240px;
-                        text: (Locale.t("Voice · ", "Giọng · ")) + root.active-voice;
-                        color: Sk.muted; font-size: 12.5px; font-weight: 600;
-                        vertical-alignment: center; horizontal-alignment: right; overflow: elide;
+                }
+            }
+
+            // Footer divider + white action bar
+            Rectangle { height: 1px; background: #dedbe9; }
+            Rectangle {
+                background: white;
+                HorizontalLayout {
+                    padding-left: 24px;
+                    padding-right: 24px;
+                    padding-top: 12px;
+                    padding-bottom: 12px;
+                    spacing: 12px;
+
+                    footer-text := Text {
+                        min-width: 0px;
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: root.failed || (root.rules && root.address.remove)
+                            ? #a32145
+                            : root.busy || root.dirty || root.status != ""
+                                ? #5031cb
+                                : Sk.muted;
+                        text: root.busy || root.failed ? root.status
+                            : root.rules && root.address.remove ? Locale.t("Delete this rule", "Xóa quy tắc này") + " · " + Locale.t("Unsaved changes", "Chưa lưu")
+                            : root.status != "" && root.dirty ? root.status + " · " + Locale.t("Unsaved changes", "Chưa lưu")
+                            : root.status != "" ? root.status
+                            : root.dirty ? Locale.t("Unsaved changes", "Chưa lưu")
+                            : root.chapter-name;
+                        over-footer := TouchArea { }
+                        Hint { hovered: over-footer.has-hover; detail: footer-text.text; }
+                    }
+
+                    if root.busy && root.interruptible: Action {
+                        label: Locale.t("Cancel", "Hủy");
+                        clicked => { root.operation("cancel"); }
+                    }
+                    Action {
+                        enabled: !root.busy;
+                        label: root.dirty ? Locale.t("Discard", "Bỏ sửa") : Locale.t("Back", "Quay lại");
+                        clicked => { root.operation("cancel-direction"); }
+                    }
+                    Action {
+                        primary: true;
+                        enabled: root.ready && root.dirty;
+                        label: Locale.t("Save", "Lưu");
+                        clicked => { root.save(); }
                     }
                 }
-            }
-            TextEdit { description: Locale.t("Passage text", "Nội dung đoạn"); text: root.passage; read-only: true; font-size: 16px; wrap: word-wrap; }
-            if root.rules: VerticalLayout { spacing: root.short ? 4px : 10px;
-                HorizontalLayout { height: 36px; spacing: 8px;
-                    Label { min-width: 0px; horizontal-stretch: 1; overflow: elide;
-                        text: root.actors[root.saved.actor] + " → " + root.listeners[root.saved.listener]; }
-                    ComboBox { width: min(200px, root.width * 0.36); label: Locale.t("Rule scope", "Phạm vi xưng hô");
-                        model: [Locale.t("Default", "Mặc định"), Locale.t("From here on", "Từ đây trở đi"), Locale.t("Scene", "Cảnh")];
-                        enabled: root.ready && !root.dirty; controlled: true; current-index: root.saved-address.scope;
-                        picked(i) => {root.operation(i == 0 ? "address-default" : i == 1 ? "address-marker" : "address-passage");} }
-                    Info { subject: Locale.t("Address terms", "Xưng hô");
-                        detail: Locale.t("Edit this speaker’s terms for this listener in the current translation. Approved scene rules take priority over the latest marker, then the default; narrower overlapping scenes win. Changes flag affected machine translations for review and keep manual text.", "Quy tắc chỉ áp dụng theo chiều mũi tên trong bản dịch này. Studio ưu tiên quy tắc đã duyệt cho cảnh, rồi đến mốc gần nhất và mặc định; cảnh hẹp hơn thắng khi chồng nhau. Khi đổi quy tắc, bản dịch máy liên quan cần duyệt lại. Lời sửa tay được giữ nguyên."); }
-                }
-                if root.address.scope == 2: HorizontalLayout { height: 36px; spacing: 8px;
-                    Label { min-width: 0px; text: Locale.t("Scene range", "Phạm vi cảnh"); }
-                    ComboBox { width: min(190px, root.width * 0.28); label: Locale.t("From passage", "Từ đoạn");
-                        placeholder: Locale.t("Custom range", "Phạm vi tùy chỉnh");
-                        model: root.passage-names; enabled: root.ready && !root.address.remove && root.passage-names.length > 0;
-                        controlled: true; current-index: root.address.from;
-                        picked(i) => {
-                            root.address.from = i;
-                            root.address.start = root.passage-starts[i];
-                            if root.address.to <= i || root.address.end <= root.address.start {
-                                root.address.to = i;
-                                root.address.end = root.passage-ends[i];
-                            }
-                        } }
-                    Text { text: "→"; color: Sk.muted; vertical-alignment: center; }
-                    ComboBox { width: min(190px, root.width * 0.28); label: Locale.t("To passage", "Đến đoạn");
-                        placeholder: Locale.t("Custom range", "Phạm vi tùy chỉnh");
-                        model: root.passage-names; enabled: root.ready && !root.address.remove && root.passage-names.length > 0;
-                        controlled: true; current-index: root.address.to;
-                        picked(i) => {
-                            root.address.to = i;
-                            root.address.end = root.passage-ends[i];
-                            if root.address.from < 0 || root.address.start >= root.address.end {
-                                root.address.from = i;
-                                root.address.start = root.passage-starts[i];
-                            }
-                        } }
-                }
-                HorizontalLayout { height: 58px; spacing: 12px;
-                    VerticalLayout { Label { text: Locale.t("Self-reference", "Từ xưng"); }
-                        LineEdit { enabled: root.ready && !root.address.remove; description: Locale.t("Self-reference", "Từ xưng");
-                            text: root.address.first; edited(s) => {root.address.first = s;} } }
-                    VerticalLayout { Label { text: Locale.t("Address listener as", "Từ gọi"); }
-                        LineEdit { enabled: root.ready && !root.address.remove; description: Locale.t("Address listener as", "Từ gọi");
-                            text: root.address.second; edited(s) => {root.address.second = s;} } }
-                }
-                HorizontalLayout { height: 36px; spacing: 10px;
-                    Label { text: Locale.t("Note", "Ghi chú"); }
-                    LineEdit { enabled: root.ready && !root.address.remove; description: Locale.t("Note", "Ghi chú");
-                        text: root.address.note; edited(s) => {root.address.note = s;} }
-                }
-                HorizontalLayout { height: 30px; spacing: 16px; alignment: start;
-                    CheckBox { enabled: root.ready && !root.address.remove; text: Locale.t("Approved", "Đã duyệt");
-                        controlled: true; checked: root.address.approved; toggled => { root.address.approved = !root.address.approved; } }
-                    if root.saved-address.present: CheckBox { enabled: root.ready && root.address.start == root.saved-address.start && root.address.end == root.saved-address.end; text: Locale.t("Delete this rule", "Xóa quy tắc này");
-                        controlled: true; checked: root.address.remove; toggled => { root.address.remove = !root.address.remove; } }
-                }
-            }
-            if !root.rules: HorizontalLayout { spacing: 16px; height: root.short ? 61px : 69px;
-                VerticalLayout { spacing: 4px;
-                    Label { text: actor.label; }
-                    actor := ComboBox { enabled: root.ready; label: root.dialogue ? (Locale.t("Speaker", "Người nói")) : (Locale.t("Narrator", "Người kể"));
-                        model: root.actors; controlled: true; current-index: root.draft.actor; picked(i) => {root.draft.actor = i;} }
-                }
-                if root.dialogue: VerticalLayout { spacing: 4px;
-                    Label { text: Locale.t("Listener", "Người nghe"); }
-                    ComboBox { enabled: root.ready; label: Locale.t("Listener", "Người nghe"); model: root.listeners;
-                        controlled: true; current-index: root.draft.listener; picked(i) => {root.draft.listener = i;} }
-                }
-            }
-            if !root.rules: HorizontalLayout { height: root.short ? 62px : 69px; spacing: 16px;
-                if root.dialogue: VerticalLayout { spacing: 4px;
-                    HorizontalLayout { spacing: 6px; alignment: start;
-                        Label { text: Locale.t("Emotion", "Cảm xúc"); }
-                        Info { subject: Locale.t("Emotion", "Cảm xúc"); detail: Locale.t("OmniVoice uses a matching voice sample if available, then neutral or the base voice. An explicit emotion tag takes priority.", "OmniVoice ưu tiên mẫu cùng cảm xúc. Nếu thiếu, Studio dùng mẫu trung tính hoặc giọng gốc. Thẻ cảm xúc trong văn bản được ưu tiên."); }
-                    }
-                    ComboBox { enabled: root.ready; label: Locale.t("Emotion", "Cảm xúc"); model: [Locale.t("Neutral", "Trung tính"), Locale.t("Happy", "Vui"), Locale.t("Sad", "Buồn"), Locale.t("Angry", "Giận")];
-                        controlled: true; current-index: root.draft.emotion; picked(i) => {root.draft.emotion = i;} }
-                }
-                if !root.dialogue: HorizontalLayout { spacing: 4px; alignment: start;
-                    CheckBox { width: 156px; enabled: root.ready; text: Locale.t("Whole chapter", "Cả chương"); checked: root.draft.chapter; controlled: true; toggled => {root.draft.chapter = !root.draft.chapter;} }
-                    Info { subject: Locale.t("Narrator scope", "Phạm vi người kể"); detail: Locale.t("Set the narrator for narration and inner thoughts in this chapter. Dialogue and manual overrides keep their speakers.", "Áp dụng cho lời kể và độc thoại nội tâm trong chương. Lời thoại và các đoạn đã chỉnh vai thủ công được giữ nguyên."); }
-                }
-                VerticalLayout { spacing: 4px;
-                    HorizontalLayout { spacing: 6px; alignment: start;
-                        Label { text: Locale.t("Pause after passage", "Nghỉ sau đoạn"); }
-                        Info { subject: Locale.t("Reading pause", "Khoảng nghỉ"); detail: Locale.t("Adjust the gap before the next spoken passage in this edition. The minimum pause in Production still applies.", "Điều chỉnh khoảng nghỉ trước đoạn tiếp theo ở bản đọc này. Mức nghỉ tối thiểu trong Sản xuất vẫn áp dụng."); }
-                    }
-                    ComboBox { enabled: root.ready; label: Locale.t("Pause", "Khoảng nghỉ"); model: [Locale.t("Automatic", "Tự động"), Locale.t("Shorter", "Ngắn hơn"), Locale.t("Longer", "Dài hơn")];
-                        controlled: true; current-index: root.draft.pause; picked(i) => {root.draft.pause = i;} }
-                }
-            }
-            if !root.rules && root.pauses.length > 0: VerticalLayout { spacing: 4px;
-                HorizontalLayout { spacing: 6px; alignment: start;
-                    Label { text: Locale.t("Pauses inside passage", "Nghỉ trong đoạn"); }
-                    Info { subject: Locale.t("Interior pauses", "Nghỉ trong đoạn"); detail: Locale.t("Choose a gap between spoken phrases in this edition. The marker shows the break. Automatic removes the custom gap. The minimum pause in Production still applies.", "Chọn nhịp nghỉ giữa các cụm lời đọc trong bản này. Dấu ▸ cho biết vị trí. Tự động sẽ bỏ khoảng nghỉ tùy chỉnh. Mức nghỉ tối thiểu trong Sản xuất vẫn áp dụng."); }
-                }
-                ScrollView { height: min(root.short ? 42px : 88px, root.pauses.length * 42px); horizontal-scrollbar-policy: always-off;
-                    VerticalLayout { width: parent.width; spacing: 4px;
-                        for p[i] in root.pauses: HorizontalLayout { height: 40px; spacing: 8px;
-                            Text { min-width: 0px; horizontal-stretch: 1; text: p.label; color: Sk.muted; font-size: 13px; vertical-alignment: center; overflow: elide; }
-                            ComboBox { width: 124px; label: (Locale.t("Interior pause ", "Nghỉ trong đoạn ")) + (i + 1);
-                                model: [Locale.t("Automatic", "Tự động"), Locale.t("Shorter", "Ngắn hơn"), Locale.t("Longer", "Dài hơn")];
-                                enabled: root.ready; controlled: true; current-index: p.level;
-                                picked(level) => {
-                                    root.draft.changed-pauses += (level != root.saved-pauses[i].level ? 1 : 0) - (root.pauses[i].level != root.saved-pauses[i].level ? 1 : 0);
-                                    root.pauses[i].level = level;
-                                } }
-                        }
-                    }
-                }
-            }
-            HorizontalLayout { height: 40px; spacing: 8px;
-                Text { min-width: 0px; horizontal-stretch: 1; vertical-alignment: center; overflow: elide; wrap: word-wrap; color: root.failed ? #a32145 : Sk.violet;
-                    text: root.busy || root.failed ? root.status
-                        : root.status != "" && root.dirty ? root.status + " · " + (Locale.t("Unsaved changes", "Chưa lưu"))
-                        : root.status != "" ? root.status
-                        : root.dirty ? (Locale.t("Unsaved changes", "Chưa lưu")) : ""; }
-                if root.busy && root.interruptible: Action { width: 88px; label: Locale.t("Cancel", "Hủy"); clicked => {root.operation("cancel");} }
-                if !root.rules && !root.busy: Action { width: root.short ? 116px : 138px; enabled: root.ready && root.can-preview; label: root.dirty ? (Locale.t("Preview draft", "Nghe thử nháp")) : (Locale.t("Preview", "Nghe thử")); clicked => {root.operation("preview-direction");} }
-                Action { width: 96px; enabled: !root.busy; label: root.dirty ? (Locale.t("Discard", "Bỏ sửa")) : (Locale.t("Back", "Quay lại")); clicked => {root.operation("cancel-direction");} }
-                Action { width: 102px; primary: true; enabled: root.ready && root.dirty; label: Locale.t("Save", "Lưu"); clicked => {root.save();} }
             }
         }
     }

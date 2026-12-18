@@ -1,0 +1,2110 @@
+import { ScrollView } from "std-widgets.slint";
+import { Locale } from "locale.slint";
+import { Sk } from "sakuga.slint";
+import { Action } from "action.slint";
+import { ComboBox, CheckBox, TextEdit } from "controls.slint";
+import { LanguagePicker } from "language-picker.slint";
+import { Hint } from "info.slint";
+
+
+component FieldLabel inherits Text {
+    font-size: 13.5px;
+    font-weight: 800;
+    color: Sk.ink;
+    wrap: word-wrap;
+    min-width: 0px;
+}
+
+component HelperText inherits Text {
+    font-size: 13px;
+    font-weight: 600;
+    color: Sk.muted;
+    wrap: word-wrap;
+    min-width: 0px;
+}
+
+component Divider inherits Rectangle {
+    height: 1px;
+    background: #dedbe9;
+}
+
+component SectionTab inherits FocusScope {
+    in property <string> label;
+    in property <bool> selected;
+    in property <bool> available: true;
+    callback clicked;
+    callback step(int);
+    height: 46px;
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.selected;
+    accessible-enabled: root.available;
+    accessible-action-default => { if root.available { root.clicked(); } }
+    key-pressed(e) => {
+        if !root.available { return reject; }
+        if e.text == Key.Return || e.text == " " { root.clicked(); return accept; }
+        if e.text == Key.UpArrow { root.step(-1); return accept; }
+        if e.text == Key.DownArrow { root.step(1); return accept; }
+        return reject;
+    }
+    Rectangle {
+        border-radius: 8px;
+        background: root.selected ? #f0ebff : touch.pressed ? #eae5fb : touch.has-hover ? #f6f3ff : transparent;
+        border-width: root.has-focus ? 2px : 0px;
+        border-color: #5031cb;
+        animate background { duration: 140ms; }
+        if root.selected: Rectangle {
+            x: 0px;
+            y: 8px;
+            width: 4px;
+            height: parent.height - 16px;
+            border-radius: 2px;
+            background: #5031cb;
+        }
+        HorizontalLayout {
+            padding-left: 18px;
+            padding-right: 12px;
+            Text {
+                text: root.label;
+                font-size: 15px;
+                font-weight: root.selected ? 800 : 700;
+                color: root.selected ? #5031cb : Sk.muted;
+                vertical-alignment: center;
+                overflow: elide;
+                min-width: 0px;
+                horizontal-stretch: 1;
+            }
+        }
+    }
+    touch := TouchArea {
+        enabled: root.available;
+        mouse-cursor: root.available ? pointer : default;
+        clicked => { root.focus(); root.clicked(); }
+    }
+}
+
+component SettingRow inherits VerticalLayout {
+    in property <string> title;
+    in property <string> detail;
+    in property <bool> divider: true;
+    in property <bool> compact;
+    HorizontalLayout {
+        padding-top: root.compact ? 12px : 16px;
+        padding-bottom: root.compact ? 12px : 16px;
+        spacing: 14px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            spacing: 4px;
+            alignment: center;
+            Text {
+                text: root.title;
+                font-size: root.compact ? 14.5px : 15.5px;
+                font-weight: 800;
+                color: Sk.ink;
+                wrap: word-wrap;
+                min-width: 0px;
+            }
+            if root.detail != "": Text {
+                text: root.detail;
+                font-size: root.compact ? 13px : 13.5px;
+                font-weight: 600;
+                color: Sk.muted;
+                wrap: word-wrap;
+                min-width: 0px;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            HorizontalLayout {
+                spacing: 8px;
+                @children
+            }
+        }
+    }
+    if root.divider: Divider { }
+}
+
+component PathField inherits FocusScope {
+    in property <string> path;
+    in property <string> placeholder;
+    in property <string> label;
+    in property <bool> available: true;
+    callback browse;
+    height: 44px;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    opacity: root.available ? 1 : 0.55;
+    accessible-role: button;
+    accessible-label: root.label + ": " + (root.path != "" ? root.path : root.placeholder);
+    accessible-enabled: root.available;
+    accessible-action-default => { if root.available { root.browse(); } }
+    key-pressed(e) => {
+        if root.available && (e.text == Key.Return || e.text == " ") {
+            root.browse();
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        border-radius: 8px;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? #5031cb : touch.has-hover ? Sk.muted : Sk.border;
+        background: touch.pressed ? #f3f0ff : touch.has-hover ? Sk.paper : white;
+        animate background { duration: 130ms; }
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 10px;
+            Text {
+                text: root.path != "" ? root.path : root.placeholder;
+                color: root.path != "" ? Sk.ink : #716b80;
+                font-size: 14px;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+                min-width: 0px;
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Path {
+                    width: 18px;
+                    height: 18px;
+                    viewbox-width: 24;
+                    viewbox-height: 24;
+                    commands: "M 3 18 L 3 6 Q 3 5 4 5 L 10 5 L 12 8 L 20 8 Q 21 8 21 9 L 21 11 M 3 19 L 6 11 L 22 11 L 19 19 Q 18.7 20 18 20 L 4 20 Q 3 20 3 19 Z";
+                    stroke: Sk.muted;
+                    stroke-width: 1.9px;
+                    stroke-line-cap: round;
+                    stroke-line-join: round;
+                }
+            }
+        }
+    }
+    touch := TouchArea {
+        enabled: root.available;
+        mouse-cursor: root.available ? pointer : default;
+        clicked => { root.focus(); root.browse(); }
+    }
+    Hint { hovered: touch.has-hover && root.path != ""; detail: root.path; }
+}
+
+component ChoiceButton inherits FocusScope {
+    in property <string> label;
+    in property <bool> selected;
+    in property <bool> available: true;
+    callback clicked;
+    height: 44px;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    opacity: root.available ? 1 : 0.55;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-checked: root.selected;
+    accessible-checkable: true;
+    accessible-enabled: root.available;
+    accessible-action-default => { if root.available { root.clicked(); } }
+    key-pressed(e) => {
+        if root.available && (e.text == Key.Return || e.text == " ") {
+            root.clicked();
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        border-radius: 8px;
+        border-width: root.has-focus ? 2px : root.selected ? 1.5px : 1px;
+        border-color: root.has-focus || root.selected ? #5031cb : touch.has-hover ? #5031cb : #c6c1d8;
+        background: root.selected ? (touch.pressed ? #e1d9fc : #f0ebff) : touch.pressed ? #eee9fd : touch.has-hover ? #f8f6ff : white;
+        animate background { duration: 130ms; }
+        Text {
+            x: 8px;
+            width: max(0px, parent.width - 16px);
+            text: root.label;
+            font-size: 14px;
+            font-weight: root.selected ? 800 : 700;
+            color: root.selected || touch.has-hover ? #5031cb : Sk.ink;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.available;
+        mouse-cursor: root.available ? pointer : default;
+        clicked => { root.focus(); root.clicked(); }
+    }
+}
+
+component RadioRow inherits FocusScope {
+    in property <string> label;
+    in property <bool> selected;
+    in property <bool> available: true;
+    callback clicked;
+    min-height: 48px;
+    opacity: root.available ? 1 : 0.55;
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checked: root.selected;
+    accessible-checkable: true;
+    accessible-enabled: root.available;
+    accessible-action-default => { if root.available { root.clicked(); } }
+    key-pressed(e) => {
+        if root.available && (e.text == Key.Return || e.text == " ") {
+            root.clicked();
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        border-radius: 8px;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? #5031cb : root.selected ? #d6ccff : touch.has-hover ? #c6c1d8 : #ece9f5;
+        background: root.selected ? #f6f3ff : touch.has-hover ? #faf9fd : white;
+        animate background { duration: 130ms; }
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Rectangle {
+                    width: 20px;
+                    height: 20px;
+                    border-radius: 10px;
+                    background: white;
+                    border-width: 1.8px;
+                    border-color: root.selected ? #5031cb : #8f88a8;
+                    if root.selected: Rectangle {
+                        x: 5px;
+                        y: 5px;
+                        width: 10px;
+                        height: 10px;
+                        border-radius: 5px;
+                        background: #5031cb;
+                    }
+                }
+            }
+            Text {
+                text: root.label;
+                font-size: 14.5px;
+                font-weight: root.selected ? 700 : 600;
+                color: Sk.ink;
+                wrap: word-wrap;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                min-width: 0px;
+            }
+        }
+    }
+    touch := TouchArea {
+        enabled: root.available;
+        mouse-cursor: root.available ? pointer : default;
+        clicked => { root.focus(); root.clicked(); }
+    }
+}
+
+component DangerAction inherits FocusScope {
+    in property <string> label;
+    in property <bool> available: true;
+    callback clicked;
+    height: 44px;
+    preferred-width: max(128px, caption.preferred-width + 40px);
+    horizontal-stretch: 0;
+    opacity: root.available ? 1 : 0.52;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.available;
+    accessible-action-default => { if root.available { root.clicked(); } }
+    key-pressed(e) => {
+        if root.available && (e.text == Key.Return || e.text == " ") {
+            root.clicked();
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        border-radius: 8px;
+        border-width: root.has-focus ? 2px : 0px;
+        border-color: #fda4af;
+        background: touch.pressed ? #75142b : touch.has-hover ? #911831 : #a6223b;
+        animate background { duration: 120ms; }
+        caption := Text {
+            x: 16px;
+            width: max(0px, parent.width - 32px);
+            text: root.label;
+            font-size: 14px;
+            font-weight: 700;
+            color: white;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.available;
+        mouse-cursor: root.available ? pointer : default;
+        clicked => { root.focus(); root.clicked(); }
+    }
+}
+
+component SubHeader inherits VerticalLayout {
+    in property <string> title;
+    in property <string> breadcrumb;
+    callback back;
+    spacing: 10px;
+    HorizontalLayout {
+        spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            spacing: 2px;
+            if root.breadcrumb != "": Text {
+                text: root.breadcrumb;
+                font-size: 12.5px;
+                font-weight: 700;
+                color: #5031cb;
+                overflow: elide;
+                min-width: 0px;
+            }
+            Text {
+                text: root.title;
+                font-size: 21px;
+                font-weight: 800;
+                color: Sk.ink;
+                wrap: word-wrap;
+                min-width: 0px;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Action {
+                height: 36px;
+                label: "‹  Audio";
+                clicked => { root.back(); }
+            }
+        }
+    }
+    Divider { }
+}
+
+component CacheBar inherits Rectangle {
+    in property <float> ratio;
+    height: 10px;
+    border-radius: 5px;
+    background: #eae6f5;
+    clip: true;
+    accessible-role: progress-indicator;
+    accessible-value: round(clamp(root.ratio, 0, 1) * 100) + "%";
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.ratio <= 0 ? 0px : max(8px, parent.width * clamp(root.ratio, 0, 1));
+        height: parent.height;
+        border-radius: 5px;
+        background: #5031cb;
+    }
+}
+
+component SampleWaveform inherits Rectangle {
+    height: 44px;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    clip: true;
+    private property <[int]> bars: [16, 26, 36, 20, 32, 40, 28, 18, 34, 38, 22, 14, 30, 38, 26, 18, 32, 36, 20, 28, 34, 16, 24, 32, 22, 14, 28, 34, 20, 26, 30, 18];
+    HorizontalLayout {
+        spacing: 4px;
+        alignment: start;
+        for h[i] in root.bars: VerticalLayout {
+            alignment: center;
+            width: 3px;
+            Rectangle {
+                width: 3px;
+                height: h * 1px;
+                border-radius: 1.5px;
+                background: i < 8 ? #5031cb : #bfb6d7;
+            }
+        }
+    }
+}
+
+export component Preferences inherits FocusScope {
+    // ------------------------------------------------------------------------
+    // Navigation & shared status
+    // ------------------------------------------------------------------------
+    in-out property <int> section: 0;       // 0=General, 1=Audio, 2=API, 3=Translation, 4=Storage, 5=Advanced, 6=About
+    in-out property <int> audio-view: 0;    // 0=Overview(F3), 1=Format(F25), 2=Speed/Pause(F26), 4=Device/Casting(F8/F23)
+    in property <bool> has-api-slot;
+    in property <bool> api-returning;
+    in property <bool> api-ready;
+    in property <bool> busy;
+    in property <string> status-text;
+    in property <bool> status-error;
+    in property <string> app-version: "0.1.0-alpha.40";
+    in property <string> summary;
+
+    // ------------------------------------------------------------------------
+    // Original Studio properties reused directly
+    // ------------------------------------------------------------------------
+    in-out property <bool> reduce-motion;
+    in property <[string]> language-list;
+
+    in-out property <int> target-index;
+    in property <[string]> engines;
+
+    in-out property <int> quick-format: 1;  // 0=MP3 whole book, 1=M4B (default), 2=MP3 per chapter, 3..=7 legacy formats
+    in-out property <bool> use-cover: true;
+    in-out property <bool> stereo;
+    in-out property <int> pause-index: 2;   // [0, 250, 400, 600, 800, 1000] ms
+    in-out property <bool> cuda;
+    in-out property <bool> auto-audio;
+    in property <string> library-path;
+    in property <bool> bridge-enabled;
+    in-out property <bool> allow-controls;
+    in-out property <bool> allow-text;
+
+    // ------------------------------------------------------------------------
+    // Noveloud 40 settings properties
+    // ------------------------------------------------------------------------
+    // General (F2)
+    in-out property <int> motion-mode: 0;       // 0=Follow system, 1=Full, 2=Reduce motion
+    in-out property <int> close-behavior: 0;    // 0=Ask, 1=Tray, 2=Pause & quit
+    in-out property <bool> notify-on-finish: true;
+
+    // Audio
+    in property <string> models-summary;
+    in-out property <int> bitrate-index: 0;         // 0=64, 1=96, 2=128, 3=192 kbps
+    in-out property <string> default-output-dir;    // Shared by Audio F25 & Storage F13
+    in-out property <int> speed-index: 3;           // [0.75, 0.85, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0]
+    in-out property <int> chapter-pause-index: 2;   // [500, 800, 1200, 1600, 2000, 2500] ms
+    in-out property <int> title-pause-index: 2;     // [300, 500, 700, 1000, 1500] ms
+    in-out property <int> device-mode: 0;           // 0=Auto, 1=GPU, 2=CPU
+    in-out property <int> missing-voice-policy: 0;  // 0=Ask, 1=Reuse supporting, 2=Hold book
+    in-out property <bool> include-preface-extras: true;
+    in-out property <bool> include-introduction: false;
+    in-out property <bool> include-author-notes: false;
+
+    // Translation (F12)
+    in-out property <int> translation-style: 0;     // 0..=7
+    in-out property <string> glossary-name;
+    in-out property <string> translation-prompt;
+    in-out property <bool> export-epub-after-translate: true;
+
+    // Storage & Cache (F13, F14, F22)
+    in property <string> cache-usage-label;
+    in property <float> cache-usage-ratio;
+    in property <string> cache-reclaimable-label;
+    in property <string> cache-note;
+    in-out property <int> cache-days-index: 2;      // [7, 14, 30, 60, 90, 0(manual)]
+    in-out property <int> cache-limit-index: 3;     // [5, 10, 20, 30, 50, 100] GB
+
+    // Advanced (F15)
+    in-out property <bool> parallel-books: false;
+
+    callback operation(string);
+
+    // ------------------------------------------------------------------------
+    // Internal UI state & computed display summaries
+    // ------------------------------------------------------------------------
+    private property <bool> narrow: root.width < 820px;
+    private property <bool> tight: root.width < 680px;
+    private property <bool> short: root.height < 520px;
+    private property <bool> confirm-cache-clean;
+    private property <bool> show-other-formats;
+    private property <bool> prompt-open;
+
+    private property <[string]> section-names: [
+        Locale.t("General", "Chung"),
+        Locale.t("Audio", "Audio"),
+        "API",
+        Locale.t("Translation", "Dịch thuật"),
+        Locale.t("Storage", "Lưu trữ"),
+        Locale.t("Advanced", "Nâng cao"),
+        Locale.t("About", "Giới thiệu"),
+    ];
+    private property <[string]> speed-labels: ["0.75×", "0.85×", "0.9×", "1.0×", "1.1×", "1.25×", "1.5×", "1.75×", "2.0×"];
+    private property <[string]> paragraph-pause-labels: ["0 ms", "250 ms", "400 ms", "600 ms", "800 ms", "1000 ms"];
+    private property <[string]> chapter-pause-labels: ["500 ms", "800 ms", "1200 ms", "1600 ms", "2000 ms", "2500 ms"];
+    private property <[string]> title-pause-labels: ["300 ms", "500 ms", "700 ms", "1000 ms", "1500 ms"];
+    private property <[string]> bitrate-labels: ["64 kbps", "96 kbps", "128 kbps", "192 kbps"];
+    private property <[string]> cache-limit-labels: ["5 GB", "10 GB", "20 GB", "30 GB", "50 GB", "100 GB"];
+
+    private property <string> active-format-label:
+        root.quick-format == 0 ? Locale.t("MP3 · Whole book", "MP3 nguyên cuốn")
+        : root.quick-format == 1 ? Locale.t("M4B · Whole book", "M4B nguyên cuốn")
+        : root.quick-format == 2 ? Locale.t("MP3 · Per chapter", "MP3 theo chương")
+        : root.quick-format == 3 ? "WAV"
+        : root.quick-format == 4 ? "FLAC"
+        : root.quick-format == 5 ? "M4A"
+        : root.quick-format == 6 ? "OGG"
+        : "AAC";
+
+    private property <string> active-speed-label:
+        root.speed-index >= 0 && root.speed-index < root.speed-labels.length
+            ? root.speed-labels[root.speed-index] : "1.0×";
+
+    private property <string> active-paragraph-pause-label:
+        root.pause-index >= 0 && root.pause-index < root.paragraph-pause-labels.length
+            ? root.paragraph-pause-labels[root.pause-index] : "400 ms";
+
+    private property <string> active-device-label:
+        root.device-mode == 1 ? "GPU"
+        : root.device-mode == 2 ? "CPU"
+        : Locale.t("Automatic", "Tự động");
+
+    private property <string> active-missing-policy-label:
+        root.missing-voice-policy == 1 ? Locale.t("Reuse supporting voices", "Tự dùng lại giọng phụ")
+        : root.missing-voice-policy == 2 ? Locale.t("Hold book", "Gác cuốn này")
+        : Locale.t("Ask when voices are missing", "Hỏi khi thiếu giọng");
+
+
+    private property <string> computed-models-summary:
+        root.models-summary != "" ? root.models-summary
+        : root.engines.length > 0
+            ? root.engines[0] + "   ·   " + Locale.t("Installed", "Đã cài")
+            : Locale.t("No TTS model installed", "Chưa cài model TTS");
+
+
+    private property <string> computed-output-dir:
+        root.default-output-dir != "" ? root.default-output-dir
+        : Locale.t("Choose folder…", "Chọn thư mục…");
+
+    private property <string> computed-cache-usage:
+        root.cache-usage-label != "" ? root.cache-usage-label
+        : "0 / " + (root.cache-limit-index >= 0 && root.cache-limit-index < root.cache-limit-labels.length
+            ? root.cache-limit-labels[root.cache-limit-index] : "30 GB");
+
+    private property <string> footer-hint:
+        root.status-text != "" ? root.status-text
+        : (root.section == 1 && root.audio-view > 0)
+            ? Locale.t("Applies to projects created after saving.", "Áp dụng cho các dự án tạo sau khi lưu.")
+            : Locale.t("Project-specific overrides are kept.", "Tùy chỉnh riêng của từng dự án được giữ nguyên.");
+
+    function select-section(idx: int) {
+        let clamped = clamp(idx, 0, 6);
+        root.section = clamped;
+        if clamped != 1 { root.audio-view = 0; }
+        root.confirm-cache-clean = false;
+        body.content-y = 0px;
+    }
+
+    function open-audio-view(view: int) {
+        root.audio-view = view;
+        body.content-y = 0px;
+    }
+
+    changed section => {
+        if root.section==4 && root.visible {root.operation("cache-info");}
+        if root.section != 1 { root.audio-view = 0; }
+        root.confirm-cache-clean = false;
+    }
+
+    preferred-width: 1120px;
+    preferred-height: 704px;
+    min-width: 640px;
+    min-height: 365px;
+
+    key-pressed(e) => {
+        if e.text == Key.Escape {
+            if root.confirm-cache-clean {
+                root.confirm-cache-clean = false;
+                return accept;
+            }
+            if root.section == 1 && root.audio-view > 0 {
+                root.open-audio-view(0);
+                return accept;
+            }
+            root.operation("prefs-back");
+            return accept;
+        }
+        if e.modifiers.control && (e.text == "s" || e.text == "S") {
+            if !root.busy && root.section != 6 && !(root.section == 2 && root.has-api-slot) {
+                root.operation("save-settings");
+                return accept;
+            }
+        }
+        return reject;
+    }
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        background: Sk.paper;
+
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+
+            body := ScrollView {
+                vertical-stretch: 1;
+                min-height: 0px;
+                horizontal-scrollbar-policy: always-off;
+
+                VerticalLayout {
+                    padding-left: max(root.narrow ? 16px : 32px, (root.width - 1020px) / 2);
+                    padding-right: max(root.narrow ? 16px : 32px, (root.width - 1020px) / 2);
+                    padding-top: root.short ? 14px : 24px;
+                    padding-bottom: root.short ? 16px : 24px;
+                    spacing: root.short ? 12px : 18px;
+
+                    // Page Title
+                    Text {
+                        text: Locale.t("Settings", "Cài đặt");
+                        font-size: root.short ? 24px : 30px;
+                        font-weight: 800;
+                        color: Sk.ink;
+                        overflow: elide;
+                        min-width: 0px;
+                    }
+
+                    // Compact section switcher when narrow (< 820px)
+                    if root.narrow: ComboBox {
+                        height: 44px;
+                        label: Locale.t("Settings", "Cài đặt");
+                        model: root.section-names;
+                        current-index: root.section;
+                        controlled: true;
+                        picked(i) => { root.select-section(i); }
+                    }
+
+                    // Main Rail + Card Workspace
+                    HorizontalLayout {
+                        width: min(1020px, root.width - (root.narrow ? 32px : 64px));
+                        spacing: 20px;
+
+                            // Left Category Rail (wide >= 820px)
+                            if !root.narrow: Rectangle {
+                                width: 224px;
+                                horizontal-stretch: 0;
+                                background: white;
+                                border-radius: 10px;
+                                border-width: 1px;
+                                border-color: #ece9f5;
+
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 6px;
+                                    for name[i] in root.section-names: SectionTab {
+                                        label: name;
+                                        selected: root.section == i;
+                                        clicked => { root.select-section(i); }
+                                        step(delta) => { root.select-section(i + delta); }
+                                    }
+                                    Rectangle { vertical-stretch: 1; }
+                                }
+                            }
+
+                            // Right Section Card
+                            Rectangle {
+                                width: min(1020px,root.width - (root.narrow ? 32px : 64px)) - (root.narrow ? 0px : 244px);
+                                background: white;
+                                border-radius: 10px;
+                                border-width: 1px;
+                                border-color: #ece9f5;
+
+                                VerticalLayout {
+                                    padding: root.tight ? 18px : 24px;
+                                    spacing: 16px;
+                                    alignment: start;
+
+                                    // ========================================================
+                                    // SECTION 0: GENERAL (F2)
+                                    // ========================================================
+                                    if root.section == 0: VerticalLayout {
+                                        spacing: 18px;
+                                        alignment: start;
+                                        Text {
+                                            text: Locale.t("General", "Chung");
+                                            font-size: 21px;
+                                            font-weight: 800;
+                                            color: Sk.ink;
+                                        }
+                                        Divider { }
+
+                                        if !root.tight: HorizontalLayout {
+                                            spacing: 16px;
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                preferred-width: 1px;
+                                                min-width: 0px;
+                                                spacing: 6px;
+                                                alignment: start;
+                                                FieldLabel { text: Locale.t("Interface language", "Ngôn ngữ giao diện"); }
+                                                LanguagePicker { height: 44px; enabled: !root.busy; }
+                                                HelperText {
+                                                    text: Locale.t(
+                                                        "Changing the interface keeps book and voice languages.",
+                                                        "Đổi giao diện vẫn giữ ngôn ngữ sách và giọng đọc."
+                                                    );
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                preferred-width: 1px;
+                                                min-width: 0px;
+                                                spacing: 6px;
+                                                alignment: start;
+                                                FieldLabel { text: Locale.t("Effects", "Hiệu ứng"); }
+                                                ComboBox {
+                                                    height: 44px;
+                                                    enabled: !root.busy;
+                                                    label: Locale.t("Effects", "Hiệu ứng");
+                                                    controlled: true;
+                                                    model: [
+                                                        Locale.t("Follow system", "Theo hệ thống"),
+                                                        Locale.t("Full", "Đầy đủ"),
+                                                        Locale.t("Reduce motion", "Giảm chuyển động"),
+                                                    ];
+                                                    current-index: root.motion-mode;
+                                                    picked(i) => {
+                                                        root.motion-mode = i;
+                                                        root.reduce-motion = (i == 2);
+                                                    }
+                                                }
+                                                if Sk.system-reduced && root.motion-mode == 0: HelperText {
+                                                    text: Locale.t(
+                                                        "System reduced motion is active.",
+                                                        "Hệ thống đang bật giảm chuyển động."
+                                                    );
+                                                }
+                                            }
+                                        }
+
+                                        if root.tight: VerticalLayout {
+                                            spacing: 14px;
+                                            alignment: start;
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                FieldLabel { text: Locale.t("Interface language", "Ngôn ngữ giao diện"); }
+                                                LanguagePicker { height: 44px; enabled: !root.busy; }
+                                                HelperText {
+                                                    text: Locale.t(
+                                                        "Changing the interface keeps book and voice languages.",
+                                                        "Đổi giao diện vẫn giữ ngôn ngữ sách và giọng đọc."
+                                                    );
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                FieldLabel { text: Locale.t("Effects", "Hiệu ứng"); }
+                                                ComboBox {
+                                                    height: 44px;
+                                                    enabled: !root.busy;
+                                                    label: Locale.t("Effects", "Hiệu ứng");
+                                                    controlled: true;
+                                                    model: [
+                                                        Locale.t("Follow system", "Theo hệ thống"),
+                                                        Locale.t("Full", "Đầy đủ"),
+                                                        Locale.t("Reduce motion", "Giảm chuyển động"),
+                                                    ];
+                                                    current-index: root.motion-mode;
+                                                    picked(i) => {
+                                                        root.motion-mode = i;
+                                                        root.reduce-motion = (i == 2);
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            FieldLabel {
+                                                text: Locale.t(
+                                                    "When closing while tasks are running",
+                                                    "Khi đóng trong lúc xử lý"
+                                                );
+                                            }
+                                            ComboBox {
+                                                height: 44px;
+                                                enabled: !root.busy;
+                                                label: Locale.t(
+                                                    "When closing while tasks are running",
+                                                    "Khi đóng trong lúc xử lý"
+                                                );
+                                                model: [
+                                                    Locale.t("Ask me before closing", "Hỏi tôi trước khi đóng"),
+                                                    Locale.t("Keep running in system tray", "Chạy dưới khay hệ thống"),
+                                                    Locale.t("Pause and quit", "Tạm dừng và thoát"),
+                                                ];
+                                                current-index <=> root.close-behavior;
+                                            }
+                                        }
+
+                                        CheckBox {
+                                            enabled: !root.busy;
+                                            checked <=> root.notify-on-finish;
+                                            text: Locale.t(
+                                                "Notify when finished or attention is needed",
+                                                "Thông báo khi hoàn thành hoặc cần xử lý"
+                                            );
+                                        }
+                                    }
+
+                                    // ========================================================
+                                    // SECTION 1: AUDIO — OVERVIEW (F3)
+                                    // ========================================================
+                                    if root.section == 1 && root.audio-view == 0: VerticalLayout {
+                                        spacing: 4px;
+                                        alignment: start;
+                                        Text {
+                                            text: Locale.t("Audio", "Audio");
+                                            font-size: 21px;
+                                            font-weight: 800;
+                                            color: Sk.ink;
+                                        }
+                                        Rectangle { height: 10px; }
+                                        Divider { }
+
+                                        SettingRow {
+                                            compact: root.tight;
+                                            title: Locale.t("TTS models", "Model TTS");
+                                            detail: root.computed-models-summary;
+                                            Action {
+                                                height: 40px;
+                                                enabled: !root.busy;
+                                                label: Locale.t("Manage models", "Quản lý model");
+                                                clicked => { root.operation("install-models"); }
+                                            }
+                                        }
+
+                                        SettingRow {
+                                            compact: root.tight;
+                                            title: Locale.t("Voices by language", "Giọng đọc theo ngôn ngữ");
+                                            detail: Locale.t("Only voices matching the book language are used.", "Chỉ dùng giọng hỗ trợ ngôn ngữ của sách.");
+                                            Action {
+                                                height: 40px;
+                                                enabled: !root.busy;
+                                                label: Locale.t("Voice library", "Thư viện giọng");
+                                                clicked => { root.operation("voices-page"); }
+                                            }
+
+                                        }
+
+                                        SettingRow {
+                                            compact: root.tight;
+                                            title: Locale.t("Format and output", "Định dạng và nơi lưu");
+                                            detail: root.active-format-label + "   ·   " + root.computed-output-dir;
+                                            Action {
+                                                height: 40px;
+                                                enabled: !root.busy;
+                                                label: Locale.t("Customize", "Tùy chỉnh");
+                                                clicked => { root.open-audio-view(1); }
+                                            }
+                                        }
+
+                                        SettingRow {
+                                            compact: root.tight;
+                                            title: Locale.t("Speed and pauses", "Tốc độ và khoảng nghỉ");
+                                            detail: root.active-speed-label + "   ·   "
+                                                + Locale.t("Paragraph pause ", "Nghỉ giữa đoạn ")
+                                                + root.active-paragraph-pause-label;
+                                            Action {
+                                                height: 40px;
+                                                enabled: !root.busy;
+                                                label: Locale.t("Adjust", "Điều chỉnh");
+                                                clicked => { root.open-audio-view(2); }
+                                            }
+                                        }
+
+                                        SettingRow {
+                                            compact: root.tight;
+                                            divider: false;
+                                            title: Locale.t("Device and casting", "Thiết bị và phân vai");
+                                            detail: root.active-device-label + "   ·   " + root.active-missing-policy-label;
+                                            Action {
+                                                height: 40px;
+                                                enabled: !root.busy;
+                                                label: Locale.t("Configure", "Cấu hình");
+                                                clicked => { root.open-audio-view(4); }
+                                            }
+                                        }
+                                    }
+
+                                    // ========================================================
+                                    // SECTION 1 SUB-VIEW 1: FORMAT & OUTPUT (F25)
+                                    // ========================================================
+                                    if root.section == 1 && root.audio-view == 1: VerticalLayout {
+                                        spacing: 16px;
+                                        alignment: start;
+                                        SubHeader {
+                                            breadcrumb: Locale.t(
+                                                "Settings  /  Audio  /  Defaults for new projects",
+                                                "Cài đặt  /  Audio  /  Mặc định cho dự án mới"
+                                            );
+                                            title: Locale.t("Format and output", "Định dạng và đầu ra");
+                                            back => { root.open-audio-view(0); }
+                                        }
+
+                                        if !root.tight: HorizontalLayout {
+                                            spacing: 16px;
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                preferred-width: 1px;
+                                                min-width: 0px;
+                                                spacing: 6px;
+                                                FieldLabel { text: Locale.t("Output", "Định dạng"); }
+                                                ComboBox {
+                                                    height: 44px;
+                                                    enabled: !root.busy;
+                                                    label: Locale.t("Output", "Định dạng");
+                                                    model: !root.show-other-formats && root.quick-format <= 2
+                                                        ? [
+                                                            Locale.t("MP3 · Whole book", "MP3 · Nguyên cuốn"),
+                                                            Locale.t("M4B · Whole book with chapters", "M4B · Nguyên cuốn"),
+                                                            Locale.t("MP3 · One file per chapter", "MP3 · Theo chương"),
+                                                        ]
+                                                        : [
+                                                            Locale.t("MP3 · Whole book", "MP3 · Nguyên cuốn"),
+                                                            Locale.t("M4B · Whole book with chapters", "M4B · Nguyên cuốn"),
+                                                            Locale.t("MP3 · One file per chapter", "MP3 · Theo chương"),
+                                                            "WAV",
+                                                            "FLAC",
+                                                            "M4A",
+                                                            "OGG",
+                                                            "AAC",
+                                                        ];
+                                                    current-index <=> root.quick-format;
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                preferred-width: 1px;
+                                                min-width: 0px;
+                                                spacing: 6px;
+                                                FieldLabel { text: Locale.t("Bitrate", "Bitrate"); }
+                                                ComboBox {
+                                                    height: 44px;
+                                                    enabled: !root.busy;
+                                                    label: Locale.t("Bitrate", "Bitrate");
+                                                    model: root.bitrate-labels;
+                                                    current-index <=> root.bitrate-index;
+                                                }
+                                            }
+                                        }
+
+                                        if root.tight: VerticalLayout {
+                                            spacing: 14px;
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                FieldLabel { text: Locale.t("Output", "Định dạng"); }
+                                                ComboBox {
+                                                    height: 44px;
+                                                    enabled: !root.busy;
+                                                    label: Locale.t("Output", "Định dạng");
+                                                    model: !root.show-other-formats && root.quick-format <= 2
+                                                        ? [
+                                                            Locale.t("MP3 · Whole book", "MP3 · Nguyên cuốn"),
+                                                            Locale.t("M4B · Whole book with chapters", "M4B · Nguyên cuốn"),
+                                                            Locale.t("MP3 · One file per chapter", "MP3 · Theo chương"),
+                                                        ]
+                                                        : [
+                                                            Locale.t("MP3 · Whole book", "MP3 · Nguyên cuốn"),
+                                                            Locale.t("M4B · Whole book with chapters", "M4B · Nguyên cuốn"),
+                                                            Locale.t("MP3 · One file per chapter", "MP3 · Theo chương"),
+                                                            "WAV",
+                                                            "FLAC",
+                                                            "M4A",
+                                                            "OGG",
+                                                            "AAC",
+                                                        ];
+                                                    current-index <=> root.quick-format;
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                FieldLabel { text: Locale.t("Bitrate", "Bitrate"); }
+                                                ComboBox {
+                                                    height: 44px;
+                                                    enabled: !root.busy;
+                                                    label: Locale.t("Bitrate", "Bitrate");
+                                                    model: root.bitrate-labels;
+                                                    current-index <=> root.bitrate-index;
+                                                }
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            FieldLabel { text: Locale.t("Default output folder", "Thư mục mặc định"); }
+                                            PathField {
+                                                available: !root.busy;
+                                                label: Locale.t("Default output folder", "Thư mục mặc định");
+                                                path: root.default-output-dir;
+                                                placeholder: Locale.t("Choose folder…", "Chọn thư mục…");
+                                                browse => { root.operation("choose-output-dir"); }
+                                            }
+                                        }
+
+                                        CheckBox {
+                                            enabled: !root.busy;
+                                            checked <=> root.use-cover;
+                                            text: Locale.t(
+                                                "Keep cover, title and chapter markers",
+                                                "Giữ bìa, tiêu đề và mục lục chương"
+                                            );
+                                        }
+
+                                        HelperText {
+                                            text: Locale.t(
+                                                "MP3 can be exported per chapter or as one file. Duplicate names are numbered automatically.",
+                                                "MP3 có thể xuất theo chương hoặc nguyên cuốn. Các tệp trùng tên được đánh số."
+                                            );
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            alignment: start;
+                                            Action {
+                                                height: 40px;
+                                                tab: true;
+                                                primary: root.show-other-formats;
+                                                enabled: !root.busy;
+                                                label: Locale.t("Other formats", "Định dạng khác");
+                                                clicked => { root.show-other-formats = !root.show-other-formats; }
+                                            }
+                                        }
+
+                                        if root.show-other-formats: Rectangle {
+                                            background: Sk.paper;
+                                            border-radius: 8px;
+                                            border-width: 1px;
+                                            border-color: #ece9f5;
+                                            VerticalLayout {
+                                                padding: 14px;
+                                                spacing: 10px;
+                                                CheckBox {
+                                                    enabled: !root.busy;
+                                                    checked <=> root.stereo;
+                                                    text: Locale.t("Stereo output (2 channels)", "Âm thanh nổi Stereo (2 kênh)");
+                                                }
+                                                CheckBox {
+                                                    enabled: !root.busy;
+                                                    checked <=> root.include-preface-extras;
+                                                    text: Locale.t("Include preface and side stories", "Đọc lời tựa và ngoại truyện");
+                                                }
+                                                CheckBox {
+                                                    enabled: !root.busy;
+                                                    checked <=> root.include-introduction;
+                                                    text: Locale.t("Include introduction", "Đọc lời giới thiệu");
+                                                }
+                                                CheckBox {
+                                                    enabled: !root.busy;
+                                                    checked <=> root.include-author-notes;
+                                                    text: Locale.t("Include author notes", "Đọc ghi chú tác giả");
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // ========================================================
+                                    // SECTION 1 SUB-VIEW 2: SPEED & PAUSES (F26)
+                                    // ========================================================
+                                    if root.section == 1 && root.audio-view == 2: VerticalLayout {
+                                        spacing: 16px;
+                                        alignment: start;
+                                        SubHeader {
+                                            breadcrumb: Locale.t(
+                                                "Settings  /  Audio  /  Defaults for new projects",
+                                                "Cài đặt  /  Audio  /  Mặc định cho dự án mới"
+                                            );
+                                            title: Locale.t("Speed and pauses", "Tốc độ và khoảng nghỉ");
+                                            back => { root.open-audio-view(0); }
+                                        }
+
+                                        if !root.tight: VerticalLayout {
+                                            spacing: 14px;
+                                            HorizontalLayout {
+                                                spacing: 16px;
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    preferred-width: 1px;
+                                                    min-width: 0px;
+                                                    spacing: 6px;
+                                                    FieldLabel { text: Locale.t("Playback speed", "Tốc độ"); }
+                                                    ComboBox {
+                                                        height: 44px;
+                                                        enabled: !root.busy;
+                                                        label: Locale.t("Playback speed", "Tốc độ");
+                                                        model: root.speed-labels;
+                                                        current-index <=> root.speed-index;
+                                                    }
+                                                }
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    preferred-width: 1px;
+                                                    min-width: 0px;
+                                                    spacing: 6px;
+                                                    FieldLabel { text: Locale.t("Between paragraphs", "Giữa đoạn"); }
+                                                    ComboBox {
+                                                        height: 44px;
+                                                        enabled: !root.busy;
+                                                        label: Locale.t("Between paragraphs", "Giữa đoạn");
+                                                        model: root.paragraph-pause-labels;
+                                                        current-index <=> root.pause-index;
+                                                    }
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 16px;
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    preferred-width: 1px;
+                                                    min-width: 0px;
+                                                    spacing: 6px;
+                                                    FieldLabel { text: Locale.t("Between chapters", "Giữa chương"); }
+                                                    ComboBox {
+                                                        height: 44px;
+                                                        enabled: !root.busy;
+                                                        label: Locale.t("Between chapters", "Giữa chương");
+                                                        model: root.chapter-pause-labels;
+                                                        current-index <=> root.chapter-pause-index;
+                                                    }
+                                                }
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    preferred-width: 1px;
+                                                    min-width: 0px;
+                                                    spacing: 6px;
+                                                    FieldLabel { text: Locale.t("After headings", "Sau tiêu đề"); }
+                                                    ComboBox {
+                                                        height: 44px;
+                                                        enabled: !root.busy;
+                                                        label: Locale.t("After headings", "Sau tiêu đề");
+                                                        model: root.title-pause-labels;
+                                                        current-index <=> root.title-pause-index;
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if root.tight: VerticalLayout {
+                                            spacing: 12px;
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                FieldLabel { text: Locale.t("Playback speed", "Tốc độ"); }
+                                                ComboBox {
+                                                    height: 44px;
+                                                    enabled: !root.busy;
+                                                    label: Locale.t("Playback speed", "Tốc độ");
+                                                    model: root.speed-labels;
+                                                    current-index <=> root.speed-index;
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                FieldLabel { text: Locale.t("Between paragraphs", "Giữa đoạn"); }
+                                                ComboBox {
+                                                    height: 44px;
+                                                    enabled: !root.busy;
+                                                    label: Locale.t("Between paragraphs", "Giữa đoạn");
+                                                    model: root.paragraph-pause-labels;
+                                                    current-index <=> root.pause-index;
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                FieldLabel { text: Locale.t("Between chapters", "Giữa chương"); }
+                                                ComboBox {
+                                                    height: 44px;
+                                                    enabled: !root.busy;
+                                                    label: Locale.t("Between chapters", "Giữa chương");
+                                                    model: root.chapter-pause-labels;
+                                                    current-index <=> root.chapter-pause-index;
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                FieldLabel { text: Locale.t("After headings", "Sau tiêu đề"); }
+                                                ComboBox {
+                                                    height: 44px;
+                                                    enabled: !root.busy;
+                                                    label: Locale.t("After headings", "Sau tiêu đề");
+                                                    model: root.title-pause-labels;
+                                                    current-index <=> root.title-pause-index;
+                                                }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            background: Sk.paper;
+                                            border-radius: 8px;
+                                            border-width: 1px;
+                                            border-color: #ece9f5;
+                                            HorizontalLayout {
+                                                padding: 12px;
+                                                spacing: 14px;
+                                                Action {
+                                                    height: 40px;
+                                                    enabled: !root.busy;
+                                                    label: Locale.t("Preview", "Nghe thử");
+                                                    clicked => { root.operation("preview-settings"); }
+                                                }
+                                                SampleWaveform { }
+                                            }
+                                        }
+
+                                        HelperText {
+                                            text: Locale.t(
+                                                "Can be adjusted individually when creating Audio for each book.",
+                                                "Có thể điều chỉnh riêng khi tạo Audio cho từng cuốn."
+                                            );
+                                        }
+                                    }
+
+
+                                    // ========================================================
+                                    // SECTION 1 SUB-VIEW 4: DEVICE & CASTING (F8 / F23)
+                                    // ========================================================
+                                    if root.section == 1 && root.audio-view == 4: VerticalLayout {
+                                        spacing: 16px;
+                                        alignment: start;
+                                        SubHeader {
+                                            breadcrumb: Locale.t("Settings  /  Audio", "Cài đặt  /  Audio");
+                                            title: Locale.t("Device and casting", "Thiết bị và phân vai");
+                                            back => { root.open-audio-view(0); }
+                                        }
+
+                                        VerticalLayout {
+                                            spacing: 8px;
+                                            FieldLabel { text: Locale.t("Processing device", "Thiết bị xử lý"); }
+                                            HorizontalLayout {
+                                                spacing: 10px;
+                                                ChoiceButton {
+                                                    available: !root.busy;
+                                                    label: Locale.t("Automatic", "Tự động");
+                                                    selected: root.device-mode == 0;
+                                                    clicked => {
+                                                        root.device-mode = 0;
+                                                        root.cuda = false;
+                                                    }
+                                                }
+                                                ChoiceButton {
+                                                    available: !root.busy;
+                                                    label: "GPU";
+                                                    selected: root.device-mode == 1;
+                                                    clicked => {
+                                                        root.device-mode = 1;
+                                                        root.cuda = true;
+                                                    }
+                                                }
+                                                ChoiceButton {
+                                                    available: !root.busy;
+                                                    label: "CPU";
+                                                    selected: root.device-mode == 2;
+                                                    clicked => {
+                                                        root.device-mode = 2;
+                                                        root.cuda = false;
+                                                    }
+                                                }
+                                            }
+                                            HelperText {
+                                                text: Locale.t(
+                                                    "Prefers GPU when the model supports it. Falls back safely without silently changing voices.",
+                                                    "Ưu tiên GPU khi model tương thích."
+                                                );
+                                            }
+                                        }
+
+                                        Divider { }
+
+                                        VerticalLayout {
+                                            spacing: 8px;
+                                            FieldLabel { text: Locale.t("When voices are missing", "Khi thiếu giọng đọc"); }
+                                            RadioRow {
+                                                available: !root.busy;
+                                                selected: root.missing-voice-policy == 0;
+                                                label: Locale.t("Ask me before continuing", "Hỏi tôi trước khi tiếp tục");
+                                                clicked => { root.missing-voice-policy = 0; }
+                                            }
+                                            RadioRow {
+                                                available: !root.busy;
+                                                selected: root.missing-voice-policy == 1;
+                                                label: Locale.t(
+                                                    "Automatically reuse supporting character voices",
+                                                    "Tự động dùng lại giọng nhân vật phụ"
+                                                );
+                                                clicked => { root.missing-voice-policy = 1; }
+                                            }
+                                            RadioRow {
+                                                available: !root.busy;
+                                                selected: root.missing-voice-policy == 2;
+                                                label: Locale.t(
+                                                    "Hold this book and move to the next one",
+                                                    "Gác cuốn này và chuyển sang cuốn tiếp theo"
+                                                );
+                                                clicked => { root.missing-voice-policy = 2; }
+                                            }
+                                        }
+                                    }
+
+                                    // ========================================================
+                                    // SECTION 2: API (Owned externally; supports @children slot)
+                                    // ========================================================
+                                    Rectangle {
+                                        visible: root.section == 2 && root.has-api-slot;
+                                        width: min(1020px,root.width - (root.narrow ? 32px : 64px)) - (root.narrow ? 0px : 244px) - (root.tight ? 36px : 48px);
+                                        height: self.visible ? api-slot-content.preferred-height : 0px;
+                                        clip: !self.visible;
+                                        api-slot-content := VerticalLayout {
+                                            @children
+                                        }
+                                    }
+
+                                    if root.section == 2 && !root.has-api-slot: VerticalLayout {
+                                        spacing: 16px;
+                                        alignment: start;
+                                        Text {
+                                            text: Locale.t("API connections", "Kết nối API");
+                                            font-size: 21px;
+                                            font-weight: 800;
+                                            color: Sk.ink;
+                                        }
+                                        Divider { }
+                                        HelperText {
+                                            text: Locale.t(
+                                                "API connections and keys are managed in a dedicated module using Windows Credential Manager. No keys are stored in settings-v40.json.",
+                                                "Kết nối và khóa API được quản lý riêng bằng Windows Credential Manager. Không lưu khóa trong settings-v40.json."
+                                            );
+                                        }
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            Action {
+                                                primary: true;
+                                                enabled: !root.busy;
+                                                label: Locale.t("Configure AI…", "Thiết lập API");
+                                                clicked => { root.operation("open-api-settings"); }
+                                            }
+                                        }
+                                    }
+
+                                    // ========================================================
+                                    // SECTION 3: TRANSLATION (F12)
+                                    // ========================================================
+                                    if root.section == 3: VerticalLayout {
+                                        spacing: 16px;
+                                        alignment: start;
+                                        Text {
+                                            text: Locale.t("Translation", "Dịch thuật");
+                                            font-size: 21px;
+                                            font-weight: 800;
+                                            color: Sk.ink;
+                                        }
+                                        Divider { }
+
+                                        if !root.tight: HorizontalLayout {
+                                            spacing: 16px;
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                preferred-width: 1px;
+                                                min-width: 0px;
+                                                spacing: 6px;
+                                                FieldLabel { text: Locale.t("Target language", "Ngôn ngữ đích"); }
+                                                ComboBox {
+                                                    height: 44px;
+                                                    enabled: !root.busy && root.language-list.length > 0;
+                                                    label: Locale.t("Target language", "Ngôn ngữ đích");
+                                                    model: root.language-list;
+                                                    current-index <=> root.target-index;
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                preferred-width: 1px;
+                                                min-width: 0px;
+                                                spacing: 6px;
+                                                FieldLabel { text: Locale.t("Translation style", "Phong cách dịch"); }
+                                                ComboBox {
+                                                    height: 44px;
+                                                    enabled: !root.busy;
+                                                    label: Locale.t("Translation style", "Phong cách dịch");
+                                                    model: [
+                                                        Locale.t("Automatic", "Tự động"),
+                                                        Locale.t("Modern", "Hiện đại"),
+                                                        Locale.t("Xianxia & fantasy", "Tiên hiệp, huyền huyễn"),
+                                                        Locale.t("Wuxia & historical", "Kiếm hiệp, cổ trang"),
+                                                        "Light novel",
+                                                        Locale.t("Western literature", "Văn học phương Tây"),
+                                                        Locale.t("Literal", "Sát nghĩa"),
+                                                        Locale.t("Custom", "Tùy chỉnh"),
+                                                    ];
+                                                    current-index <=> root.translation-style;
+                                                }
+                                            }
+                                        }
+
+                                        if root.tight: VerticalLayout {
+                                            spacing: 12px;
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                FieldLabel { text: Locale.t("Target language", "Ngôn ngữ đích"); }
+                                                ComboBox {
+                                                    height: 44px;
+                                                    enabled: !root.busy && root.language-list.length > 0;
+                                                    label: Locale.t("Target language", "Ngôn ngữ đích");
+                                                    model: root.language-list;
+                                                    current-index <=> root.target-index;
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                FieldLabel { text: Locale.t("Translation style", "Phong cách dịch"); }
+                                                ComboBox {
+                                                    height: 44px;
+                                                    enabled: !root.busy;
+                                                    label: Locale.t("Translation style", "Phong cách dịch");
+                                                    model: [
+                                                        Locale.t("Automatic", "Tự động"),
+                                                        Locale.t("Modern", "Hiện đại"),
+                                                        Locale.t("Xianxia & fantasy", "Tiên hiệp, huyền huyễn"),
+                                                        Locale.t("Wuxia & historical", "Kiếm hiệp, cổ trang"),
+                                                        "Light novel",
+                                                        Locale.t("Western literature", "Văn học phương Tây"),
+                                                        Locale.t("Literal", "Sát nghĩa"),
+                                                        Locale.t("Custom", "Tùy chỉnh"),
+                                                    ];
+                                                    current-index <=> root.translation-style;
+                                                }
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            FieldLabel { text: Locale.t("Glossary", "Bảng thuật ngữ"); }
+                                            PathField {
+                                                available: !root.busy;
+                                                label: Locale.t("Glossary", "Bảng thuật ngữ");
+                                                path: root.glossary-name;
+                                                placeholder: Locale.t("None selected", "Chưa chọn bảng thuật ngữ");
+                                                browse => { root.operation("import-glossary"); }
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            alignment: start;
+                                            Action {
+                                                height: 40px;
+                                                enabled: !root.busy;
+                                                label: Locale.t("Import from file", "Nhập từ tệp");
+                                                clicked => { root.operation("import-glossary"); }
+                                            }
+                                            Action {
+                                                height: 40px;
+                                                tab: true;
+                                                primary: root.prompt-open || root.translation-style == 7;
+                                                enabled: !root.busy;
+                                                label: Locale.t("Custom instructions", "Hướng dẫn tùy chỉnh");
+                                                clicked => { root.prompt-open = !root.prompt-open; }
+                                            }
+                                        }
+
+                                        if root.prompt-open || root.translation-style == 7: VerticalLayout {
+                                            spacing: 6px;
+                                            FieldLabel { text: Locale.t("Additional instructions", "Hướng dẫn bổ sung"); }
+                                            TextEdit {
+                                                enabled: !root.busy;
+                                                height: 88px;
+                                                wrap: word-wrap;
+                                                font-size: 14px;
+                                                text <=> root.translation-prompt;
+                                                placeholder-text: Locale.t(
+                                                    "Keep pronouns and names consistent across chapters.",
+                                                    "Giữ cách xưng hô nhất quán giữa các chương."
+                                                );
+                                                description: Locale.t("Custom instructions", "Hướng dẫn tùy chỉnh");
+                                            }
+                                        }
+
+                                        CheckBox {
+                                            enabled: !root.busy;
+                                            checked <=> root.export-epub-after-translate;
+                                            text: Locale.t("Export EPUB after translation", "Xuất EPUB sau khi dịch");
+                                        }
+
+                                        CheckBox {
+                                            enabled: !root.busy;
+                                            checked <=> root.auto-audio;
+                                            text: Locale.t("Create Audio automatically after translation", "Tự động tạo Audio sau khi dịch");
+                                        }
+
+                                        HelperText {
+                                            text: Locale.t(
+                                                "Translates sequentially to keep proper names and forms of address consistent across chapters.",
+                                                "Dịch tuần tự để giữ tên riêng và xưng hô nhất quán qua các chương."
+                                            );
+                                        }
+                                    }
+
+                                    // ========================================================
+                                    // SECTION 4: STORAGE & CACHE (F13 / F14 / F22)
+                                    // ========================================================
+                                    if root.section == 4: VerticalLayout {
+                                        spacing: 18px;
+                                        alignment: start;
+                                        Text {
+                                            text: Locale.t("Storage", "Lưu trữ");
+                                            font-size: 21px;
+                                            font-weight: 800;
+                                            color: Sk.ink;
+                                        }
+                                        Divider { }
+
+                                        if !root.tight: HorizontalLayout {
+                                            spacing: 16px;
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                preferred-width: 1px;
+                                                min-width: 0px;
+                                                spacing: 6px;
+                                                FieldLabel { text: Locale.t("Library", "Thư viện"); }
+                                                PathField {
+                                                    available: !root.busy;
+                                                    label: Locale.t("Library", "Thư viện");
+                                                    path: root.library-path;
+                                                    placeholder: Locale.t("Choose folder…", "Chọn thư mục…");
+                                                    browse => { root.operation("browse"); }
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                preferred-width: 1px;
+                                                min-width: 0px;
+                                                spacing: 6px;
+                                                FieldLabel { text: Locale.t("Default output folder", "Nơi xuất mặc định"); }
+                                                PathField {
+                                                    available: !root.busy;
+                                                    label: Locale.t("Default output folder", "Nơi xuất mặc định");
+                                                    path: root.default-output-dir;
+                                                    placeholder: Locale.t("Choose folder…", "Chọn thư mục…");
+                                                    browse => { root.operation("choose-output-dir"); }
+                                                }
+                                            }
+                                        }
+
+                                        if root.tight: VerticalLayout {
+                                            spacing: 12px;
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                FieldLabel { text: Locale.t("Library", "Thư viện"); }
+                                                PathField {
+                                                    available: !root.busy;
+                                                    label: Locale.t("Library", "Thư viện");
+                                                    path: root.library-path;
+                                                    placeholder: Locale.t("Choose folder…", "Chọn thư mục…");
+                                                    browse => { root.operation("browse"); }
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                FieldLabel { text: Locale.t("Default output folder", "Nơi xuất mặc định"); }
+                                                PathField {
+                                                    available: !root.busy;
+                                                    label: Locale.t("Default output folder", "Nơi xuất mặc định");
+                                                    path: root.default-output-dir;
+                                                    placeholder: Locale.t("Choose folder…", "Chọn thư mục…");
+                                                    browse => { root.operation("choose-output-dir"); }
+                                                }
+                                            }
+                                        }
+
+                                        // Audio Cache header + bar
+                                        VerticalLayout {
+                                            spacing: 10px;
+                                            HorizontalLayout {
+                                                height: 26px;
+                                                spacing: 12px;
+                                                Text {
+                                                    text: Locale.t("Audio cache", "Bộ nhớ đệm Audio");
+                                                    font-size: 17px;
+                                                    font-weight: 800;
+                                                    color: Sk.ink;
+                                                    vertical-alignment: center;
+                                                    horizontal-stretch: 1;
+                                                    min-width: 0px;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: root.computed-cache-usage;
+                                                    font-size: 15px;
+                                                    font-weight: 800;
+                                                    color: #5031cb;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            CacheBar { ratio: root.cache-usage-ratio; }
+                                        }
+
+                                        if !root.tight: HorizontalLayout {
+                                            spacing: 16px;
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                preferred-width: 1px;
+                                                min-width: 0px;
+                                                spacing: 6px;
+                                                FieldLabel { text: Locale.t("Keep after completion", "Giữ sau khi hoàn thành"); }
+                                                ComboBox {
+                                                    height: 44px;
+                                                    enabled: !root.busy;
+                                                    label: Locale.t("Keep after completion", "Giữ sau khi hoàn thành");
+                                                    model: [
+                                                        Locale.t("7 days", "7 ngày"),
+                                                        Locale.t("14 days", "14 ngày"),
+                                                        Locale.t("30 days", "30 ngày"),
+                                                        Locale.t("60 days", "60 ngày"),
+                                                        Locale.t("90 days", "90 ngày"),
+                                                        Locale.t("Manual cleanup only", "Chỉ dọn thủ công"),
+                                                    ];
+                                                    current-index <=> root.cache-days-index;
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                preferred-width: 1px;
+                                                min-width: 0px;
+                                                spacing: 6px;
+                                                FieldLabel { text: Locale.t("Storage limit", "Giới hạn dung lượng"); }
+                                                ComboBox {
+                                                    height: 44px;
+                                                    enabled: !root.busy;
+                                                    label: Locale.t("Storage limit", "Giới hạn dung lượng");
+                                                    model: root.cache-limit-labels;
+                                                    current-index <=> root.cache-limit-index;
+                                                }
+                                            }
+                                        }
+
+                                        if root.tight: VerticalLayout {
+                                            spacing: 12px;
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                FieldLabel { text: Locale.t("Keep after completion", "Giữ sau khi hoàn thành"); }
+                                                ComboBox {
+                                                    height: 44px;
+                                                    enabled: !root.busy;
+                                                    label: Locale.t("Keep after completion", "Giữ sau khi hoàn thành");
+                                                    model: [
+                                                        Locale.t("7 days", "7 ngày"),
+                                                        Locale.t("14 days", "14 ngày"),
+                                                        Locale.t("30 days", "30 ngày"),
+                                                        Locale.t("60 days", "60 ngày"),
+                                                        Locale.t("90 days", "90 ngày"),
+                                                        Locale.t("Manual cleanup only", "Chỉ dọn thủ công"),
+                                                    ];
+                                                    current-index <=> root.cache-days-index;
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                FieldLabel { text: Locale.t("Storage limit", "Giới hạn dung lượng"); }
+                                                ComboBox {
+                                                    height: 44px;
+                                                    enabled: !root.busy;
+                                                    label: Locale.t("Storage limit", "Giới hạn dung lượng");
+                                                    model: root.cache-limit-labels;
+                                                    current-index <=> root.cache-limit-index;
+                                                }
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 14px;
+                                            Action {
+                                                height: 44px;
+                                                enabled: !root.busy;
+                                                label: Locale.t("Clean cache", "Dọn bộ nhớ đệm");
+                                                clicked => { root.confirm-cache-clean = true; }
+                                            }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                alignment: center;
+                                                HelperText {
+                                                    color: root.cache-note != "" ? #116345 : Sk.muted;
+                                                    text: root.cache-note != ""
+                                                        ? root.cache-note
+                                                        : Locale.t(
+                                                            "Keeps cache required to resume unfinished tasks. Exported files are never deleted.",
+                                                            "Giữ cache cần để tiếp tục tác vụ. Không dọn file đã xuất."
+                                                        );
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // ========================================================
+                                    // SECTION 5: ADVANCED (F15)
+                                    // ========================================================
+                                    if root.section == 5: VerticalLayout {
+                                        spacing: 16px;
+                                        alignment: start;
+                                        Text {
+                                            text: Locale.t("Advanced", "Nâng cao");
+                                            font-size: 21px;
+                                            font-weight: 800;
+                                            color: Sk.ink;
+                                        }
+                                        Divider { }
+
+                                        VerticalLayout {
+                                            spacing: 6px;
+                                            CheckBox {
+                                                enabled: !root.busy;
+                                                checked <=> root.parallel-books;
+                                                text: Locale.t(
+                                                    "Process independent books concurrently",
+                                                    "Xử lý đồng thời các sách độc lập"
+                                                );
+                                            }
+                                            HorizontalLayout {
+                                                padding-left: 28px;
+                                                HelperText {
+                                                    text: Locale.t(
+                                                        "Chapters within a single book are always translated sequentially.",
+                                                        "Các chương trong một sách luôn được dịch theo thứ tự."
+                                                    );
+                                                }
+                                            }
+                                        }
+
+                                        Divider { }
+
+                                        Text {
+                                            text: Locale.t("MCP and diagnostics", "MCP và chẩn đoán");
+                                            font-size: 16.5px;
+                                            font-weight: 800;
+                                            color: Sk.ink;
+                                        }
+
+                                        VerticalLayout {
+                                            spacing: 10px;
+                                            CheckBox {
+                                                enabled: !root.busy && !root.bridge-enabled;
+                                                checked <=> root.allow-controls;
+                                                text: Locale.t("Allow local control", "Cho phép điều khiển cục bộ");
+                                            }
+                                            CheckBox {
+                                                enabled: !root.busy && !root.bridge-enabled;
+                                                checked <=> root.allow-text;
+                                                text: Locale.t("Allow content access", "Cho phép truy cập nội dung");
+                                            }
+                                        }
+
+                                        HelperText {
+                                            text: Locale.t(
+                                                "MCP cannot send book content to paid APIs on its own.",
+                                                "MCP không được tự gửi nội dung tới API."
+                                            );
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            alignment: start;
+                                            Action {
+                                                height: 40px;
+                                                enabled: !root.busy;
+                                                label: root.bridge-enabled
+                                                    ? Locale.t("Disable MCP", "Tắt MCP")
+                                                    : Locale.t("Enable MCP", "Bật MCP");
+                                                clicked => { root.operation("bridge"); }
+                                            }
+                                            Action {
+                                                height: 40px;
+                                                enabled: !root.busy;
+                                                label: Locale.t("Check hardware and models", "Kiểm tra máy và bộ đọc");
+                                                clicked => { root.operation("hardware"); }
+                                            }
+                                            if root.engines.length > 0 && !root.tight: Action {
+                                                height: 40px;
+                                                enabled: !root.busy;
+                                                label: Locale.t("Verify installed model files locally", "Xác minh tệp model");
+                                                clicked => { root.operation("verify-models"); }
+                                            }
+                                        }
+                                    }
+
+                                    // ========================================================
+                                    // SECTION 6: ABOUT (F16)
+                                    // ========================================================
+                                    if root.section == 6: VerticalLayout {
+                                        spacing: 16px;
+                                        alignment: start;
+                                        Text {
+                                            text: Locale.t("About Noveloud", "Giới thiệu Noveloud");
+                                            font-size: 21px;
+                                            font-weight: 800;
+                                            color: Sk.ink;
+                                        }
+                                        Divider { }
+
+                                        if !root.tight: HorizontalLayout {
+                                            spacing: 26px;
+                                            padding-top: 8px;
+                                            Rectangle {
+                                                width: 224px;
+                                                height: 224px;
+                                                border-radius: 6px;
+                                                clip: true;
+                                                background: Sk.rail;
+                                                horizontal-stretch: 0;
+                                                Image {
+                                                    width: parent.width;
+                                                    height: parent.height;
+                                                    source: @image-url("../packaging/art/lighthouse.png");
+                                                    image-fit: cover;
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                spacing: 12px;
+                                                alignment: center;
+                                                Text {
+                                                    text: "Noveloud";
+                                                    font-size: 28px;
+                                                    font-weight: 800;
+                                                    color: Sk.ink;
+                                                }
+                                                HelperText {
+                                                    font-size: 14.5px;
+                                                    text: Locale.t("Version ", "Phiên bản ") + root.app-version;
+                                                }
+                                                Text {
+                                                    text: Locale.t(
+                                                        "Create audiobooks from original EPUBs or edited translations.",
+                                                        "Tạo sách nói từ EPUB gốc hoặc từ bản dịch đã biên tập."
+                                                    );
+                                                    font-size: 15.5px;
+                                                    font-weight: 600;
+                                                    color: Sk.muted;
+                                                    wrap: word-wrap;
+                                                    min-width: 0px;
+                                                }
+                                                if root.summary != "": HelperText {
+                                                    text: root.summary;
+                                                }
+
+                                            }
+                                        }
+
+                                        if root.tight: VerticalLayout {
+                                            spacing: 12px;
+                                            HorizontalLayout {
+                                                spacing: 16px;
+                                                Rectangle {
+                                                    width: 96px;
+                                                    height: 96px;
+                                                    border-radius: 6px;
+                                                    clip: true;
+                                                    background: Sk.rail;
+                                                    horizontal-stretch: 0;
+                                                    Image {
+                                                        width: parent.width;
+                                                        height: parent.height;
+                                                        source: @image-url("../packaging/art/lighthouse.png");
+                                                        image-fit: cover;
+                                                    }
+                                                }
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    min-width: 0px;
+                                                    alignment: center;
+                                                    spacing: 4px;
+                                                    Text {
+                                                        text: "Noveloud";
+                                                        font-size: 24px;
+                                                        font-weight: 800;
+                                                        color: Sk.ink;
+                                                    }
+                                                    HelperText {
+                                                        text: Locale.t("Version ", "Phiên bản ") + root.app-version;
+                                                    }
+                                                }
+                                            }
+                                            Text {
+                                                text: Locale.t(
+                                                    "Create audiobooks from original EPUBs or edited translations.",
+                                                    "Tạo sách nói từ EPUB gốc hoặc từ bản dịch đã biên tập."
+                                                );
+                                                font-size: 14.5px;
+                                                font-weight: 600;
+                                                color: Sk.muted;
+                                                wrap: word-wrap;
+                                            }
+
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                }
+            }
+
+            // ================================================================
+            // STICKY FOOTER BAR (F2 / F3 / F12 / F13 / F15 / F16 / F25-27)
+            // ================================================================
+            Rectangle {
+                height: root.short ? 58px : 74px;
+                background: white;
+                vertical-stretch: 0;
+                Divider { x: 0px; y: 0px; width: parent.width; }
+
+                HorizontalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    padding-left: root.narrow ? 16px : 32px;
+                    padding-right: root.narrow ? 16px : 32px;
+                    padding-top: root.short ? 8px : 15px;
+                    padding-bottom: root.short ? 8px : 15px;
+                    spacing: 12px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: root.footer-hint;
+                        color: root.status-error ? #a6223b : Sk.muted;
+                        font-size: 13.5px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: end;
+                        horizontal-stretch: 0;
+
+                        Action {
+                            height: root.short ? 38px : 44px;
+                            enabled: !root.busy;
+                            label: Locale.t("Back", "Quay lại");
+                            clicked => {
+                                if root.section == 1 && root.audio-view > 0 {
+                                    root.open-audio-view(0);
+                                } else {
+                                    root.operation("prefs-back");
+                                }
+                            }
+                        }
+
+                        if root.section == 6: Action {
+                            height: root.short ? 38px : 44px;
+                            primary: true;
+                            enabled: !root.busy;
+                            label: Locale.t("Create audio", "Về Tạo Audio");
+                            clicked => { root.operation("prefs-back"); }
+                        }
+
+                        if root.section==2 && root.has-api-slot && root.api-returning: Action {
+                            label:Locale.t("Return to task","Quay lại tác vụ"); enabled:!root.busy;
+                            clicked=>{root.operation("return-api");}
+                        }
+                        if root.section==2 && root.has-api-slot: Action {
+                            primary:true; enabled:!root.busy && root.api-ready;
+                            label:Locale.t("Save connection","Lưu kết nối");clicked=>{root.operation("save-connection");}
+                        }
+                        if root.section != 6 && !(root.section == 2 && root.has-api-slot): Action {
+                            height: root.short ? 38px : 44px;
+                            primary: true;
+                            enabled: !root.busy;
+                            label: Locale.t("Save preferences", "Lưu thay đổi");
+                            description: Locale.t("Save  ·  Ctrl+S", "Lưu  ·  Ctrl+S");
+                            clicked => { root.operation("save-settings"); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ========================================================================
+    // STORAGE CACHE CLEANUP CONFIRMATION MODAL (F14)
+    // ========================================================================
+    if root.confirm-cache-clean: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        z: 100;
+        background: #15112c75;
+
+        TouchArea {
+            clicked => { root.confirm-cache-clean = false; }
+        }
+
+        Rectangle {
+            width: min(520px, parent.width - 32px);
+            height: modal-body.preferred-height;
+            background: white;
+            border-radius: 13px;
+            drop-shadow-color: #211b3b30;
+            drop-shadow-offset-y: 9px;
+            drop-shadow-blur: 24px;
+
+            // Absorb clicks inside modal card so clicking inside doesn't dismiss it.
+            TouchArea { }
+
+            modal-body := VerticalLayout {
+                padding: 26px;
+                spacing: 14px;
+
+                Text {
+                    text: root.cache-reclaimable-label != ""
+                        ? Locale.t("Clean ", "Dọn ") + root.cache-reclaimable-label + Locale.t(" of cache?", " bộ nhớ đệm?")
+                        : Locale.t("Clean audio cache?", "Dọn bộ nhớ đệm?");
+                    font-size: 22px;
+                    font-weight: 800;
+                    color: Sk.ink;
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    text: Locale.t(
+                        "Only intermediate audio for completed books will be cleared. If you later edit a cleared chapter, its audio will need to be re-synthesized.\n\nExported audiobooks and unfinished tasks are preserved.",
+                        "Chỉ dọn audio trung gian của các sách đã xuất xong. Khi sửa chương đã dọn, bạn cần tạo lại âm thanh chương đó.\n\nFile thành phẩm và tác vụ chưa xong được giữ nguyên."
+                    );
+                    font-size: 14.5px;
+                    font-weight: 600;
+                    color: Sk.muted;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    padding-top: 8px;
+                    spacing: 12px;
+                    alignment: end;
+
+                    Action {
+                        height: 44px;
+                        label: Locale.t("Cancel", "Hủy");
+                        clicked => { root.confirm-cache-clean = false; }
+                    }
+
+                    DangerAction {
+                        available: !root.busy;
+                        label: root.cache-reclaimable-label != ""
+                            ? Locale.t("Clean ", "Dọn ") + root.cache-reclaimable-label
+                            : Locale.t("Clean cache", "Dọn bộ nhớ đệm");
+                        clicked => {
+                            root.confirm-cache-clean = false;
+                            root.operation("cache-clean");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

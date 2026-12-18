@@ -1,6 +1,7 @@
 //! Read only closed, checkpointed StoryAudiobook projects. No schema creation or recovery.
 mod audio;
 pub mod editing;
+pub mod projects;
 use anyhow::{Context, Result, bail, ensure};
 pub use audio::{PendingAudio, Track};
 use reader_core::Source;

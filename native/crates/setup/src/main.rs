@@ -7,24 +7,25 @@ mod engine;
 mod inventory;
 mod preflight;
 use engine::{Mode, Previous};
-#[cfg(windows)]
-mod removal;
-#[path = "../../setup_channel.rs"]
-mod setup_channel;
-use setup_channel::{CANCEL, Event, Issue, LEAVE, RETRY, Step};
-use std::{
-    cell::RefCell,
-    sync::mpsc::{self, Receiver},
-};
+#[allow(dead_code)]
 #[path = "../../setup_locale.rs"]
 mod locale;
-use locale::{CODES, MODELS, size, text};
+#[cfg(windows)]
+mod removal;
+#[allow(dead_code)]
+#[path = "../../setup_channel.rs"]
+mod setup_channel;
+use locale::{CODES, MODELS, text};
 #[cfg(test)]
 mod tests;
 
 use anyhow::{Context, Result};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, VecModel};
-use std::{cell::Cell, path::Path, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 slint::include_modules!();
 
@@ -35,59 +36,50 @@ fn code(ui: &Setup) -> &'static str {
         .unwrap_or("en")
 }
 
-fn mask(ui: &Setup) -> u8 {
-    ui.get_choices()
-        .iter()
-        .enumerate()
-        .fold(0, |bits, (i, item)| bits | ((item.selected as u8) << i))
-}
-
-fn update(ui: &Setup) {
-    let bits = mask(ui);
-    let total = ui
-        .get_costs()
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| bits & (1 << i) != 0)
-        .map(|(_, mb)| mb)
-        .sum::<i32>();
-    let tools = if ui.get_tools_mask() & i32::from(bits) != 0 {
-        40
+fn preview_data_path(root: &str, previous: &Previous, local: &Path) -> String {
+    if let Ok(layout) = previous.layout(root, local) {
+        return layout.data;
+    }
+    if previous.root.is_none()
+        && previous.app.is_none()
+        && let Some(saved) = &previous.data
+        && previous.initial(local).eq_ignore_ascii_case(root)
+    {
+        return saved.clone();
+    }
+    let trimmed = root.trim().trim_end_matches('\\');
+    if trimmed.is_empty() {
+        String::new()
     } else {
-        0
-    };
-    ui.set_total(size(total + tools, code(ui)).into());
-    ui.set_disclosure(bits & 16 != 0);
-    ui.set_count(bits.count_ones() as i32);
+        format!(r"{trimmed}\Data")
+    }
 }
 
-fn choices(ui: &Setup) {
-    let bits = mask(ui);
-    ui.set_costs(ModelRc::new(VecModel::from(MODELS.map(|m| m.mb).to_vec())));
-    ui.set_tools_mask(31);
-    let items = MODELS
-        .iter()
-        .enumerate()
-        .map(|(i, model)| {
-            let (preview, detail) = model.help(code(ui));
-            TtsChoice {
-                title: model.title.into(),
-                languages: model.language_caption(code(ui)).into(),
-                badge: model.download(code(ui)).into(),
-                preview: preview.into(),
-                detail: detail.into(),
-                selected: bits & (1 << i) != 0,
-                ..Default::default()
-            }
-        })
-        .collect::<Vec<_>>();
-    ui.set_choices(ModelRc::new(VecModel::from(items)));
-    update(ui);
+pub(crate) fn sync_locale(ui: &Setup) {
+    let lang = code(ui);
+    ui.set_locale_font(locale::font(lang).into());
+    let old = ui.get_installed_version();
+    let ver = ui.get_version();
+    let data = ui.get_data_path();
+    ui.set_update_summary(
+        text(lang, "update_note")
+            .replace("{old}", old.as_str())
+            .into(),
+    );
+    ui.set_maintenance_summary(
+        text(lang, "maintenance_note")
+            .replace("{ver}", ver.as_str())
+            .into(),
+    );
+    ui.set_uninstalled_summary(
+        text(lang, "uninstalled_body")
+            .replace("{path}", data.as_str())
+            .into(),
+    );
 }
 
-fn validate(ui: &Setup, previous: &Previous) -> Option<engine::Layout> {
-    let local = dirs::data_local_dir()?;
-    match previous.layout(&ui.get_folder(), &local) {
+fn validate(ui: &Setup, previous: &Previous, local: &Path) -> Option<engine::Layout> {
+    match previous.layout(&ui.get_folder(), local) {
         Ok(layout) => Some(layout),
         Err(e) => {
             let key = match e.to_string().as_str() {
@@ -107,11 +99,17 @@ fn validate(ui: &Setup, previous: &Previous) -> Option<engine::Layout> {
     }
 }
 
-fn initial_page(ui: &Setup, previous: &Previous, scan: &preflight::Scan) {
+fn initial_page(ui: &Setup, previous: &Previous, local: &Path, scan: &preflight::Scan) {
     ui.set_version(engine::VERSION.into());
     ui.set_saved_data(previous.data.as_deref().unwrap_or_default().into());
+    ui.set_uninstalling(false);
+    ui.set_can_retry(false);
+    ui.set_keep_existing(true);
+    ui.set_keep_data_on_uninstall(true);
     let mode = previous.mode();
     if mode == Mode::Fresh {
+        ui.set_data_path(preview_data_path(&ui.get_folder(), previous, local).into());
+        sync_locale(ui);
         return;
     }
     let index = CODES
@@ -119,10 +117,10 @@ fn initial_page(ui: &Setup, previous: &Previous, scan: &preflight::Scan) {
         .position(|&c| Some(c) == previous.language.as_deref())
         .unwrap_or(0);
     ui.set_language(index as i32);
-    ui.set_locale_font(locale::font(code(ui)).into());
     ui.set_installed_version(previous.version.as_deref().unwrap_or_default().into());
     if matches!(mode, Mode::Invalid | Mode::Downgrade) {
-        ui.set_page(9);
+        ui.set_page(6);
+        ui.set_can_retry(false);
         ui.set_error(
             text(
                 code(ui),
@@ -134,122 +132,155 @@ fn initial_page(ui: &Setup, previous: &Previous, scan: &preflight::Scan) {
             )
             .into(),
         );
+        sync_locale(ui);
         return;
     }
     ui.set_upgrading(mode == Mode::Update);
     ui.set_maintaining(mode == Mode::Maintain);
     ui.set_page(if ui.get_upgrading() { 7 } else { 8 });
-    if let Some(layout) = validate(ui, previous) {
+    if let Some(layout) = validate(ui, previous, local) {
         scan.begin(ui, &layout.data);
     } else {
-        ui.set_page(9);
+        ui.set_can_retry(false);
+        ui.set_page(6);
     }
+    sync_locale(ui);
 }
 
-fn finish(ui: &Setup, result: i32) {
-    ui.set_waiting_tts(false);
-    ui.set_stopping(false);
+fn finish_install(ui: &Setup, result: i32) {
+    ui.set_uninstalling(false);
     if matches!(result, 0 | 17) {
         ui.set_incomplete(result == 17);
+        ui.set_can_retry(false);
+        ui.set_error("".into());
         ui.set_page(5);
     } else {
-        ui.set_page(3);
+        ui.set_can_retry(true);
         let message = text(code(ui), if result == 7 { "blocked" } else { "failed" });
         ui.set_error(format!("{message} ({result})").into());
+        ui.set_page(6);
     }
 }
 
-fn progress(ui: &Setup, event: Event) {
-    if ui.get_page() != 4 {
-        return;
+fn finish_uninstall(ui: &Setup, result: i32) {
+    if result == 0 {
+        ui.set_uninstalling(false);
+        ui.set_can_retry(false);
+        ui.set_error("".into());
+        sync_locale(ui);
+        ui.set_page(13);
+    } else {
+        ui.set_can_retry(true);
+        ui.set_error(text(code(ui), "uninstall_failed").into());
+        ui.set_page(6);
     }
-    let lang = code(ui);
-    match event {
-        Event::Paused(problem) => {
-            let reason = match problem {
-                Issue::Busy => text(lang, "busy"),
-                Issue::Space => text(lang, "space"),
-                Issue::Cancelled => text(lang, "stopped"),
-                Issue::Python => "Python",
-                Issue::Packages => "PyPI",
-                Issue::Digest => "SHA-256",
-                Issue::Worker => "TTS",
-                Issue::Other => "",
-            };
-            ui.set_reason(reason.into());
-            ui.set_stopping(false);
-            ui.set_active_model(-1);
-            ui.set_page(6);
-        }
-        Event::Model(index, step) => {
-            let rows = ui.get_choices();
-            let Some(mut row) = rows.row_data(index).filter(|row| row.selected) else {
-                return;
-            };
-            let finished = matches!(step, Step::Ready | Step::Failed);
-            row.installed = step == Step::Ready;
-            row.repair = step == Step::Failed;
-            rows.set_row_data(index, row.clone());
-            ui.set_completed(rows.iter().filter(|r| r.selected && r.installed).count() as i32);
-            ui.set_active_model(if finished { -1 } else { index as i32 });
-            let ratio = match step {
-                Step::Download(n, total) if total > 0 && n <= total => {
-                    (n as f64 / total as f64) as f32
-                }
-                _ => -1.,
-            };
-            ui.set_fraction(ratio);
-            let phase = match step {
-                Step::Worker => "TTS".to_owned(),
-                Step::Repair | Step::Inspect => "…".to_owned(),
-                Step::Download(_, 0) => "…".to_owned(),
-                _ => step.to_string(),
-            };
-            ui.set_activity(format!("{}  ·  {phase}", row.title).into());
-        }
-    }
-    ui.set_waiting_tts(true);
 }
 
-fn install(ui: &Setup, previous: &Previous, commands: Receiver<u8>) {
+type SetupAction<T = ()> = Rc<dyn Fn(&Setup, &Previous, &Path) -> T>;
+type LaunchAction = Rc<dyn Fn(&Setup, &Previous, &Path, bool) -> Result<()>>;
+type StartInstall = Rc<dyn Fn(&Setup, i32)>;
+struct Hooks {
+    install: SetupAction,
+    uninstall_keep_data: SetupAction,
+    uninstall_wizard: SetupAction<Result<()>>,
+    launch: LaunchAction,
+}
+
+impl Hooks {
+    fn real() -> Self {
+        Self {
+            install: Rc::new(real_install),
+            uninstall_keep_data: Rc::new(real_uninstall_keep_data),
+            uninstall_wizard: Rc::new(real_uninstall_wizard),
+            launch: Rc::new(real_launch),
+        }
+    }
+}
+
+fn real_install(ui: &Setup, previous: &Previous, local: &Path) {
     let args = (|| -> Result<_> {
         anyhow::ensure!(Previous::load()? == *previous, "Registration changed");
-        let layout = engine::layout(&ui.get_folder())?;
+        let layout = previous.layout(&ui.get_folder(), local)?;
         anyhow::ensure!(
             ui.get_data_path() == layout.data.as_str(),
             "Data location changed"
         );
-        let mut args = engine::interactive(&layout, code(ui), ui.get_desktop(), mask(ui))?;
-        if previous.app.is_some() {
-            // Let Inno use the existing shortcut task choice on updates and repairs.
+        let desktop = if previous.app.is_some() {
+            false
+        } else {
+            ui.get_desktop()
+        };
+        let mut args = engine::interactive(&layout, code(ui), desktop)?;
+        if previous.app.is_some() && ui.get_keep_existing() {
+            // Let Inno keep the existing shortcut task choice on updates and repairs.
             args.retain(|arg| !arg.to_string_lossy().starts_with("/TASKS="));
         }
         Ok(args)
     })();
     let Ok(args) = args else {
-        ui.set_page(9);
+        ui.set_can_retry(false);
+        ui.set_page(6);
         ui.set_error(text(code(ui), "unsafe_data").into());
         return;
     };
     let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let result = engine::run(&args, Some(commands), |event| {
-            let _ = weak.upgrade_in_event_loop(move |ui| progress(&ui, event));
-        });
-        let _ = weak.upgrade_in_event_loop(move |ui| finish(&ui, result.unwrap_or(-1)));
+        let result = engine::run(&args, None, |_| {});
+        let _ = weak.upgrade_in_event_loop(move |ui| finish_install(&ui, result.unwrap_or(-1)));
     });
 }
 
-fn connect(
-    ui: &Setup,
-    previous: Previous,
-    start: impl Fn(&Setup, &Previous, Receiver<u8>) + 'static,
-) -> Rc<Cell<i32>> {
+fn real_uninstall_keep_data(ui: &Setup, previous: &Previous, local: &Path) {
+    let app = (|| -> Result<String> {
+        anyhow::ensure!(Previous::load()? == *previous, "Registration changed");
+        let layout = previous.layout(&ui.get_folder(), local)?;
+        anyhow::ensure!(
+            ui.get_data_path() == layout.data.as_str(),
+            "Data location changed"
+        );
+        Ok(layout.app)
+    })();
+    let Ok(app) = app else {
+        ui.set_can_retry(false);
+        ui.set_page(6);
+        ui.set_error(text(code(ui), "unsafe_data").into());
+        return;
+    };
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        let result = engine::uninstall_keep_data(&app).unwrap_or(-1);
+        #[cfg(not(windows))]
+        let result = -1;
+        let _ = weak.upgrade_in_event_loop(move |ui| finish_uninstall(&ui, result));
+    });
+}
+
+fn real_uninstall_wizard(ui: &Setup, previous: &Previous, local: &Path) -> Result<()> {
+    anyhow::ensure!(Previous::load()? == *previous, "Registration changed");
+    let layout = previous.layout(&ui.get_folder(), local)?;
+    #[cfg(windows)]
+    return engine::uninstall(&layout.app);
+    #[cfg(not(windows))]
+    {
+        let _ = layout;
+        anyhow::bail!("Unsupported platform")
+    }
+}
+
+fn real_launch(ui: &Setup, previous: &Previous, local: &Path, models: bool) -> Result<()> {
+    let layout = if ui.get_page() == 8 {
+        anyhow::ensure!(Previous::load()? == *previous, "Registration changed");
+        previous.layout(&ui.get_folder(), local)?
+    } else {
+        Previous::load()?.layout(&ui.get_folder(), local)?
+    };
+    engine::launch(&layout.app, models)
+}
+
+fn connect(ui: &Setup, previous: Previous, local: PathBuf, hooks: Hooks) -> Rc<Cell<i32>> {
     let scan = Rc::new(preflight::Scan::default());
-    let sender = Rc::new(RefCell::new(None::<mpsc::Sender<u8>>));
-    let tx = sender.clone();
-    let send = move |cmd| tx.borrow().as_ref().is_some_and(|s| s.send(cmd).is_ok());
-    let cancel = send.clone();
+    let return_page = Rc::new(Cell::new(1_i32));
     ui.on_translate(|index, key| {
         text(CODES.get(index as usize).copied().unwrap_or("en"), &key).into()
     });
@@ -273,27 +304,102 @@ fn connect(
         ))
     });
     let exit = Rc::new(Cell::new(2));
-    initial_page(ui, &previous, &scan);
+    initial_page(ui, &previous, &local, &scan);
+
+    let weak = ui.as_weak();
+    ui.on_select_language(move |_| {
+        sync_locale(&weak.unwrap());
+    });
+
+    let weak = ui.as_weak();
+    let prev_edit = previous.clone();
+    let local_edit = local.clone();
+    ui.on_folder_edited(move |value| {
+        let ui = weak.unwrap();
+        ui.set_error("".into());
+        ui.set_data_path(preview_data_path(&value, &prev_edit, &local_edit).into());
+        sync_locale(&ui);
+    });
+
+    let start_install: StartInstall = {
+        let active = scan.clone();
+        let prev = previous.clone();
+        let loc = local.clone();
+        let install_fn = hooks.install.clone();
+        let ret = return_page.clone();
+        Rc::new(move |ui: &Setup, origin: i32| {
+            let Some(layout) = validate(ui, &prev, &loc) else {
+                return;
+            };
+            ret.set(origin);
+            active.cancel();
+            ui.set_checking(false);
+            ui.set_data_path(layout.data.into());
+            sync_locale(ui);
+            ui.set_uninstalling(false);
+            ui.set_can_retry(false);
+            ui.set_page(4);
+            install_fn(ui, &prev, &loc);
+        })
+    };
+
+    let start_uninstall: Rc<dyn Fn(&Setup)> = {
+        let active = scan.clone();
+        let prev = previous.clone();
+        let loc = local.clone();
+        let keep_fn = hooks.uninstall_keep_data.clone();
+        let wizard_fn = hooks.uninstall_wizard.clone();
+        let status = exit.clone();
+        let ret = return_page.clone();
+        Rc::new(move |ui: &Setup| {
+            let Some(layout) = validate(ui, &prev, &loc) else {
+                return;
+            };
+            ret.set(12);
+            active.cancel();
+            ui.set_checking(false);
+            ui.set_data_path(layout.data.into());
+            sync_locale(ui);
+            if ui.get_keep_data_on_uninstall() {
+                ui.set_uninstalling(true);
+                ui.set_can_retry(false);
+                ui.set_page(4);
+                keep_fn(ui, &prev, &loc);
+            } else if wizard_fn(ui, &prev, &loc).is_ok() {
+                status.set(0);
+                let _ = ui.hide();
+            } else {
+                ui.set_error(text(code(ui), "unavailable_app").into());
+            }
+        })
+    };
+
     let status = exit.clone();
     let weak = ui.as_weak();
-    let registered = previous.clone();
+    let prev_manage = previous.clone();
+    let local_manage = local.clone();
+    let launch_manage = hooks.launch.clone();
+    let repair_install = start_install.clone();
     ui.on_manage(move |action| {
         let ui = weak.unwrap();
         ui.set_error("".into());
         match (ui.get_page(), action.as_str()) {
-            (7, "advanced") => ui.set_page(2),
-            (8, "repair") => ui.set_page(3),
-            (8, "open" | "models" | "remove") => {
-                let result = (|| -> Result<()> {
-                    anyhow::ensure!(Previous::load()? == registered, "Registration changed");
-                    let layout = engine::layout(&ui.get_folder())?;
-                    #[cfg(windows)]
-                    if action == "remove" {
-                        return engine::uninstall(&layout.app);
-                    }
-                    engine::launch(&layout.app, action == "models")
-                })();
-                if result.is_ok() {
+            (5, "audio" | "models") => {
+                if launch_manage(&ui, &prev_manage, &local_manage, true).is_ok() {
+                    status.set(0);
+                    let _ = ui.hide();
+                } else {
+                    ui.set_error(text(code(&ui), "open_failed").into());
+                }
+            }
+            (8, "repair") => repair_install(&ui, 8),
+            (8, "remove") => {
+                ui.set_uninstalling(false);
+                ui.set_keep_data_on_uninstall(true);
+                ui.set_page(12);
+            }
+            (8, "open" | "audio" | "models") => {
+                if launch_manage(&ui, &prev_manage, &local_manage, action != "open").is_ok() {
                     status.set(0);
                     let _ = ui.hide();
                 } else {
@@ -303,118 +409,106 @@ fn connect(
             _ => (),
         }
     });
+
     let status = exit.clone();
     let weak = ui.as_weak();
     let active = scan.clone();
-    // Stop reads before Inno replaces files or acquires the runtime lock.
+    let prev_next = previous.clone();
+    let local_next = local.clone();
+    let launch_next = hooks.launch.clone();
+    let begin_install = start_install.clone();
+    let begin_uninstall = start_uninstall.clone();
+    let ret_next = return_page.clone();
     ui.on_next(move || {
         let ui = weak.unwrap();
         ui.set_error("".into());
         match ui.get_page() {
             0 if CODES.get(ui.get_language() as usize).is_some() => {
-                ui.set_locale_font(locale::font(code(&ui)).into());
-                choices(&ui);
+                ui.set_data_path(
+                    preview_data_path(&ui.get_folder(), &prev_next, &local_next).into(),
+                );
+                sync_locale(&ui);
                 ui.set_page(1);
             }
             1 => {
-                let Some(layout) = validate(&ui, &previous) else {
+                let Some(layout) = validate(&ui, &prev_next, &local_next) else {
                     return;
                 };
-                active.begin(&ui, &layout.data);
-                let separate = previous
+                ui.set_data_path(layout.data.clone().into());
+                sync_locale(&ui);
+                let separate = prev_next
                     .data
                     .as_ref()
                     .is_some_and(|d| !d.eq_ignore_ascii_case(&layout.data));
-                ui.set_page(if separate {
-                    11
+                if separate {
+                    ui.set_page(11);
                 } else if data_location::marked(Path::new(&layout.data)) {
-                    10
+                    active.begin(&ui, &layout.data);
+                    ui.set_page(10);
                 } else {
-                    2
-                });
-            }
-            10 | 11 => ui.set_page(2),
-            2 => ui.set_page(3),
-            8 => ui.invoke_manage("open".into()),
-            3 | 7 if validate(&ui, &previous).is_some() => {
-                active.cancel();
-                ui.set_checking(false);
-                let (tx, rx) = mpsc::channel();
-                sender.replace(Some(tx));
-                ui.set_page(4);
-                start(&ui, &previous, rx);
-            }
-            6 if send(RETRY) => {
-                ui.set_fraction(-1.);
-                ui.set_activity("".into());
-                ui.set_reason("".into());
-                let rows = ui.get_choices();
-                for index in 0..rows.row_count() {
-                    let mut row = rows.row_data(index).unwrap();
-                    row.repair = false;
-                    rows.set_row_data(index, row);
+                    begin_install(&ui, 1);
                 }
-                ui.set_page(4);
+            }
+            10 | 11 => begin_install(&ui, 1),
+            7 => begin_install(&ui, 7),
+            8 => ui.invoke_manage("open".into()),
+            12 => begin_uninstall(&ui),
+            6 if ui.get_can_retry() => {
+                if ui.get_uninstalling() {
+                    begin_uninstall(&ui);
+                } else {
+                    begin_install(&ui, ret_next.get());
+                }
             }
             5 => {
-                if ui.get_launch()
-                    && engine::layout(&ui.get_folder())
-                        .and_then(|layout| engine::launch(&layout.app, false))
-                        .is_err()
-                {
-                    ui.set_launch(false);
+                if launch_next(&ui, &prev_next, &local_next, false).is_ok() {
+                    status.set(0);
+                    let _ = ui.hide();
+                } else {
                     ui.set_error(text(code(&ui), "open_failed").into());
-                    return;
                 }
+            }
+            13 => {
                 status.set(0);
                 let _ = ui.hide();
             }
             _ => (),
         }
     });
+
     let weak = ui.as_weak();
+    let ret_back = return_page.clone();
+    let scan_back = scan.clone();
     ui.on_back(move || {
         let ui = weak.unwrap();
         ui.set_error("".into());
         match ui.get_page() {
-            3 if ui.get_maintaining() => ui.set_page(8),
-            2 if ui.get_upgrading() => {
-                for i in 0..ui.get_choices().row_count() {
-                    if ui.get_choices().row_data(i).is_some_and(|row| row.selected) {
-                        ui.invoke_toggle(i as i32);
-                    }
-                }
-                ui.set_page(7);
-            }
-            2 | 10 | 11 => {
-                scan.cancel();
+            1 => ui.set_page(0),
+            10 | 11 => {
+                scan_back.cancel();
                 ui.set_checking(false);
                 ui.set_page(1);
             }
-            1 | 3 => ui.set_page(ui.get_page() - 1),
+            12 => {
+                ui.set_uninstalling(false);
+                ui.set_page(8);
+            }
+            6 if ui.get_can_retry() => {
+                ui.set_uninstalling(false);
+                ui.set_page(ret_back.get());
+            }
             _ => (),
         }
     });
-    let weak = ui.as_weak();
-    ui.on_toggle(move |index| {
-        let ui = weak.unwrap();
-        if ui.get_page() != 2 || ui.get_checking() || ui.get_scan_failed() {
-            return;
-        }
-        let rows = ui.get_choices();
-        if let Some(mut row) = rows.row_data(index as usize)
-            && !row.installed
-        {
-            row.selected = !row.selected;
-            rows.set_row_data(index as usize, row);
-            update(&ui);
-        }
-    });
+
     let weak = ui.as_weak();
     ui.on_clear_error(move || weak.unwrap().set_error("".into()));
+
     #[cfg(windows)]
     {
         let weak = ui.as_weak();
+        let prev_browse = previous.clone();
+        let local_browse = local.clone();
         ui.on_browse(move || {
             let ui = weak.unwrap();
             let current = ui.get_folder();
@@ -425,50 +519,51 @@ fn connect(
                 picker = picker.set_directory(parent);
             }
             if let Some(mut folder) = picker.pick_folder() {
-                if engine::layout(&folder.to_string_lossy()).is_err()
+                if prev_browse
+                    .layout(&folder.to_string_lossy(), &local_browse)
+                    .is_err()
                     && !folder
                         .file_name()
                         .is_some_and(|v| v.eq_ignore_ascii_case(engine::DEFAULT_NAME))
                 {
                     folder.push(engine::DEFAULT_NAME);
                 }
-                ui.set_folder(folder.to_string_lossy().as_ref().into());
+                let value = folder.to_string_lossy();
+                ui.set_folder(value.as_ref().into());
+                ui.set_data_path(preview_data_path(&value, &prev_browse, &local_browse).into());
                 ui.set_error("".into());
+                sync_locale(&ui);
             }
         });
     }
+
     let weak = ui.as_weak();
+    let status = exit.clone();
     ui.on_cancel(move || {
         let ui = weak.unwrap();
         match ui.get_page() {
-            0..=3 | 7..=11 => {
+            4 => (),
+            5 | 13 => {
+                status.set(0);
                 let _ = ui.hide();
             }
-            4 if ui.get_waiting_tts() && !ui.get_stopping() && cancel(CANCEL) => {
-                ui.set_stopping(true)
+            _ => {
+                let _ = ui.hide();
             }
-            6 if cancel(LEAVE) => {
-                ui.set_stopping(true);
-                ui.set_activity("".into());
-                ui.set_fraction(-1.);
-                ui.set_page(4);
-            }
-            _ => (),
         }
     });
+
     let weak = ui.as_weak();
     let status = exit.clone();
     ui.window().on_close_requested(move || {
         match weak.unwrap().get_page() {
-            4 | 6 => {
-                weak.unwrap().invoke_cancel();
-                return CloseRequestResponse::KeepWindowShown;
-            }
-            5 => status.set(0),
+            4 => return CloseRequestResponse::KeepWindowShown,
+            5 | 13 => status.set(0),
             _ => (),
         }
         CloseRequestResponse::HideWindow
     });
+
     exit
 }
 
@@ -532,7 +627,7 @@ fn run() -> Result<i32> {
     let ui = Setup::new()?;
     ui.set_reduced(reduced(&local));
     ui.set_folder(previous.initial(&local).into());
-    let exit = connect(&ui, previous, install);
+    let exit = connect(&ui, previous, local, Hooks::real());
     ui.run()?;
     Ok(exit.get())
 }

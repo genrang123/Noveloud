@@ -1,8 +1,10 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod analysis;
+mod casting;
 #[path = "../../data_location.rs"]
 mod data_location;
+mod defaults;
 mod direction;
 mod i18n;
 mod incoming;
@@ -15,6 +17,8 @@ mod model_setup;
 mod narration;
 mod player;
 mod quick;
+use story_audiobook_native::{preferences, queue};
+mod production;
 mod renders;
 mod sample;
 #[path = "../../setup_channel.rs"]
@@ -90,10 +94,13 @@ fn connect_select(ui: &Studio) {
 
 enum Event {
     Operation(String),
+    Dropped(Vec<PathBuf>),
     InterfaceLanguage,
     ShowShelf,
     Shelf(Arc<AtomicBool>, usize, shelf::Detail),
     Progress(f32, String),
+    OtherProgress(i64, f32, String),
+    OtherFinished(i64, Box<Result<jobs::Outcome>>),
     Finished(Box<Result<jobs::Outcome>>),
     Tray(reader_tray::Action),
     Browse(PathBuf),
@@ -341,6 +348,7 @@ impl Reader {
         ui.set_rows(model(
             rows.into_iter()
                 .map(|r| Passage {
+                    role_key: r.voice_role().trim().into(),
                     editable: self.writer.is_some() && r.edit.is_some(),
                     directable: directable
                         && r.id.is_some()
@@ -527,8 +535,35 @@ impl Reader {
                     i18n::tray_labels(tray, i18n::code(ui.global::<Locale>().get_current()));
                 }
             }
+            Event::Dropped(paths)
+                if ui.get_panel() == 4
+                    && !ui.get_busy()
+                    && !self.demo
+                    && !ui.get_translation_dirty() =>
+            {
+                if let [file] = paths.as_slice() {
+                    self.prepare_translation(ui, file.clone());
+                } else {
+                    ui.set_failed(true);
+                    ui.set_progress_text(tr(ui, "Chọn một EPUB.", "Select one EPUB."));
+                }
+            }
+            Event::Dropped(paths) => {
+                if !ui.get_busy()
+                    && !self.demo
+                    && matches!(ui.get_panel(), 1 | 7)
+                    && !paths.is_empty()
+                {
+                    ui.invoke_studio_page(1);
+                    self.select_files(ui, paths);
+                }
+            }
             Event::Operation(action) => {
                 if let Err(error) = self.operation(ui, &action) {
+                    if ui.get_busy() {
+                        ui.set_warning(error.to_string().into());
+                        return;
+                    }
                     if ui.get_panel() == 0
                         && matches!(action.as_str(), "voices" | "save-cast" | "load-cast")
                     {
@@ -541,8 +576,13 @@ impl Reader {
                     }
                 }
             }
-            Event::Progress(value, text) => self.studio.update_progress(ui, value, text),
-            Event::Finished(result) => self.finish(ui, *result),
+            Event::Progress(value, text) => {
+                self.studio.work.record(ui, value, &text);
+                self.studio.update_progress(ui, value, text)
+            }
+            Event::OtherProgress(id, value, text) => self.other_progress(ui, id, value, &text),
+            Event::OtherFinished(id, result) => self.other_finished(ui, id, *result),
+            Event::Finished(result) => self.finish_work(ui, *result),
             Event::Mcp(event) => self.mcp_event(ui, event),
             Event::Commit(index, action, text)
                 if ui.get_saving() && ui.get_edit_index() == index as i32 =>
@@ -601,6 +641,7 @@ impl Reader {
                 }
             }
             Event::Browse(folder) => {
+                ui.set_shelf_error(Default::default());
                 self.studio.stop_bridge(ui);
                 if let Ok(mut state) = self.studio.job_status.lock() {
                     *state = metadata::JobStatus::idle();
@@ -660,14 +701,25 @@ impl Reader {
                 ));
                 self.books = data.books.into_iter().map(Arc::new).collect();
                 let recent = self.shelf.populate(ui, &self.books);
-                let selected = self
+                let _ = self.studio.work.refresh(ui);
+                let requested = self
                     .studio
                     .next_project
                     .take()
-                    .and_then(|path| self.books.iter().position(|book| book.belongs_to(&path)))
-                    .unwrap_or(recent);
-                self.handle(ui, Event::Book(selected));
-                if matches!(ui.get_panel(), 8 | 9) {
+                    .and_then(|path| self.books.iter().position(|book| book.belongs_to(&path)));
+                self.handle(ui, Event::Book(requested.unwrap_or(recent)));
+                if let Some(i) = requested
+                    && ui.get_panel() == 4
+                    && let Some(target) = studio::LANGUAGES.get(ui.get_target_index() as usize)
+                    && let Some(edition) = self.books[i]
+                        .languages
+                        .iter()
+                        .position(|code| code == target)
+                {
+                    self.handle(ui, Event::Edition(edition));
+                    ui.set_translation_open(true);
+                }
+                if matches!(ui.get_panel(), 1 | 8 | 9) {
                     self.scan_shelf(ui);
                 }
             }
@@ -1028,12 +1080,58 @@ fn connect(ui: &Studio, folder: Option<PathBuf>, writer: Option<Writer>) -> Time
     connect_workspace(ui, folder, writer, workspace_dir().unwrap())
 }
 
+// Windows delivers one event per file, even when a group is dropped together.
+#[cfg(windows)]
+fn bind_file_drop(ui: &Studio, tx: Dispatcher) {
+    use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+    use std::{cell::RefCell, rc::Rc};
+    let weak = ui.as_weak();
+    let pending = Rc::new(RefCell::new(Vec::new()));
+    let timer = Timer::default();
+    ui.window().on_winit_window_event(move |_, event| {
+        if let Some(ui) = weak.upgrade() {
+            match event {
+                WindowEvent::HoveredFileCancelled => ui.set_dropping(false),
+                WindowEvent::HoveredFile(_) => {
+                    ui.set_dropping(!ui.get_busy() && matches!(ui.get_panel(), 1 | 4 | 7))
+                }
+                WindowEvent::DroppedFile(path) => {
+                    ui.set_dropping(false);
+                    if !ui.get_busy() && matches!(ui.get_panel(), 1 | 4 | 7) {
+                        pending.borrow_mut().push(path.clone());
+                        let files = pending.clone();
+                        let sender = tx.clone();
+                        timer.start(
+                            TimerMode::SingleShot,
+                            Duration::from_millis(60),
+                            move || {
+                                sender.send(Event::Dropped(files.take()));
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        EventResult::Propagate
+    });
+}
+
 fn connect_workspace(
     ui: &Studio,
     folder: Option<PathBuf>,
     writer: Option<Writer>,
     root: PathBuf,
 ) -> Timer {
+    connect_events(ui, folder, writer, root).0
+}
+
+fn connect_events(
+    ui: &Studio,
+    folder: Option<PathBuf>,
+    writer: Option<Writer>,
+    root: PathBuf,
+) -> (Timer, Dispatcher) {
     let demo = writer.is_some() || ui.get_demo();
     connect_select(ui);
     studio::connect_cast(ui);
@@ -1043,15 +1141,15 @@ fn connect_workspace(
         if let Some(ui) = window.upgrade()
             && ui.get_busy()
         {
-            ui.set_progress_text(tr(
-                &ui,
-                "Hãy dừng tác vụ trước khi thoát.",
-                "Stop the active task before quitting.",
-            ));
+            match ui.get_prefs_close_behavior() {
+                1 if ui.get_tray_ready() => ui.invoke_operation("to-tray".into()),
+                2 => ui.invoke_operation("pause-exit".into()),
+                _ => ui.set_close_prompt(true),
+            }
             return slint::CloseRequestResponse::KeepWindowShown;
         }
         if let Some(ui) = window.upgrade()
-            && ui.get_editing()
+            && (ui.get_editing() || ui.get_translation_dirty())
         {
             if !ui.get_saving() {
                 ui.set_edit_error(tr(&ui, "Bản dịch chưa lưu.", "Unsaved translation."));
@@ -1061,6 +1159,7 @@ fn connect_workspace(
         if window.upgrade().is_some_and(|ui| ui.get_profile_dirty()) {
             return slint::CloseRequestResponse::KeepWindowShown;
         }
+        let _ = slint::quit_event_loop();
         slint::CloseRequestResponse::HideWindow
     });
     let (queue, rx) = mpsc::channel();
@@ -1112,6 +1211,8 @@ fn connect_workspace(
         spans: vec![],
         position: Duration::ZERO,
     };
+    ui.set_tray_ready(state.studio.tray.is_some());
+    state.audio_defaults(ui);
     if let Some(path) = folder {
         state.handle(ui, Event::Browse(path));
     } else {
@@ -1125,6 +1226,8 @@ fn connect_workspace(
             });
         }};
     }
+    #[cfg(windows)]
+    bind_file_drop(ui, tx.clone());
     let language_tx = tx.clone();
     ui.global::<Locale>()
         .on_picked(move || language_tx.send(Event::InterfaceLanguage));
@@ -1166,6 +1269,7 @@ fn connect_workspace(
     ui.on_toggle(move || {
         toggle_tx.send(Event::Toggle);
     });
+    let events = tx.clone();
     #[cfg(windows)]
     ui.on_browse(move || {
         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
@@ -1207,7 +1311,7 @@ fn connect_workspace(
             ui.invoke_dispatch();
         }
     });
-    timer
+    (timer, events)
 }
 
 fn system_reduced_motion() -> bool {
@@ -1324,7 +1428,8 @@ fn main() -> Result<()> {
     if unavailable {
         ui.set_warning("Không mở được chế độ sửa sách mẫu. Chỉ cho phép đọc.".into());
     }
-    ui.run()?;
+    ui.show()?;
+    slint::run_event_loop_until_quit()?;
     ui.set_flush_place(true);
     ui.invoke_dispatch();
     Ok(())

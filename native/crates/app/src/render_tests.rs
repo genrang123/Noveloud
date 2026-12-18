@@ -53,6 +53,257 @@ with ZipFile(argv[1], 'w') as z:
 }
 
 #[test]
+#[ignore = "Requires dev OmniVoice CPU and offline Vietnamese profiles"]
+fn ensemble_local_profiles_and_first_person_cast() -> Result<()> {
+    use analysis::direct::tests::{FakeReply, FakeServer, test_options};
+    use anyhow::Context;
+    use serde_json::json;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let ctx = context(root);
+    let dev = PathBuf::from(DEV_DATA.expect("requires isolated dev build"));
+    let store = reader_speech::PresetStore::new(dev.join("voices"))?;
+    let sandbox = reader_speech::PresetStore::new(root.join("voices"))?;
+    let mut profiles = store
+        .list_user_presets()?
+        .into_iter()
+        .filter(|p| p.to_base_voice().supports_language("vi"));
+    let mut add = |label: &str| -> Result<_> {
+        let reference = profiles
+            .next()
+            .context("Two Vietnamese profiles required")?;
+        sandbox.create_user_preset(reader_speech::CreateUserPresetRequest::new(
+            label,
+            "vi",
+            &[&reference.preview],
+        ))
+    };
+    let narrator = add("QA_Narrator_Private")?;
+    let chapter = json!({"segments":[{"first":1,"last":1,"type":"narration","speaker_id":"n"}],"temp_entities":[]});
+    let api = FakeServer::spawn(vec![
+        FakeReply::Json(
+            json!({"new_or_updated_characters":[{"id":"char_mira","canonical_name":"Mira","aliases":[],"gender":"female","traits":"","evidence":[{"chapter":1,"quote":"Mira thấy ánh đèn"}]}],"chapter_povs":[{"chapter":1,"pov_type":"third_person","pov_character_id":null},{"chapter":2,"pov_type":"first_person","pov_character_id":"char_mira"}]}),
+            None,
+        ),
+        FakeReply::Json(chapter.clone(), None),
+        FakeReply::Json(chapter, None),
+        FakeReply::Json(
+            json!({"assignments":[{"role":1,"voice":1,"fit":"match"},{"role":2,"voice":0,"fit":"missing"}]}),
+            None,
+        ),
+        FakeReply::Json(
+            json!({"assignments":[{"role":1,"voice":2,"fit":"near"}]}),
+            None,
+        ),
+    ])?;
+    let opts = || test_options(api.endpoint.clone(), "vi", "vi");
+    let path = root.join("story.txt");
+    fs::write(
+        &path,
+        "Chapter 1
+Mira thấy ánh đèn.
+
+Chapter 2
+Tôi quay về bến.",
+    )?;
+    let (_, plan) = queued_book(root, &narrator.id)?;
+    let project = casting::analyze(&ctx, analysis::Prepared::open(&path, root)?, opts(), None)?;
+    let Outcome::AutoCast(mut cast) = casting::select(
+        &ctx,
+        project.clone(),
+        plan.recipe.clone(),
+        opts(),
+        0,
+        None,
+        None,
+    )?
+    else {
+        panic!()
+    };
+    assert_eq!(cast.roles.len(), 2);
+    assert_eq!(cast.roles[1].name, "Mira");
+    assert!(!cast.ready() && cast.reuse().is_err());
+    cast.roles[0].locked = true;
+    let character = add("ZZ_QA_Private")?;
+    let Outcome::AutoCast(revised) =
+        casting::select(&ctx, project, plan.recipe, opts(), 0, Some(&cast), None)?
+    else {
+        panic!()
+    };
+    assert!(revised.ready() && revised.roles[0].locked && revised.roles[1].near);
+    let plan = revised.build(root)?;
+    assert_eq!(plan.recipe.voice, narrator.id);
+    assert_eq!(plan.recipe.roles.get("Mira"), Some(&character.id));
+    assert_eq!(api.call_count(), 5);
+    for request in &api.requests.lock().unwrap()[3..] {
+        let wire = request.to_string();
+        for private in [
+            "QA_Narrator_Private",
+            "ZZ_QA_Private",
+            &character.id,
+            &narrator.id,
+            ".wav",
+            ".epub",
+            "voice_dir",
+        ] {
+            assert!(!wire.contains(private));
+        }
+        let data: serde_json::Value =
+            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap())?;
+        assert!(
+            data["voices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|v| v["language"] == "vi")
+        );
+    }
+    api.join();
+    Ok(())
+}
+
+fn queued_book(root: &std::path::Path, voice: &str) -> Result<(queue::Queue, production::Plan)> {
+    let ctx = context(root);
+    let source = root.join("Book.epub");
+    vietnamese_epub(&source)?;
+    let selected = incoming::Selection::inspect(vec![source.clone()], &ctx)?;
+    let recipe = production::Recipe {
+        folder: root.join("output"),
+        engine: OMNI_LOCAL.to_owned(),
+        language: "vi".into(),
+        voice: voice.into(),
+        format: 1,
+        split: false,
+        stereo: false,
+        cuda: false,
+        cover: true,
+        markup: false,
+        speed: 1.,
+        bitrate: 96,
+        pause_ms: 250,
+        intro: false,
+        preface: true,
+        notes: false,
+        roles: Default::default(),
+    };
+    let q = queue::Queue::open(root)?;
+    let errors = production::Batch {
+        recipe,
+        project: None,
+        sources: selected.files,
+        ocr: false,
+    }
+    .enqueue(&ctx, &q)?;
+    assert!(errors.is_empty(), "{errors:?}");
+    let j = q.claim_next()?.unwrap();
+    let plan: production::Plan = serde_json::from_str(&j.payload_json)?;
+    let task = plan.task()?;
+    assert_eq!(task.book.chapters.len(), 2);
+    assert_eq!(task.voice, voice);
+    assert_eq!(
+        incoming::Selection::inspect(vec![source], &ctx)?
+            .duplicate
+            .as_deref(),
+        Some(plan.project.as_path())
+    );
+    assert!(!plan.destination.exists());
+    assert!(!root.join("ai-trial").exists());
+    Ok((q, plan))
+}
+#[test]
+fn batch_epub_uses_its_language_without_the_previous_books_voice() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_, plan) = queued_book(dir.path(), "vi-narrator")?;
+    let path = dir.path().join("Book.epub");
+    let mut recipe = plan.recipe;
+    assert_eq!(recipe.for_source(&path, true)?.voice, "vi-narrator");
+    recipe.language = "en".into();
+    recipe.voice = "english-narrator".into();
+    let item = recipe.for_source(&path, true)?;
+    assert_eq!(item.language, "vi");
+    assert!(item.voice.is_empty());
+    assert_eq!(recipe.for_source(&path, false)?.voice, "english-narrator");
+    Ok(())
+}
+
+#[test]
+fn queue_epub_original_edition_survives_exit() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let (q, plan) = queued_book(root, "fixture")?;
+    q.pause_for_exit()?;
+    drop(q);
+    let q = queue::Queue::open(root)?;
+    assert!(q.claim_next()?.is_none());
+    assert_eq!(q.resume_interrupted()?.len(), 1);
+    let j = q.claim_next()?.unwrap();
+    let restored: production::Plan = serde_json::from_str(&j.payload_json)?;
+    assert_eq!(restored.destination, plan.destination);
+    assert_eq!(restored.task()?.book.chapters.len(), 2);
+    Ok(())
+}
+#[test]
+#[ignore = "Requires dev OmniVoice CPU, offline profiles and FFmpeg"]
+fn queue_epub_omni_m4b_and_numbered_mp3() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let ctx = context(root);
+    let dev = PathBuf::from(DEV_DATA.expect("requires isolated dev build"));
+    let store = reader_speech::PresetStore::new(dev.join("voices"))?;
+    let preset = store
+        .list_user_presets()?
+        .into_iter()
+        .find(|p| p.to_base_voice().supports_language("vi"))
+        .unwrap();
+    let sandbox = reader_speech::PresetStore::new(root.join("voices"))?;
+    let preset = sandbox.create_user_preset(reader_speech::CreateUserPresetRequest::new(
+        "Local",
+        "vi",
+        &[&preset.preview],
+    ))?;
+    let (q, plan) = queued_book(root, &preset.id)?;
+    let path = plan.run(&ctx)?;
+    let tools = reader_export::AudioTools::default();
+    let media = tools.verify(&path, root, &ctx.control.cancel)?;
+    assert!(media.duration_seconds > 1.);
+    assert_eq!(media.chapters.len(), 2);
+    assert!(!root.join("ai-trial").exists());
+    let j = &q.snapshot()?.jobs[0];
+    assert!(q.done(j.id, j.generation, Some(&serde_json::to_string(&path)?))?);
+    let mut recipe = plan.recipe.clone();
+    recipe.format = 0;
+    recipe.split = true;
+    let split = production::Plan::build(recipe, &plan.task()?.book, &plan.edition, None, &[])?;
+    let folder = split.run(&ctx)?;
+    let mut files = fs::read_dir(&folder)?
+        .map(|item| item.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    files.sort();
+    assert_eq!(files.len(), 2);
+    for (index, file) in files.iter().enumerate() {
+        assert!(
+            file.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&format!("{:03}", index + 1))
+        );
+        assert!(
+            tools
+                .verify(file, root, &ctx.control.cancel)?
+                .duration_seconds
+                > 0.
+        );
+    }
+    eprintln!(
+        "M4B {:.2}s, {} chapters, {} MP3",
+        media.duration_seconds,
+        media.chapters.len(),
+        files.len()
+    );
+    Ok(())
+}
+
+#[test]
 fn first_book_metadata_and_invalid_epub_are_local() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let ctx = context(tmp.path());

@@ -17,11 +17,22 @@ use std::{
     time::Duration,
 };
 
+mod chapter_cache;
+
+pub(super) fn cache_usage(root: &Path) -> Result<(u64, u64)> {
+    chapter_cache::usage(root)
+}
+
+pub fn clean_cache(root: &Path, days: u32, gb: u32, manual: bool) -> Result<u64> {
+    chapter_cache::clean_cache(root, days, gb, manual)
+}
+
 #[derive(Default)]
 pub struct Control {
     pub cancel: AtomicBool,
     pub pause: AtomicBool,
     pub waiting: AtomicBool,
+    pub parallel_id: i64,
 }
 impl Control {
     fn cancelled(&self) -> bool {
@@ -50,6 +61,19 @@ pub fn extension(format: i32) -> Result<&'static str> {
 }
 
 pub enum Outcome {
+    CacheUsage(u64, u64, Option<u64>),
+    AutoCast(Box<crate::casting::Cast>),
+    TranslationInput(
+        std::sync::Arc<super::analysis::Prepared>,
+        String,
+        Option<usize>,
+        Option<Box<super::analysis::direct::Edition>>,
+    ),
+    Translated(Box<super::analysis::direct::Edition>, bool),
+    NarrateEdition(PathBuf, String),
+    Enqueued(Vec<String>),
+    Produced(Box<super::production::Plan>, PathBuf),
+    ProjectUpdated(PathBuf, bool),
     Direction(Arc<reader_storage::editing::Direction>),
     Directed,
     Merged,
@@ -133,7 +157,11 @@ pub struct ContextJob {
 impl ContextJob {
     pub(super) fn progress(&self, fraction: f32, text: String) {
         if let Some(tx) = &self.tx {
-            tx.send(Event::Progress(fraction, text));
+            tx.send(if self.control.parallel_id > 0 {
+                Event::OtherProgress(self.control.parallel_id, fraction, text)
+            } else {
+                Event::Progress(fraction, text)
+            });
         }
     }
     pub(super) fn local<'a>(&self, vi: &'a str, en: &'a str) -> &'a str {
@@ -258,22 +286,62 @@ impl Clips {
         let dir = root.join("clips");
         fs::create_dir_all(&dir)?;
         let db = Connection::open(dir.join("receipts.sqlite3"))?;
-        db.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS clips(key TEXT PRIMARY KEY, digest TEXT NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP);")?;
+        chapter_cache::init_clips_schema(&db)?;
         Ok(Self { dir, db })
     }
+    fn begin_run(&self, run_id: &str, job_key: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO clip_runs(run_id,job_key,started_at,completed_at) VALUES (?,?,?,NULL)",
+            params![run_id, job_key, chapter_cache::now_unix()],
+        )?;
+        Ok(())
+    }
     fn render(&self, spec: &[&str], make: impl FnOnce(&Path) -> Result<()>) -> Result<PathBuf> {
+        self.render_inner(None, spec, false, make)
+    }
+    fn render_for_run(
+        &self,
+        run_id: &str,
+        spec: &[&str],
+        force: bool,
+        make: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<PathBuf> {
+        self.render_inner(Some(run_id), spec, force, make)
+    }
+    fn render_inner(
+        &self,
+        run_id: Option<&str>,
+        spec: &[&str],
+        force: bool,
+        make: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<PathBuf> {
         let key = format!("{:x}", Sha256::digest(serde_json::to_vec(spec)?));
-        let receipt: Option<String> = self
+        let receipt: Option<(String, i64)> = self
             .db
-            .query_row("SELECT digest FROM clips WHERE key=?", [&key], |r| r.get(0))
+            .query_row(
+                "SELECT digest, ephemeral FROM clips WHERE key=?",
+                [&key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()?;
-        if let Some(hash) = receipt
-            && hash.len() == 64
-            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        if !force
+            && let Some((hash, ephemeral)) = &receipt
+            && chapter_cache::is_sha256_hex(hash)
         {
             let path = self.dir.join(format!("{hash}.wav"));
-            if digest(&path).is_ok_and(|d| d == hash) && reader_speech::validate_wav(&path).is_ok()
+            if chapter_cache::check_regular_file(&path).is_ok()
+                && digest(&path).is_ok_and(|d| d == *hash)
+                && reader_speech::validate_wav(&path).is_ok()
             {
+                if let Some(run_id) = run_id {
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO clip_refs(run_id,clip_key,digest) VALUES (?,?,?)",
+                        params![run_id, &key, hash],
+                    )?;
+                } else if *ephemeral != 0 {
+                    self.db
+                        .execute("UPDATE clips SET ephemeral=0 WHERE key=?", [&key])?;
+                }
                 return Ok(path);
             }
         }
@@ -283,14 +351,75 @@ impl Clips {
         reader_speech::validate_wav(&tmp)?;
         let hash = digest(&tmp)?;
         let path = self.dir.join(format!("{hash}.wav"));
-        if !digest(&path).is_ok_and(|d| d == hash) {
+        if !digest(&path).is_ok_and(|d| d == hash)
+            && let Err(err) = fs::hard_link(&tmp, &path)
+            && (err.kind() != io::ErrorKind::AlreadyExists
+                || !digest(&path).is_ok_and(|d| d == hash))
+        {
+            let _ = chapter_cache::remove_tracked_file(&path);
             fs::rename(&tmp, &path)?;
         }
+        let ephemeral = match run_id {
+            None => 0i64,
+            Some(_) => match receipt {
+                Some((_, 0)) => 0,
+                _ => 1,
+            },
+        };
         self.db.execute(
-            "INSERT OR REPLACE INTO clips(key,digest) VALUES (?,?)",
-            params![key, hash],
+            "INSERT OR REPLACE INTO clips(key,digest,ephemeral) VALUES (?,?,?)",
+            params![&key, &hash, ephemeral],
         )?;
+        if let Some(run_id) = run_id {
+            self.db.execute(
+                "INSERT OR REPLACE INTO clip_refs(run_id,clip_key,digest) VALUES (?,?,?)",
+                params![run_id, &key, &hash],
+            )?;
+        }
+        if let Some((old_hash, 1)) = receipt
+            && old_hash != hash
+            && chapter_cache::is_sha256_hex(&old_hash)
+        {
+            let referenced: i64 = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM clips WHERE digest=?)
+                     OR EXISTS(
+                         SELECT 1 FROM clip_refs rc
+                         JOIN clip_runs r ON r.run_id = rc.run_id
+                         WHERE r.completed_at IS NULL AND rc.digest = ?
+                     )",
+                params![&old_hash, &old_hash],
+                |r| r.get(0),
+            )?;
+            if referenced == 0 {
+                let _ =
+                    chapter_cache::remove_tracked_file(&self.dir.join(format!("{old_hash}.wav")));
+            }
+        }
         Ok(path)
+    }
+    fn finish_run_and_cleanup(&self, run_id: &str, job_key: &str) -> Result<u64> {
+        let now = chapter_cache::now_unix();
+        let mut to_complete = vec![run_id.to_owned()];
+        {
+            let mut stmt = self.db.prepare(
+                "SELECT run_id FROM clip_runs WHERE job_key=? AND completed_at IS NULL AND run_id<>?",
+            )?;
+            let mut rows = stmt.query(params![job_key, run_id])?;
+            while let Some(row) = rows.next()? {
+                let other: String = row.get(0)?;
+                if !chapter_cache::is_live_run(&other) {
+                    to_complete.push(other);
+                }
+            }
+        }
+        for id in &to_complete {
+            self.db.execute(
+                "UPDATE clip_runs SET completed_at=? WHERE run_id=?",
+                params![now, id],
+            )?;
+        }
+        let (freed, _) = chapter_cache::cleanup_ephemeral_clips(&self.dir, &self.db)?;
+        Ok(freed)
     }
 }
 
@@ -426,14 +555,30 @@ fn listen_sequence(items: &[(PathBuf, u32)], control: &Control, stage: &Path) ->
     Ok(())
 }
 
-fn listen(path: &Path, control: &Control) -> Result<()> {
+fn listen(path: &Path, ctx: &ContextJob) -> Result<()> {
+    use rodio::Source;
+    let control = &ctx.control;
     let mut stream = rodio::OutputStreamBuilder::open_default_stream()?;
     stream.log_on_drop(false);
     let sink = rodio::Sink::connect_new(stream.mixer());
     #[cfg(test)]
     sink.set_volume(0.);
-    sink.append(rodio::Decoder::try_from(File::open(path)?)?);
+    let clip = rodio::Decoder::try_from(File::open(path)?)?;
+    let duration = clip.total_duration().filter(|d| !d.is_zero());
+    sink.append(clip);
+    let mut previous = None;
     while !sink.empty() {
+        if let Some(total) = duration {
+            let elapsed = sink.get_pos().min(total);
+            let step = elapsed.as_millis() / 200;
+            if previous != Some(step) {
+                previous = Some(step);
+                ctx.progress(
+                    elapsed.as_secs_f32() / total.as_secs_f32(),
+                    format!("{} / {}", super::clock(elapsed), super::clock(total)),
+                );
+            }
+        }
         if control.pause.load(Ordering::Relaxed) {
             sink.pause();
             control.checkpoint()?;
@@ -494,8 +639,6 @@ fn resolve_voice_for_part(
         };
         if let Some(voice) = variant(mood) {
             selected = voice.clone();
-        } else if tag_emotion.is_some() && mood != "neutral" {
-            anyhow::bail!("Missing OmniVoice {mood} sample for {base}");
         } else if let Some(neutral) = variant("neutral") {
             selected = neutral.clone();
         }
@@ -799,6 +942,115 @@ impl DraftPreview {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RenderConfig {
+    speed: f32,
+    bitrate: u32,
+    force_chapter: Option<usize>,
+}
+impl Default for RenderConfig {
+    fn default() -> Self {
+        Self {
+            speed: 1.0,
+            bitrate: 0,
+            force_chapter: None,
+        }
+    }
+}
+
+trait PartSynth {
+    fn device_name(&self) -> &str;
+    #[allow(clippy::too_many_arguments)]
+    fn synthesize_part(
+        &mut self,
+        language: &str,
+        voice: &str,
+        dialogue: bool,
+        row_emotion: &str,
+        tag_emotion: Option<&str>,
+        text: &str,
+        clips: &Clips,
+        run_id: Option<&str>,
+        force: bool,
+        cancel: &AtomicBool,
+    ) -> Result<PathBuf>;
+}
+
+struct LazyWorkerSynth<'a> {
+    engine: &'a str,
+    cuda: bool,
+    workspace: &'a Path,
+    _lease: Option<File>,
+    worker: Option<reader_speech::TtsWorker>,
+}
+impl<'a> LazyWorkerSynth<'a> {
+    fn new(engine: &'a str, cuda: bool, workspace: &'a Path) -> Self {
+        Self {
+            engine,
+            cuda,
+            workspace,
+            _lease: None,
+            worker: None,
+        }
+    }
+    fn ensure_worker(&mut self, cancel: &AtomicBool) -> Result<&mut reader_speech::TtsWorker> {
+        if self.worker.is_none() {
+            if self.engine == OMNI_LOCAL && self._lease.is_none() {
+                self._lease = Some(super::voices::lease(self.workspace, false)?);
+            }
+            self.worker = Some(worker(self.engine, self.cuda, cancel, self.workspace)?);
+        }
+        Ok(self.worker.as_mut().unwrap())
+    }
+}
+impl PartSynth for LazyWorkerSynth<'_> {
+    fn device_name(&self) -> &str {
+        if self.cuda { "cuda" } else { "cpu" }
+    }
+    fn synthesize_part(
+        &mut self,
+        language: &str,
+        voice: &str,
+        dialogue: bool,
+        row_emotion: &str,
+        tag_emotion: Option<&str>,
+        text: &str,
+        clips: &Clips,
+        run_id: Option<&str>,
+        force: bool,
+        cancel: &AtomicBool,
+    ) -> Result<PathBuf> {
+        let engine = self.engine;
+        let worker = self.ensure_worker(cancel)?;
+        let selected = resolve_voice_for_part(
+            worker,
+            voice,
+            language,
+            dialogue,
+            row_emotion,
+            tag_emotion,
+            cancel,
+        )?;
+        let spec = [
+            "v1",
+            worker.device().as_str(),
+            engine,
+            language,
+            &selected.id,
+            &selected.audio_revision,
+            text,
+        ];
+        let make = |path: &Path| {
+            worker.synthesize(language, &selected.id, text, path, cancel)?;
+            Ok(())
+        };
+        match run_id {
+            Some(id) => clips.render_for_run(id, &spec, force, make),
+            None => clips.render(&spec, make),
+        }
+    }
+}
+
 impl Render {
     fn chapters(&self) -> Result<Vec<&reader_storage::Chapter>> {
         let current = self.book.chapters.get(self.chapter).context("No chapter")?;
@@ -815,16 +1067,48 @@ impl Render {
             .collect())
     }
     pub fn run(&self, ctx: &ContextJob) -> Result<Outcome> {
-        self.render(ctx, None)
+        self.render(ctx, None, RenderConfig::default())
     }
     pub(super) fn run_unindexed(
         &self,
         ctx: &ContextJob,
         position: (usize, usize),
     ) -> Result<Outcome> {
-        self.render(ctx, Some(position))
+        self.render(ctx, Some(position), RenderConfig::default())
     }
-    fn render(&self, ctx: &ContextJob, batch: Option<(usize, usize)>) -> Result<Outcome> {
+    pub(super) fn run_configured(
+        &self,
+        ctx: &ContextJob,
+        speed: f32,
+        bitrate: u32,
+        force_chapter: Option<usize>,
+    ) -> Result<Outcome> {
+        self.render(
+            ctx,
+            None,
+            RenderConfig {
+                speed,
+                bitrate,
+                force_chapter,
+            },
+        )
+    }
+    fn render(
+        &self,
+        ctx: &ContextJob,
+        batch: Option<(usize, usize)>,
+        config: RenderConfig,
+    ) -> Result<Outcome> {
+        let mut synth = LazyWorkerSynth::new(&self.engine, self.cuda, &ctx.workspace);
+        self.render_with_synth(ctx, batch, config, &mut synth)
+    }
+    fn render_with_synth(
+        &self,
+        ctx: &ContextJob,
+        batch: Option<(usize, usize)>,
+        config: RenderConfig,
+        synth: &mut impl PartSynth,
+    ) -> Result<Outcome> {
         let report = |fraction: f32, message: String| {
             if let Some((i, total)) = batch {
                 ctx.progress(
@@ -838,13 +1122,25 @@ impl Render {
         ctx.control.checkpoint()?;
         ensure!(
             if self.preview {
-                self.scope == 0 && self.format == 0 && !self.reuse
+                self.scope == 0 && self.format == 0 && !self.reuse && config.force_chapter.is_none()
             } else {
                 self.preview_row.is_none()
             },
             "Invalid passage preview scope"
         );
+        ensure!(
+            config.speed.is_finite() && (0.5..=3.0).contains(&config.speed),
+            "Invalid playback speed"
+        );
+        ensure!(
+            config.bitrate == 0 || (32..=320).contains(&config.bitrate),
+            "Invalid audio bitrate"
+        );
         let chapters = self.chapters()?;
+        ensure!(
+            config.force_chapter.is_none_or(|idx| idx < chapters.len()),
+            "Invalid chapter"
+        );
         let edition = self
             .book
             .languages
@@ -853,6 +1149,7 @@ impl Render {
         let ext = extension(self.format)?;
         let audio = ext != "txt";
         if audio && !self.reuse {
+            ensure!(!self.engine.is_empty(), "Select an engine");
             check_locked_cast(
                 ctx,
                 &self.book,
@@ -891,29 +1188,47 @@ impl Render {
         } else {
             None
         };
+        let use_chapter_cache = audio && !self.reuse && !self.preview;
         let cache = if audio && !self.reuse {
             Some(Clips::open(&ctx.workspace)?)
         } else {
             None
         };
-        let _lease = (cache.is_some() && self.engine == OMNI_LOCAL)
-            .then(|| super::voices::lease(&ctx.workspace, false))
-            .transpose()?;
-        let mut synth = if cache.is_some() {
-            Some(worker(
-                &self.engine,
-                self.cuda,
-                &ctx.control.cancel,
-                &ctx.workspace,
-            )?)
+        let chapter_cache = if use_chapter_cache {
+            Some(chapter_cache::ChapterCache::open(&ctx.workspace)?)
         } else {
             None
         };
+        let run_guard = use_chapter_cache.then(chapter_cache::RunGuard::begin);
+        let job_key = if use_chapter_cache {
+            let chapter_ids: Vec<i64> = chapters.iter().map(|c| c.id).collect();
+            let key = chapter_cache::job_key(
+                &self.book.cache_id(chapters[0].id),
+                edition,
+                &chapter_ids,
+                &self.engine,
+                self.cuda,
+            );
+            if let (Some(run), Some(clips), Some(ch_cache)) = (&run_guard, &cache, &chapter_cache) {
+                clips.begin_run(run.id(), &key)?;
+                ch_cache.begin_run(run.id(), &key)?;
+            }
+            Some(key)
+        } else {
+            None
+        };
+        let voice_catalog = use_chapter_cache
+            .then(|| chapter_cache::VoiceCatalog::load(&ctx.workspace, &self.engine, self.cuda));
+        let model_stamp = if use_chapter_cache {
+            chapter_cache::model_stamp(&self.engine, self.cuda)
+        } else {
+            String::new()
+        };
+        let default_speed = (config.speed - 1.0).abs() < 1e-4;
         let mut audio_chapters = vec![];
-        let mut pauses = Vec::new();
-        let mut silence = Vec::new();
         let mut recording = None;
-        let mut segments = vec![];
+        type ChapterCues = (u64, Vec<(i64, u64, u64)>);
+        let mut single_chapter_cues: Option<ChapterCues> = None;
         for (index, chapter) in chapters.iter().enumerate() {
             ctx.control.checkpoint()?;
             let progress = |part: f32| (index as f32 + part) / chapters.len() as f32 * 0.9;
@@ -958,10 +1273,14 @@ impl Render {
                 continue;
             }
             let mut clips = Vec::new();
-            let mut gaps = Vec::new();
-            if let (Some(cache), Some(worker)) = (&cache, &mut synth) {
+            if let Some(cache) = &cache {
                 drop(pending);
-                if batch.is_none() && self.format == 0 && chapters.len() == 1 {
+                if batch.is_none()
+                    && self.format == 0
+                    && chapters.len() == 1
+                    && !self.preview
+                    && default_speed
+                {
                     recording = Some(super::renders::key(
                         &self.book.cache_id(chapter.id),
                         edition,
@@ -976,76 +1295,169 @@ impl Render {
                     }
                     ends.push(script.len());
                 }
-                let mut explicit = Vec::new();
                 let parts =
                     super::narration::parts(&script, &ends, &rows, self.markup, self.pause_ms)?;
-                for phrase in parts {
-                    let i = phrase.row;
-                    if self.preview && self.preview_row.is_some_and(|selected| selected != i) {
-                        continue;
-                    }
-                    let row = &rows[i];
-                    let voice = phrase.voice.unwrap_or_else(|| {
-                        self.roles
-                            .get(row.voice_role().trim())
-                            .unwrap_or(&self.voice)
-                    });
-                    let part = phrase.text;
-                    ctx.control.checkpoint()?;
-                    report(
-                        progress(i as f32 / rows.len() as f32),
-                        format!(
-                            "{} {}/{}   ·   {} {}/{}",
-                            ctx.local("Chương", "Chapter"),
-                            index + 1,
-                            chapters.len(),
-                            ctx.local("Đoạn", "Passage"),
-                            i + 1,
-                            rows.len()
-                        ),
-                    );
-                    let selected = resolve_voice_for_part(
-                        worker,
-                        voice,
-                        language,
-                        row.segment_type == "dialogue",
-                        &row.emotion,
-                        phrase.emotion,
-                        &ctx.control.cancel,
-                    )?;
-                    let clip = cache.render(
-                        &[
-                            "v1",
-                            worker.device().as_str(),
-                            &self.engine,
+                if self.preview {
+                    for phrase in parts {
+                        let i = phrase.row;
+                        if self.preview_row.is_some_and(|selected| selected != i) {
+                            continue;
+                        }
+                        let row = &rows[i];
+                        let voice = phrase.voice.unwrap_or_else(|| {
+                            self.roles
+                                .get(row.voice_role().trim())
+                                .unwrap_or(&self.voice)
+                        });
+                        ctx.control.checkpoint()?;
+                        let clip = synth.synthesize_part(
                             language,
-                            &selected.id,
-                            &selected.audio_revision,
-                            part,
-                        ],
-                        |path| {
-                            worker.synthesize(
-                                language,
-                                &selected.id,
-                                part,
-                                path,
-                                &ctx.control.cancel,
-                            )?;
-                            Ok(())
-                        },
-                    )?;
-                    if self.preview {
-                        listen(&clip, &ctx.control)?;
+                            voice,
+                            row.segment_type == "dialogue",
+                            &row.emotion,
+                            phrase.emotion,
+                            phrase.text,
+                            cache,
+                            None,
+                            false,
+                            &ctx.control.cancel,
+                        )?;
+                        listen(&clip, ctx)?;
                         return Ok(Outcome::Preview);
                     }
-                    segments.push(super::renders::row_id(i, row));
-                    clips.push(clip);
-                    gaps.push(phrase.gap);
-                    explicit.push(phrase.silence);
+                    anyhow::bail!("No readable sample in this passage");
                 }
-                gaps.pop();
-                pauses.push(gaps);
-                silence.push(explicit);
+                ensure!(
+                    !parts.is_empty(),
+                    "{}",
+                    ctx.local("Chương trống.", "Empty chapter.")
+                );
+                let ch_cache = chapter_cache.as_ref().unwrap();
+                let run_id = run_guard.as_ref().unwrap().id();
+                let catalog = voice_catalog.as_ref().unwrap();
+                let last_part = parts.len() - 1;
+                let part_plans: Vec<(_, &Row, &str, bool, String, u32)> = parts
+                    .iter()
+                    .enumerate()
+                    .map(|(pi, phrase)| {
+                        let row = &rows[phrase.row];
+                        let voice = phrase.voice.unwrap_or_else(|| {
+                            self.roles
+                                .get(row.voice_role().trim())
+                                .unwrap_or(&self.voice)
+                        });
+                        let dialogue = row.segment_type == "dialogue";
+                        let fp = catalog.fingerprint(
+                            voice,
+                            language,
+                            dialogue,
+                            &row.emotion,
+                            phrase.emotion,
+                        );
+                        let gap_ms = if pi == last_part { 0 } else { phrase.gap };
+                        (phrase, row, voice, dialogue, fp, gap_ms)
+                    })
+                    .collect();
+                let key_parts: Vec<chapter_cache::KeyPart<'_>> = part_plans
+                    .iter()
+                    .map(
+                        |(phrase, row, voice, dialogue, fp, gap_ms)| chapter_cache::KeyPart {
+                            row_id: super::renders::row_id(phrase.row, row),
+                            text: phrase.text,
+                            voice_spec: voice,
+                            voice_fingerprint: fp,
+                            dialogue: *dialogue,
+                            row_emotion: &row.emotion,
+                            tag_emotion: phrase.emotion,
+                            gap_ms: *gap_ms,
+                            silence_ms: phrase.silence,
+                        },
+                    )
+                    .collect();
+                let ch_key = chapter_cache::chapter_key(&chapter_cache::ChapterKeySpec {
+                    engine: &self.engine,
+                    device: synth.device_name(),
+                    model_stamp: &model_stamp,
+                    language,
+                    markup: self.markup,
+                    pause_ms: self.pause_ms,
+                    parts: &key_parts,
+                });
+                let forced = config.force_chapter == Some(index);
+                let cached = if !forced {
+                    ch_cache.get(&ch_key, run_id, &ctx.control.cancel)?
+                } else {
+                    None
+                };
+                let cached = match cached {
+                    Some(hit) => hit,
+                    None => {
+                        let mut row_ids = Vec::with_capacity(part_plans.len());
+                        let mut part_clips = Vec::with_capacity(part_plans.len());
+                        let mut gaps = Vec::with_capacity(part_plans.len());
+                        let mut explicit = Vec::with_capacity(part_plans.len());
+                        for (phrase, row, voice, dialogue, _, _) in &part_plans {
+                            let i = phrase.row;
+                            ctx.control.checkpoint()?;
+                            report(
+                                progress(i as f32 / rows.len() as f32),
+                                format!(
+                                    "{} {}/{}   ·   {} {}/{}",
+                                    ctx.local("Chương", "Chapter"),
+                                    index + 1,
+                                    chapters.len(),
+                                    ctx.local("Đoạn", "Passage"),
+                                    i + 1,
+                                    rows.len()
+                                ),
+                            );
+                            let clip = synth.synthesize_part(
+                                language,
+                                voice,
+                                *dialogue,
+                                &row.emotion,
+                                phrase.emotion,
+                                phrase.text,
+                                cache,
+                                Some(run_id),
+                                forced,
+                                &ctx.control.cancel,
+                            )?;
+                            row_ids.push(super::renders::row_id(i, row));
+                            part_clips.push(clip);
+                            gaps.push(phrase.gap);
+                            explicit.push(phrase.silence);
+                        }
+                        gaps.pop();
+                        let ch_stage = ch_cache.stage_dir()?;
+                        let ch_flac = ch_stage.path().join("chapter.flac");
+                        let ch_options = reader_export::ExportOptions {
+                            pauses_ms: vec![gaps],
+                            silence_ms: vec![explicit],
+                            ..Default::default()
+                        };
+                        let ch_index = reader_export::export_audio_with_options(
+                            &[("chapter".into(), part_clips)],
+                            "chapter",
+                            None,
+                            &ch_flac,
+                            &ctx.control.cancel,
+                            &ch_options,
+                        )?;
+                        ch_cache.put(
+                            &ch_key,
+                            run_id,
+                            &ch_flac,
+                            &row_ids,
+                            &ch_index,
+                            &ctx.control.cancel,
+                        )?
+                    }
+                };
+                if recording.is_some() {
+                    single_chapter_cues = Some((cached.frame_count, cached.cues));
+                }
+                clips.push(cached.path);
             } else {
                 let id = super::renders::key(&self.book.cache_id(chapter.id), edition, &rows);
                 let local = super::renders::load(&ctx.workspace, &id, &ctx.control.cancel)?;
@@ -1059,7 +1471,6 @@ impl Render {
                 io::copy(&mut track.file, &mut File::create(&clip)?)?;
                 clips.push(clip);
             }
-            ensure!(!self.preview, "No readable sample in this passage");
             ensure!(
                 !clips.is_empty(),
                 "{}",
@@ -1095,9 +1506,10 @@ impl Render {
                 None
             };
             let options = reader_export::ExportOptions {
-                pauses_ms: pauses,
                 stereo: self.stereo,
-                silence_ms: silence,
+                speed: config.speed,
+                author: self.book.author.clone(),
+                bitrate_kbps: (config.bitrate > 0).then_some(config.bitrate),
                 ..Default::default()
             };
             Some(reader_export::export_audio_with_options(
@@ -1113,10 +1525,40 @@ impl Render {
         // Both files are on the same filesystem. Never replace an output that
         // appeared while a long job was running.
         fs::hard_link(&path, &self.destination)?;
-        if let (Some(key), Some(index)) = (recording, index)
-            && super::renders::save(&ctx.workspace, &key, &path, &segments, &index).is_err()
+        if let (Some(cache), Some(ch_cache), Some(run), Some(job)) =
+            (&cache, &chapter_cache, &run_guard, &job_key)
         {
-            return Ok(Outcome::Unindexed(self.destination.clone()));
+            let _ = ch_cache.finish_run(run.id(), job);
+            let _ = cache.finish_run_and_cleanup(run.id(), job);
+            if let Ok(settings) = crate::preferences::load(&ctx.workspace) {
+                let (days, gb) = settings
+                    .map(|s| (s.storage.cache_retention_days, s.storage.cache_limit_gb))
+                    .unwrap_or((
+                        chapter_cache::DEFAULT_RETENTION_DAYS,
+                        chapter_cache::DEFAULT_LIMIT_GB,
+                    ));
+                let _ = chapter_cache::clean_cache(&ctx.workspace, days, gb, false);
+            }
+        }
+        if let (Some(key), Some(mut index), Some((cached_frames, cached_cues))) =
+            (recording, index, single_chapter_cues)
+            && index.frame_count == cached_frames
+            && !cached_cues.is_empty()
+        {
+            let segments: Vec<i64> = cached_cues.iter().map(|&(span, _, _)| span).collect();
+            index.cues = cached_cues
+                .iter()
+                .enumerate()
+                .map(|(si, &(_, start, end))| reader_export::SegmentCue {
+                    chapter_index: 0,
+                    segment_index: si,
+                    start_frame: start,
+                    end_frame: end,
+                })
+                .collect();
+            if super::renders::save(&ctx.workspace, &key, &path, &segments, &index).is_err() {
+                return Ok(Outcome::Unindexed(self.destination.clone()));
+            }
         }
         Ok(Outcome::Exported(self.destination.clone()))
     }

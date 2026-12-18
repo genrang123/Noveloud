@@ -1,0 +1,1682 @@
+//! Lossless per-chapter audio cache (FLAC) and retention cleanup for Q41/Q47.
+//! Unfinished runs stay protected across restarts; shared blobs and workspace data
+//! outside the audio cache are never deleted.
+use anyhow::{Result, ensure};
+use reader_core::{Cue, Timeline};
+use reader_export::{AudioIndex, SAMPLE_RATE};
+use reader_speech::{PresetStore, UserPreset};
+use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{self, File},
+    io::{self, Read},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub(super) const DEFAULT_RETENTION_DAYS: u32 = 30;
+pub(super) const DEFAULT_LIMIT_GB: u32 = 30;
+const BYTES_PER_GB: u64 = 1024 * 1024 * 1024;
+const CHAPTER_CACHE_DIR: &str = "chapter-cache";
+const CLIPS_DIR: &str = "clips";
+
+static LIVE_RUNS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static RUN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn live_runs() -> &'static Mutex<HashSet<String>> {
+    LIVE_RUNS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub(super) fn is_live_run(run_id: &str) -> bool {
+    live_runs()
+        .lock()
+        .map(|guard| guard.contains(run_id))
+        .unwrap_or(false)
+}
+
+/// Tracks an in-flight render run in memory so another concurrent run for the same
+/// job cannot mark it superseded before it exits.
+pub(super) struct RunGuard {
+    run_id: String,
+}
+
+impl RunGuard {
+    pub(super) fn begin() -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let run_id = format!("{nanos:032x}-{:08x}-{seq:08x}", std::process::id());
+        if let Ok(mut guard) = live_runs().lock() {
+            guard.insert(run_id.clone());
+        }
+        Self { run_id }
+    }
+
+    pub(super) fn id(&self) -> &str {
+        &self.run_id
+    }
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = live_runs().lock() {
+            guard.remove(&self.run_id);
+        }
+    }
+}
+
+pub(super) fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .min(i64::MAX as u64) as i64
+}
+
+pub(super) fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(super) fn check_regular_file(path: &Path) -> Result<u64> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(!meta.is_symlink() && meta.is_file(), "Not a regular file");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(meta.file_attributes() & 0x400 == 0, "Reparse point");
+    }
+    Ok(meta.len())
+}
+
+fn is_locked_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        matches!(err.raw_os_error(), Some(32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Remove a tracked cache blob safely. Returns:
+/// - `Ok(Some(bytes))` when deleted (or already absent),
+/// - `Ok(None)` when skipped because the path is locked or unsafe (caller keeps DB row).
+pub(super) fn remove_tracked_file(path: &Path) -> Result<Option<u64>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Some(0)),
+        Err(err) => return Err(err.into()),
+    };
+    if meta.is_symlink() || !meta.is_file() {
+        return Ok(None);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Ok(None);
+        }
+    }
+    let size = meta.len();
+    match fs::remove_file(path) {
+        Ok(()) => Ok(Some(size)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Some(0)),
+        Err(err) if is_locked_error(&err) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub(super) fn sha256_file_cancellable(path: &Path, cancel: &AtomicBool) -> Result<String> {
+    check_regular_file(path)?;
+    let mut file = File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        ensure!(!cancel.load(Ordering::Acquire), "Cancelled");
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn update_str(hash: &mut Sha256, value: &str) {
+    hash.update((value.len() as u64).to_le_bytes());
+    hash.update(value.as_bytes());
+}
+
+pub(super) struct KeyPart<'a> {
+    pub row_id: i64,
+    pub text: &'a str,
+    pub voice_spec: &'a str,
+    pub voice_fingerprint: &'a str,
+    pub dialogue: bool,
+    pub row_emotion: &'a str,
+    pub tag_emotion: Option<&'a str>,
+    pub gap_ms: u32,
+    pub silence_ms: u32,
+}
+
+pub(super) struct ChapterKeySpec<'a> {
+    pub engine: &'a str,
+    pub device: &'a str,
+    pub model_stamp: &'a str,
+    pub language: &'a str,
+    pub markup: bool,
+    pub pause_ms: u32,
+    pub parts: &'a [KeyPart<'a>],
+}
+
+pub(super) fn chapter_key(spec: &ChapterKeySpec<'_>) -> String {
+    let mut hash = Sha256::new();
+    update_str(&mut hash, "noveloud-chapter-cache-v1");
+    hash.update(SAMPLE_RATE.to_le_bytes());
+    update_str(&mut hash, "flac-mono-s16le");
+    update_str(&mut hash, spec.engine);
+    update_str(&mut hash, spec.device);
+    update_str(&mut hash, spec.model_stamp);
+    update_str(&mut hash, spec.language);
+    hash.update([u8::from(spec.markup)]);
+    hash.update(spec.pause_ms.to_le_bytes());
+    hash.update((spec.parts.len() as u64).to_le_bytes());
+    for part in spec.parts {
+        hash.update(part.row_id.to_le_bytes());
+        update_str(&mut hash, part.text);
+        update_str(&mut hash, part.voice_spec);
+        update_str(&mut hash, part.voice_fingerprint);
+        hash.update([u8::from(part.dialogue)]);
+        update_str(&mut hash, part.row_emotion);
+        update_str(&mut hash, part.tag_emotion.unwrap_or(""));
+        hash.update(part.gap_ms.to_le_bytes());
+        hash.update(part.silence_ms.to_le_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
+pub(super) fn job_key(
+    book_cache_id: &str,
+    edition: &str,
+    chapter_ids: &[i64],
+    engine: &str,
+    cuda: bool,
+) -> String {
+    let mut hash = Sha256::new();
+    update_str(&mut hash, "noveloud-render-job-v1");
+    update_str(&mut hash, book_cache_id);
+    update_str(&mut hash, edition);
+    update_str(&mut hash, engine);
+    hash.update([u8::from(cuda)]);
+    hash.update((chapter_ids.len() as u64).to_le_bytes());
+    for id in chapter_ids {
+        hash.update(id.to_le_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
+pub(super) struct VoiceCatalog {
+    presets: Vec<UserPreset>,
+}
+
+impl VoiceCatalog {
+    pub(super) fn load(workspace: &Path, engine: &str, cuda: bool) -> Self {
+        let dir = if engine == super::OMNI_LOCAL {
+            Some(workspace.join("voices"))
+        } else if engine == "omnivoice" {
+            crate::model_install::config("omnivoice", cuda)
+                .ok()
+                .and_then(|cfg| cfg.voice_dir)
+        } else {
+            None
+        };
+        let presets = dir
+            .filter(|p| p.is_dir())
+            .and_then(|p| PresetStore::new(p).ok())
+            .and_then(|store| store.list_user_presets().ok())
+            .unwrap_or_default();
+        Self { presets }
+    }
+
+    pub(super) fn fingerprint(
+        &self,
+        voice_spec: &str,
+        language: &str,
+        dialogue: bool,
+        row_emotion: &str,
+        tag_emotion: Option<&str>,
+    ) -> String {
+        if self.presets.is_empty() {
+            return String::new();
+        }
+        let spec = voice_spec.trim();
+        let preset = if spec.is_empty() {
+            self.presets
+                .iter()
+                .find(|p| p.to_base_voice().supports_language(language))
+        } else {
+            self.presets
+                .iter()
+                .find(|p| p.id == spec || p.variants.iter().any(|v| v.id == spec))
+        };
+        let Some(preset) = preset else {
+            return String::new();
+        };
+        if tag_emotion.is_some() || dialogue {
+            let mood = tag_emotion.unwrap_or(row_emotion);
+            let variant = preset
+                .variants
+                .iter()
+                .find(|v| v.emotion == mood && v.supports_language(language))
+                .or_else(|| {
+                    preset
+                        .variants
+                        .iter()
+                        .find(|v| v.emotion == "neutral" && v.supports_language(language))
+                });
+            if let Some(v) = variant {
+                return format!(
+                    "{}:{}|{}:{}:{}",
+                    preset.id, preset.audio_revision, v.id, v.emotion, v.audio_revision
+                );
+            }
+        }
+        format!("{}:{}", preset.id, preset.audio_revision)
+    }
+}
+
+pub(super) fn model_stamp(engine: &str, cuda: bool) -> String {
+    let engine_id = if engine == super::OMNI_LOCAL {
+        "omnivoice"
+    } else {
+        engine
+    };
+    let Ok(cfg) = crate::model_install::config(engine_id, cuda) else {
+        return String::new();
+    };
+    format!(
+        "{}|{}|{}",
+        cfg.model_path.display(),
+        cfg.hf_cache
+            .as_deref()
+            .map_or("", |p| p.to_str().unwrap_or("")),
+        cfg.worker_script.display()
+    )
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CachedChapter {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub frame_count: u64,
+    pub cues: Vec<(i64, u64, u64)>,
+}
+
+pub(super) struct ChapterCache {
+    dir: PathBuf,
+    db: Connection,
+}
+
+impl ChapterCache {
+    pub(super) fn open(root: &Path) -> Result<Self> {
+        let dir = root.join(CHAPTER_CACHE_DIR);
+        fs::create_dir_all(&dir)?;
+        let db = open_index(&dir.join("index.sqlite3"))?;
+        Ok(Self { dir, db })
+    }
+
+    pub(super) fn stage_dir(&self) -> Result<tempfile::TempDir> {
+        Ok(tempfile::tempdir_in(&self.dir)?)
+    }
+
+    pub(super) fn begin_run(&self, run_id: &str, job_key: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO active_runs(run_id,job_key,started_at,completed_at) VALUES (?,?,?,NULL)",
+            params![run_id, job_key, now_unix()],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn get(
+        &self,
+        key: &str,
+        run_id: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Option<CachedChapter>> {
+        let row: Option<(String, i64, i64, i64, String)> = self
+            .db
+            .query_row(
+                "SELECT sha256,file_size,sample_rate,frame_count,cues_json FROM chapters WHERE cache_key=?",
+                [key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((sha256, file_size, sample_rate, frame_count, cues_json)) = row else {
+            return Ok(None);
+        };
+        let valid = (|| -> Result<Option<CachedChapter>> {
+            if !is_sha256_hex(&sha256)
+                || file_size <= 0
+                || sample_rate != i64::from(SAMPLE_RATE)
+                || frame_count <= 0
+            {
+                return Ok(None);
+            }
+            let cues: Vec<(i64, u64, u64)> = match serde_json::from_str(&cues_json) {
+                Ok(v) => v,
+                Err(_) => return Ok(None),
+            };
+            let frames = u64::try_from(frame_count).unwrap_or(0);
+            let timeline_cues: Vec<Cue> = cues
+                .iter()
+                .map(|&(span, start, end)| Cue { span, start, end })
+                .collect();
+            if Timeline::new(SAMPLE_RATE, frames, timeline_cues).is_none() {
+                return Ok(None);
+            }
+            let path = self.dir.join(format!("{sha256}.flac"));
+            let actual_len = match check_regular_file(&path) {
+                Ok(len) => len,
+                Err(_) => return Ok(None),
+            };
+            if actual_len != file_size as u64 {
+                return Ok(None);
+            }
+            let actual_sha = match sha256_file_cancellable(&path, cancel) {
+                Ok(digest) => digest,
+                Err(_) if cancel.load(Ordering::Acquire) => anyhow::bail!("Cancelled"),
+                Err(_) => return Ok(None),
+            };
+            if actual_sha != sha256 {
+                return Ok(None);
+            }
+            Ok(Some(CachedChapter {
+                path,
+                sha256,
+                frame_count: frames,
+                cues,
+            }))
+        })()?;
+        match valid {
+            Some(hit) => {
+                let now = now_unix();
+                self.db.execute(
+                    "UPDATE chapters SET last_used_at=? WHERE cache_key=?",
+                    params![now, key],
+                )?;
+                self.db.execute(
+                    "INSERT OR REPLACE INTO run_chapters(run_id,cache_key,sha256) VALUES (?,?,?)",
+                    params![run_id, key, &hit.sha256],
+                )?;
+                Ok(Some(hit))
+            }
+            None => {
+                let _ = self
+                    .db
+                    .execute("DELETE FROM chapters WHERE cache_key=?", [key]);
+                Ok(None)
+            }
+        }
+    }
+
+    pub(super) fn put(
+        &self,
+        key: &str,
+        run_id: &str,
+        staged_flac: &Path,
+        row_ids: &[i64],
+        index: &AudioIndex,
+        cancel: &AtomicBool,
+    ) -> Result<CachedChapter> {
+        ensure!(
+            row_ids.len() == index.cues.len(),
+            "Chapter cue count mismatch"
+        );
+        ensure!(is_sha256_hex(&index.sha256), "Invalid chapter checksum");
+        ensure!(
+            index.sample_rate == SAMPLE_RATE && index.frame_count > 0 && index.file_size > 0,
+            "Invalid chapter audio index"
+        );
+        let cues: Vec<(i64, u64, u64)> = row_ids
+            .iter()
+            .zip(&index.cues)
+            .map(|(&span, c)| (span, c.start_frame, c.end_frame))
+            .collect();
+        let timeline_cues: Vec<Cue> = cues
+            .iter()
+            .map(|&(span, start, end)| Cue { span, start, end })
+            .collect();
+        ensure!(
+            Timeline::new(index.sample_rate, index.frame_count, timeline_cues).is_some(),
+            "Invalid chapter timeline"
+        );
+        let target = self.dir.join(format!("{}.flac", index.sha256));
+        publish_blob(staged_flac, &target, &index.sha256, cancel)?;
+        let actual_size = check_regular_file(&target)?;
+        let now = now_unix();
+        let cues_json = serde_json::to_string(&cues)?;
+        let old_sha: Option<String> = self
+            .db
+            .query_row(
+                "SELECT sha256 FROM chapters WHERE cache_key=?",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        self.db.execute(
+            "INSERT OR REPLACE INTO chapters(cache_key,sha256,file_size,sample_rate,frame_count,cues_json,created_at,completed_at,last_used_at)
+             VALUES (?,?,?,?,?,?,?,NULL,?)",
+            params![
+                key,
+                &index.sha256,
+                i64::try_from(actual_size)?,
+                i64::from(index.sample_rate),
+                i64::try_from(index.frame_count)?,
+                cues_json,
+                now,
+                now,
+            ],
+        )?;
+        self.db.execute(
+            "INSERT OR REPLACE INTO run_chapters(run_id,cache_key,sha256) VALUES (?,?,?)",
+            params![run_id, key, &index.sha256],
+        )?;
+        if let Some(old) = old_sha
+            && old != index.sha256
+            && is_sha256_hex(&old)
+            && !blob_referenced(&self.db, &old)?
+        {
+            let _ = remove_tracked_file(&self.dir.join(format!("{old}.flac")));
+        }
+        Ok(CachedChapter {
+            path: target,
+            sha256: index.sha256.clone(),
+            frame_count: index.frame_count,
+            cues,
+        })
+    }
+
+    pub(super) fn finish_run(&self, run_id: &str, job_key: &str) -> Result<()> {
+        let now = now_unix();
+        let mut to_complete = vec![run_id.to_owned()];
+        {
+            let mut stmt = self.db.prepare(
+                "SELECT run_id FROM active_runs WHERE job_key=? AND completed_at IS NULL AND run_id<>?",
+            )?;
+            let mut rows = stmt.query(params![job_key, run_id])?;
+            while let Some(row) = rows.next()? {
+                let other: String = row.get(0)?;
+                if !is_live_run(&other) {
+                    to_complete.push(other);
+                }
+            }
+        }
+        for id in &to_complete {
+            if id == run_id {
+                self.db.execute(
+                    "UPDATE chapters SET completed_at=?, last_used_at=?
+                     WHERE cache_key IN (SELECT cache_key FROM run_chapters WHERE run_id=?)",
+                    params![now, now, id],
+                )?;
+            } else {
+                self.db.execute(
+                    "UPDATE chapters SET completed_at=COALESCE(completed_at, ?)
+                     WHERE cache_key IN (SELECT cache_key FROM run_chapters WHERE run_id=?)",
+                    params![now, id],
+                )?;
+            }
+            self.db.execute(
+                "UPDATE active_runs SET completed_at=? WHERE run_id=?",
+                params![now, id],
+            )?;
+        }
+        self.db
+            .execute("DELETE FROM active_runs WHERE completed_at IS NOT NULL", [])?;
+        Ok(())
+    }
+}
+
+fn open_index(path: &Path) -> Result<Connection> {
+    let db = Connection::open(path)?;
+    db.execute_batch(
+        "PRAGMA busy_timeout=5000;
+         PRAGMA synchronous=FULL;
+         PRAGMA foreign_keys=ON;
+         CREATE TABLE IF NOT EXISTS chapters(
+             cache_key TEXT PRIMARY KEY,
+             sha256 TEXT NOT NULL,
+             file_size INTEGER NOT NULL,
+             sample_rate INTEGER NOT NULL,
+             frame_count INTEGER NOT NULL,
+             cues_json TEXT NOT NULL,
+             created_at INTEGER NOT NULL,
+             completed_at INTEGER,
+             last_used_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS active_runs(
+             run_id TEXT PRIMARY KEY,
+             job_key TEXT NOT NULL,
+             started_at INTEGER NOT NULL,
+             completed_at INTEGER
+         );
+         CREATE TABLE IF NOT EXISTS run_chapters(
+             run_id TEXT NOT NULL,
+             cache_key TEXT NOT NULL,
+             sha256 TEXT NOT NULL,
+             PRIMARY KEY(run_id, cache_key),
+             FOREIGN KEY(run_id) REFERENCES active_runs(run_id) ON DELETE CASCADE
+         );
+         CREATE INDEX IF NOT EXISTS idx_chapters_sha256 ON chapters(sha256);
+         CREATE INDEX IF NOT EXISTS idx_chapters_last_used ON chapters(last_used_at);
+         CREATE INDEX IF NOT EXISTS idx_run_chapters_sha256 ON run_chapters(sha256);
+         CREATE INDEX IF NOT EXISTS idx_active_runs_job ON active_runs(job_key);",
+    )?;
+    Ok(db)
+}
+
+fn blob_referenced(db: &Connection, sha256: &str) -> Result<bool> {
+    let in_chapters: i64 = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM chapters WHERE sha256=?)",
+        [sha256],
+        |r| r.get(0),
+    )?;
+    if in_chapters != 0 {
+        return Ok(true);
+    }
+    let in_unfinished: i64 = db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM run_chapters rc
+             JOIN active_runs r ON r.run_id = rc.run_id
+             WHERE r.completed_at IS NULL AND rc.sha256 = ?
+         )",
+        [sha256],
+        |r| r.get(0),
+    )?;
+    Ok(in_unfinished != 0)
+}
+
+fn publish_blob(
+    staged: &Path,
+    target: &Path,
+    expected_sha: &str,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    if check_regular_file(target).is_ok()
+        && sha256_file_cancellable(target, cancel).is_ok_and(|d| d == expected_sha)
+    {
+        return Ok(());
+    }
+    match fs::hard_link(staged, target) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            if check_regular_file(target).is_ok()
+                && sha256_file_cancellable(target, cancel).is_ok_and(|d| d == expected_sha)
+            {
+                return Ok(());
+            }
+            let _ = remove_tracked_file(target);
+            fs::rename(staged, target).or_else(|_| fs::hard_link(staged, target))?;
+            Ok(())
+        }
+        Err(_) => {
+            fs::rename(staged, target)?;
+            Ok(())
+        }
+    }
+}
+
+pub(super) fn init_clips_schema(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "PRAGMA busy_timeout=5000;
+         PRAGMA synchronous=FULL;
+         PRAGMA foreign_keys=ON;
+         CREATE TABLE IF NOT EXISTS clips(
+             key TEXT PRIMARY KEY,
+             digest TEXT NOT NULL,
+             created TEXT DEFAULT CURRENT_TIMESTAMP
+         );
+         CREATE TABLE IF NOT EXISTS clip_runs(
+             run_id TEXT PRIMARY KEY,
+             job_key TEXT NOT NULL,
+             started_at INTEGER NOT NULL,
+             completed_at INTEGER
+         );
+         CREATE TABLE IF NOT EXISTS clip_refs(
+             run_id TEXT NOT NULL,
+             clip_key TEXT NOT NULL,
+             digest TEXT NOT NULL,
+             PRIMARY KEY(run_id, clip_key),
+             FOREIGN KEY(run_id) REFERENCES clip_runs(run_id) ON DELETE CASCADE
+         );
+         CREATE INDEX IF NOT EXISTS idx_clips_digest ON clips(digest);
+         CREATE INDEX IF NOT EXISTS idx_clip_refs_digest ON clip_refs(digest);
+         CREATE INDEX IF NOT EXISTS idx_clip_runs_job ON clip_runs(job_key);",
+    )?;
+    let has_ephemeral: i64 = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('clips') WHERE name='ephemeral')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_ephemeral == 0 {
+        db.execute(
+            "ALTER TABLE clips ADD COLUMN ephemeral INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+/// Remove verified-completed ephemeral WAVs that are not shared (`ephemeral=0`)
+/// and not referenced by any unfinished run. Returns `(freed_bytes, protected_ephemeral_bytes)`.
+pub(super) fn cleanup_ephemeral_clips(dir: &Path, db: &Connection) -> Result<(u64, u64)> {
+    db.execute("DELETE FROM clip_runs WHERE completed_at IS NOT NULL", [])?;
+    let mut shared_digests = HashSet::<String>::new();
+    {
+        let mut stmt = db.prepare("SELECT DISTINCT digest FROM clips WHERE ephemeral=0")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            shared_digests.insert(row.get(0)?);
+        }
+    }
+    let mut unfinished_digests = HashSet::<String>::new();
+    {
+        let mut stmt = db.prepare(
+            "SELECT DISTINCT rc.digest FROM clip_refs rc
+             JOIN clip_runs r ON r.run_id = rc.run_id
+             WHERE r.completed_at IS NULL",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            unfinished_digests.insert(row.get(0)?);
+        }
+    }
+    let mut ephemeral_digests = Vec::<String>::new();
+    {
+        let mut stmt = db.prepare("SELECT DISTINCT digest FROM clips WHERE ephemeral=1")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            ephemeral_digests.push(row.get(0)?);
+        }
+    }
+    let mut freed = 0u64;
+    let mut protected_bytes = 0u64;
+    for digest in ephemeral_digests {
+        if !is_sha256_hex(&digest) {
+            db.execute(
+                "DELETE FROM clips WHERE digest=? AND ephemeral=1",
+                [&digest],
+            )?;
+            continue;
+        }
+        let path = dir.join(format!("{digest}.wav"));
+        if unfinished_digests.contains(&digest) {
+            if let Ok(len) = check_regular_file(&path) {
+                protected_bytes = protected_bytes.saturating_add(len);
+            }
+            continue;
+        }
+        if shared_digests.contains(&digest) {
+            continue;
+        }
+        if let Some(bytes) = remove_tracked_file(&path)? {
+            freed = freed.saturating_add(bytes);
+            db.execute(
+                "DELETE FROM clips WHERE digest=? AND ephemeral=1",
+                [&digest],
+            )?;
+        } else if let Ok(len) = check_regular_file(&path) {
+            protected_bytes = protected_bytes.saturating_add(len);
+        }
+    }
+    Ok((freed, protected_bytes))
+}
+
+fn checked_dir(dir: &Path) -> Result<()> {
+    let m = fs::symlink_metadata(dir)?;
+    ensure!(m.is_dir() && !m.is_symlink(), "Unsafe audio cache path");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            m.file_attributes() & 0x400 == 0,
+            "Linked audio cache directory"
+        );
+    }
+    Ok(())
+}
+
+/// Count physical blobs once. Completed entries referenced by unfinished work remain protected.
+pub(super) fn usage(root: &Path) -> Result<(u64, u64)> {
+    let mut total = 0u64;
+    let mut reclaimable = 0u64;
+    for (sub, index, ext, sql) in [
+        (
+            CHAPTER_CACHE_DIR,
+            "index.sqlite3",
+            "flac",
+            "SELECT sha256, min(completed_at IS NOT NULL) AND NOT EXISTS (SELECT 1 FROM run_chapters r JOIN active_runs a USING(run_id) WHERE r.sha256=c.sha256 AND a.completed_at IS NULL) FROM chapters c GROUP BY sha256",
+        ),
+        (
+            CLIPS_DIR,
+            "receipts.sqlite3",
+            "wav",
+            "SELECT digest, min(ephemeral) AND NOT EXISTS (SELECT 1 FROM clip_refs r JOIN clip_runs a USING(run_id) WHERE r.digest=c.digest AND a.completed_at IS NULL) FROM clips c GROUP BY digest",
+        ),
+    ] {
+        let dir = root.join(sub);
+        let path = dir.join(index);
+        if !path.is_file() {
+            continue;
+        }
+        checked_dir(&dir)?;
+        check_regular_file(&path)?;
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")?;
+        if ext == "wav" && !db.table_exists(None, "clip_runs")? {
+            continue;
+        }
+        let mut stmt = db.prepare(sql)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let sha: String = row.get(0)?;
+            if !is_sha256_hex(&sha) {
+                continue;
+            }
+            if let Ok(bytes) = check_regular_file(&dir.join(format!("{sha}.{ext}"))) {
+                total = total.saturating_add(bytes);
+                if row.get::<_, bool>(1)? {
+                    reclaimable = reclaimable.saturating_add(bytes);
+                }
+            }
+        }
+    }
+    Ok((total, reclaimable))
+}
+
+fn clean_clips_dir(root: &Path) -> Result<(u64, u64)> {
+    let dir = root.join(CLIPS_DIR);
+    let db_path = dir.join("receipts.sqlite3");
+    if !db_path.is_file() {
+        return Ok((0, 0));
+    }
+    checked_dir(&dir)?;
+    check_regular_file(&db_path)?;
+    let db = Connection::open(&db_path)?;
+    init_clips_schema(&db)?;
+    cleanup_ephemeral_clips(&dir, &db)
+}
+
+#[derive(Clone)]
+struct ChapterRow {
+    cache_key: String,
+    sha256: String,
+    completed_at: Option<i64>,
+    last_used_at: i64,
+}
+
+/// Clean eligible audio cache files under `root` and return total bytes removed.
+/// - Protects unfinished runs, shared WAV clips, shared chapter blobs, and all non-cache data.
+/// - When `manual` is `true`, removes all completed unprotected chapter cache entries.
+/// - When `manual` is `false`, removes entries older than `days` days since completion,
+///   then evicts least-recently-used entries until total cache usage is at most `gb` GiB.
+pub(super) fn clean_cache(root: &Path, days: u32, gb: u32, manual: bool) -> Result<u64> {
+    clean_cache_with_limits(
+        root,
+        days,
+        u64::from(gb).saturating_mul(BYTES_PER_GB),
+        manual,
+        now_unix(),
+    )
+}
+
+fn clean_cache_with_limits(
+    root: &Path,
+    days: u32,
+    max_bytes: u64,
+    manual: bool,
+    now: i64,
+) -> Result<u64> {
+    let (freed_wavs, protected_wav_bytes) = clean_clips_dir(root)?;
+    let dir = root.join(CHAPTER_CACHE_DIR);
+    let db_path = dir.join("index.sqlite3");
+    if !db_path.is_file() {
+        return Ok(freed_wavs);
+    }
+    checked_dir(&dir)?;
+    check_regular_file(&db_path)?;
+    let db = open_index(&db_path)?;
+    db.execute("DELETE FROM active_runs WHERE completed_at IS NOT NULL", [])?;
+
+    let mut protected_keys = HashSet::<String>::new();
+    let mut protected_shas = HashSet::<String>::new();
+    {
+        let mut stmt = db.prepare(
+            "SELECT rc.cache_key, rc.sha256 FROM run_chapters rc
+             JOIN active_runs r ON r.run_id = rc.run_id
+             WHERE r.completed_at IS NULL",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            protected_keys.insert(row.get(0)?);
+            protected_shas.insert(row.get(1)?);
+        }
+    }
+
+    let mut entries = Vec::<ChapterRow>::new();
+    {
+        let mut stmt =
+            db.prepare("SELECT cache_key,sha256,completed_at,last_used_at FROM chapters")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            entries.push(ChapterRow {
+                cache_key: row.get(0)?,
+                sha256: row.get(1)?,
+                completed_at: row.get(2)?,
+                last_used_at: row.get(3)?,
+            });
+        }
+    }
+
+    let mut refcounts = HashMap::<String, usize>::new();
+    let mut blob_sizes = HashMap::<String, u64>::new();
+    let mut missing_shas = HashSet::<String>::new();
+    for entry in &entries {
+        if entry.completed_at.is_none() {
+            protected_keys.insert(entry.cache_key.clone());
+            protected_shas.insert(entry.sha256.clone());
+        }
+        *refcounts.entry(entry.sha256.clone()).or_insert(0) += 1;
+        if !blob_sizes.contains_key(&entry.sha256) && !missing_shas.contains(&entry.sha256) {
+            if is_sha256_hex(&entry.sha256) {
+                let path = dir.join(format!("{}.flac", entry.sha256));
+                match check_regular_file(&path) {
+                    Ok(size) => {
+                        blob_sizes.insert(entry.sha256.clone(), size);
+                    }
+                    Err(_) => {
+                        missing_shas.insert(entry.sha256.clone());
+                    }
+                }
+            } else {
+                missing_shas.insert(entry.sha256.clone());
+            }
+        }
+    }
+
+    let mut total_bytes: u64 = protected_wav_bytes
+        .saturating_add(blob_sizes.values().copied().fold(0u64, u64::saturating_add));
+    let mut freed_chapters = 0u64;
+
+    let mut evictable = Vec::<ChapterRow>::new();
+    for entry in entries {
+        if protected_keys.contains(&entry.cache_key) {
+            continue;
+        }
+        if missing_shas.contains(&entry.sha256) {
+            db.execute("DELETE FROM chapters WHERE cache_key=?", [&entry.cache_key])?;
+            if let Some(c) = refcounts.get_mut(&entry.sha256) {
+                *c = c.saturating_sub(1);
+            }
+            continue;
+        }
+        evictable.push(entry);
+    }
+
+    let evict = |row: &ChapterRow,
+                 refcounts: &mut HashMap<String, usize>,
+                 blob_sizes: &mut HashMap<String, u64>,
+                 total_bytes: &mut u64,
+                 freed_chapters: &mut u64|
+     -> Result<()> {
+        let count = refcounts.get(&row.sha256).copied().unwrap_or(0);
+        if count > 1 || protected_shas.contains(&row.sha256) {
+            db.execute("DELETE FROM chapters WHERE cache_key=?", [&row.cache_key])?;
+            if let Some(c) = refcounts.get_mut(&row.sha256) {
+                *c = c.saturating_sub(1);
+            }
+            return Ok(());
+        }
+        if !is_sha256_hex(&row.sha256) {
+            db.execute("DELETE FROM chapters WHERE cache_key=?", [&row.cache_key])?;
+            refcounts.remove(&row.sha256);
+            return Ok(());
+        }
+        let path = dir.join(format!("{}.flac", row.sha256));
+        if let Some(bytes) = remove_tracked_file(&path)? {
+            db.execute("DELETE FROM chapters WHERE cache_key=?", [&row.cache_key])?;
+            refcounts.remove(&row.sha256);
+            let accounted = blob_sizes.remove(&row.sha256).unwrap_or(bytes);
+            *total_bytes = total_bytes.saturating_sub(accounted);
+            *freed_chapters = freed_chapters.saturating_add(bytes);
+        }
+        Ok(())
+    };
+
+    if manual {
+        for entry in &evictable {
+            evict(
+                entry,
+                &mut refcounts,
+                &mut blob_sizes,
+                &mut total_bytes,
+                &mut freed_chapters,
+            )?;
+        }
+        return Ok(freed_wavs.saturating_add(freed_chapters));
+    }
+
+    let cutoff = (days > 0).then(|| now.saturating_sub(i64::from(days).saturating_mul(86_400)));
+    let mut survivors = Vec::<ChapterRow>::new();
+    for entry in evictable {
+        if cutoff.is_some_and(|limit| entry.completed_at.is_some_and(|done| done <= limit)) {
+            evict(
+                &entry,
+                &mut refcounts,
+                &mut blob_sizes,
+                &mut total_bytes,
+                &mut freed_chapters,
+            )?;
+        } else {
+            survivors.push(entry);
+        }
+    }
+
+    if total_bytes > max_bytes {
+        survivors.sort_by(|a, b| {
+            a.last_used_at
+                .cmp(&b.last_used_at)
+                .then_with(|| a.completed_at.cmp(&b.completed_at))
+                .then_with(|| a.cache_key.cmp(&b.cache_key))
+        });
+        for entry in &survivors {
+            if total_bytes <= max_bytes {
+                break;
+            }
+            evict(
+                entry,
+                &mut refcounts,
+                &mut blob_sizes,
+                &mut total_bytes,
+                &mut freed_chapters,
+            )?;
+        }
+    }
+
+    Ok(freed_wavs.saturating_add(freed_chapters))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobs::{Clips, clean_cache as public_clean_cache};
+    use anyhow::Context;
+    use std::io::Write;
+
+    fn write_tone_wav(path: &Path, freq: f64, frames: u32) -> Result<()> {
+        let length = frames * 2;
+        let mut file = io::BufWriter::new(File::create(path)?);
+        file.write_all(b"RIFF")?;
+        file.write_all(&(36 + length).to_le_bytes())?;
+        file.write_all(b"WAVEfmt ")?;
+        file.write_all(&16u32.to_le_bytes())?;
+        file.write_all(&1u16.to_le_bytes())?;
+        file.write_all(&1u16.to_le_bytes())?;
+        file.write_all(&SAMPLE_RATE.to_le_bytes())?;
+        file.write_all(&(SAMPLE_RATE * 2).to_le_bytes())?;
+        file.write_all(&2u16.to_le_bytes())?;
+        file.write_all(&16u16.to_le_bytes())?;
+        file.write_all(b"data")?;
+        file.write_all(&length.to_le_bytes())?;
+        for i in 0..frames {
+            let value = (12000.0
+                * (f64::from(i) * freq * std::f64::consts::TAU / f64::from(SAMPLE_RATE)).sin())
+                as i16;
+            file.write_all(&value.to_le_bytes())?;
+        }
+        file.flush()?;
+        Ok(())
+    }
+
+    fn build_flac(
+        cache: &ChapterCache,
+        wavs: &[PathBuf],
+        pauses: Vec<u32>,
+        silence: Vec<u32>,
+        cancel: &AtomicBool,
+    ) -> Result<(tempfile::TempDir, PathBuf, AudioIndex)> {
+        let stage = cache.stage_dir()?;
+        let out = stage.path().join("chapter.flac");
+        let idx = reader_export::export_audio_with_options(
+            &[("chapter".into(), wavs.to_vec())],
+            "chapter",
+            None,
+            &out,
+            cancel,
+            &reader_export::ExportOptions {
+                pauses_ms: vec![pauses],
+                silence_ms: vec![silence],
+                ..Default::default()
+            },
+        )?;
+        Ok((stage, out, idx))
+    }
+
+    #[test]
+    fn chapter_key_changes_only_for_affected_chapter_and_voice_inputs() {
+        let base_part = KeyPart {
+            row_id: 1,
+            text: "Xin chào.",
+            voice_spec: "minh-anh",
+            voice_fingerprint: "minh-anh:rev1",
+            dialogue: true,
+            row_emotion: "neutral",
+            tag_emotion: None,
+            gap_ms: 250,
+            silence_ms: 0,
+        };
+        let other_part = KeyPart {
+            row_id: 2,
+            text: "Trời đã tối.",
+            voice_spec: "quan",
+            voice_fingerprint: "quan:rev1",
+            dialogue: false,
+            row_emotion: "",
+            tag_emotion: None,
+            gap_ms: 0,
+            silence_ms: 0,
+        };
+        let ch1_a = chapter_key(&ChapterKeySpec {
+            engine: "OmniVoice · Native",
+            device: "cpu",
+            model_stamp: "m1",
+            language: "vi",
+            markup: false,
+            pause_ms: 250,
+            parts: &[base_part],
+        });
+        let ch2_a = chapter_key(&ChapterKeySpec {
+            engine: "OmniVoice · Native",
+            device: "cpu",
+            model_stamp: "m1",
+            language: "vi",
+            markup: false,
+            pause_ms: 250,
+            parts: &[other_part],
+        });
+
+        let changed_voice = KeyPart {
+            row_id: 1,
+            text: "Xin chào.",
+            voice_spec: "mai",
+            voice_fingerprint: "mai:rev1",
+            dialogue: true,
+            row_emotion: "neutral",
+            tag_emotion: None,
+            gap_ms: 250,
+            silence_ms: 0,
+        };
+        let unchanged_other = KeyPart {
+            row_id: 2,
+            text: "Trời đã tối.",
+            voice_spec: "quan",
+            voice_fingerprint: "quan:rev1",
+            dialogue: false,
+            row_emotion: "",
+            tag_emotion: None,
+            gap_ms: 0,
+            silence_ms: 0,
+        };
+        let ch1_b = chapter_key(&ChapterKeySpec {
+            engine: "OmniVoice · Native",
+            device: "cpu",
+            model_stamp: "m1",
+            language: "vi",
+            markup: false,
+            pause_ms: 250,
+            parts: &[changed_voice],
+        });
+        let ch2_b = chapter_key(&ChapterKeySpec {
+            engine: "OmniVoice · Native",
+            device: "cpu",
+            model_stamp: "m1",
+            language: "vi",
+            markup: false,
+            pause_ms: 250,
+            parts: &[unchanged_other],
+        });
+        assert_ne!(ch1_a, ch1_b);
+        assert_eq!(ch2_a, ch2_b);
+
+        let rev_changed = KeyPart {
+            row_id: 1,
+            text: "Xin chào.",
+            voice_spec: "mai",
+            voice_fingerprint: "mai:rev2",
+            dialogue: true,
+            row_emotion: "neutral",
+            tag_emotion: None,
+            gap_ms: 250,
+            silence_ms: 0,
+        };
+        let ch1_c = chapter_key(&ChapterKeySpec {
+            engine: "OmniVoice · Native",
+            device: "cpu",
+            model_stamp: "m1",
+            language: "vi",
+            markup: false,
+            pause_ms: 250,
+            parts: &[rev_changed],
+        });
+        assert_ne!(ch1_b, ch1_c);
+    }
+
+    #[test]
+    fn chapter_cache_verifies_checksum_and_detects_corruption() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cancel = AtomicBool::new(false);
+        let cache = ChapterCache::open(tmp.path())?;
+        let wav = tmp.path().join("seg.wav");
+        write_tone_wav(&wav, 440.0, SAMPLE_RATE / 2)?;
+
+        let run = RunGuard::begin();
+        cache.begin_run(run.id(), "job-a")?;
+        let (_stage, flac, idx) = build_flac(&cache, &[wav], vec![], vec![0], &cancel)?;
+        let saved = cache.put("key-1", run.id(), &flac, &[101], &idx, &cancel)?;
+        assert!(saved.path.is_file());
+        assert_eq!(saved.cues, vec![(101, 0, u64::from(SAMPLE_RATE / 2))]);
+
+        let hit = cache
+            .get("key-1", run.id(), &cancel)?
+            .context("expected hit")?;
+        assert_eq!(hit.sha256, saved.sha256);
+        assert_eq!(hit.frame_count, saved.frame_count);
+
+        // Corrupt a byte in the cached FLAC and confirm checksum validation rejects it.
+        let mut bytes = fs::read(&saved.path)?;
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        fs::write(&saved.path, bytes)?;
+        assert!(cache.get("key-1", run.id(), &cancel)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn unfinished_runs_and_shared_cache_are_protected_while_verified_wavs_clean_up() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let cancel = AtomicBool::new(false);
+
+        // Unrelated workspace data must never be touched by clean_cache.
+        let book_file = root.join("Books/demo/project.db");
+        fs::create_dir_all(book_file.parent().unwrap())?;
+        fs::write(&book_file, b"keep-book")?;
+        let shared_uv = root.join("cache/uv.bin");
+        fs::create_dir_all(shared_uv.parent().unwrap())?;
+        fs::write(&shared_uv, b"keep-uv")?;
+
+        let clips = Clips::open(root)?;
+        let chapters = ChapterCache::open(root)?;
+
+        // Shared preview WAV (ephemeral=0) must never be deleted.
+        let shared_wav = clips.render(&["v1", "shared"], |p| write_tone_wav(p, 330.0, 4800))?;
+
+        // Run A (interrupted / unfinished) + Run B (completed), sharing one WAV clip and one FLAC blob.
+        let run_a = RunGuard::begin();
+        let run_b = RunGuard::begin();
+        clips.begin_run(run_a.id(), "job-a")?;
+        clips.begin_run(run_b.id(), "job-b")?;
+        chapters.begin_run(run_a.id(), "job-a")?;
+        chapters.begin_run(run_b.id(), "job-b")?;
+
+        let wav_shared_runs = clips.render_for_run(run_a.id(), &["v1", "both"], false, |p| {
+            write_tone_wav(p, 440.0, 4800)
+        })?;
+        let wav_b_only = clips.render_for_run(run_b.id(), &["v1", "b-only"], false, |p| {
+            write_tone_wav(p, 550.0, 4800)
+        })?;
+        let wav_shared_again = clips.render_for_run(run_b.id(), &["v1", "both"], false, |_| {
+            anyhow::bail!("should reuse clip")
+        })?;
+        assert_eq!(wav_shared_runs, wav_shared_again);
+
+        // Both runs store identical FLAC audio under different chapter keys.
+        let (_s1, flac1, idx1) = build_flac(
+            &chapters,
+            std::slice::from_ref(&wav_shared_runs),
+            vec![],
+            vec![0],
+            &cancel,
+        )?;
+        let ch_a = chapters.put("ch-a", run_a.id(), &flac1, &[1], &idx1, &cancel)?;
+        let ch_b = chapters.put("ch-b", run_b.id(), &flac1, &[1], &idx1, &cancel)?;
+        assert_eq!(ch_a.sha256, ch_b.sha256);
+
+        // Before verification: even manual cleanup frees 0 bytes.
+        assert_eq!(public_clean_cache(root, 0, 0, true)?, 0);
+        assert!(wav_b_only.is_file());
+        assert!(ch_a.path.is_file());
+
+        // Verify and complete Run B only (Run A remains unfinished).
+        chapters.finish_run(run_b.id(), "job-b")?;
+        let freed_b = clips.finish_run_and_cleanup(run_b.id(), "job-b")?;
+        assert!(freed_b > 0);
+        assert!(!wav_b_only.exists(), "Run B private WAV should be cleaned");
+        assert!(
+            wav_shared_runs.is_file(),
+            "WAV still referenced by unfinished Run A must survive"
+        );
+        assert!(shared_wav.is_file(), "Shared preview WAV must survive");
+
+        // Manual cleanup deletes Run B's completed chapter key, but shared FLAC survives for Run A!
+        assert_eq!(public_clean_cache(root, 30, 30, true)?, 0);
+        assert!(ch_a.path.is_file());
+        assert!(wav_shared_runs.is_file());
+
+        // Now complete Run A -> shared WAV is freed, and manual cleanup frees the FLAC.
+        chapters.finish_run(run_a.id(), "job-a")?;
+        let freed_a = clips.finish_run_and_cleanup(run_a.id(), "job-a")?;
+        assert!(freed_a > 0);
+        assert!(!wav_shared_runs.exists());
+        assert!(shared_wav.is_file(), "Shared preview WAV still protected");
+        let manual_freed = public_clean_cache(root, 30, 30, true)?;
+        assert!(manual_freed > 0);
+        assert!(!ch_a.path.exists());
+        assert_eq!(fs::read(&book_file)?, b"keep-book");
+        assert_eq!(fs::read(&shared_uv)?, b"keep-uv");
+        Ok(())
+    }
+
+    #[test]
+    fn retention_30_days_and_lru_capacity_eviction_preserve_protected_entries() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let cancel = AtomicBool::new(false);
+        let chapters = ChapterCache::open(root)?;
+
+        let mut saved = Vec::new();
+        for (i, freq) in [300.0, 420.0, 540.0, 660.0].into_iter().enumerate() {
+            let wav = tmp.path().join(format!("tone-{i}.wav"));
+            write_tone_wav(&wav, freq, SAMPLE_RATE / 2)?;
+            let run = RunGuard::begin();
+            chapters.begin_run(run.id(), &format!("job-{i}"))?;
+            let (_stage, flac, idx) = build_flac(&chapters, &[wav], vec![], vec![0], &cancel)?;
+            let entry = chapters.put(
+                &format!("k-{i}"),
+                run.id(),
+                &flac,
+                &[i as i64],
+                &idx,
+                &cancel,
+            )?;
+            if i < 3 {
+                chapters.finish_run(run.id(), &format!("job-{i}"))?;
+            }
+            saved.push((entry, idx.file_size));
+        }
+
+        let now = 2_000_000_000i64;
+        let day = 86_400i64;
+        // k-0: completed 35 days ago (expired > 30d)
+        // k-1: completed 10 days ago, last_used 10 days ago (older LRU)
+        // k-2: completed 5 days ago, last_used 1 day ago (newest LRU)
+        // k-3: unfinished/protected (created 60 days ago, completed_at IS NULL)
+        chapters.db.execute(
+            "UPDATE chapters SET completed_at=?, last_used_at=? WHERE cache_key='k-0'",
+            params![now - 35 * day, now - 35 * day],
+        )?;
+        chapters.db.execute(
+            "UPDATE chapters SET completed_at=?, last_used_at=? WHERE cache_key='k-1'",
+            params![now - 10 * day, now - 10 * day],
+        )?;
+        chapters.db.execute(
+            "UPDATE chapters SET completed_at=?, last_used_at=? WHERE cache_key='k-2'",
+            params![now - 5 * day, now - day],
+        )?;
+        chapters.db.execute(
+            "UPDATE chapters SET created_at=?, last_used_at=? WHERE cache_key='k-3'",
+            params![now - 60 * day, now - 60 * day],
+        )?;
+
+        // days = 0 means no age expiry when manual = false and under capacity limit.
+        assert_eq!(clean_cache_with_limits(root, 0, u64::MAX, false, now)?, 0);
+        assert!(saved[0].0.path.is_file());
+
+        // Phase 1: 30-day age eviction removes only k-0.
+        let freed_age = clean_cache_with_limits(root, 30, u64::MAX, false, now)?;
+        assert_eq!(freed_age, saved[0].1);
+        assert!(!saved[0].0.path.exists());
+        assert!(saved[1].0.path.is_file());
+        assert!(saved[2].0.path.is_file());
+        assert!(saved[3].0.path.is_file());
+
+        // Phase 2: capacity limit fits k-2 + k-3 -> evicts k-1 (oldest last_used_at).
+        let cap = saved[2].1 + saved[3].1;
+        let freed_lru = clean_cache_with_limits(root, 30, cap, false, now)?;
+        assert_eq!(freed_lru, saved[1].1);
+        assert!(!saved[1].0.path.exists());
+        assert!(saved[2].0.path.is_file());
+        assert!(saved[3].0.path.is_file());
+
+        // Even when protected entry exceeds capacity limit, protected entry is never deleted.
+        let freed_tight = clean_cache_with_limits(root, 30, 1, false, now)?;
+        assert_eq!(freed_tight, saved[2].1);
+        assert!(!saved[2].0.path.exists());
+        assert!(saved[3].0.path.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn empty_workspace_clean_cache_returns_zero_without_creating_dirs() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        assert_eq!(public_clean_cache(tmp.path(), 30, 30, false)?, 0);
+        assert_eq!(public_clean_cache(tmp.path(), 30, 30, true)?, 0);
+        assert!(!tmp.path().join(CHAPTER_CACHE_DIR).exists());
+        assert!(!tmp.path().join(CLIPS_DIR).exists());
+        Ok(())
+    }
+
+    struct MockSynth {
+        calls: Vec<String>,
+        fail_on: Option<String>,
+        take: u32,
+    }
+
+    impl super::super::PartSynth for MockSynth {
+        fn device_name(&self) -> &str {
+            "cpu"
+        }
+
+        fn synthesize_part(
+            &mut self,
+            language: &str,
+            voice: &str,
+            _dialogue: bool,
+            _row_emotion: &str,
+            _tag_emotion: Option<&str>,
+            text: &str,
+            clips: &Clips,
+            run_id: Option<&str>,
+            force: bool,
+            _cancel: &AtomicBool,
+        ) -> Result<PathBuf> {
+            let spec = ["v1", "cpu", "mock", language, voice, "", text];
+            let fail_match = self
+                .fail_on
+                .as_deref()
+                .is_some_and(|needle| text.contains(needle));
+            let take = &mut self.take;
+            let calls = &mut self.calls;
+            let make = |path: &Path| {
+                if fail_match {
+                    anyhow::bail!("simulated synthesis failure");
+                }
+                *take += 1;
+                calls.push(text.to_owned());
+                let freq = 320.0 + f64::from(*take * 37 % 400);
+                write_tone_wav(path, freq, SAMPLE_RATE / 2)
+            };
+            match run_id {
+                Some(id) => clips.render_for_run(id, &spec, force, make),
+                None => clips.render(&spec, make),
+            }
+        }
+    }
+
+    fn count_wav_files(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                e.path()
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+            })
+            .count()
+    }
+
+    fn test_two_chapter_book(root: &Path) -> Result<std::sync::Arc<reader_storage::Book>> {
+        let books = root.join("Books");
+        fs::create_dir_all(&books)?;
+        let source = root.join("sample.txt");
+        fs::write(
+            &source,
+            "Chapter 1\nFirst sentence here.\n\nChapter 2\nSecond sentence here.\n",
+        )?;
+        let project = reader_importer::import_book(&source, &books, "en", "en")?;
+        let book = reader_storage::library(&books)?
+            .books
+            .into_iter()
+            .find(|b| b.belongs_to(&project))
+            .context("imported test book missing")?;
+        assert_eq!(book.chapters.len(), 2);
+        Ok(std::sync::Arc::new(book))
+    }
+
+    #[test]
+    fn render_configured_reuses_chapters_supports_speed_bitrate_force_and_recovery() -> Result<()> {
+        use super::super::{ContextJob, Control, Outcome, Render, RenderConfig};
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let book = test_two_chapter_book(root)?;
+        let ctx = ContextJob {
+            control: std::sync::Arc::new(Control::default()),
+            tx: None,
+            language: "en",
+            workspace: root.to_owned(),
+        };
+        let mut render = Render {
+            book: book.clone(),
+            chapter: 0,
+            edition: 0,
+            scope: 2,
+            format: 1, // m4b
+            stereo: false,
+            markup: false,
+            reuse: false,
+            preview: false,
+            preview_row: None,
+            engine: "mock".into(),
+            cuda: false,
+            voice: "voice-a".into(),
+            roles: Default::default(),
+            pause_ms: 0,
+            cover: false,
+            destination: root.join("first.m4b"),
+        };
+
+        // Parameter validation checks for run_configured inputs.
+        assert!(
+            render
+                .render_with_synth(
+                    &ctx,
+                    None,
+                    RenderConfig {
+                        speed: 0.2,
+                        bitrate: 96,
+                        force_chapter: None,
+                    },
+                    &mut MockSynth {
+                        calls: vec![],
+                        fail_on: None,
+                        take: 0,
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            render
+                .render_with_synth(
+                    &ctx,
+                    None,
+                    RenderConfig {
+                        speed: 1.0,
+                        bitrate: 16,
+                        force_chapter: None,
+                    },
+                    &mut MockSynth {
+                        calls: vec![],
+                        fail_on: None,
+                        take: 0,
+                    },
+                )
+                .is_err()
+        );
+        assert!(
+            render
+                .render_with_synth(
+                    &ctx,
+                    None,
+                    RenderConfig {
+                        speed: 1.0,
+                        bitrate: 96,
+                        force_chapter: Some(9),
+                    },
+                    &mut MockSynth {
+                        calls: vec![],
+                        fail_on: None,
+                        take: 0,
+                    },
+                )
+                .is_err()
+        );
+
+        // 1. Interrupted run: Chapter 0 finishes FLAC caching, Chapter 1 fails.
+        let mut synth = MockSynth {
+            calls: vec![],
+            fail_on: Some("Second sentence".into()),
+            take: 0,
+        };
+        assert!(
+            render
+                .render_with_synth(&ctx, None, RenderConfig::default(), &mut synth)
+                .is_err()
+        );
+        assert_eq!(synth.calls.len(), 1);
+        assert!(!render.destination.exists());
+        // Interrupted run's WAVs and Chapter 0 FLAC are protected even from manual cleanup!
+        assert_eq!(public_clean_cache(root, 0, 0, true)?, 0);
+        assert_eq!(count_wav_files(&root.join(CLIPS_DIR)), 1);
+
+        // 2. Retry succeeds: reuses Chapter 0 FLAC (0 synth calls for ch0), synthesizes only Chapter 1,
+        // verifies M4B, and cleans all owned WAVs after verification.
+        synth.fail_on = None;
+        synth.calls.clear();
+        let outcome = render.render_with_synth(
+            &ctx,
+            None,
+            RenderConfig {
+                speed: 1.0,
+                bitrate: 96,
+                force_chapter: None,
+            },
+            &mut synth,
+        )?;
+        assert!(matches!(outcome, Outcome::Exported(_)));
+        assert_eq!(synth.calls.len(), 1);
+        assert!(synth.calls[0].contains("Second sentence"));
+        assert_eq!(
+            count_wav_files(&root.join(CLIPS_DIR)),
+            0,
+            "Owned WAVs must be cleaned after output verification"
+        );
+        let tools = reader_export::AudioTools::default();
+        let info_1x = tools.verify(&render.destination, root, &ctx.control.cancel)?;
+        assert_eq!(info_1x.chapters.len(), 2);
+
+        // 3. Repackage to MP3 at 1.5x speed and 64 kbps -> 0 synthesis calls!
+        synth.calls.clear();
+        render.format = 0; // mp3
+        render.destination = root.join("fast.mp3");
+        let outcome = render.render_with_synth(
+            &ctx,
+            None,
+            RenderConfig {
+                speed: 1.5,
+                bitrate: 64,
+                force_chapter: None,
+            },
+            &mut synth,
+        )?;
+        assert!(matches!(outcome, Outcome::Exported(_)));
+        assert!(synth.calls.is_empty(), "Expected 100% chapter cache hit");
+        let info_fast = tools.verify(&render.destination, root, &ctx.control.cancel)?;
+        assert!(info_fast.duration_seconds < info_1x.duration_seconds * 0.8);
+
+        // 4. force_chapter = Some(1) -> only Chapter 1 re-synthesized; Chapter 0 reused!
+        synth.calls.clear();
+        render.format = 1; // m4b
+        render.destination = root.join("redone.m4b");
+        let outcome = render.render_with_synth(
+            &ctx,
+            None,
+            RenderConfig {
+                speed: 1.0,
+                bitrate: 128,
+                force_chapter: Some(1),
+            },
+            &mut synth,
+        )?;
+        assert!(matches!(outcome, Outcome::Exported(_)));
+        assert_eq!(synth.calls.len(), 1);
+        assert!(synth.calls[0].contains("Second sentence"));
+        assert_eq!(count_wav_files(&root.join(CLIPS_DIR)), 0);
+
+        // 5. Split single-chapter MP3 mode (production.rs pattern: scope=0, chapter=1, force=Some(0)).
+        synth.calls.clear();
+        render.scope = 0;
+        render.chapter = 1;
+        render.format = 0;
+        render.destination = root.join("split-ch1.mp3");
+        let outcome = render.render_with_synth(
+            &ctx,
+            None,
+            RenderConfig {
+                speed: 1.0,
+                bitrate: 128,
+                force_chapter: Some(0),
+            },
+            &mut synth,
+        )?;
+        assert!(matches!(outcome, Outcome::Exported(_)));
+        assert_eq!(synth.calls.len(), 1);
+        assert!(synth.calls[0].contains("Second sentence"));
+        assert_eq!(count_wav_files(&root.join(CLIPS_DIR)), 0);
+
+        // 6. Single-chapter MP3 export preserves per-segment cues in renders::load even on cache hit.
+        synth.calls.clear();
+        render.scope = 0;
+        render.chapter = 0;
+        render.format = 0;
+        render.destination = root.join("ch0.mp3");
+        let outcome = render.render_with_synth(&ctx, None, RenderConfig::default(), &mut synth)?;
+        assert!(matches!(outcome, Outcome::Exported(_)));
+        assert!(synth.calls.is_empty());
+        let rows = book.read_parts(book.chapters[0].id, &book.languages[0])?.0;
+        let rec_key = crate::renders::key(
+            &book.cache_id(book.chapters[0].id),
+            &book.languages[0],
+            &rows,
+        );
+        let track = crate::renders::load(root, &rec_key, &ctx.control.cancel)?
+            .context("expected indexed chapter recording")?;
+        assert!(!track.timeline.cues.is_empty());
+        Ok(())
+    }
+}

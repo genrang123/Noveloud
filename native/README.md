@@ -1,18 +1,23 @@
-# Noveloud Native · Studio cho Windows x64
+# Noveloud 42 · Từ EPUB đến sách nói
 
-**0.1.0-alpha.38 · m6-internal-38 · Bản thử nội bộ, chưa ký.** Dùng thư viện thử nghiệm riêng. [Bảng nghiệm thu M0–M6](ACCEPTANCE.md) ghi riêng những chức năng đã chạy và điều kiện còn thiếu. Studio dùng Rust, Slint, SQLite và Rodio. Đọc sách và phát MP3 không cần trình duyệt, Python, FFmpeg hay kết nối AI.
+**0.1.0-alpha.42 · Windows x64 · Bản thử nội bộ chưa ký số.** Dùng bản sao thư viện để đánh giá. Xem [nghiệm thu](ACCEPTANCE.md) và [quyết định sản phẩm](../docs/noveloud-40/01-san-pham.md).
 
-Trên máy phát triển, dùng gói trong `target/packaging/m6-internal-37b/`. [Đối chiếu mã SHA-256](ACCEPTANCE.md#studio--m6-internal-37b) trước khi dùng.
+Bản 42 tự chọn giọng phù hợp với ngôn ngữ văn bản. Trong **Tạo Audio** bạn vẫn có thể chọn giọng tương thích riêng cho sách. Khi nhập nhiều EPUB, mỗi cuốn có thể dùng ngôn ngữ riêng theo metadata. Khi xóa sách, đọc cảnh báo trước khi xác nhận. Các tác vụ chưa hoàn thành của sách cũng sẽ bị hủy. Cần dừng tác vụ đang chạy trước khi xóa.
 
-## Tìm và mở lại sách
+**Tạo Audio → Nhiều giọng → Quản lý thư viện giọng** mở danh sách hồ sơ và **Quay lại** đưa bạn về sách đang làm. Dùng con lăn, thanh cuộn, Home, End, Page Up hoặc Page Down để xem các giọng ngoài khung. Nút quản lý model nằm trong **Cài đặt → Audio**.
 
-Sau lần đầu, **Trang chủ** hiển thị tối đa sáu sách, ưu tiên sách gần đây. Trong **Thư viện**, tìm theo tên hoặc tác giả, lọc sách có bản dịch hoặc audio, chọn lưới hoặc danh sách. **Tùy chọn** chọn cuốn sách để mở lệnh thêm tập, phiên bản, phân vai và dịch nếu sách hỗ trợ. Với cửa sổ hẹp, dùng danh sách điều hướng ở trên cùng. Tác giả lấy từ EPUB khi nhập mới.
+## Bắt đầu
 
-Trong **Đọc và nghe**, chọn **Đọc** để đổi cỡ chữ và màu giấy. Chọn **Nghe** để nghe riêng một đoạn bằng nút tam giác, nghe tiếp từ mốc giờ, đổi tốc độ từ 0,5× đến 3×, điều chỉnh âm lượng và hẹn dừng. Bật **Tự chuyển chương** để theo danh sách chương hiện tại. Tốc độ có thể làm thay đổi cao độ. Nhấn Esc để thoát toàn màn hình. Chọn **Biên tập** để mở vai đọc và nghe thử bản nháp trước khi lưu. Bảng **Giọng đọc** liệt kê vai trong chương đang mở. Lưu phân vai trước khi đổi sách, bản đọc hoặc bộ giọng.
+1. Cài ứng dụng. Mở **Cài đặt → Audio** để kiểm tra model, hồ sơ giọng và thiết bị. Muốn xuất âm thanh, cần FFmpeg và FFprobe. Model TTS dùng Python riêng. Giao diện Slint và thư viện SQLite chạy trực tiếp trên Windows.
+2. Ở **Tạo Audio**, thả EPUB hoặc chọn tệp. Kiểm tra ngôn ngữ, giọng và thư mục kết quả. Một giọng chạy cục bộ. M4B giữ mục lục cho toàn cuốn. Có thể chọn một MP3 hoặc tách MP3 đánh số theo chương. Tệp trùng tên được cấp tên mới.
+3. **Nhiều giọng** cần kết nối phân tích nhân vật và chọn giọng. Cấu hình trong **Cài đặt → API**. Nút **Tạo Audio** khởi chạy phân tích. Khi thiếu giọng, mở tác vụ để xem vai cần bổ sung. Mẫu cảm xúc dùng chung hồ sơ với mẫu bình thường.
+4. Trong **Dịch truyện**, chọn EPUB, ngôn ngữ, phong cách và thuật ngữ. **Bắt đầu dịch** gửi văn bản đến API đã chọn. Dịch từng chương và làm sạch trong cùng lượt. Có thể kiểm tra, sửa và lưu từng đoạn trước khi xuất EPUB hoặc tạo Audio từ bản dịch.
+5. **Tác vụ** lưu tiến độ. Nếu kết quả yêu cầu AI chưa rõ, kiểm tra nhà cung cấp trước khi chọn gửi lại. Một lần gửi thêm có thể tiêu tốn token. Khóa API đã lưu nằm trong Windows Credential Manager.
+6. **Thư viện** quản lý dự án đã lưu. Nhấp phải hoặc nhấn Shift+F10 để mở lệnh cho sách. Sao lưu trước khi thử các thao tác xóa và nâng cấp. Chọn giữ dữ liệu khi gỡ để dùng lại trên máy.
 
-Studio lưu chương, bản đọc, tỷ lệ cuộn trong danh sách đoạn và thời gian nghe vào `reading.sqlite3` ở thư mục dữ liệu Native. Khi mở lại, Studio dùng phiên bản đang hoạt động và đối chiếu bản ghi trước khi tua. Bấm Phát để nghe tiếp. Chế độ văn bản liền mạch không lưu riêng vị trí cuộn. **Cài đặt → Tùy chọn nâng cao** chứa kiểm tra phần cứng, xác minh model và quyền MCP.
+## Tài liệu các bản 38–39
 
-Khi khởi động, Studio mở thư viện đã chọn trong **Cài đặt** hoặc thư mục `Books` trong vùng dữ liệu của Noveloud. Nếu chưa có sách, chọn **Mở sách của tôi** hoặc **Mở sách mẫu**. Để xem thư viện khác, vào **Thư viện → Chọn thư mục…**. Với bản sao đã lưu từ trước, vào **Cài đặt → Thư viện đã lưu**, chọn thư viện và bấm **Mở**. Dùng **Mở thư viện này khi khởi động** để ghi nhớ lựa chọn.
+Các mục dưới đây ghi lại quy trình phát triển và thao tác của các bản cũ. Với bản 40, dùng hướng dẫn bên trên cho điều hướng, lệnh API, cài đặt model và xuất tệp.
 
 ## Nâng cấp lên Noveloud
 
@@ -170,15 +175,15 @@ Khi cửa sổ hẹp hơn 920 px logic, thư viện và vùng đọc dùng chung
 
 ## Bắt đầu trong Studio
 
-Khi chưa có thư mục Books hoặc tùy chọn đã lưu, Studio có hướng dẫn chọn ngôn ngữ, tạo sách mẫu, cài giọng và mở cài đặt AI. Có thể mở lại từ **Cài đặt → Hướng dẫn ban đầu**. Bản thu đi kèm sách mẫu nghe được ngoại tuyến.
+Lần đầu, kéo tệp vào cửa sổ hoặc bấm **Chọn sách EPUB**. Bạn cũng có thể **Thử sách mẫu** với bản thu ngoại tuyến hoặc **Dán văn bản**. Xem tên tệp và số chương, bấm **Mở sách** rồi chọn **Đọc hoặc nghe**, **Tạo sách nói** hoặc **Dịch sách**. Đọc sách sẽ lưu một bản vào thư viện trên máy. Tệp gốc được giữ nguyên. Bấm tên Noveloud trên thanh tiêu đề để về Trang chủ. Mở lại hướng dẫn từ **Cài đặt → Hướng dẫn ban đầu**.
 
-Trong **Sản xuất**, sau khi chọn bộ đọc và lấy danh sách giọng, bạn có thể tự gán giọng trên máy hoặc chọn **Gợi ý giọng bằng AI** nếu đã cấu hình API. Gợi ý chỉ điền các vai còn trống của chương đang mở. Kiểm tra địa chỉ, tên vai và nhãn giọng trước khi đồng ý trả phí. Kiểm tra bản nháp rồi bấm **Lưu phân vai**. Studio không gửi tệp giọng mẫu hoặc văn bản chương cho yêu cầu gợi ý.
+Trong **Studio**, sau khi chọn bộ đọc và lấy danh sách giọng, bạn có thể tự gán giọng trên máy hoặc chọn **Gợi ý giọng bằng AI** nếu đã cấu hình API. Gợi ý chỉ điền các vai còn trống của chương đang mở. Kiểm tra địa chỉ, tên vai và nhãn giọng trước khi đồng ý trả phí. Kiểm tra bản nháp rồi bấm **Lưu phân vai**. Studio không gửi tệp giọng mẫu hoặc văn bản chương cho yêu cầu gợi ý.
 
 ## Phân tích và dịch
 
-Để dịch tệp đã chọn trong **Nhập sách**, chọn **Dịch sách → Xem trước khi dịch**. Nếu chọn nhiều tệp, kiểm tra thứ tự vì Studio sẽ coi chúng là các tập cùng một sách. Việc xem trước chỉ chuẩn bị dữ liệu trên máy. Hãy chọn bản đọc khác ngôn ngữ gốc nếu cần dịch.
+Sau khi mở tệp, chọn **Dịch sách → Tiếp tục**. Kiểm tra thứ tự các tập và chọn hai ngôn ngữ khác nhau. Để chỉ phân tích nhân vật và lời thoại, chọn **Chỉ phân tích**. Thiết lập nhà cung cấp bằng **Khóa API và thử kết nối**. Trước khi dịch, xem dự toán, dữ liệu gửi đi và mô hình. Kiểm tra khóa, gửi nội dung và chạy lại có các bước đồng ý riêng.
 
-Bạn cũng có thể mở **Cài đặt → Phân tích và dịch**. Chọn mẫu tiếng Anh, chọn một hoặc nhiều tệp làm các tập của cùng một sách, hoặc **Nạp các tập gốc** của sách Native đang mở. Kiểm tra thứ tự, tên, số chương, số ký tự và phần đầu SHA-256 của từng tệp trước khi gửi. Tệp mới được xếp theo số trong tên. Sách có sẵn giữ thứ tự trong cơ sở dữ liệu. Chọn một ngôn ngữ nguồn chung cho cả bộ. Lần sản xuất mới dùng chung danh sách nhân vật. Đổi thứ tự hoặc thêm tập tạo mã sách khác và có thể phát sinh phí cho cả bộ.
+Bạn cũng có thể mở **Cài đặt → Tùy chọn nâng cao → Phân tích và dịch**. Chọn mẫu tiếng Anh, chọn một hoặc nhiều tệp làm các tập của cùng một sách, hoặc **Nạp các tập gốc** của sách Native đang mở. Kiểm tra thứ tự, tên, số chương, số ký tự và phần đầu SHA-256 của từng tệp trước khi gửi. Tệp mới được xếp theo số trong tên. Sách có sẵn giữ thứ tự trong cơ sở dữ liệu. Chọn một ngôn ngữ nguồn chung cho cả bộ. Lần sản xuất mới dùng chung danh sách nhân vật. Đổi thứ tự hoặc thêm tập tạo mã sách khác và có thể phát sinh phí cho cả bộ.
 
 **Token ước tính** hiện ngay dưới tên EPUB hoặc các tập đã chọn và được nhắc lại trước ô đồng ý trả phí. Studio tính trên máy, không cần khóa API. Thay đổi cặp ngôn ngữ, **Chỉ phân tích** hay chế độ chạy lại sẽ cập nhật dự tính. Nếu bản đọc cùng ngôn ngữ với nguyên tác thì phần dịch bằng 0. Nhập vào thư viện và tạo audio cục bộ không dùng token API.
 
@@ -228,14 +233,14 @@ Từ bản 31, Studio đánh dấu cảm xúc bạn chọn cho lời thoại. Kh
 
 ## Tạo audio trực tiếp và xử lý nhiều sách
 
-1. Chọn **Mở sách của tôi** hoặc **Nhập sách → Chọn tệp**. Với một EPUB, Studio hiện tên và số chương đọc được. Kiểm tra ngôn ngữ gốc. Khi EPUB thiếu mã ngôn ngữ phù hợp, chọn đúng ngôn ngữ rồi đánh dấu xác nhận.
-2. Chọn **Tạo sách nói** để đọc nguyên tác trên CPU. Studio lọc bộ giọng đã cài theo ngôn ngữ gốc. Nếu chưa có bộ phù hợp, chọn **Cài bộ giọng…**. Kiểm tra lựa chọn được gợi ý và dung lượng trước khi bấm tải. Đóng cửa sổ cài để trở lại sách.
-3. Giữ **Tự chọn** hoặc bấm **Chọn giọng** để lấy danh sách rồi chọn **Giọng kể chuyện**. Bấm **Nghe thử đoạn đầu** để nghe giọng đọc một phần văn bản của chính bạn. Mở **Tùy chọn nâng cao** nếu cần nhập mã giọng, dùng SML hoặc bật stereo. Việc đổi giọng tại đây độc lập với phân vai trong Studio.
-4. Chọn **MP3 · Phổ biến** hoặc **M4B · Có mốc chương**, bấm **Tạo audio…** rồi chọn tên tệp mới ngoài thư viện. Khi hoàn tất, bấm **Phát tệp** để mở bằng ứng dụng mặc định của Windows hoặc **Mở thư mục kết quả**. Xuất tệp cần FFmpeg và FFprobe.
+1. Chọn một tệp hoặc thư mục và bấm **Mở sách**. Kiểm tra ngôn ngữ gốc. Nếu EPUB thiếu mã ngôn ngữ, chọn và xác nhận ngôn ngữ trước khi tiếp tục.
+2. Chọn **Tạo sách nói**. Khi làm với một cuốn, có thể đánh dấu **Lưu vào thư viện** để nhập nguồn sau khi xuất thành công. Bấm **Tiếp tục** để xem các bộ giọng trên máy. Nếu thiếu giọng, chọn **Cài bộ giọng…**. Kiểm tra dung lượng trước khi tải. Đóng cửa sổ cài để trở lại sách.
+3. Chọn **Đổi giọng** để xem giọng kể chuyện và **Nghe thử** để nghe đoạn đầu. **Tùy chọn nâng cao** cho phép nhập mã giọng, dùng SML hoặc bật stereo. Việc đổi giọng tại đây độc lập với phân vai trong Studio.
+4. Chọn **MP3 · Phổ biến** hoặc **M4B · Có mốc chương**. Dùng **Lưu thành…** để chọn đường dẫn trước hoặc chọn khi bấm tạo. Dùng tên tệp mới ngoài thư viện. Sau khi xuất, chọn **Nghe ngay** để mở tệp bằng ứng dụng mặc định hoặc chọn **Mở thư mục**. Xuất tệp cần FFmpeg và FFprobe.
 
 Trong **Nhập sách**, có thể chọn nhiều tệp bằng Ctrl hoặc Shift, hoặc dán văn bản tối đa 1 MiB. Khi nghe thử nhiều tệp, Studio dùng tệp đầu tiên. Với nhiều tệp, chọn thư mục đích. Studio dùng tên từng tệp nguồn và thay phần mở rộng. Nếu hai tên trùng nhau, Studio giữ tệp đã có và báo lỗi cho mục sau. Sau lỗi hoặc hủy, danh sách chỉ giữ các tệp chưa hoàn tất. Dùng **Mở thư mục kết quả** để xem các bản đã lưu.
 
-Chế độ trực tiếp tạo dự án tạm, giữ cache đoạn giọng và không thêm sách vào thư viện. Chọn **Thêm vào thư viện** nếu muốn lưu sách, phân vai hoặc đọc lại trong Studio. Cả hai chế độ đều chạy trên máy. Chỉ trang **Phân tích và dịch** mới có tùy chọn gửi sách đến API.
+Chế độ trực tiếp tạo dự án tạm, giữ cache đoạn giọng và chỉ nhập sách khi bạn chọn lưu. Chọn **Thêm vào thư viện** nếu muốn lưu sách, phân vai hoặc đọc lại trong Studio. Cả hai chế độ đều chạy trên máy. Chỉ trang **Phân tích và dịch** mới có tùy chọn gửi sách đến API.
 
 - **Chọn thư mục** lấy tối đa 1.000 tệp được hỗ trợ, theo thứ tự số trong tên. Studio bỏ qua thư mục con, liên kết, tệp ẩn, tệp hệ thống và tệp tạm Office. Mỗi tệp là một sách độc lập.
 - **ZIP và CBZ** được tính là một sách mỗi tệp. ZIP chứa các chương TXT, RTF, HTML, HTM, XHTML, FB2 hoặc chỉ chứa ảnh. CBZ chứa ảnh. Không trộn chương chữ và ảnh trong một ZIP. Giới hạn 1.000 mục, 32 MiB mỗi mục, 256 MiB cho tệp nén và tổng dữ liệu được đọc sau giải nén. Studio đọc trong bộ nhớ theo thứ tự 1, 2, 10 và giữ nguyên tệp nguồn.
@@ -258,7 +263,7 @@ Bật **Dùng thẻ SML** khi tổng hợp giọng. Ví dụ dưới đây chèn
 
 ## Sản xuất và giọng đọc
 
-Chọn bản đọc trong Reader rồi chọn một chương, một tập hoặc tất cả chương trong **Sản xuất**. Có thể xuất TXT, TXT song ngữ và 10 định dạng audio mono hoặc stereo. Stereo nhân cùng lời đọc ra hai kênh. M4B, M4A, MP4 và MOV có mốc chương. MP3, M4B, M4A, MP4 và FLAC có thể kèm bìa. Các lựa chọn còn lại là WAV, OGG, AAC và WebM. MP4, MOV và WebM chỉ có nội dung audio. Chọn tên mới bên ngoài thư viện. Khi có MP3 chương còn hiệu lực, chọn ghép lại để bỏ qua tổng hợp. Đối với audio mới, chọn bộ đọc, giọng mặc định, giọng riêng theo tên nhân vật, khoảng nghỉ và bìa. Tự gán cục bộ chỉ điền các vai còn trống trong chương. Lưu phân vai và mở khóa trước khi thay bản đã khóa.
+Chọn bản đọc trong Reader rồi chọn một chương, một tập hoặc tất cả chương trong **Studio**. Có thể xuất TXT, TXT song ngữ và 10 định dạng audio mono hoặc stereo. Stereo nhân cùng lời đọc ra hai kênh. M4B, M4A, MP4 và MOV có mốc chương. MP3, M4B, M4A, MP4 và FLAC có thể kèm bìa. Các lựa chọn còn lại là WAV, OGG, AAC và WebM. MP4, MOV và WebM chỉ có nội dung audio. Chọn tên mới bên ngoài thư viện. Khi có MP3 chương còn hiệu lực, chọn ghép lại để bỏ qua tổng hợp. Đối với audio mới, chọn bộ đọc, giọng mặc định, giọng riêng theo tên nhân vật, khoảng nghỉ và bìa. Tự gán cục bộ chỉ điền các vai còn trống trong chương. Lưu phân vai và mở khóa trước khi thay bản đã khóa.
 
 Nút **Đọc thử** bên cạnh câu mở Sản xuất với đoạn đó. Dùng **Nghe thử** để phát phần đầu có thể đọc. Đoạn WAV được kiểm tra trước khi tái sử dụng. Nếu tạm dừng, chờ bước hiện tại kết thúc. Sau khi hủy, chọn lại cùng đầu vào và cấu hình để dùng lại kết quả đã có. MP3 xuất mới từ một chương có chỉ mục phát riêng theo nội dung.
 

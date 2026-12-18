@@ -55,6 +55,11 @@ pub struct ExportOptions {
     pub pauses_ms: Vec<Vec<u32>>,
     /// Peak pooling over the complete PCM timeline; 1..=1_048_576 bins (default 1024).
     pub max_waveform_peaks: usize,
+    /// Playback speed multiplier applied during PCM normalization (0.5..=3.0, default 1.0).
+    pub speed: f32,
+    /// Optional lossy bitrate target in kbit/s (32..=320). `None` keeps container defaults.
+    pub bitrate_kbps: Option<u32>,
+    pub author: Option<String>,
 }
 impl Default for ExportOptions {
     fn default() -> Self {
@@ -64,6 +69,9 @@ impl Default for ExportOptions {
             silence_ms: vec![],
             pauses_ms: vec![],
             max_waveform_peaks: 1024,
+            speed: 1.0,
+            bitrate_kbps: None,
+            author: None,
         }
     }
 }
@@ -160,6 +168,11 @@ pub fn export_audio_with_options(
         !options.tools.command_timeout.is_zero(),
         "process timeout must be positive"
     );
+    let tempo = atempo_filter(options.speed)?;
+    ensure!(
+        options.bitrate_kbps.is_none_or(|b| (32..=320).contains(&b)),
+        "invalid audio bitrate"
+    );
     ensure!(
         options.pauses_ms.is_empty() || options.pauses_ms.len() == chapters.len(),
         "pause list must match chapters"
@@ -215,8 +228,8 @@ pub fn export_audio_with_options(
                 .unwrap_or("")
                 .to_ascii_lowercase();
             ensure!(
-                ext == "wav" || ext == "mp3",
-                "segment must be WAV or MP3: {}",
+                matches!(ext.as_str(), "wav" | "mp3" | "flac"),
+                "segment must be WAV, MP3 or FLAC: {}",
                 path.display()
             );
             if let Ok(existing) = fs::canonicalize(destination) {
@@ -260,9 +273,15 @@ pub fn export_audio_with_options(
         let mut tail = 0;
         for (si, (path, format)) in paths.iter().enumerate() {
             checkpoint(cancel)?;
-            decode(&options.tools, path, Some(format), &segment, cancel).with_context(|| {
-                format!("decode chapter {ci}, segment {si}: {}", path.display())
-            })?;
+            decode(
+                &options.tools,
+                path,
+                Some(format),
+                &segment,
+                tempo.as_deref(),
+                cancel,
+            )
+            .with_context(|| format!("decode chapter {ci}, segment {si}: {}", path.display()))?;
             let stats = pcm::scan(&segment, 0, cancel)?;
             ensure!(
                 stats.audible,
@@ -319,7 +338,10 @@ pub fn export_audio_with_options(
         "combined PCM length disagrees with cue timeline"
     );
     let metadata = folder.join("chapters.ffmeta");
-    fs::write(&metadata, ffmetadata(title, &chapter_cues))?;
+    fs::write(
+        &metadata,
+        ffmetadata(title, options.author.as_deref(), &chapter_cues),
+    )?;
     let artwork = cover
         .map(|path| prepare_cover(&options.tools, path, folder, cancel))
         .transpose()?;
@@ -359,7 +381,7 @@ pub fn export_audio_with_options(
         verify_chapters(&info, &chapter_cues)?;
     }
     let verified = folder.join("verified.pcm");
-    decode(&options.tools, staged.path(), None, &verified, cancel)
+    decode(&options.tools, staged.path(), None, &verified, None, cancel)
         .context("full output decode verification")?;
     let decoded = pcm::scan(&verified, 0, cancel)?;
     ensure!(
@@ -390,11 +412,34 @@ fn ffmpeg(tools: &AudioTools) -> Command {
     command
 }
 
+fn atempo_filter(speed: f32) -> Result<Option<String>> {
+    ensure!(
+        speed.is_finite() && (0.5..=3.0).contains(&speed),
+        "invalid playback speed"
+    );
+    if (speed - 1.0).abs() < 1e-4 {
+        return Ok(None);
+    }
+    let mut remaining = f64::from(speed);
+    let mut stages = Vec::new();
+    while remaining > 2.0 {
+        stages.push("atempo=2.0".to_owned());
+        remaining /= 2.0;
+    }
+    while remaining < 0.5 {
+        stages.push("atempo=0.5".to_owned());
+        remaining /= 0.5;
+    }
+    stages.push(format!("atempo={remaining:.6}"));
+    Ok(Some(stages.join(",")))
+}
+
 fn decode(
     tools: &AudioTools,
     source: &Path,
     format: Option<&str>,
     output: &Path,
+    audio_filter: Option<&str>,
     cancel: &AtomicBool,
 ) -> Result<()> {
     let mut command = ffmpeg(tools);
@@ -402,9 +447,11 @@ fn decode(
     if let Some(format) = format {
         command.args(["-f", format]);
     }
+    command.arg("-i").arg(source);
+    if let Some(filter) = audio_filter {
+        command.args(["-af", filter]);
+    }
     command
-        .arg("-i")
-        .arg(source)
         .args([
             "-map",
             "0:a:0",
@@ -437,12 +484,16 @@ fn escape_metadata(value: &str) -> String {
     escaped
 }
 
-fn ffmetadata(title: &str, chapters: &[ChapterCue]) -> String {
+fn ffmetadata(title: &str, author: Option<&str>, chapters: &[ChapterCue]) -> String {
     let mut text = format!(
         ";FFMETADATA1\ntitle={}\nalbum={}\ngenre=Audiobook\n",
         escape_metadata(title),
         escape_metadata(title)
     );
+    if let Some(author) = author.map(str::trim).filter(|s| !s.is_empty()) {
+        let escaped = escape_metadata(author);
+        text.push_str(&format!("artist={escaped}\nalbum_artist={escaped}\n"));
+    }
     for chapter in chapters {
         text.push_str(&format!(
             "[CHAPTER]\nTIMEBASE=1/{SAMPLE_RATE}\nSTART={}\nEND={}\ntitle={}\n",
@@ -582,13 +633,23 @@ fn encode(
     }
     match format.codec {
         "aac" => {
-            command.args(["-b:a", "96k"]);
+            let kbps = format!("{}k", options.bitrate_kbps.unwrap_or(96));
+            command.args(["-b:a", &kbps]);
         }
         "mp3" => {
-            command.args(["-b:a", "128k", "-id3v2_version", "3"]);
+            let kbps = format!("{}k", options.bitrate_kbps.unwrap_or(128));
+            command.args(["-b:a", &kbps, "-id3v2_version", "3"]);
         }
         "vorbis" => {
-            command.args(["-q:a", "4"]);
+            let quality = match options.bitrate_kbps {
+                None => "4",
+                Some(b) if b <= 64 => "2",
+                Some(b) if b <= 96 => "3",
+                Some(b) if b <= 128 => "4",
+                Some(b) if b <= 192 => "5",
+                Some(_) => "6",
+            };
+            command.args(["-q:a", quality]);
         }
         _ => {}
     }
@@ -805,7 +866,7 @@ impl AudioTools {
             .prefix(".reader-verify-")
             .tempdir_in(scratch_parent)?;
         let decoded = folder.path().join("decoded.pcm");
-        decode(self, &fs::canonicalize(path)?, None, &decoded, cancel)?;
+        decode(self, &fs::canonicalize(path)?, None, &decoded, None, cancel)?;
         let stats = pcm::scan(&decoded, 0, cancel)?;
         ensure!(stats.audible, "decoded audio is silent");
         let seconds = stats.frames as f64 / f64::from(SAMPLE_RATE);
@@ -837,7 +898,7 @@ impl AudioTools {
             .prefix(".reader-waveform-")
             .tempdir_in(scratch_parent)?;
         let decoded = folder.path().join("decoded.pcm");
-        decode(self, &fs::canonicalize(path)?, None, &decoded, cancel)?;
+        decode(self, &fs::canonicalize(path)?, None, &decoded, None, cancel)?;
         let stats = pcm::scan(&decoded, max_bins, cancel)?;
         Ok((stats.frames, stats.peaks))
     }

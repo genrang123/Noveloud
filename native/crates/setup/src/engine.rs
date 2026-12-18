@@ -302,13 +302,6 @@ impl Layout {
     }
 }
 
-pub fn layout(root: &str) -> Result<Layout> {
-    Previous::load()?.layout(
-        root,
-        &dirs::data_local_dir().context("Missing LocalAppData")?,
-    )
-}
-
 pub fn deployment(args: &[OsString], previous: &Previous, local: &Path) -> Result<Vec<OsString>> {
     ensure!(
         !matches!(previous.mode(), Mode::Downgrade | Mode::Invalid),
@@ -316,17 +309,59 @@ pub fn deployment(args: &[OsString], previous: &Previous, local: &Path) -> Resul
     );
     let mut result = Vec::new();
     let mut root = None;
+    let mut lang = None;
+    let mut has_inno_silent = false;
+    let mut has_quiet_alias = false;
+    let mut has_suppress = false;
+    let mut has_norestart = false;
     for arg in args {
         let s = arg.to_str().context("Invalid argument")?;
-        if s.split('=')
-            .next()
-            .is_some_and(|k| k.eq_ignore_ascii_case("/dir"))
-        {
+        let key = s.split('=').next().unwrap_or_default();
+        if key.eq_ignore_ascii_case("/dir") {
             ensure!(root.is_none(), "Duplicate directory");
             root = Some(s.split_once('=').context("Missing directory")?.1.to_owned());
+        } else if key.eq_ignore_ascii_case("/lang") {
+            ensure!(lang.is_none(), "Duplicate language");
+            let value = s
+                .split_once('=')
+                .context("Missing language")?
+                .1
+                .to_ascii_lowercase();
+            ensure!(
+                super::CODES.contains(&value.as_str()),
+                "Unsupported language"
+            );
+            lang = Some(value);
+        } else if key.eq_ignore_ascii_case("/quiet")
+            || key.eq_ignore_ascii_case("/q")
+            || key.eq_ignore_ascii_case("--quiet")
+        {
+            has_quiet_alias = true;
         } else {
+            if key.eq_ignore_ascii_case("/silent") || key.eq_ignore_ascii_case("/verysilent") {
+                has_inno_silent = true;
+            } else if key.eq_ignore_ascii_case("/suppressmsgboxes") {
+                has_suppress = true;
+            } else if key.eq_ignore_ascii_case("/norestart") {
+                has_norestart = true;
+            }
             result.push(arg.clone());
         }
+    }
+    if has_quiet_alias {
+        if !has_inno_silent {
+            result.push("/VERYSILENT".into());
+        }
+        if !has_suppress {
+            result.push("/SUPPRESSMSGBOXES".into());
+        }
+        if !has_norestart {
+            result.push("/NORESTART".into());
+        }
+    }
+    if let Some(code) = lang {
+        result.push(if code == "vi" { "/LANG=vi" } else { "/LANG=en" }.into());
+        result.push(format!("/STORYLANG={code}").into());
     }
     let root = root.unwrap_or_else(|| previous.initial(local));
     result.extend(previous.layout(&root, local)?.arguments());
@@ -386,12 +421,11 @@ pub fn valid_data(app: &str, data: &str) -> bool {
     std::fs::read_dir(path).is_ok_and(|mut files| files.next().is_none())
 }
 
-pub fn interactive(layout: &Layout, lang: &str, desktop: bool, mask: u8) -> Result<Vec<OsString>> {
+pub fn interactive(layout: &Layout, lang: &str, desktop: bool) -> Result<Vec<OsString>> {
     ensure!(
         super::CODES.contains(&lang)
             && valid_folder(&layout.app)
-            && valid_data(&layout.app, &layout.data)
-            && mask <= 31,
+            && valid_data(&layout.app, &layout.data),
         "Invalid selection"
     );
     let [dir, data] = layout.arguments();
@@ -409,16 +443,20 @@ pub fn interactive(layout: &Layout, lang: &str, desktop: bool, mask: u8) -> Resu
             "/TASKS=!desktopicon"
         }
         .into(),
-        format!("/STORYTTS={mask}").into(),
+        "/STORYTTS=0".into(),
     ])
 }
 
 pub fn unattended(args: &[OsString]) -> Result<bool> {
-    let silent = args
-        .iter()
-        .any(|s| s.eq_ignore_ascii_case("/SILENT") || s.eq_ignore_ascii_case("/VERYSILENT"));
+    let silent = args.iter().any(|s| {
+        s.eq_ignore_ascii_case("/SILENT")
+            || s.eq_ignore_ascii_case("/VERYSILENT")
+            || s.eq_ignore_ascii_case("/QUIET")
+            || s.eq_ignore_ascii_case("/Q")
+            || s.eq_ignore_ascii_case("--quiet")
+    });
     if silent {
-        // The UI's private selection switch is never accepted from a deployment.
+        // The UI's private switches are never accepted from a deployment.
         for arg in args {
             let s = arg.to_str().context("Invalid switch")?.to_ascii_lowercase();
             let key = s.split('=').next().unwrap_or_default();
@@ -427,6 +465,9 @@ pub fn unattended(args: &[OsString]) -> Result<bool> {
                     key,
                     "/silent"
                         | "/verysilent"
+                        | "/quiet"
+                        | "/q"
+                        | "--quiet"
                         | "/suppressmsgboxes"
                         | "/norestart"
                         | "/restartexitcode"
@@ -481,9 +522,9 @@ pub fn launch(folder: &str, models: bool) -> Result<()> {
 }
 
 // Resolve only the registered Inno journal for this installation. Never execute
-// command text or flags from the registry. The wizard asks for confirmation.
+// command text or flags from the registry.
 #[cfg(windows)]
-pub fn uninstall(app: &str) -> Result<()> {
+fn registered_uninstaller(app: &str) -> Result<(std::path::PathBuf, String, bool)> {
     let command = data_location::registry_string(REGISTRATION, "UninstallString")?
         .context("No registered uninstaller")?;
     let path = if let Some(rest) = command.strip_prefix('"') {
@@ -501,16 +542,46 @@ pub fn uninstall(app: &str) -> Result<()> {
         "Wrong installation"
     );
     reader_runtime::paths::ensure_safe_root_ancestors(exe)?;
+    reader_runtime::paths::check_no_reparse_point(exe)?;
     reader_runtime::paths::check_no_reparse_point(&exe.with_extension("dat"))?;
-    super::removal::reopen(
-        &maintenance,
-        exe.file_name()
-            .and_then(|n| n.to_str())
-            .context("Invalid name")?,
-        parent != maintenance,
-        None,
-    )?;
+    let name = exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("Invalid name")?
+        .to_owned();
+    let number = name
+        .strip_prefix("unins")
+        .and_then(|n| n.strip_suffix(".exe"));
+    ensure!(
+        number.is_some_and(|n| n.len() == 3 && n.bytes().all(|b| b.is_ascii_digit())),
+        "Invalid uninstaller"
+    );
+    ensure!(exe.with_extension("dat").is_file(), "Missing uninstall log");
+    let legacy = parent != maintenance;
+    Ok((maintenance, name, legacy))
+}
+
+#[cfg(windows)]
+pub fn uninstall(app: &str) -> Result<()> {
+    let (maintenance, name, legacy) = registered_uninstaller(app)?;
+    super::removal::reopen(&maintenance, &name, legacy, None)?;
     Ok(())
+}
+
+#[cfg(windows)]
+pub fn uninstall_keep_data(app: &str) -> Result<i32> {
+    let (maintenance, name, legacy) = registered_uninstaller(app)?;
+    let base = if legacy {
+        maintenance.parent().context("Missing app directory")?
+    } else {
+        maintenance.as_path()
+    };
+    let exe = base.join(&name);
+    let status = Command::new(exe)
+        .args(["/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES"])
+        .current_dir(std::env::temp_dir())
+        .status()?;
+    status.code().context("Uninstall stopped")
 }
 
 // Read only complete, bounded JSON lines. The worker appends while we read.

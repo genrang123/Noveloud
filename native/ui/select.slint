@@ -11,10 +11,12 @@ export component ComboBox inherits FocusScope {
     in property <string> placeholder;
     in property <bool> controlled;
     in property <string> short-label;
+    in property <bool> dark;
     callback selected(string);
     callback picked(int);
     min-width: short-label == "" ? 80px : 44px; preferred-width: short-label == "" ? 168px : 44px; horizontal-stretch: 1;
-    height: 39px;
+    preferred-height: 44px;
+    min-height: 30px;
     private property <bool> available: self.enabled && model.length > 0;
     private property <bool> expanded;
     private property <bool> searchable: model.length > 8;
@@ -65,18 +67,19 @@ export component ComboBox inherits FocusScope {
     spring := Spring { target: hit.pressed ? 0.8 : 1; }
     Rectangle {
         x: 0; y: hit.pressed ? 2px : 0px;
-        width: root.width - 3px; height: root.height - 4px;
-        drop-shadow-color: root.expanded || hit.has-hover ? Sk.soft : #ded9fa;
-        drop-shadow-offset-x: hit.pressed ? 1px : 3px;
-        drop-shadow-offset-y: hit.pressed ? 1px : 3px;
-        border-color: root.has-focus || root.expanded ? Sk.violet : Sk.line;
+        width: root.width; height: root.height;
+        border-color: root.dark ? (root.has-focus ? Sk.soft : transparent) : root.has-focus || root.expanded ? Sk.violet : Sk.border;
         border-radius: 8px; border-width: root.has-focus || root.expanded ? 2px : 1px;
-        background: root.expanded ? #f5f3ff : hit.has-hover ? Sk.paper : white;
-        Text { text: root.short-label != "" ? root.short-label : root.value; color: Sk.ink; font-size: 13.5px; font-weight: 600;
-            horizontal-alignment: root.short-label == "" ? left : center;
+        background: root.dark ? (hit.has-hover ? #393350 : transparent) : root.expanded ? #f5f3ff : hit.has-hover ? Sk.paper : white;
+        Text { text: root.short-label != "" ? root.short-label : root.value; color: root.dark ? white : Sk.ink; font-size: 14px; font-weight: 600;
+            horizontal-alignment: root.short-label == "" ? (root.dark ? right : left) : center;
             x: root.short-label == "" ? 11px : 0px; width: root.short-label == "" ? max(0px, parent.width - 40px) : parent.width; vertical-alignment: center; overflow: elide; }
-        if root.short-label == "": Path { x: parent.width - 25px; width: 13px; height: 9px * spring.value; y: (parent.height - self.height) / 2;
-            viewbox-width: 14; viewbox-height: 9; commands: root.expanded ? "M1 7 L7 1 L13 7" : "M1 1 L7 7 L13 1"; stroke: Sk.muted; stroke-width: 2px; }
+        if root.short-label == "": Image {
+            x: parent.width - 28px; width: 17px; height: 17px; y: (parent.height - self.height) / 2;
+            source: @image-url("chevron-down.svg"); colorize: root.dark ? #fff2d5 : #58557a;
+            transform-rotation: root.expanded ? 180deg : 0deg;
+            transform-scale: spring.value;
+        }
     }
     hit := TouchArea { enabled: root.available; mouse-cursor: pointer; clicked => { root.open(); } }
     popup := PopupWindow {

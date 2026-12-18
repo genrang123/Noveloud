@@ -1,0 +1,48 @@
+import { Locale } from "locale.slint";
+import { ComboBox } from "controls.slint";
+import { Action } from "action.slint";
+import { ListView } from "std-widgets.slint";
+export struct CastMember { role:string, description:string, selected:int, near:bool, locked:bool, lead:bool, }
+component Label inherits Text { font-size:15px; color:#514a69; overflow:elide; min-width:0px; vertical-alignment:center; }
+export component Ensemble inherits FocusScope {
+    in property <[CastMember]> roles;
+    in property <[string]> voices;
+    in property <bool> busy;
+    in property <int> missing;
+    in property <string> title;
+    callback operation(string);
+    private property <bool> narrow:root.width<900px;
+    private property <length> gutter:clamp((root.width - 1050px) / 2, 20px, 120px);
+    Rectangle { background:#faf9fd; }
+    VerticalLayout { padding-left:root.gutter; padding-right:root.gutter; spacing:12px;
+        HorizontalLayout { height: root.height<530px ? 66px : 94px; spacing:14px;
+            Label { text:Locale.t("Review cast","Xem phân vai"); font-weight:800; font-size:27px; color:#211b3b; }
+            Label { text:root.title; horizontal-stretch:1; }
+            Action { label:Locale.t("Add voices","Bổ sung giọng"); enabled:!root.busy; clicked=>{root.operation("cast-add");} }
+        }
+        ListView { for row[i] in root.roles: Rectangle {
+            height:root.narrow ? 134px : 96px; background:white;
+            Rectangle {height:1px;y:parent.height - 1px;background:#dedbe9;}
+            VerticalLayout { x:14px; y:12px; height:54px; width:parent.width - (root.narrow ? 188px : 570px);
+                Label { font-size:17px;font-weight:700;color:#211b3b;text:row.role; }
+                Label { text:row.description; font-size:13px; }
+            }
+            Label { y:root.narrow?17px:25px; x:parent.width - (root.narrow?166px:545px); width:146px; height:36px;
+                text:row.selected<0 ? "!  "+Locale.t("Missing voices","Giọng còn thiếu") : row.near ? "≈  "+Locale.t("Close match","Gần phù hợp") : "✓  "+Locale.t("Match","Phù hợp");
+                color:row.selected<0 ? #ad243a : row.near ? #86510d : #146647; font-weight:700;
+            }
+            HorizontalLayout {x:root.narrow?14px:parent.width - 392px; y:root.narrow?74px:24px; width:root.narrow?parent.width - 28px:378px; height:44px; spacing:10px;
+                ComboBox {model:root.voices;current-index:row.selected;enabled:!root.busy;horizontal-stretch:1;
+                    picked(k)=>{root.operation("cast-pick:"+i+":"+k);}
+                }
+                Action {enabled:!root.busy && row.selected>=0; label:Locale.t("Preview","Nghe thử");clicked=>{root.operation("cast-listen:"+i);}}
+            }
+        } }
+        HorizontalLayout { height:68px; padding-bottom:16px; spacing:12px;
+            Action {label:Locale.t("Back","Quay lại");enabled:!root.busy;clicked=>{root.operation("cast-back");}}
+            Rectangle {horizontal-stretch:1;}
+            Action {label:Locale.t("Review cast","Xem phân vai");enabled:!root.busy;clicked=>{root.operation("cast-match");}}
+            Action {label:Locale.t("Create Audio","Tạo Audio");primary:true;enabled:!root.busy && root.missing==0;clicked=>{root.operation("cast-create");}}
+        }
+    }
+}

@@ -16,27 +16,41 @@ export struct TtsChoice {
 export component ModelRow inherits Rectangle {
     in property <TtsChoice> item;
     in property <bool> busy;
+    in property <bool> divider;
     callback toggle();
-    height: 59px;
-    border-width: 1px; border-radius: 10px;
-    drop-shadow-color: item.selected ? Sk.soft : transparent; drop-shadow-blur: 0px;
-    drop-shadow-offset-x: 3px; drop-shadow-offset-y: 4px;
-    border-color: item.selected ? Sk.line : item.repair ? #e7c5a1 : #e6e3f4;
-    background: item.selected ? Sk.paper : item.repair ? #fffaf3 : white;
-    HorizontalLayout {
-        padding-left: 12px; padding-right: 14px; padding-top: 3px; padding-bottom: 4px; spacing: 10px;
-        VerticalLayout {
-            width: 184px; alignment: center;
-            CheckBox {
-                controlled: true; text: item.title;
-                enabled: !root.busy && !item.installed;
-                checked: item.selected || item.installed;
-                toggled => { root.toggle(); }
+    min-height: 50px;
+    VerticalLayout {
+        Rectangle {
+            vertical-stretch: 1;
+            border-radius: 6px;
+            background: item.selected ? #f5f2ff : item.repair ? #fff7ed : transparent;
+            HorizontalLayout {
+                padding-left: 8px; padding-right: 8px; padding-top: 3px; padding-bottom: 4px; spacing: 10px;
+                VerticalLayout {
+                    horizontal-stretch: 1; min-width: 0px; alignment: center;
+                    CheckBox {
+                        min-height: 24px; preferred-height: 26px;
+                        controlled: true; text: item.title;
+                        enabled: !root.busy && !item.installed;
+                        checked: item.selected || item.installed;
+                        toggled => { root.toggle(); }
+                    }
+                    HorizontalLayout {
+                        padding-left: 27px;
+                        Text {
+                            text: item.languages; font-size: 12.5px; font-weight: 600;
+                            color: Sk.muted; overflow: elide; min-width: 0px; horizontal-stretch: 1;
+                        }
+                    }
+                }
+                Info { subject: item.title; heading: item.title; preview: item.preview; detail: item.detail; }
+                Text {
+                    min-width: 0px; wrap: word-wrap; text: item.badge;
+                    color: item.installed ? #216b50 : item.repair ? #934c1b : Sk.ink;
+                    font-weight: 800; font-size: 14px; vertical-alignment: center; horizontal-alignment: right;
+                }
             }
-            Text { text: item.languages; font-size: 12px; color: #53516c; overflow: elide; }
         }
-        Info { subject: item.title; heading: item.title; preview: item.preview; detail: item.detail; }
-        Rectangle { horizontal-stretch: 1; }
-        Text { min-width: 0px; wrap: word-wrap; text: item.badge; color: item.installed ? #216b50 : item.repair ? #9a3412 : #30235e; font-weight: 600; font-size: 13px; vertical-alignment: center; }
+        if root.divider: Rectangle { height: 1px; background: #dedbe9; }
     }
 }

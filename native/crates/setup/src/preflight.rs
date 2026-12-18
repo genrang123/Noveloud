@@ -17,7 +17,6 @@ impl Scan {
 
     pub fn begin(&self, ui: &Setup, data: &str) {
         self.cancel();
-        let changed = ui.get_data_path() != data;
         ui.set_data_path(data.into());
         ui.set_installed_models("0".into());
         ui.set_voice_count(0);
@@ -25,10 +24,6 @@ impl Scan {
         ui.set_checking(false);
         let data = std::path::PathBuf::from(data);
         let root = data_location::managed(&data);
-        if changed || root.exists() {
-            ui.set_choices(ModelRc::default());
-        }
-        choices(ui);
         if !data_location::marked(&data) {
             return;
         }
@@ -86,9 +81,10 @@ fn voice_count(data: &Path, stop: &AtomicBool) -> i32 {
         .count() as i32
 }
 
-use inventory::InstallHealth::{self, NeedsRepair, Ready};
+use inventory::InstallHealth::{self, Ready};
 use reader_runtime::{DeviceKind, EngineId, ManifestBundle, paths, sha256_file_cancellable};
 
+#[allow(dead_code)]
 pub struct Estimate {
     pub health: InstallHealth,
     pub mb: i32,
@@ -160,44 +156,20 @@ fn inspect(root: &Path, stop: &AtomicBool) -> Result<Vec<Estimate>> {
 }
 
 pub fn apply(ui: &Setup, estimates: &[Estimate]) {
-    let mut shared = 0;
-    let mut installed = Vec::new();
-    let mut costs = Vec::new();
-    let rows = ui.get_choices();
-    let lang = code(ui);
-    for (i, &Estimate { health, mb, tools }) in estimates.iter().enumerate() {
-        let ready = health == Ready;
-        let repair = health == NeedsRepair;
-        let Some(mut row) = rows.row_data(i) else {
-            continue;
-        };
-        if tools {
-            shared |= 1 << i;
-        }
-        costs.push(mb);
-        row.installed = ready;
-        row.selected &= !ready;
-        row.repair = repair;
-        let amount = size(mb, lang);
-        row.badge = if ready {
-            installed.push(MODELS[i].title);
-            format!("{} · 0 MB", text(lang, "ready_model"))
-        } else if repair {
-            format!("{} · {amount}", text(lang, "repair_model"))
-        } else {
-            amount
-        }
-        .into();
-        rows.set_row_data(i, row);
-    }
+    let installed = estimates
+        .iter()
+        .enumerate()
+        .filter_map(|(i, estimate)| {
+            (estimate.health == Ready)
+                .then(|| MODELS.get(i).map(|model| model.title))
+                .flatten()
+        })
+        .collect::<Vec<_>>();
     ui.set_installed_models(if installed.is_empty() {
         "0".into()
     } else {
         installed.join(", ").into()
     });
-    ui.set_tools_mask(shared);
-    ui.set_costs(ModelRc::new(VecModel::from(costs)));
-    update(ui);
 }
 
 #[cfg(test)]

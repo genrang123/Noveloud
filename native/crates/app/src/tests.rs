@@ -11,23 +11,72 @@ use std::time::Instant;
 #[path = "../../../test-support/fixture.rs"]
 mod fixture;
 
-// Walk actual accessible items. ElementHandle queries require Slint debug metadata,
-// which is deliberately absent from the packaged release.
+// Walk actual accessible items, including any open PopupWindow overlays first.
+// ElementHandle queries require Slint debug metadata, which is absent from release builds.
+// The same label may appear in navigation and the action bar.
+fn bottom_button(window: &slint::Window, label: &str) -> i_slint_core::item_tree::ItemRc {
+    button_nearest(window, label, f32::MAX)
+}
+fn button_nearest(window: &slint::Window, label: &str, y: f32) -> i_slint_core::item_tree::ItemRc {
+    use i_slint_core::{
+        accessibility::AccessibleStringProperty, item_tree::ItemRc, items::AccessibleRole,
+        window::WindowInner,
+    };
+    let mut actions = Vec::new();
+    let _ = ItemRc::new_root(WindowInner::from_pub(window).component()).visit_descendants(|item| {
+        if item.is_visible()
+            && item.accessible_role() == AccessibleRole::Button
+            && item
+                .accessible_string_property(AccessibleStringProperty::Label)
+                .as_deref()
+                == Some(label)
+        {
+            actions.push(item.clone());
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    actions
+        .into_iter()
+        .min_by(|a, b| {
+            let distance = |item: &ItemRc| {
+                let value = item.map_to_window(item.geometry().center()).y;
+                if y == f32::MAX {
+                    -value
+                } else {
+                    (value - y).abs()
+                }
+            };
+            distance(a).total_cmp(&distance(b))
+        })
+        .expect("Action bar button")
+}
 pub(super) fn info_button(window: &slint::Window, label: &str) -> i_slint_core::item_tree::ItemRc {
     accessible_item(window, label, None)
 }
 
-pub(super) fn accessible_item(
+pub(super) fn has_accessible_item(window: &slint::Window, label: &str) -> bool {
+    find_accessible_item(window, label, None).is_some()
+}
+
+fn find_accessible_item(
     window: &slint::Window,
     label: &str,
     role: Option<i_slint_core::items::AccessibleRole>,
-) -> i_slint_core::item_tree::ItemRc {
+) -> Option<i_slint_core::item_tree::ItemRc> {
     use i_slint_core::{
         accessibility::AccessibleStringProperty, item_tree::ItemRc, window::WindowInner,
     };
     use std::ops::ControlFlow;
-    ItemRc::new_root(WindowInner::from_pub(window).component())
-        .visit_descendants(|item| {
+    let inner = WindowInner::from_pub(window);
+    let trees: Vec<_> = inner
+        .active_popups()
+        .iter()
+        .rev()
+        .map(|popup| popup.component.clone())
+        .chain(std::iter::once(inner.component()))
+        .collect();
+    for tree in trees {
+        let found = ItemRc::new_root(tree).visit_descendants(|item| {
             if item.is_visible()
                 && role.is_none_or(|r| item.accessible_role() == r)
                 && item
@@ -39,11 +88,36 @@ pub(super) fn accessible_item(
             } else {
                 ControlFlow::Continue(())
             }
-        })
+        });
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+pub(super) fn accessible_item(
+    window: &slint::Window,
+    label: &str,
+    role: Option<i_slint_core::items::AccessibleRole>,
+) -> i_slint_core::item_tree::ItemRc {
+    find_accessible_item(window, label, role)
         .unwrap_or_else(|| panic!("Missing accessible control {label}"))
 }
 
-fn press(ui: &Studio, text: impl Into<SharedString>) {
+pub(super) fn pointer_click(
+    window: &slint::Window,
+    item: &i_slint_core::item_tree::ItemRc,
+    button: slint::platform::PointerEventButton,
+) {
+    let center = item.map_to_window(item.geometry().center());
+    let position = slint::LogicalPosition::new(center.x, center.y);
+    window.dispatch_event(WindowEvent::PointerMoved { position });
+    window.dispatch_event(WindowEvent::PointerPressed { position, button });
+    window.dispatch_event(WindowEvent::PointerReleased { position, button });
+}
+
+pub(super) fn press(ui: &Studio, text: impl Into<SharedString>) {
     let text = text.into();
     ui.window()
         .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
@@ -51,13 +125,23 @@ fn press(ui: &Studio, text: impl Into<SharedString>) {
         .dispatch_event(WindowEvent::KeyReleased { text });
 }
 
-fn ctrl(ui: &Studio, text: impl Into<SharedString>) {
+pub(super) fn ctrl(ui: &Studio, text: impl Into<SharedString>) {
     ui.window().dispatch_event(WindowEvent::KeyPressed {
         text: Key::Control.into(),
     });
     press(ui, text);
     ui.window().dispatch_event(WindowEvent::KeyReleased {
         text: Key::Control.into(),
+    });
+}
+
+pub(super) fn shift_f10(ui: &Studio) {
+    ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Shift.into(),
+    });
+    press(ui, Key::F10);
+    ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Shift.into(),
     });
 }
 
@@ -118,6 +202,58 @@ fn copy_paragraphs_and_compose_text_in_an_isolated_clipboard() {
     ui.invoke_finish_edit();
     assert_eq!(ui.get_full_translation(), expected);
     ui.hide().unwrap();
+}
+
+#[test]
+fn drop_book_choose_read_and_reopen() -> Result<()> {
+    let ui = software_studio()?;
+    let temp = tempfile::tempdir()?;
+    let source = if let Some(path) = std::env::var_os("READER_EPUB_FIXTURE") {
+        PathBuf::from(path)
+    } else {
+        let path = temp.path().join("Ngọn đèn.txt");
+        std::fs::write(&path, "Trời đã tối. Ngọn đèn trên bờ đã sáng.")?;
+        path
+    };
+    let original = std::fs::read(&source)?;
+    let root = temp.path().join("workspace");
+    let (_timer, events) = connect_events(&ui, None, None, root.clone());
+    ui.set_engines(Default::default());
+    ui.invoke_studio_page(7);
+    ui.set_en(true);
+    ui.window().set_size(slint::LogicalSize::new(960., 815.));
+    ui.show()?;
+    let wait = |ready: &dyn Fn() -> bool| {
+        let started = Instant::now();
+        loop {
+            ui.invoke_dispatch();
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+            if ready() && !ui.get_busy() {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(90) && !ui.get_failed(),
+                "{}",
+                ui.get_progress_text()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    events.send(Event::Dropped(vec![source.clone()]));
+    wait(&|| !ui.get_import_path().is_empty());
+    assert_eq!((ui.get_panel(), ui.get_import_step()), (1, 2));
+    assert!(!root.join("Books").exists());
+    if !ui.get_language_detected() && !ui.get_import_title().is_empty() {
+        assert!(has_accessible_item(ui.window(), "Book language"));
+    }
+    info_button(ui.window(), "Review content")
+        .accessible_action(&i_slint_core::accessibility::AccessibilityAction::Default);
+    wait(&|| ui.get_panel() == 0 && ui.get_rows().row_count() > 0);
+    assert_eq!(library(&root.join("Books"))?.books.len(), 1);
+    assert!(std::fs::read(source)? == original);
+    assert!(!root.join("ai-trial").exists());
+    ui.hide()?;
+    Ok(())
 }
 
 #[test]
@@ -222,9 +358,13 @@ fn sakuga_select_search_cancel_and_commit() -> Result<()> {
     ui.set_source_index(1);
     ui.invoke_studio_page(1);
     ui.show()?;
+    ui.set_import_names(model(vec!["Example.txt".into()]));
+    ui.set_import_path("Example.txt".into());
+    ui.set_language_detected(false);
+    ui.set_import_step(1);
     tick();
     snapshot(&ui, "select-before");
-    click_control(window, "Source language");
+    click_control(window, "Book language");
     tick();
     assert_eq!(popups(), 1);
     snapshot(&ui, "select-open");
@@ -246,7 +386,7 @@ fn sakuga_select_search_cancel_and_commit() -> Result<()> {
     tick();
     assert_eq!(ui.get_source_index(), 10);
     assert_eq!(popups(), 0);
-    click_control(window, "Source language");
+    click_control(window, "Book language");
     tick();
     snapshot(&ui, "select-last");
     press(&ui, "not in list");
@@ -255,20 +395,25 @@ fn sakuga_select_search_cancel_and_commit() -> Result<()> {
     assert_eq!(ui.get_source_index(), 10);
     assert_eq!(popups(), 1);
     press(&ui, Key::Escape);
+    quick::bind(&ui);
+    ui.set_engines(model(vec!["vieneu".into()]));
+    ui.set_source_index(0);
     ui.set_quick_audio(true);
+    ui.set_import_step(2);
+    window.set_size(slint::LogicalSize::new(1080., 1120.));
     tick();
     info_button(window, "Advanced options")
         .accessible_action(&i_slint_core::accessibility::AccessibilityAction::Default);
     tick();
-    click_control(window, "Output");
+    click_control(window, "Output format");
     tick();
     press(&ui, "FLAC");
     tick();
     press(&ui, Key::Return);
-    assert_eq!(ui.get_quick_format(), 3);
+    assert_eq!(ui.get_quick_format(), 4);
     ui.set_busy(true);
     tick();
-    click_control(window, "Output");
+    click_control(window, "Output format");
     assert_eq!(popups(), 0);
     ui.hide()?;
     Ok(())
@@ -492,6 +637,7 @@ fn sakuga_select_speaker_updates_only_the_active_draft() -> Result<()> {
         },
         Passage {
             speaker: "Nora".into(),
+            role_key: "Nora".into(),
             source: "Light the beacon tonight.".into(),
             ..Default::default()
         },
@@ -500,11 +646,11 @@ fn sakuga_select_speaker_updates_only_the_active_draft() -> Result<()> {
     ui.set_voices(model(vec!["en-us".into(), "en-gb".into(), "en-sc".into()]));
     ui.set_casting("Oliver = en-gb\nNarrator = en-us".into());
     ui.show()?;
-    ui.invoke_navigate(4);
+    ui.invoke_studio_page(2);
     window.set_size(slint::LogicalSize::new(1000., 1320.));
     tick();
     snapshot(&ui, "cast-table");
-    ui.invoke_navigate(2);
+    ui.invoke_studio_page(0);
     window.set_size(slint::LogicalSize::new(1370., 800.));
     tick();
     click_control(window, "Voice · Nora");
@@ -536,7 +682,12 @@ fn sakuga_select_speaker_updates_only_the_active_draft() -> Result<()> {
         ui.get_casting(),
         "Oliver = en-gb\nNarrator = en-us\nNora = en-sc"
     );
-    click_control(window, "Voice · Nora");
+    // The per-passage selector must keep addressing the original cast after a rename.
+    let mut row = ui.get_rows().row_data(1).unwrap();
+    row.speaker = "Nora Green".into();
+    ui.get_rows().set_row_data(1, row);
+    tick();
+    click_control(window, "Voice · Nora Green");
     tick();
     press(&ui, Key::Home);
     press(&ui, Key::Return);
@@ -570,13 +721,18 @@ fn interface_language_picker_switches_all_setup_locales_and_restores_selection()
     let dir = tempfile::tempdir()?;
     let _reader = connect_workspace(&ui, None, None, dir.path().to_owned());
     let window = ui.window();
-    window.set_size(slint::LogicalSize::new(740., 790.));
-    ui.invoke_studio_page(7);
+    window.set_size(slint::LogicalSize::new(960., 790.));
+    ui.invoke_navigate(5);
     ui.show()?;
     let tick = || i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
     tick();
     let locale = ui.global::<Locale>();
-    let editions = (ui.get_source_index(), ui.get_target_index());
+    let editions = (
+        ui.get_source_index(),
+        ui.get_target_index(),
+        ui.get_default_source(),
+        ui.get_default_target(),
+    );
     assert_eq!(locale.get_names().row_count(), setup_locale::CODES.len());
     for (index, &code) in setup_locale::CODES.iter().enumerate() {
         let label = tr(&ui, "Ngôn ngữ giao diện", "Interface language");
@@ -597,31 +753,46 @@ fn interface_language_picker_switches_all_setup_locales_and_restores_selection()
             locale.get_names().row_data(index).unwrap(),
             setup_locale::text(code, "name")
         );
-        assert_eq!(editions, (ui.get_source_index(), ui.get_target_index()));
-        let sample = tr(&ui, "Mở sách mẫu", "Open the sample book");
-        assert!(code == "en" || sample != "Open the sample book", "{code}");
-        info_button(window, &sample);
+        assert_eq!(
+            editions,
+            (
+                ui.get_source_index(),
+                ui.get_target_index(),
+                ui.get_default_source(),
+                ui.get_default_target(),
+            )
+        );
+        let sample = tr(&ui, "Thử sách mẫu", "Try sample book");
+        assert!(!has_accessible_item(window, &sample), "{code}");
+        let create_tab = tr(&ui, "Tạo Audio", "Create Audio");
+        let translate_tab = tr(&ui, "Dịch truyện", "Translate");
+        let library_tab = tr(&ui, "Thư viện", "Library");
+        let save_prefs = tr(&ui, "Lưu thay đổi", "Save preferences");
+        assert!(code == "en" || translate_tab != "Translate", "{code}");
+        info_button(window, &create_tab);
+        info_button(window, &translate_tab);
+        info_button(window, &library_tab);
+        info_button(window, &save_prefs);
         assert_eq!(
             ui.get_message(),
             tr(&ui, "Chưa mở thư viện", "No library open")
         );
-        snapshot(&ui, &format!("welcome-{code}"));
         if matches!(code, "de" | "ja" | "th" | "fr") {
-            ui.invoke_studio_page(3);
-            tick();
             snapshot(&ui, &format!("settings-{code}"));
-            ui.invoke_studio_page(7);
-            tick();
         }
+        ui.invoke_navigate(0);
+        tick();
+        snapshot(&ui, &format!("welcome-{code}"));
+        ui.invoke_navigate(5);
+        tick();
     }
-    ui.invoke_studio_page(3);
     ui.global::<Locale>().invoke_choose(1);
     ui.set_library_path("D:/Noveloud/Data/Books".into());
     tick();
     snapshot(&ui, "settings-example");
     ui.global::<Locale>().invoke_choose(13);
     tick();
-    ui.invoke_operation("preferences".into());
+    ui.invoke_operation("save-settings".into());
     ui.invoke_dispatch();
     assert_eq!(studio::interface_language(dir.path()), "id");
     let next = Studio::new()?;
@@ -635,6 +806,7 @@ fn interface_language_picker_switches_all_setup_locales_and_restores_selection()
         std::fs::write(&path, serde_json::to_vec(&old)?)?;
         assert_eq!(studio::interface_language(dir.path()), expected);
     }
+    ui.hide()?;
     Ok(())
 }
 
@@ -645,23 +817,27 @@ fn first_launch_creates_an_offline_book_and_remembers_language() -> Result<()> {
     let _reader = connect_workspace(&ui, None, None, root.path().to_owned());
     ui.window().set_size(slint::LogicalSize::new(960., 720.));
     ui.invoke_studio_page(7);
+    assert_eq!(ui.get_panel(), 1);
     ui.set_en(false);
     ui.show()?;
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(20));
+    assert!(!has_accessible_item(ui.window(), "Thử sách mẫu"));
     snapshot(&ui, "welcome-vi");
     ui.set_en(true);
     i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(20));
+    assert!(!has_accessible_item(ui.window(), "Try sample book"));
     snapshot(&ui, "welcome-en");
-    let item = info_button(ui.window(), "Open the sample book");
-    let point = item.map_to_window(item.geometry().center());
-    let position = slint::LogicalPosition::new(point.x, point.y);
-    let button = slint::platform::PointerEventButton::Left;
-    ui.window()
-        .dispatch_event(WindowEvent::PointerMoved { position });
-    ui.window()
-        .dispatch_event(WindowEvent::PointerPressed { position, button });
-    ui.window()
-        .dispatch_event(WindowEvent::PointerReleased { position, button });
+    ui.invoke_navigate(2);
+    assert_eq!(ui.get_panel(), 4);
+    let brand = info_button(ui.window(), "Noveloud");
+    pointer_click(
+        ui.window(),
+        &brand,
+        slint::platform::PointerEventButton::Left,
+    );
+    assert_eq!(ui.get_panel(), 1);
+    ui.invoke_operation("preferences".into());
+    ui.invoke_operation("sample".into());
     let started = Instant::now();
     while ui.get_rows().row_count() == 0 {
         ui.invoke_dispatch();
@@ -678,6 +854,109 @@ fn first_launch_creates_an_offline_book_and_remembers_language() -> Result<()> {
     let next = Studio::new()?;
     let _again = connect_workspace(&next, None, None, root.path().to_owned());
     assert!(next.get_en());
+    ui.hide()?;
+    Ok(())
+}
+
+#[test]
+fn long_voice_lists_reach_the_last_profile() -> Result<()> {
+    let ui = software_studio()?;
+    let tmp = tempfile::tempdir()?;
+    let _reader = connect_workspace(&ui, None, None, tmp.path().into());
+    let window = ui.window();
+    ui.set_en(true);
+    window.set_size(slint::LogicalSize::new(1360., 790.));
+    ui.invoke_studio_page(1);
+    ui.set_import_names(model(vec!["Light.epub".into()]));
+    ui.set_import_path("Light.epub".into());
+    ui.set_import_title("Light".into());
+    ui.set_quick_audio(true);
+    ui.set_import_step(2);
+    ui.set_source_index(0);
+    ui.set_engines(model(vec![jobs::OMNI_LOCAL.into()]));
+    ui.set_quick_ids(model((1..=33).map(|i| format!("id-{i}").into()).collect()));
+    ui.set_quick_labels(model(
+        (1..=33).map(|i| format!("Voice {i:02}").into()).collect(),
+    ));
+    ui.show()?;
+    let tick = || i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+    tick();
+    click_control(window, "Voice");
+    tick();
+    snapshot(&ui, "voices-start");
+    press(&ui, Key::End);
+    tick();
+    snapshot(&ui, "voices-end");
+    press(&ui, Key::Return);
+    tick();
+    assert_eq!(ui.get_quick_voice(), "id-33");
+    ui.invoke_studio_page(13);
+    ui.set_profile_items(model(
+        (1..=33)
+            .map(|i| VoiceProfileItem {
+                id: format!("id-{i}").into(),
+                name: format!("Voice {i:02}").into(),
+                language: "Vietnamese".into(),
+                emotions: 4,
+                ..Default::default()
+            })
+            .collect(),
+    ));
+    ui.set_profile_total_count(33);
+    tick();
+    snapshot(&ui, "library-start");
+    let first = info_button(window, "Play neutral sample · Voice 01");
+    let center = first.map_to_window(first.geometry().center());
+    let position = slint::LogicalPosition::new(center.x + 60., center.y);
+    window.dispatch_event(WindowEvent::PointerMoved { position });
+    for _ in 0..16 {
+        window.dispatch_event(WindowEvent::PointerScrolled {
+            position,
+            delta_x: 0.,
+            delta_y: -240.,
+        });
+        tick();
+    }
+    snapshot(&ui, "library-end");
+    let last = info_button(window, "Play neutral sample · Voice 33");
+    let y = last.map_to_window(last.geometry().center()).y;
+    assert!(
+        (64.0..716.0).contains(&y),
+        "Last voice still offscreen after scrolling: {y}"
+    );
+    press(&ui, Key::Home);
+    tick();
+    assert!(first.map_to_window(first.geometry().center()).y > 64.);
+    press(&ui, Key::End);
+    tick();
+    assert!(last.map_to_window(last.geometry().center()).y < 716.);
+    ui.hide()?;
+    Ok(())
+}
+
+#[test]
+fn about_has_no_model_button_at_either_width() -> Result<()> {
+    let ui = software_studio()?;
+    let tmp = tempfile::tempdir()?;
+    let _reader = connect_workspace(&ui, None, None, tmp.path().into());
+    let window = ui.window();
+    let tick = || i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(120));
+    ui.set_en(true);
+    ui.show()?;
+    for (width, height) in [(1360., 790.), (640., 420.)] {
+        window.set_size(slint::LogicalSize::new(width, height));
+        ui.invoke_navigate(11);
+        tick();
+        snapshot(&ui, &format!("about-{width}"));
+        assert_eq!((ui.get_panel(), ui.get_settings_section()), (3, 6));
+        assert!(!has_accessible_item(window, "Installed models"));
+        ui.invoke_navigate(6);
+        tick();
+        assert!(has_accessible_item(window, "Manage models"));
+        assert!(has_accessible_item(window, "Voice library"));
+        assert!(!has_accessible_item(window, "Choose voices"));
+    }
+    ui.hide()?;
     Ok(())
 }
 
@@ -691,11 +970,14 @@ fn import_intents_and_quick_voices_are_independent_of_cast() -> Result<()> {
     ui.set_library_path("D:/Noveloud/Data/Books".into());
     ui.set_en(false);
     ui.invoke_studio_page(1);
+    ui.set_import_names(model(vec!["Ngọn đèn.epub".into()]));
     ui.set_import_path("Ngọn đèn.epub".into());
     ui.set_import_title("Ngọn đèn".into());
     ui.set_import_chapters(2);
     ui.set_language_detected(true);
     ui.set_can_translate_files(true);
+    ui.set_quick_audio(true);
+    ui.set_import_step(2);
     ui.set_source_index(0);
     ui.set_engines(model(vec!["espeak".into(), "vieneu".into()]));
     ui.show()?;
@@ -707,41 +989,54 @@ fn import_intents_and_quick_voices_are_independent_of_cast() -> Result<()> {
     ui.on_operation(move |name| out.borrow_mut().push(name.to_string()));
     let click = |name: &str| {
         let item = info_button(window, name);
-        let center = item.map_to_window(item.geometry().center());
-        let position = slint::LogicalPosition::new(center.x, center.y);
-        let button = slint::platform::PointerEventButton::Left;
-        window.dispatch_event(WindowEvent::PointerMoved { position });
-        window.dispatch_event(WindowEvent::PointerPressed { position, button });
-        window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        pointer_click(window, &item, slint::platform::PointerEventButton::Left);
         tick();
     };
+    let activate_footer_create = || {
+        bottom_button(window, "Tạo Audio")
+            .accessible_action(&i_slint_core::accessibility::AccessibilityAction::Default);
+        tick();
+    };
+    assert!(!ui.get_multi());
+    assert_eq!(ui.get_quick_format(), 1);
     snapshot(&ui, "first-library");
-    click("Dịch sách");
+    click("Nhiều giọng");
+    assert!(ui.get_multi());
     snapshot(&ui, "first-translate");
-    click("Xem trước khi dịch");
+    activate_footer_create();
     assert_eq!(events.borrow().last().unwrap(), "review-source");
     assert!(!ui.get_ai_consent());
-    click("Tạo sách nói");
-    assert!(ui.get_quick_audio());
+    click("Một giọng");
+    assert!(!ui.get_multi());
     assert_eq!(quick::engine(&ui)?, "vieneu");
-    click("Nghe thử đoạn đầu");
+    click("Nghe thử");
     assert_eq!(events.borrow().last().unwrap(), "quick-preview");
+    assert!(ui.get_previewing());
+    click("Đổi giọng");
+    assert!(!ui.get_previewing());
+    assert_eq!(events.borrow().last().unwrap(), "quick-voices");
     ui.set_quick_ids(model(vec!["voice-01".into()]));
     ui.set_quick_labels(model(vec!["Mai".into()]));
     tick();
-    click_control(window, "Giọng kể chuyện");
+    click_control(window, "Giọng đọc");
     tick();
     press(&ui, Key::End);
     press(&ui, Key::Return);
     tick();
     assert_eq!(quick::options(&ui)?.voice, "voice-01");
     snapshot(&ui, "first-voice");
+    activate_footer_create();
+    assert_eq!(events.borrow().last().unwrap(), "import");
+    assert!(ui.get_creating());
     ui.set_busy(true);
     ui.set_interruptible(true);
     ui.set_progress(0.4);
     ui.set_progress_text("Chương 2/5 · Đoạn 4/10".into());
     tick();
     snapshot(&ui, "audio-progress");
+    click("Hủy tác vụ");
+    click("Tiếp tục chạy");
+    assert_ne!(events.borrow().last().unwrap(), "cancel");
     ui.set_paused(true);
     ui.set_progress_text("Đã tạm dừng.".into());
     tick();
@@ -752,9 +1047,12 @@ fn import_intents_and_quick_voices_are_independent_of_cast() -> Result<()> {
     snapshot(&ui, "audio-stopping");
     ui.set_busy(false);
     ui.set_paused(false);
+    ui.set_creating(false);
+    ui.set_audio_cancelled(true);
     ui.set_progress_text("Đã dừng. Những đoạn hoàn tất vẫn được giữ.".into());
     tick();
     snapshot(&ui, "audio-cancelled");
+    ui.set_audio_cancelled(false);
     ui.set_failed(true);
     ui.set_progress_text("Không có giọng tương thích. Hãy đổi bộ đọc hoặc cài thêm giọng.".into());
     ui.set_technical_error("Fixture · Missing voice".into());
@@ -764,6 +1062,7 @@ fn import_intents_and_quick_voices_are_independent_of_cast() -> Result<()> {
     ui.set_progress_text(Default::default());
     ui.set_technical_error(Default::default());
     ui.set_source_index(1);
+    ui.set_quick_voice(Default::default());
     tick();
     tick();
     assert_eq!(quick::engine(&ui)?, "espeak");
@@ -774,14 +1073,25 @@ fn import_intents_and_quick_voices_are_independent_of_cast() -> Result<()> {
     tick();
     assert!(quick::options(&ui).is_err());
     snapshot(&ui, "first-install");
+    click("Thiếu model TTS");
+    assert!(has_accessible_item(window, "Đóng"));
+    // The underlying footer has the same text. Activate the dialog's button.
+    let close = info_button(window, "Đóng");
+    let at = close.map_to_window(close.geometry().center());
+    let install = button_nearest(window, "Tải và tiếp tục", at.y);
+    pointer_click(window, &install, slint::platform::PointerEventButton::Left);
+    tick();
+    assert_eq!(events.borrow().last().unwrap(), "install-models");
     window.set_size(slint::LogicalSize::new(640., 600.));
     ui.set_engines(model(vec!["vieneu".into()]));
     tick();
     tick();
     snapshot(&ui, "first-small");
+    ui.set_import_names(Default::default());
     ui.set_import_path(Default::default());
     ui.set_import_title(Default::default());
-    ui.set_direct_file("Ngọn đèn.mp3".into());
+    ui.set_direct_file("Ngọn đèn.m4b".into());
+    ui.set_import_step(3);
     tick();
     snapshot(&ui, "first-saved");
     assert!(!tmp.path().join("ai-trial").exists());
@@ -905,14 +1215,91 @@ with ZipFile(argv[1], 'w') as z:
 }
 
 #[test]
+fn translation_review_requires_distinct_languages_consent_and_one_dispatch() -> Result<()> {
+    use i_slint_core::accessibility::AccessibilityAction;
+    let ui = software_studio()?;
+    let root = tempfile::tempdir()?;
+    let _session = connect_workspace(&ui, None, None, root.path().to_owned());
+    let window = ui.window();
+    window.set_size(slint::LogicalSize::new(960., 820.));
+    ui.set_en(true);
+    ui.invoke_navigate(2);
+    assert_eq!(ui.get_panel(), 4);
+    ui.set_translation_title("The lantern".into());
+    ui.set_translation_tokens("~1 200 token · 640 / 560".into());
+    ui.set_source_index(1);
+    ui.set_target_index(1);
+    let ops = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = ops.clone();
+    ui.on_operation(move |name| {
+        seen.borrow_mut().push(name.to_string());
+    });
+    ui.show()?;
+    let tick = || i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(60));
+    let activate = |label: &str| {
+        info_button(window, label).accessible_action(&AccessibilityAction::Default);
+        tick();
+    };
+    tick();
+    assert!(!has_accessible_item(
+        window,
+        "Send chapters, titles and cast. I accept possible API charges."
+    ));
+    snapshot(&ui, "translation-conflict");
+    activate("Start translation");
+    assert!(ops.borrow().is_empty());
+    ui.set_target_index(0);
+    tick();
+    activate("Glossary");
+    ui.set_glossary("lantern = đèn lồng".into());
+    activate("Automatically create audio after translation");
+    activate("Multiple voices");
+    assert!(ui.get_translation_multi());
+    activate("One voice");
+    assert!(!ui.get_translation_multi());
+    snapshot(&ui, "translation-review");
+    activate("Start translation");
+    assert_eq!(ops.borrow().as_slice(), ["direct-start"]);
+    ui.set_busy(true);
+    tick();
+    assert!(!has_accessible_item(window, "Start translation"));
+    ui.set_busy(false);
+    ui.set_translation_ready(true);
+    ui.set_translation_source("A lantern swayed in the wind.".into());
+    ui.set_translation_saved("Ngọn đèn lắc lư trong gió.".into());
+    ui.set_translation_draft("Ngọn đèn lắc lư trong gió.".into());
+    ui.set_translation_reason("Removed duplicate chapter title.".into());
+    tick();
+    activate("Review translation");
+    assert!(!ui.get_translation_dirty());
+    ui.set_translation_draft("Ngọn đèn chao nhẹ trong gió đêm.".into());
+    tick();
+    assert!(ui.get_translation_dirty());
+    ui.invoke_navigate(0);
+    assert_eq!(ui.get_panel(), 4);
+    activate("Save changes");
+    assert_eq!(ops.borrow().last().unwrap(), "edition-save");
+    activate("Discard changes");
+    assert!(!ui.get_translation_dirty());
+    assert_eq!(ui.get_translation_draft(), "Ngọn đèn lắc lư trong gió.");
+    activate("Create audio from translation");
+    assert_eq!(ops.borrow().last().unwrap(), "edition-audio");
+    ui.hide()?;
+    Ok(())
+}
+
+#[test]
 fn provider_controls_clear_sensitive_values_and_consent_when_address_changes() -> Result<()> {
+    use i_slint_core::accessibility::AccessibilityAction;
     let ui = software_studio()?;
     let tmp = tempfile::tempdir()?;
     let _timer = connect_workspace(&ui, None, None, tmp.path().to_owned());
     let window = ui.window();
-    window.set_size(slint::LogicalSize::new(1040., 1430.));
-    ui.invoke_studio_page(4);
+    window.set_size(slint::LogicalSize::new(1040., 1220.));
     ui.set_en(true);
+    ui.invoke_navigate(7);
+    assert_eq!((ui.get_panel(), ui.get_settings_section()), (3, 2));
+    ui.set_api_name("Primary".into());
     ui.set_ai_url("https://fixture.invalid/v1".into());
     ui.set_ai_model("fixture".into());
     ui.set_ai_file(
@@ -924,17 +1311,9 @@ fn provider_controls_clear_sensitive_values_and_consent_when_address_changes() -
     ui.show()?;
     let tick = || i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
     tick();
-    let item = info_button(window, "API key and connection test");
-    let point = item.map_to_window(item.geometry().center());
-    let position = slint::LogicalPosition::new(point.x, point.y);
-    let button = slint::platform::PointerEventButton::Left;
-    window.dispatch_event(WindowEvent::PointerMoved { position });
-    window.dispatch_event(WindowEvent::PointerPressed { position, button });
-    window.dispatch_event(WindowEvent::PointerReleased { position, button });
-    tick();
+    info_button(window, "Save connection");
+    info_button(window, "Test connection");
     ui.set_key_input("synthetic marker".into());
-    tick();
-    info_button(window, "Save key");
     ui.set_ai_credential(true);
     tick();
     ui.set_confirm_key(true);
@@ -947,6 +1326,12 @@ fn provider_controls_clear_sensitive_values_and_consent_when_address_changes() -
     assert!(ui.get_key_input().is_empty() && !ui.get_ai_credential());
     assert!(!ui.get_confirm_key() && !ui.get_confirm_probe() && !ui.get_ai_consent());
     assert!(!ui.get_cast_consent());
+    info_button(window, "Delete key").accessible_action(&AccessibilityAction::Default);
+    tick();
+    assert!(has_accessible_item(window, "Confirm deletion"));
+    ui.set_ai_url("https://third.invalid/v1".into());
+    tick();
+    assert!(!has_accessible_item(window, "Confirm deletion"));
     ui.set_edit_source("Lighthouse · #1".into());
     tick();
     ui.set_copy_directions(true);
@@ -974,9 +1359,263 @@ fn provider_controls_clear_sensitive_values_and_consent_when_address_changes() -
     tick();
     snapshot(&ui, "ai-sample-en");
     ui.set_key_input("temporary".into());
-    ui.invoke_studio_page(3);
+    ui.invoke_navigate(5);
     tick();
+    assert_eq!((ui.get_panel(), ui.get_settings_section()), (3, 0));
     assert!(ui.get_key_input().is_empty());
+    ui.hide()?;
+    Ok(())
+}
+
+#[test]
+fn ui40_tabs_missing_api_toast_keyboard_and_commands() -> Result<()> {
+    use i_slint_core::accessibility::AccessibilityAction;
+    let dir = tempfile::tempdir()?;
+    let epub = dir.path().join("Harbor.epub");
+    let workspace = dir.path().join("Workspace");
+    let make_epub = r#"
+from zipfile import ZipFile
+from sys import argv
+with ZipFile(argv[1], 'w') as z:
+    z.writestr('mimetype','application/epub+zip')
+    z.writestr('META-INF/container.xml','<container><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+    z.writestr('book.opf','<package version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Harbor Lights</dc:title><dc:language>en</dc:language></metadata><manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/></spine></package>')
+    z.writestr('ch1.xhtml','<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter 1</h1><p>A lantern glowed over the quiet harbor.</p></body></html>')
+"#;
+    assert!(
+        crate::reference::command()
+            .arg("-c")
+            .arg(make_epub)
+            .arg(&epub)
+            .status()?
+            .success()
+    );
+
+    let mock_api = std::net::TcpListener::bind("127.0.0.1:0")?;
+    mock_api.set_nonblocking(true)?;
+    let endpoint = format!("http://{}/v1", mock_api.local_addr()?);
+
+    let ui = software_studio()?;
+    let (_timer, events) = connect_events(&ui, None, None, workspace.clone());
+    ui.set_engines(model(vec!["espeak".into(), "vieneu".into()]));
+    let window = ui.window();
+    window.set_size(slint::LogicalSize::new(1120., 790.));
+    ui.set_en(true);
+    ui.invoke_navigate(2);
+    ui.show()?;
+
+    let tick = || i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    let wait = |ready: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        loop {
+            ui.invoke_dispatch();
+            tick();
+            if ready() && !ui.get_busy() {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(12),
+                "panel={} failed={} msg={}",
+                ui.get_panel(),
+                ui.get_failed(),
+                ui.get_progress_text()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let activate = |label: &str| {
+        info_button(window, label).accessible_action(&AccessibilityAction::Default);
+        ui.invoke_dispatch();
+        tick();
+    };
+
+    // 1. Missing API on Translate -> toast -> Settings -> API (scope 1 only) -> save without network -> return with draft intact.
+    events.send(Event::Dropped(vec![epub.clone()]));
+    wait(&|| ui.get_translation_title() == "Harbor Lights");
+    assert!(ui.get_translation_tokens().contains("token"));
+    ui.set_source_index(1);
+    ui.set_target_index(0);
+    ui.set_style_index(2);
+    ui.set_glossary("harbor = bến cảng".into());
+    tick();
+    activate("Start translation");
+    assert!(ui.get_need_api());
+    activate("Set up API");
+    assert!(!ui.get_need_api());
+    assert_eq!(
+        (
+            ui.get_panel(),
+            ui.get_settings_section(),
+            ui.get_return_page()
+        ),
+        (3, 2, 4)
+    );
+    click_control(window, "Use for");
+    press(&ui, Key::Home);
+    press(&ui, Key::DownArrow);
+    press(&ui, Key::Return);
+    ui.invoke_dispatch();
+    tick();
+    assert_eq!(ui.get_api_usage(), 1);
+    ui.set_api_name("Local Translate".into());
+    ui.set_ai_url(endpoint.clone().into());
+    ui.set_ai_model("mock-translate".into());
+    tick();
+    activate("Save connection");
+    assert!(workspace.join("connections.json").is_file());
+    assert!(matches!(
+        mock_api.accept(),
+        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+    ));
+    activate("Return to task");
+    assert_eq!(ui.get_panel(), 4);
+    assert_eq!(ui.get_translation_title(), "Harbor Lights");
+    assert_eq!(ui.get_style_index(), 2);
+    assert_eq!(ui.get_glossary(), "harbor = bến cảng");
+
+    // 2. Missing API on Create Audio -> Multi-voice (scopes 2/3 still missing!) -> toast -> save All AI tasks -> return to book.
+    ui.invoke_navigate(0);
+    assert_eq!(ui.get_panel(), 1);
+    events.send(Event::Dropped(vec![epub]));
+    wait(&|| ui.get_import_step() == 2 && ui.get_import_title() == "Harbor Lights");
+    activate("Multi-voice");
+    assert!(ui.get_multi());
+    ui.invoke_operation("review-source".into());
+    ui.invoke_dispatch();
+    tick();
+    assert!(ui.get_need_api());
+    activate("Set up API");
+    assert_eq!(
+        (
+            ui.get_panel(),
+            ui.get_settings_section(),
+            ui.get_return_page()
+        ),
+        (3, 2, 1)
+    );
+    activate("New connection");
+    click_control(window, "Use for");
+    press(&ui, Key::Home);
+    press(&ui, Key::Return);
+    ui.invoke_dispatch();
+    tick();
+    assert_eq!(ui.get_api_usage(), 0);
+    ui.set_api_name("Local All".into());
+    ui.set_ai_url(endpoint.into());
+    ui.set_ai_model("mock-all".into());
+    tick();
+    activate("Save connection");
+    assert!(matches!(
+        mock_api.accept(),
+        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+    ));
+    activate("Return to task");
+    assert_eq!((ui.get_panel(), ui.get_import_step()), (1, 2));
+    assert_eq!(ui.get_import_title(), "Harbor Lights");
+    assert!(ui.get_multi());
+
+    // Open the library using the actual multi-voice link, without starting a TTS worker.
+    window.set_size(slint::LogicalSize::new(1360., 960.));
+    tick();
+    let manage = info_button(window, "Manage voice library");
+    pointer_click(window, &manage, slint::platform::PointerEventButton::Left);
+    ui.invoke_dispatch();
+    tick();
+    assert_eq!((ui.get_panel(), ui.get_busy()), (13, false));
+    assert!(has_accessible_item(window, "Add voice"));
+    snapshot(&ui, "multi-voice-library");
+    activate("Back");
+    assert_eq!((ui.get_panel(), ui.get_import_step()), (1, 2));
+    assert_eq!(ui.get_import_title(), "Harbor Lights");
+    assert!(ui.get_multi());
+    assert!(!ui.get_cast_review());
+    assert_eq!(ui.get_return_page(), 0);
+    assert!(matches!(mock_api.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock));
+
+    // Opening from Settings still returns to Audio settings.
+    window.set_size(slint::LogicalSize::new(1120., 790.));
+    ui.invoke_navigate(6);
+    tick();
+    activate("Voice library");
+    wait(&|| ui.get_panel() == 13);
+    assert_eq!((ui.get_panel(), ui.get_profile_view()), (13, 0));
+    ui.invoke_operation("profile-new".into());
+    ui.invoke_dispatch();
+    assert_eq!(ui.get_profile_view(), 1);
+    ui.invoke_operation("profile-tag:0".into());
+    ui.invoke_dispatch();
+    assert!(ui.get_profile_dirty());
+    ui.invoke_navigate(0);
+    assert_eq!(ui.get_panel(), 13);
+    ui.invoke_operation("profile-back".into());
+    ui.invoke_dispatch();
+    assert_eq!((ui.get_panel(), ui.get_profile_view()), (13, 0));
+    assert!(!ui.get_profile_dirty());
+    ui.invoke_operation("profile-back".into());
+    ui.invoke_dispatch();
+    assert_eq!((ui.get_panel(), ui.get_settings_section()), (3, 1));
+
+    // 4. Tasks tab badge, cancel confirmation modal + Escape dismiss, and busy tab-switching contract.
+    ui.set_pending_count(2);
+    ui.set_tasks(model(vec![TaskRow {
+        key: "42".into(),
+        title: "Harbor Lights".into(),
+        detail: "Queued".into(),
+        status: "Queued".into(),
+        state: "queued".into(),
+        progress: 0.0,
+        current: false,
+        held: false,
+    }]));
+    tick();
+    activate("Tasks (2)");
+    assert_eq!(ui.get_panel(), 11);
+    activate("Cancel task");
+    assert!(has_accessible_item(window, "Keep running"));
+    press(&ui, Key::Escape);
+    tick();
+    assert!(!has_accessible_item(window, "Keep running"));
+    activate("Task settings");
+    assert_eq!((ui.get_panel(), ui.get_settings_section()), (3, 5));
+
+    ui.set_creating(true);
+    ui.set_busy(true);
+    ui.invoke_navigate(3);
+    assert_eq!(ui.get_panel(), 11);
+    ui.invoke_navigate(1);
+    assert_eq!(ui.get_panel(), 9);
+    ui.invoke_navigate(0);
+    assert_eq!(ui.get_panel(), 1);
+    ui.invoke_navigate(5);
+    assert_eq!(ui.get_panel(), 1);
+    ui.set_busy(false);
+    ui.set_creating(false);
+
+    // 5. Compact window keyboard navigation via CompactNavPicker popup.
+    window.set_size(slint::LogicalSize::new(640., 420.));
+    tick();
+    let popups = || {
+        i_slint_core::window::WindowInner::from_pub(window)
+            .active_popups()
+            .len()
+    };
+    click_control(window, "Navigation");
+    tick();
+    assert_eq!(popups(), 1);
+    press(&ui, Key::DownArrow);
+    press(&ui, Key::Return);
+    tick();
+    assert_eq!(popups(), 0);
+    assert_eq!(ui.get_panel(), 4);
+    click_control(window, "Navigation");
+    tick();
+    assert_eq!(popups(), 1);
+    press(&ui, Key::Escape);
+    tick();
+    assert_eq!(popups(), 0);
+
+    assert!(!workspace.join("ai-trial").exists());
+    ui.hide()?;
     Ok(())
 }
 
@@ -1047,16 +1686,20 @@ fn role_repair_requires_separate_consent_in_studio() -> Result<()> {
     tick();
     snapshot(&ui, "repair-vi");
     ui.set_en(true);
+    ui.set_translation_title("Lighthouse".into());
+    ui.set_translation_retry(true);
+    ui.set_target_index(0);
+    tick();
+    assert!(has_accessible_item(window, "Resend"));
+    ui.set_translation_retry(false);
+    ui.set_translation_title(Default::default());
+    ui.set_target_index(1);
     tick();
     snapshot(&ui, "repair-en");
-    let item = info_button(window, "Approve one AI repair and possible extra charges");
-    let center = item.map_to_window(item.geometry().center());
-    let position = slint::LogicalPosition::new(center.x, center.y);
-    let button = slint::platform::PointerEventButton::Left;
-    window.dispatch_event(WindowEvent::PointerMoved { position });
-    window.dispatch_event(WindowEvent::PointerPressed { position, button });
-    window.dispatch_event(WindowEvent::PointerReleased { position, button });
-    tick();
+    // A language change invalidates the previous approval. Recover the pending attempt.
+    run();
+    assert!(ui.get_repair_request());
+    ui.set_retry_once(true);
     assert!(ui.get_retry_once());
     run();
     let usage = analysis::usage(tmp.path())?;
@@ -1069,20 +1712,27 @@ fn role_repair_requires_separate_consent_in_studio() -> Result<()> {
         "{}",
         ui.get_progress_text()
     );
+    ui.hide()?;
     Ok(())
 }
 
 #[test]
 fn sakuga_controls_and_motion_preferences() -> Result<()> {
     use i_slint_backend_testing::mock_elapsed_time;
+    use i_slint_core::accessibility::AccessibilityAction;
     use slint::platform::PointerEventButton;
     let ui = software_studio()?;
+    quick::bind(&ui);
     let window = ui.window();
-    window.set_size(slint::LogicalSize::new(820., 690.));
+    window.set_size(slint::LogicalSize::new(1060., 1420.));
     ui.set_en(true);
     ui.set_has_pdf(true);
+    ui.set_import_names(model(vec!["Lighthouse.pdf".into()]));
     ui.set_import_path("Lighthouse.pdf".into());
+    ui.set_engines(model(vec!["espeak".into(), "vieneu".into()]));
+    ui.set_quick_audio(true);
     ui.invoke_studio_page(1);
+    ui.set_import_step(2);
     let imports = std::rc::Rc::new(std::cell::Cell::new(0));
     let count = imports.clone();
     ui.on_operation(move |op| {
@@ -1112,20 +1762,28 @@ fn sakuga_controls_and_motion_preferences() -> Result<()> {
         assert!(!ui.global::<Sk>().get_active());
     };
     tick(650);
+    info_button(window, "Advanced options").accessible_action(&AccessibilityAction::Default);
+    tick(40);
     click("OCR all PDF pages", "toggle");
     assert!(ui.get_ocr_pdf());
     assert_eq!(ui.global::<Sk>().get_effect(), "ticks");
     click("OCR all PDF pages", "puff");
     assert!(!ui.get_ocr_pdf());
     assert_eq!(ui.global::<Sk>().get_effect(), "puff");
-    // Import is also a navigation label. The command is unique in direct audio mode.
-    quick::bind(&ui);
-    ui.set_engines(model(vec!["espeak".into()]));
-    ui.set_quick_audio(true);
-    tick(10);
-    click("Create audio…", "impact");
+    click("Apply", "apply");
+    // Footer primary Create Audio button triggers the "don" impact effect.
+    {
+        let footer_create = bottom_button(window, "Create Audio");
+        pointer_click(window, &footer_create, PointerEventButton::Left);
+        for ms in [1, 50, 75, 120, 100, 290] {
+            tick(ms);
+        }
+    }
     assert_eq!(imports.get(), 1);
     assert_eq!(ui.global::<Sk>().get_effect(), "don");
+    ui.set_creating(false);
+    info_button(window, "Advanced options").accessible_action(&AccessibilityAction::Default);
+    tick(20);
     ui.set_system_reduced(true);
     click("OCR all PDF pages", "quiet");
     assert!(ui.get_ocr_pdf());
@@ -1136,6 +1794,9 @@ fn sakuga_controls_and_motion_preferences() -> Result<()> {
     assert!(!ui.get_ocr_pdf());
     assert!(!ui.global::<Sk>().get_active());
     ui.set_reduce_motion(false);
+    info_button(window, "Apply").accessible_action(&AccessibilityAction::Default);
+    tick(20);
+
     ui.invoke_studio_page(4);
     tick(10);
     ui.set_sample_text(analysis::SOURCE.into());
@@ -1144,7 +1805,7 @@ fn sakuga_controls_and_motion_preferences() -> Result<()> {
     tick(10);
     assert!(!ui.get_copy_edits());
     ui.set_ai_consent(true);
-    click("Copy manual translations", "copy-edits");
+    ui.set_copy_edits(true);
     tick(30);
     assert!(ui.get_copy_edits() && !ui.get_ai_consent());
     ui.set_copy_directions(true);
@@ -1157,7 +1818,7 @@ fn sakuga_controls_and_motion_preferences() -> Result<()> {
     window.set_size(slint::LogicalSize::new(640., 420.));
     tick(60);
     snapshot(&ui, "transfer-small");
-    window.set_size(slint::LogicalSize::new(820., 690.));
+    window.set_size(slint::LogicalSize::new(960., 760.));
     ui.set_en(true);
     ui.set_ai_file("Another book".into());
     tick(10);
@@ -1165,9 +1826,9 @@ fn sakuga_controls_and_motion_preferences() -> Result<()> {
     ui.set_edit_source(Default::default());
     ui.set_ai_file(Default::default());
     tick(10);
-    window.set_size(slint::LogicalSize::new(980., 2050.));
+    window.set_size(slint::LogicalSize::new(1080., 1300.));
+    ui.invoke_navigate(7);
     tick(40);
-    click("Advanced details", "advanced");
     let schema = ui.get_ai_schema();
     click("JSON Schema", "check");
     assert_ne!(ui.get_ai_schema(), schema);
@@ -1182,35 +1843,15 @@ fn sakuga_controls_and_motion_preferences() -> Result<()> {
     ui.set_library_open(false);
     ui.set_playable(true);
     ui.set_position(0.25);
-    ui.set_peaks(model(vec![130; 80]));
-    let seeks = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    let calls = seeks.clone();
-    ui.on_seek(move |fraction| calls.borrow_mut().push(fraction));
-    tick(10);
-    let slider = info_button(window, "Playback position");
-    let at = |x| {
-        let mut point = slider.geometry().center();
-        point.x += slider.geometry().width() * (x - 0.5f32);
-        let pos = slider.map_to_window(point);
-        slint::LogicalPosition::new(pos.x, pos.y)
-    };
-    let button = PointerEventButton::Left;
-    window.dispatch_event(WindowEvent::PointerPressed {
-        position: at(0.25),
-        button,
-    });
-    window.dispatch_event(WindowEvent::PointerMoved { position: at(0.75) });
-    tick(90);
-    snapshot(&ui, "drag");
-    assert!(seeks.borrow().is_empty());
-    window.dispatch_event(WindowEvent::PointerReleased {
-        position: at(0.75),
-        button,
-    });
-    assert_eq!(seeks.borrow().len(), 1);
-    assert!((seeks.borrow()[0] - 0.75).abs() < 0.01);
-    press(&ui, Key::End);
-    assert_eq!(seeks.borrow().last(), Some(&1.0));
+    // Playback belongs to passage previews. Changing panels must not expose the old mini-player.
+    tick(40);
+    assert!(!has_accessible_item(window, "Playback position"));
+    for page in [1, 4, 9, 11] {
+        ui.invoke_studio_page(page);
+        tick(20);
+        assert!(!has_accessible_item(window, "Playback position"));
+        assert_eq!(ui.get_position(), 0.25);
+    }
     ui.hide()?;
     Ok(())
 }
@@ -1460,8 +2101,12 @@ fn native_reader_journey() {
             24 if !ui.get_busy() && ui.get_rows().row_data(1).is_some_and(|r| r.editable) => {
                 ui.set_en(false);
                 ui.invoke_studio_page(1);
+                ui.set_import_names(model(vec!["Lighthouse.pdf".into()]));
+                ui.set_import_step(2);
                 ui.set_has_pdf(true);
                 ui.window().set_size(slint::LogicalSize::new(680., 640.));
+                info_button(ui.window(), "Tùy chỉnh nâng cao")
+                    .accessible_action(&i_slint_core::accessibility::AccessibilityAction::Default);
             }
             25 => {
                 snapshot(&ui, "import-clean");

@@ -67,6 +67,10 @@ pub struct Selection {
     pub files: Vec<PathBuf>,
     pub title: String,
     pub chapters: usize,
+    pub author: String,
+    pub characters: usize,
+    pub cover: Option<image::RgbImage>,
+    pub duplicate: Option<PathBuf>,
     pub language: Option<usize>,
 }
 
@@ -76,6 +80,10 @@ impl Selection {
             files,
             title: String::new(),
             chapters: 0,
+            characters: 0,
+            author: String::new(),
+            cover: None,
+            duplicate: None,
             language: None,
         };
         if let [path] = result.files.as_slice()
@@ -90,6 +98,16 @@ impl Selection {
             );
             let parsed =
                 reader_importer::parse_epub(path).map_err(|_| anyhow::anyhow!("{message}"))?;
+            result.author = parsed.author.unwrap_or_default();
+            result.characters = parsed
+                .chapters
+                .iter()
+                .filter(|c| c.included)
+                .map(|c| c.text.chars().count())
+                .sum();
+            result.cover = parsed
+                .cover
+                .and_then(|c| super::shelf::thumbnail_bytes(&c.bytes));
             result.title = parsed
                 .title
                 .filter(|s| !s.trim().is_empty())
@@ -111,6 +129,19 @@ impl Selection {
                     .iter()
                     .position(|code| code.eq_ignore_ascii_case(primary))
             });
+        }
+        if let [path] = result.files.as_slice() {
+            if result.title.is_empty() {
+                result.title = path
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+            }
+            let library = ctx.workspace.join("Books");
+            if library.is_dir() {
+                result.duplicate = reader_storage::projects::duplicate(&library, path)?;
+            }
         }
         Ok(result)
     }

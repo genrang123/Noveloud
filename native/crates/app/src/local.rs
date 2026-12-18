@@ -238,7 +238,7 @@ pub fn save_cast(
     tmp.persist(file)?;
     Ok(())
 }
-fn cast_name(book: &Book, edition: usize, engine: &str) -> Result<String> {
+pub(crate) fn cast_name(book: &Book, edition: usize, engine: &str) -> Result<String> {
     let language = book.languages.get(edition).context("Missing edition")?;
     cast_key(&book.cache_id(0), language, engine)
 }
@@ -445,7 +445,7 @@ pub fn versions(
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 pub fn append_source(
     project: &reader_versions::DemoVersions,
     run: i64,
@@ -501,6 +501,7 @@ pub fn append_source(
     Ok(Outcome::Changed)
 }
 
+#[cfg(test)]
 pub fn append_txt(
     project: &reader_versions::DemoVersions,
     run: i64,

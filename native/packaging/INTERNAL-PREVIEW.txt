@@ -4,52 +4,31 @@ This unsigned application is for local evaluation on copied test libraries.
 The application version and exact bundled files are in package-manifest.json.
 Do not publish this package or use it on a production library.
 
-Launch Noveloud.exe to open your saved library or the local Books folder.
-To open a different library, choose its folder or pass the path as an argument.
-Extract the portable ZIP into a new folder before launching. The word portable
-refers to packaging only: application preferences may still use per-user Windows
-locations. Libraries, audio and credentials are not part of the application.
-Select Open my book or Import to choose an EPUB. Add to library keeps a local
-copy. Create audiobook reads the original on this computer without adding a
-library entry. Use Choose voices, Preview first passage and Create audio to
-save a new file. Export requires FFmpeg and FFprobe. Translate book prepares
-a local review. Sending chapters to an AI service requires separate approval.
-Use Open the sample book to try a local English or Vietnamese recording.
-Home shows recent books. Search Library by title or author and use Options
-for actions on a book. Open Read and listen to choose Read, Listen or Edit book.
-Progress is saved in reading.sqlite3. Playback resumes only on explicit Play.
-Choose Listen for speed, sleep timer, volume, auto-next and full screen.
-Press Escape to exit full screen. Choose Edit book to adjust a passage or
-preview a draft. Click Voices to assign and preview speakers on the current book.
-If .project-runs exists, Reader requires a valid catalog.sqlite3. Broken links
-and directory junctions are rejected. Keep the entire project together when
-copying a library. Backup, verification and restore also reject a missing
-catalog in that directory. Use an earlier complete backup if needed.
-On wide windows, choose Edit book, select an engine and use Load voices. An empty
-cast draft picks up saved assignments for this book, edition and engine.
-Select a voice per speaker, or Default to remove one override. Use Save cast
-before switching books, editions or engines. Manage opens the same draft in
-Production. If another window saved changes, copy your edits before reloading.
-Long lists support search. Press Enter to select or Escape to cancel.
-On books with characters, open Characters on the Reader rail. Profiles on
-external books are read only. On eligible analyses, Save profile
-backs up the database and keeps the character ID and original cast key. Use
-that key in manual voice assignments after a rename. One alias goes on each
-line. Save or discard changes before switching characters or closing Studio.
-To merge characters, open the source profile, choose Merge, pick the profile
-that will remain, and confirm. A merge keeps the destination ID and cast key.
-Conflicting voices block the operation. Back up your workspace first.
-Choose a passage's role to edit the speaker, listener, narration, emotion or
-pause on eligible Native analyses. Review affected machine translations before
-exporting again. The triangle button plays just the indexed passage. The time
-button continues playback from that passage.
-In translated dialogue with a named speaker, open Address terms. Check the
-speaker and listener, select Scene, From here on or Default, and save.
-For a scene, choose the first and last passages. Approved rules flag affected
-machine translations for review. You can also adjust existing interior pauses.
-Drag the waveform to seek, or focus it and use the arrow keys, Home or End.
-Settings > Reduce motion turns off Sakuga animation. Save preferences to keep
-this choice. Windows animation settings are checked when each window starts.
+Launch Noveloud.exe. The Create Audio page accepts an EPUB, several files
+or a folder. Review the language and voice, then choose Create Audio.
+Single-voice synthesis runs locally. Install a compatible model through
+Settings > Audio. Audio export requires FFmpeg and FFprobe. Use M4B for
+one book with chapters or MP3 for one file or numbered chapter files.
+Projects are saved locally. A new output version keeps earlier exports intact.
+
+The portable ZIP must be extracted before use. It shares per-user Windows
+settings with an installed copy. Credentials, books and models remain local.
+In Library, search by title or author. Right-click a book or press Shift+F10
+for actions. Review the project name before confirming deletion and keep a
+backup of your complete workspace. Keep .project-runs and its catalog with
+the book. Reject broken links and directory junctions when copying projects.
+
+Use Settings > Audio to manage voice profiles and preview sample text.
+A cloned voice needs a neutral reference. Additional emotion recordings
+are optional. A missing emotion uses the neutral sample.
+
+For multiple voices, configure your AI service under Settings > API.
+Choose Multiple voices on the Create Audio page and start the job. Review
+missing voices in Tasks. You can preview a voice and add a profile before
+resuming. Keep a copy of the project before changing the cast.
+
+Use Settings > General to reduce motion. Windows animation settings are
+checked when each window starts.
 The optional reader-mcp.exe adapter requires activation in Settings > Advanced options.
 It can read library metadata, job status and usage. Leave text access disabled
 unless you intend to share all included chapters in the selected book and edition.
@@ -61,54 +40,30 @@ New installs put the program in App and books, settings, recordings and TTS in D
 Upgrading in place preserves previously registered application and data paths.
 Changing folders leaves existing books and models at their previous location.
 Portable Studio uses the same saved location for this Windows account.
-Analyze and translate can send the sample or all included chapters from your
-chosen files or a Native book's original volumes to your API. Check the order,
-source and reading languages, provider, model and cost before approving.
-The cost estimate covers the selected steps for the whole book. Local prices
-require an exact API address, model, source and date. Optional conversion to VND
-requires a dated exchange rate. The API provider determines the actual charge.
-Large prescans may send multiple requests. With parallel translation, two
-chapters can be in flight at once. Uncertain requests, script repairs and
-voice suggestions require separate consent. Check the destination before
-saving a key in Windows Credential Manager. A connection test may incur fees.
-Keep all AI journals in the workspace, including ai-trial/checkpoint.sqlite3.
-Use the full workspace backup in Settings. Reruns create separate books and
-may incur repeat charges. To copy edits, open the original Native analysis,
-choose the same files in the same order and select the same languages. Choose
-manual translations and/or saved voices, roles and reading edits. Copying is
-local. Studio copies explicit emotions and pauses. An interior pause requires
-the same translated wording. Keep manual wording when copying its pauses.
-Sending approved address terms for matching dialogue requires a separate opt-in.
-Keep the same terms and settings when continuing. Changed passage boundaries or
-conflicting identities block publication. The old book remains available.
-Review previous requests in Settings > AI usage. Never delete a journal to
-bypass an uncertain request. Paid repairs need separate confirmation.
+Translate Book and multiple-voice narration use the configured AI service.
+Check the selected API connection before starting. Start Translation or Create
+Audio can send book text and consume tokens immediately. A connection test
+uses a separate input. A saved key is stored in Windows Credential Manager.
+Removing a key can affect other connections to the same endpoint.
+
+Translation processes chapters sequentially and saves completed chapters.
+Review translated passages and corrections before exporting an EPUB. If the
+original structure cannot be safely preserved, review the rebuild option.
+For narration, the app uses an internally generated copy of the saved edition.
+Use Tasks to pause, resume, cancel or reorder pending work. When an API
+request has an uncertain outcome, check the provider before resending.
+Keep the entire workspace and its checkpoints together. Back up before
+switching versions or modifying a project.
 Changing or deleting a key in Windows affects all apps using that key.
-Use Settings > Saved libraries to reopen an existing saved copy. Choose
-Open this library on startup to remember it. External libraries stay read-only.
-Restore always creates a separate directory. It does not replace the active journal.
+Keep backups outside the application and project folders.
 
 Fresh Setup opens in English. Choose from 14 languages.
 Update keeps the original app and data folders and skips model downloads.
-Use Advanced options to add or repair models. Running the same release
-opens maintenance. A newer installed release blocks downgrade.
-Studio uses that language unless you already saved an interface preference.
-To change it, choose the language code in Studio or open Settings > Interface
-language. Save preferences to keep your choice. The book language stays the same.
-Click Continue to apply the selection. Choose the installation folder,
-then select any optional TTS models. Leave all unchecked for app only.
-Click a model name to select it. Hover over its information icon to see supported
-Studio languages, voice options, RAM, VRAM and free disk estimates. Original
-models may cover additional languages. Setup installs CPU packages. GPU use
-requires a separate environment. Allow extra RAM for Windows and other apps.
-Add more later in Settings > Install more TTS models or from the Start menu
-via Noveloud - TTS Models. The portable ZIP uses the same Settings page.
-The displayed download estimates are for CPU models and dependencies. Allow
-extra space for unpacking, caches and private Python. Downloads require Internet.
-Model downloads, progress and retry stay in the Setup window. If you cancel
-or a model fails, choose Retry or Install later. Completed models are kept.
-The model picker checks managed CPU environments and model files locally.
-Select the affected engines to repair them. Downloads may be needed.
+Setup installs the application only. Use Settings > Audio or the TTS Models
+shortcut to add or repair a model after setup. The model manager checks local
+files and shows download estimates. Network access is required for downloads.
+Managed models run on CPU. GPU use requires a compatible environment.
+
 Silent application installation skips model downloads.
 
 The per-user installer creates Start menu shortcuts. The desktop shortcut is
@@ -125,7 +80,7 @@ Keep personal files out of the App subfolder. Back up Data before moving it.
 
 Close the application and finish/cancel all work before upgrading. Do not install
 an older preview over a newer preview. Back up test data separately before changing
-versions; replacing the application does not reverse database changes. A previous
+versions. Replacing the application does not reverse database changes. A previous
 version can be tested in a different portable folder against a compatible copy.
 
 Studio embeds worker source and CPU dependency locks. Model setup fetches uv,
@@ -138,11 +93,10 @@ FFmpeg and FFprobe. For OGG and WebM the FFmpeg build needs libvorbis.
 Hover over an information icon, click it, or use Tab and Enter or Space.
 Escape dismisses an open tip.
 
-Import accepts files, a single folder (no subfolders), or pasted text.
-ZIP chapters or ZIP/CBZ images form one book. RTF and unencrypted MOBI 6
-(.mobi or .azw, plain or PalmDOC) are text only. KF8 and DRM are unsupported.
-Choose direct audio to read originals on CPU without saving library projects.
-Speech clips stay cached. Images and optional whole-document PDF OCR need
+Import accepts files or a single folder. ZIP chapters or ZIP/CBZ images form
+one book. RTF and unencrypted MOBI 6 are text only. KF8 and DRM are unsupported.
+Completed chapters may be cached for reuse. Settings > Storage controls
+retention. Images and optional whole-document PDF OCR need
 Windows OCR for the selected source language. Review OCR before narration. Use SML
 only with trusted text. Voice tags take installed voice IDs, never file paths.
 Use [pause:1.5] after a phrase to add 1.5 seconds of silence.

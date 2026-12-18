@@ -1,0 +1,1809 @@
+import { ScrollView } from "std-widgets.slint";
+import { Locale } from "locale.slint";
+import { Sk } from "sakuga.slint";
+import { Action } from "action.slint";
+import { ComboBox, LineEdit, TextEdit, ProgressIndicator } from "controls.slint";
+import { Hint } from "info.slint";
+
+export struct VoiceProfileItem {
+    id: string,
+    name: string,
+    gender: string,
+    tone: string,
+    language: string,
+    language-code: string,
+    emotions: int,
+    has-happy: bool,
+    has-sad: bool,
+    has-angry: bool,
+    revision: string,
+}
+
+export struct VoiceEmotionSlot {
+    key: string,
+    present: bool,
+    removed: bool,
+    pending: bool,
+    file-name: string,
+    source-path: string,
+}
+
+// Conditional views alone do not give ScrollView a content height. Measure
+// the active layout so every profile, editor field and preview stays reachable.
+component ProfileScroll inherits ScrollView {
+    horizontal-scrollbar-policy: always-off;
+    content-height: body.preferred-height;
+    body := VerticalLayout {
+        width: max(0px, root.visible-width - 16px);
+        @children
+    }
+}
+
+component FieldLabel inherits Text {
+    font-size: 13.5px;
+    font-weight: 800;
+    color: Sk.ink;
+    wrap: word-wrap;
+    min-width: 0px;
+}
+
+component HelperText inherits Text {
+    font-size: 13px;
+    font-weight: 600;
+    color: Sk.muted;
+    wrap: word-wrap;
+    min-width: 0px;
+}
+
+component Divider inherits Rectangle {
+    height: 1px;
+    background: #dedbe9;
+}
+
+component RailTab inherits FocusScope {
+    in property <string> label;
+    in property <bool> selected;
+    in property <bool> available: true;
+    callback clicked;
+    height: 46px;
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-item-selectable: true;
+    accessible-item-selected: root.selected;
+    accessible-enabled: root.available;
+    accessible-action-default => { if root.available { root.clicked(); } }
+    key-pressed(e) => {
+        if root.available && (e.text == Key.Return || e.text == " ") {
+            root.clicked();
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        border-radius: 8px;
+        background: root.selected ? #f0ebff : touch.pressed ? #eae5fb : touch.has-hover ? #f6f3ff : transparent;
+        border-width: root.has-focus ? 2px : 0px;
+        border-color: #5031cb;
+        animate background { duration: 140ms; }
+        if root.selected: Rectangle {
+            x: 0px;
+            y: 8px;
+            width: 4px;
+            height: parent.height - 16px;
+            border-radius: 2px;
+            background: #5031cb;
+        }
+        HorizontalLayout {
+            padding-left: 18px;
+            padding-right: 12px;
+            Text {
+                text: root.label;
+                font-size: 15px;
+                font-weight: root.selected ? 800 : 700;
+                color: root.selected ? #5031cb : Sk.muted;
+                vertical-alignment: center;
+                overflow: elide;
+                min-width: 0px;
+                horizontal-stretch: 1;
+            }
+        }
+    }
+    touch := TouchArea {
+        enabled: root.available;
+        mouse-cursor: root.available ? pointer : default;
+        clicked => { root.focus(); root.clicked(); }
+    }
+}
+
+component TagPill inherits FocusScope {
+    in property <string> label;
+    in property <bool> active;
+    in property <bool> available: true;
+    in property <bool> dashed;
+    callback clicked;
+    height: 36px;
+    min-width: 0px;
+    preferred-width: max(84px, caption.preferred-width + 28px);
+    horizontal-stretch: 0;
+    opacity: root.available ? 1 : 0.52;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-checkable: !root.dashed;
+    accessible-checked: root.active;
+    accessible-enabled: root.available;
+    accessible-action-default => { if root.available { root.clicked(); } }
+    key-pressed(e) => {
+        if root.available && (e.text == Key.Return || e.text == " ") {
+            root.clicked();
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        border-radius: 8px;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? #5031cb
+            : root.active ? #d6ccff
+            : touch.has-hover ? #9f8ee8 : #c6c1d8;
+        background: root.active
+            ? (touch.pressed ? #dfd6fd : touch.has-hover ? #e9e2ff : #f0ebff)
+            : (touch.pressed ? #eee9fd : touch.has-hover ? #f8f6ff : white);
+        animate background { duration: 130ms; }
+        caption := Text {
+            x: 12px;
+            width: max(0px, parent.width - 24px);
+            text: root.label;
+            font-size: 13.5px;
+            font-weight: root.active ? 800 : 700;
+            color: root.active ? #5031cb : Sk.ink;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.available;
+        mouse-cursor: root.available ? pointer : default;
+        clicked => { root.focus(); root.clicked(); }
+    }
+}
+
+component PlaySquare inherits FocusScope {
+    in property <bool> available: true;
+    in property <bool> playing;
+    in property <string> description;
+    callback clicked;
+    width: 40px;
+    height: 40px;
+    horizontal-stretch: 0;
+    opacity: root.available ? 1 : 0.42;
+    accessible-role: button;
+    accessible-label: root.description;
+    accessible-enabled: root.available;
+    accessible-action-default => { if root.available { root.clicked(); } }
+    key-pressed(e) => {
+        if root.available && (e.text == Key.Return || e.text == " ") {
+            root.clicked();
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        border-radius: 8px;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? #5031cb : root.playing ? #5031cb : touch.has-hover ? #8f84bf : #d8d3e7;
+        background: root.playing ? #f0ebff : touch.pressed ? #eae5fb : touch.has-hover ? #f8f6ff : white;
+        animate background { duration: 130ms; }
+        if !root.playing: Path {
+            x: 14px;
+            y: 12px;
+            width: 14px;
+            height: 16px;
+            viewbox-width: 24;
+            viewbox-height: 24;
+            commands: "M 6 4 L 20 12 L 6 20 Z";
+            fill: root.available ? Sk.rail : Sk.muted;
+        }
+        if root.playing: Rectangle {
+            x: 13px;
+            y: 13px;
+            width: 14px;
+            height: 14px;
+            border-radius: 2.5px;
+            background: #5031cb;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.available;
+        mouse-cursor: root.available ? pointer : default;
+        clicked => { root.focus(); root.clicked(); }
+    }
+    Hint { hovered: touch.has-hover; detail: root.description; }
+}
+
+component EmotionTile inherits Rectangle {
+    in property <string> title;
+    in property <bool> required-slot;
+    in property <VoiceEmotionSlot> slot;
+    in property <bool> busy;
+    in property <bool> compact;
+    callback play;
+    callback pick;
+    callback remove;
+
+    min-height: root.compact ? 64px : 62px;
+    preferred-width: 1px;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: root.slot.pending ? #b9a9ed
+        : (root.required-slot && !root.slot.present) ? #e3b4b4
+        : #ece9f5;
+    background: root.slot.pending ? #f7f4ff : #faf9fd;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 9px;
+        padding-bottom: 9px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            PlaySquare {
+                available: !root.busy && root.slot.present;
+                description: root.slot.present
+                    ? Locale.t("Play sample · ", "Nghe mẫu · ") + root.title
+                    : Locale.t("No sample yet · uses neutral", "Chưa có mẫu · dùng mẫu bình thường");
+                clicked => { root.play(); }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            spacing: 2px;
+            alignment: center;
+            Text {
+                text: root.title;
+                font-size: 14.5px;
+                font-weight: 800;
+                color: Sk.ink;
+                overflow: elide;
+                min-width: 0px;
+            }
+            Text {
+                text: root.slot.pending
+                    ? (root.slot.file-name != "" ? root.slot.file-name + " · " + Locale.t("Pending", "Mới chọn") : Locale.t("New WAV selected", "Đã chọn tệp mới"))
+                    : root.slot.present
+                        ? (root.slot.file-name != "" ? root.slot.file-name : Locale.t("Ready", "Sẵn sàng"))
+                        : root.slot.removed
+                            ? Locale.t("Removed · uses neutral", "Sẽ gỡ · dùng mẫu bình thường")
+                            : root.required-slot
+                                ? Locale.t("Required WAV", "Cần tệp WAV")
+                                : Locale.t("Uses neutral sample", "Dùng mẫu bình thường");
+                font-size: 12px;
+                font-weight: 600;
+                color: root.slot.pending ? #5031cb
+                    : (root.required-slot && !root.slot.present) ? #a6223b
+                    : Sk.muted;
+                overflow: elide;
+                min-width: 0px;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            HorizontalLayout {
+                spacing: 4px;
+                Action {
+                    link: true;
+                    height: 34px;
+                    size: 13.5px;
+                    enabled: !root.busy;
+                    label: root.slot.present
+                        ? Locale.t("Replace", "Thay tệp")
+                        : Locale.t("Choose WAV", "Chọn tệp");
+                    clicked => { root.pick(); }
+                }
+                if !root.required-slot && root.slot.present: Action {
+                    link: true;
+                    danger: true;
+                    height: 34px;
+                    size: 13px;
+                    enabled: !root.busy;
+                    label: Locale.t("Remove", "Gỡ");
+                    description: Locale.t("Remove emotion sample", "Gỡ mẫu cảm xúc này");
+                    clicked => { root.remove(); }
+                }
+            }
+        }
+    }
+}
+
+component PreviewWaveform inherits Rectangle {
+    in property <float> progress;
+    in property <bool> active;
+    height: 44px;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    clip: true;
+    private property <[int]> bars: [
+        14, 24, 34, 20, 30, 38, 26, 16, 32, 36, 22, 14, 28, 36, 24, 18,
+        30, 34, 20, 26, 32, 16, 24, 30, 20, 14, 28, 34, 18, 24, 28, 16
+    ];
+    HorizontalLayout {
+        spacing: 4px;
+        alignment: start;
+        for h[i] in root.bars: VerticalLayout {
+            alignment: center;
+            width: 3px;
+            Rectangle {
+                width: 3px;
+                height: h * 1px;
+                border-radius: 1.5px;
+                background: (i + 1) <= round(clamp(root.progress, 0, 1) * root.bars.length)
+                    ? #5031cb
+                    : (root.active ? #d1c7f2 : #bfb6d7);
+            }
+        }
+    }
+}
+
+export component VoiceProfiles inherits FocusScope {
+    // ------------------------------------------------------------------------
+    // View & shared status
+    // ------------------------------------------------------------------------
+    in-out property <int> view: 0; // 0 = F5 Library, 1 = F6 Profile editor/creator, 2 = F7 Text preview
+    in property <bool> busy;
+    in property <bool> interruptible;
+    in property <float> progress;
+    in property <string> progress-text;
+    in property <string> status-text;
+    in property <bool> status-error;
+
+    // ------------------------------------------------------------------------
+    // Library (F5)
+    // ------------------------------------------------------------------------
+    in property <[VoiceProfileItem]> items;
+    in property <int> total-count;
+    in property <[string]> language-list;
+    in property <[string]> filter-languages: [Locale.t("All languages", "Tất cả ngôn ngữ")];
+    in-out property <int> filter-lang: 0;
+    in-out property <string> query;
+
+    // ------------------------------------------------------------------------
+    // Profile editor / creator (F6 & F21 — 5 Q11 field groups)
+    // ------------------------------------------------------------------------
+    in-out property <bool> creating;
+    in property <string> active-id;
+    in property <string> revision;
+    in-out property <string> name;
+    in-out property <int> gender: 0; // 0=Unspecified, 1=Female, 2=Male, 3=Neutral
+    in property <[bool]> tone-flags; // 14 Q34 tags (0..2 Age, 3..8 Timbre, 9..13 Manner)
+    in-out property <string> tone-note;
+    in property <[VoiceEmotionSlot]> emotions; // 4 slots: [neutral, happy, sad, angry]
+    in-out property <int> language-index: 0;
+    in property <[bool]> lang-flags; // 14 language flags matching language-list
+    in-out property <bool> unsaved;
+
+    // ------------------------------------------------------------------------
+    // Text preview (F7 & F30)
+    // ------------------------------------------------------------------------
+    in property <[string]> voice-labels;
+    in-out property <int> preview-voice: 0;
+    in-out property <int> preview-emotion: 0; // 0=Neutral, 1=Happy, 2=Sad, 3=Angry
+    in-out property <string> preview-text;
+
+    callback operation(string);
+
+    // ------------------------------------------------------------------------
+    // Internal responsive & modal state
+    // ------------------------------------------------------------------------
+    private property <bool> narrow: root.width < 820px;
+    private property <bool> tight: root.width < 680px;
+    private property <bool> short: root.height < 520px;
+    private property <length> gutter: root.narrow ? 16px : clamp((root.width - 992px) / 2, 24px, 160px);
+
+    private property <bool> tags-expanded;
+    private property <bool> extra-langs-open;
+    private property <bool> add-emotion-open;
+    private property <int> add-emotion-choice: 0; // 0=Happy(slot 1), 1=Sad(slot 2), 2=Angry(slot 3)
+    private property <bool> archive-open;
+    private property <bool> discard-open;
+
+    private property <[string]> section-names: [
+        Locale.t("General", "Chung"),
+        Locale.t("Audio", "Audio"),
+        "API",
+        Locale.t("Translation", "Dịch thuật"),
+        Locale.t("Storage", "Lưu trữ"),
+        Locale.t("Advanced", "Nâng cao"),
+        Locale.t("About", "Giới thiệu"),
+    ];
+
+    private property <[string]> gender-names: [
+        Locale.t("Unspecified", "Chưa rõ"),
+        Locale.t("Female", "Nữ"),
+        Locale.t("Male", "Nam"),
+        Locale.t("Neutral", "Trung tính"),
+    ];
+
+    private property <[string]> emotion-names: [
+        Locale.t("Neutral", "Bình thường"),
+        Locale.t("Happy", "Vui"),
+        Locale.t("Sad", "Buồn"),
+        Locale.t("Angry", "Tức giận"),
+    ];
+
+    private property <[string]> optional-emotion-names: [
+        Locale.t("Happy", "Vui"),
+        Locale.t("Sad", "Buồn"),
+        Locale.t("Angry", "Tức giận"),
+    ];
+
+    private property <[string]> tag-names: [
+        Locale.t("Young", "Trẻ"),
+        Locale.t("Middle-aged", "Trung niên"),
+        Locale.t("Older", "Lớn tuổi"),
+        Locale.t("Clear", "Trong trẻo"),
+        Locale.t("Warm", "Ấm"),
+        Locale.t("Deep", "Trầm"),
+        Locale.t("Full", "Dày"),
+        Locale.t("Soft", "Nhẹ"),
+        Locale.t("Bright", "Sáng"),
+        Locale.t("Gentle", "Nhẹ nhàng"),
+        Locale.t("Calm", "Điềm tĩnh"),
+        Locale.t("Cheerful", "Tươi sáng"),
+        Locale.t("Strong", "Mạnh mẽ"),
+        Locale.t("Storytelling", "Kể chuyện"),
+    ];
+
+    private property <VoiceEmotionSlot> empty-slot: {
+        key: "",
+        present: false,
+        removed: false,
+        pending: false,
+        file-name: "",
+        source-path: "",
+    };
+
+    pure function slot-at(i: int) -> VoiceEmotionSlot {
+        return i >= 0 && i < root.emotions.length ? root.emotions[i] : root.empty-slot;
+    }
+
+    pure function tag-on(i: int) -> bool {
+        return i >= 0 && i < root.tone-flags.length && root.tone-flags[i];
+    }
+
+    pure function lang-on(i: int) -> bool {
+        return i == root.language-index || (i >= 0 && i < root.lang-flags.length && root.lang-flags[i]);
+    }
+
+    private property <int> first-age: root.tag-on(0) ? 0 : root.tag-on(1) ? 1 : root.tag-on(2) ? 2 : -1;
+    private property <int> first-timbre: root.tag-on(3) ? 3 : root.tag-on(4) ? 4 : root.tag-on(5) ? 5 : root.tag-on(6) ? 6 : root.tag-on(7) ? 7 : root.tag-on(8) ? 8 : -1;
+    private property <int> first-manner: root.tag-on(9) ? 9 : root.tag-on(10) ? 10 : root.tag-on(11) ? 11 : root.tag-on(12) ? 12 : root.tag-on(13) ? 13 : -1;
+    private property <int> selected-tag-count:
+        (root.tag-on(0) ? 1 : 0) + (root.tag-on(1) ? 1 : 0) + (root.tag-on(2) ? 1 : 0)
+        + (root.tag-on(3) ? 1 : 0) + (root.tag-on(4) ? 1 : 0) + (root.tag-on(5) ? 1 : 0)
+        + (root.tag-on(6) ? 1 : 0) + (root.tag-on(7) ? 1 : 0) + (root.tag-on(8) ? 1 : 0)
+        + (root.tag-on(9) ? 1 : 0) + (root.tag-on(10) ? 1 : 0) + (root.tag-on(11) ? 1 : 0)
+        + (root.tag-on(12) ? 1 : 0) + (root.tag-on(13) ? 1 : 0);
+    private property <int> collapsed-shown-tags:
+        (root.first-age >= 0 ? 1 : 0) + (root.first-timbre >= 0 ? 1 : 0) + (root.first-manner >= 0 ? 1 : 0);
+    private property <int> extra-tag-count: max(0, root.selected-tag-count - root.collapsed-shown-tags);
+
+    private property <bool> neutral-ready: root.slot-at(0).present;
+    private property <bool> all-emotions-present:
+        root.slot-at(1).present && root.slot-at(2).present && root.slot-at(3).present;
+    private property <bool> can-save:
+        !root.busy && root.name != "" && (!root.creating || root.neutral-ready);
+
+    private property <bool> preview-emotion-missing:
+        root.preview-voice >= 0 && root.preview-voice < root.items.length && (
+            (root.preview-emotion == 1 && !root.items[root.preview-voice].has-happy)
+            || (root.preview-emotion == 2 && !root.items[root.preview-voice].has-sad)
+            || (root.preview-emotion == 3 && !root.items[root.preview-voice].has-angry)
+        );
+
+    private property <string> card-title:
+        root.view == 2 ? Locale.t("Preview text", "Nghe thử văn bản")
+        : root.view == 1 ? (root.creating
+            ? Locale.t("New voice profile", "Thêm hồ sơ giọng")
+            : Locale.t("Voice profile", "Hồ sơ giọng"))
+        : Locale.t("Voice library", "Thư viện giọng");
+
+    private property <string> active-filter-name:
+        root.filter-lang > 0 && root.filter-lang < root.filter-languages.length
+            ? root.filter-languages[root.filter-lang] + "   ·   "
+            : "";
+
+    private property <string> footer-hint:
+        root.status-text != "" ? root.status-text
+        : root.view == 2 ? Locale.t("Local preview only; no project is created.", "Nghe thử cục bộ, không tạo dự án.")
+        : root.view == 1 ? Locale.t("Missing emotion samples fall back to the neutral sample.", "Thiếu mẫu cảm xúc sẽ dùng mẫu bình thường.")
+        : root.total-count > 0
+            ? root.active-filter-name + root.items.length + Locale.t(" of ", " trong ") + root.total-count + Locale.t(" profiles", " hồ sơ")
+            : Locale.t("Each profile counts as one voice with optional emotion samples.", "Mỗi hồ sơ tính là một giọng, có thể kèm nhiều mẫu cảm xúc.");
+
+    changed view => {
+        root.tags-expanded = false;
+        root.extra-langs-open = false;
+        root.add-emotion-open = false;
+        root.archive-open = false;
+        root.discard-open = false;
+        card-scroll.content-y = 0px;
+    }
+
+    changed query => { if root.view == 0 { card-scroll.content-y = 0px; } }
+    changed filter-lang => { if root.view == 0 { card-scroll.content-y = 0px; } }
+
+    // Let text fields and open menus handle their own navigation keys first.
+    key-pressed(e) => {
+        if root.view != 0 { return reject; }
+        let bottom = min(0px, card-scroll.visible-height - card-scroll.content-height);
+        let step = max(40px, card-scroll.visible-height - 72px);
+        if e.text == Key.Home { card-scroll.content-y = 0px; return accept; }
+        if e.text == Key.End { card-scroll.content-y = bottom; return accept; }
+        if e.text == Key.PageDown { card-scroll.content-y = max(bottom, card-scroll.content-y - step); return accept; }
+        if e.text == Key.PageUp { card-scroll.content-y = min(0px, card-scroll.content-y + step); return accept; }
+        return reject;
+    }
+
+    function request-back() {
+        if root.view == 1 && root.unsaved && !root.busy {
+            root.discard-open = true;
+            return;
+        }
+        root.operation("profile-back");
+    }
+
+    preferred-width: 1120px;
+    preferred-height: 704px;
+    min-width: 640px;
+    min-height: 356px;
+
+    capture-key-pressed(e) => {
+        if e.text == Key.Escape {
+            if root.archive-open { root.archive-open = false; return accept; }
+            if root.add-emotion-open { root.add-emotion-open = false; return accept; }
+            if root.discard-open { root.discard-open = false; return accept; }
+            if !root.busy {
+                root.request-back();
+                return accept;
+            }
+            return reject;
+        }
+        if e.modifiers.control && (e.text == "s" || e.text == "S") && root.view == 1 && root.can-save {
+            root.operation("profile-save");
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle { background: Sk.paper; }
+
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+
+        // Main workspace
+        VerticalLayout {
+            vertical-stretch: 1;
+            min-height: 0px;
+            padding-left: root.gutter;
+            padding-right: root.gutter;
+            padding-top: root.short ? 12px : 24px;
+            padding-bottom: root.short ? 10px : 18px;
+            spacing: root.short ? 10px : 18px;
+
+            // Top page heading (matching F5/F6/F7 Settings shell)
+            HorizontalLayout {
+                vertical-stretch: 0;
+                spacing: 12px;
+                Text {
+                    text: Locale.t("Settings", "Cài đặt");
+                    font-size: root.short ? 22px : 33px;
+                    font-weight: 800;
+                    color: Sk.ink;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                }
+                if root.narrow: VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Action {
+                        height: 36px;
+                        enabled: !root.busy;
+                        label: Locale.t("Back", "Quay lại");
+                        clicked => { root.request-back(); }
+                    }
+                }
+            }
+
+            // Two-column Settings shell (left rail on desktop + main white card)
+            HorizontalLayout {
+                vertical-stretch: 1;
+                min-height: 0px;
+                spacing: root.narrow ? 0px : 20px;
+
+                if !root.narrow: Rectangle {
+                    width: 231px;
+                    horizontal-stretch: 0;
+                    background: white;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: #ece9f5;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 6px;
+                        alignment: start;
+                        for label[i] in root.section-names: RailTab {
+                            label: label;
+                            selected: i == 1;
+                            available: !root.busy;
+                            clicked => { root.operation("profile-nav:" + i); }
+                        }
+                    }
+                }
+
+                // Main content card
+                Rectangle {
+                    horizontal-stretch: 1;
+                    vertical-stretch: 1;
+                    min-width: 0px;
+                    min-height: 0px;
+                    background: white;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: #ece9f5;
+
+                    VerticalLayout {
+                        padding-left: root.tight ? 14px : 24px;
+                        padding-right: root.tight ? 14px : 24px;
+                        padding-top: root.short ? 12px : 18px;
+                        padding-bottom: root.short ? 12px : 18px;
+                        spacing: root.short ? 10px : 14px;
+
+                        // Card Header
+                        HorizontalLayout {
+                            vertical-stretch: 0;
+                            spacing: 8px;
+                            Text {
+                                text: root.card-title;
+                                font-size: root.tight ? 19px : 22px;
+                                font-weight: 800;
+                                color: Sk.ink;
+                                vertical-alignment: center;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                            }
+                            if root.view == 0 && root.total-count > 0: Action {
+                                link: true;
+                                height: 36px;
+                                enabled: !root.busy;
+                                label: Locale.t("Preview text", "Nghe thử văn bản");
+                                clicked => { root.operation("profile-preview-open"); }
+                            }
+                            if root.view == 1 && !root.creating: HorizontalLayout {
+                                spacing: 4px;
+                                horizontal-stretch: 0;
+                                Action {
+                                    link: true;
+                                    height: 36px;
+                                    size: 14px;
+                                    enabled: !root.busy;
+                                    label: Locale.t("Preview text", "Nghe thử văn bản");
+                                    clicked => { root.operation("profile-preview-open:" + root.active-id); }
+                                }
+                                Action {
+                                    link: true;
+                                    danger: true;
+                                    height: 36px;
+                                    size: 14px;
+                                    enabled: !root.busy;
+                                    label: Locale.t("Archive", "Lưu trữ giọng");
+                                    clicked => { root.archive-open = true; }
+                                }
+                            }
+                        }
+
+                        Divider { vertical-stretch: 0; }
+
+                        // Active audio playback / synthesis strip
+                        if root.busy: Rectangle {
+                            vertical-stretch: 0;
+                            border-radius: 8px;
+                            background: #f6f3ff;
+                            border-width: 1px;
+                            border-color: #dcd3fc;
+                            HorizontalLayout {
+                                padding: 10px;
+                                spacing: 12px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    spacing: 6px;
+                                    alignment: center;
+                                    Text {
+                                        text: root.progress-text != ""
+                                            ? root.progress-text
+                                            : Locale.t("Playing sample…", "Đang phát mẫu…");
+                                        font-size: 13.5px;
+                                        font-weight: 700;
+                                        color: #5031cb;
+                                        overflow: elide;
+                                    }
+                                    ProgressIndicator {
+                                        height: 6px;
+                                        progress: root.progress;
+                                        indeterminate: root.progress <= 0;
+                                    }
+                                }
+                                if root.interruptible: Action {
+                                    height: 34px;
+                                    label: Locale.t("Stop", "Dừng");
+                                    clicked => { root.operation("cancel"); }
+                                }
+                            }
+                        }
+
+                        // Scrollable Body
+                        card-scroll := ProfileScroll {
+                            vertical-stretch: 1;
+                            min-height: 0px;
+
+                            // ================================================
+                            // VIEW 0: F5 · Voice Library (Thư viện giọng)
+                            // ================================================
+                            if root.view == 0: VerticalLayout {
+                                spacing: 10px;
+                                padding-right: 6px;
+
+                                // Search & Language Filter bar
+                                if !root.tight: HorizontalLayout {
+                                    spacing: 10px;
+                                    height: 44px;
+                                    LineEdit {
+                                        placeholder-text: Locale.t("Search by name or voice tone…", "Tìm theo tên hoặc chất giọng…");
+                                        text <=> root.query;
+                                        enabled: !root.busy;
+                                        edited(v) => { root.operation("profile-load"); }
+                                        accepted(v) => { root.operation("profile-load"); }
+                                    }
+                                    ComboBox {
+                                        width: 196px;
+                                        horizontal-stretch: 0;
+                                        label: Locale.t("Language filter", "Lọc ngôn ngữ");
+                                        model: root.filter-languages;
+                                        current-index <=> root.filter-lang;
+                                        enabled: !root.busy;
+                                        selected(v) => { root.operation("profile-load"); }
+                                    }
+                                    Action {
+                                        height: 44px;
+                                        enabled: !root.busy;
+                                        label: Locale.t("Refresh", "Tải lại");
+                                        clicked => { root.operation("profile-load"); }
+                                    }
+                                }
+
+                                if root.tight: VerticalLayout {
+                                    spacing: 8px;
+                                    LineEdit {
+                                        height: 40px;
+                                        placeholder-text: Locale.t("Search voices…", "Tìm giọng đọc…");
+                                        text <=> root.query;
+                                        enabled: !root.busy;
+                                        edited(v) => { root.operation("profile-load"); }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        height: 40px;
+                                        ComboBox {
+                                            label: Locale.t("Language filter", "Lọc ngôn ngữ");
+                                            model: root.filter-languages;
+                                            current-index <=> root.filter-lang;
+                                            enabled: !root.busy;
+                                            selected(v) => { root.operation("profile-load"); }
+                                        }
+                                        Action {
+                                            height: 40px;
+                                            enabled: !root.busy;
+                                            label: Locale.t("Refresh", "Tải lại");
+                                            clicked => { root.operation("profile-load"); }
+                                        }
+                                    }
+                                }
+
+                                // Empty state
+                                if root.items.length == 0: Rectangle {
+                                    min-height: 180px;
+                                    border-radius: 10px;
+                                    background: #faf9fd;
+                                    border-width: 1px;
+                                    border-color: #ece9f5;
+                                    VerticalLayout {
+                                        padding: 24px;
+                                        spacing: 10px;
+                                        alignment: center;
+                                        Text {
+                                            text: root.total-count == 0
+                                                ? Locale.t("No voice profiles yet", "Chưa có hồ sơ giọng nào")
+                                                : Locale.t("No matching voice profiles", "Không tìm thấy hồ sơ phù hợp");
+                                            font-size: 17px;
+                                            font-weight: 800;
+                                            color: Sk.ink;
+                                            horizontal-alignment: center;
+                                            wrap: word-wrap;
+                                        }
+                                        HelperText {
+                                            text: root.total-count == 0
+                                                ? Locale.t("Add a profile with a neutral WAV sample and optional emotion clips.", "Thêm hồ sơ giọng mới với mẫu bình thường (WAV) và các mẫu cảm xúc tùy chọn.")
+                                                : Locale.t("Try clearing your search text or switching the language filter.", "Thử xóa từ khóa tìm kiếm hoặc chọn tất cả ngôn ngữ.");
+                                            horizontal-alignment: center;
+                                        }
+                                        HorizontalLayout {
+                                            alignment: center;
+                                            height: 42px;
+                                            if root.total-count == 0: Action {
+                                                primary: true;
+                                                enabled: !root.busy;
+                                                label: Locale.t("Add voice", "Thêm giọng");
+                                                clicked => { root.operation("profile-new"); }
+                                            }
+                                            if root.total-count > 0: Action {
+                                                enabled: !root.busy;
+                                                label: Locale.t("Show all voices", "Hiện tất cả giọng");
+                                                clicked => {
+                                                    root.query = "";
+                                                    root.filter-lang = 0;
+                                                    root.operation("profile-load");
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Voice profile rows
+                                for item in root.items: VerticalLayout {
+                                    HorizontalLayout {
+                                        padding-top: 12px;
+                                        padding-bottom: 12px;
+                                        spacing: 12px;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 0;
+                                            PlaySquare {
+                                                available: !root.busy;
+                                                description: Locale.t("Play neutral sample · ", "Nghe mẫu bình thường · ") + item.name;
+                                                clicked => { root.operation("profile-play-row:" + item.id); }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            spacing: 4px;
+                                            alignment: center;
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Text {
+                                                    text: item.name;
+                                                    font-size: 16px;
+                                                    font-weight: 800;
+                                                    color: Sk.ink;
+                                                    overflow: elide;
+                                                    horizontal-stretch: 1;
+                                                    min-width: 0px;
+                                                    vertical-alignment: center;
+                                                }
+                                                if item.language != "": Rectangle {
+                                                    horizontal-stretch: 0;
+                                                    height: 24px;
+                                                    preferred-width: lang-chip-t.preferred-width + 16px;
+                                                    border-radius: 6px;
+                                                    background: #f0ebff;
+                                                    lang-chip-t := Text {
+                                                        text: item.language;
+                                                        font-size: 12px;
+                                                        font-weight: 700;
+                                                        color: #5031cb;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                            Text {
+                                                text: (item.gender != "" ? item.gender + "   ·   " : "")
+                                                    + (item.tone != "" ? item.tone + "   ·   " : "")
+                                                    + item.emotions + Locale.t(" emotions", " cảm xúc");
+                                                font-size: 13.5px;
+                                                font-weight: 600;
+                                                color: Sk.muted;
+                                                overflow: elide;
+                                                min-width: 0px;
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 0;
+                                            Action {
+                                                height: 38px;
+                                                enabled: !root.busy;
+                                                label: Locale.t("View profile", "Xem hồ sơ");
+                                                clicked => { root.operation("profile-select:" + item.id); }
+                                            }
+                                        }
+                                    }
+                                    Divider { }
+                                }
+                            }
+
+                            // ================================================
+                            // VIEW 1: F6 · Profile Editor / Creator (Q11, Q21, Q34)
+                            // ================================================
+                            if root.view == 1: VerticalLayout {
+                                spacing: 14px;
+                                padding-right: 6px;
+
+                                // Groups 1 (Name), 2 (Gender), 5a (Primary Language)
+                                if !root.tight: HorizontalLayout {
+                                    spacing: 14px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 2;
+                                        min-width: 0px;
+                                        spacing: 6px;
+                                        FieldLabel { text: Locale.t("Name", "Tên"); }
+                                        LineEdit {
+                                            height: 44px;
+                                            enabled: !root.busy;
+                                            placeholder-text: Locale.t("e.g. Minh Anh", "Ví dụ: Minh Anh");
+                                            text <=> root.name;
+                                            edited(v) => { root.unsaved = true; }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 124px;
+                                        spacing: 6px;
+                                        FieldLabel { text: Locale.t("Gender", "Giới tính"); }
+                                        ComboBox {
+                                            height: 44px;
+                                            enabled: !root.busy;
+                                            label: Locale.t("Gender", "Giới tính");
+                                            model: root.gender-names;
+                                            current-index <=> root.gender;
+                                            selected(v) => { root.unsaved = true; }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1.3;
+                                        min-width: 152px;
+                                        spacing: 6px;
+                                        FieldLabel { text: Locale.t("Language", "Ngôn ngữ"); }
+                                        ComboBox {
+                                            height: 44px;
+                                            enabled: !root.busy;
+                                            label: Locale.t("Language", "Ngôn ngữ");
+                                            model: root.language-list;
+                                            current-index <=> root.language-index;
+                                            selected(v) => { root.unsaved = true; }
+                                        }
+                                    }
+                                }
+
+                                if root.tight: VerticalLayout {
+                                    spacing: 10px;
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        FieldLabel { text: Locale.t("Name", "Tên"); }
+                                        LineEdit {
+                                            height: 42px;
+                                            enabled: !root.busy;
+                                            placeholder-text: Locale.t("e.g. Minh Anh", "Ví dụ: Minh Anh");
+                                            text <=> root.name;
+                                            edited(v) => { root.unsaved = true; }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 6px;
+                                            FieldLabel { text: Locale.t("Gender", "Giới tính"); }
+                                            ComboBox {
+                                                height: 42px;
+                                                enabled: !root.busy;
+                                                label: Locale.t("Gender", "Giới tính");
+                                                model: root.gender-names;
+                                                current-index <=> root.gender;
+                                                selected(v) => { root.unsaved = true; }
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 6px;
+                                            FieldLabel { text: Locale.t("Language", "Ngôn ngữ"); }
+                                            ComboBox {
+                                                height: 42px;
+                                                enabled: !root.busy;
+                                                label: Locale.t("Language", "Ngôn ngữ");
+                                                model: root.language-list;
+                                                current-index <=> root.language-index;
+                                                selected(v) => { root.unsaved = true; }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Group 5b: Optional additional supported languages (flush left with fields)
+                                VerticalLayout {
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        extra-lang-toggle := FocusScope {
+                                            height: 28px;
+                                            width: elt-text.preferred-width + 8px;
+                                            horizontal-stretch: 0;
+                                            enabled: !root.busy;
+                                            accessible-role: button;
+                                            accessible-label: elt-text.text;
+                                            accessible-enabled: !root.busy;
+                                            accessible-action-default => { if !root.busy { root.extra-langs-open = !root.extra-langs-open; } }
+                                            key-pressed(e) => {
+                                                if !root.busy && (e.text == Key.Return || e.text == " ") {
+                                                    root.extra-langs-open = !root.extra-langs-open;
+                                                    return accept;
+                                                }
+                                                return reject;
+                                            }
+                                            Rectangle {
+                                                border-radius: 6px;
+                                                border-width: extra-lang-toggle.has-focus ? 2px : 0px;
+                                                border-color: #5031cb;
+                                                background: elt-ta.has-hover ? #f0ebff : transparent;
+                                                elt-text := Text {
+                                                    x: 0px;
+                                                    width: parent.width;
+                                                    height: parent.height;
+                                                    text: root.extra-langs-open
+                                                        ? Locale.t("Hide additional languages", "Thu gọn ngôn ngữ bổ sung")
+                                                        : Locale.t("+ Additional languages", "+ Ngôn ngữ bổ sung");
+                                                    font-size: 13px;
+                                                    font-weight: 700;
+                                                    color: #5031cb;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            elt-ta := TouchArea {
+                                                enabled: !root.busy;
+                                                mouse-cursor: !root.busy ? pointer : default;
+                                                clicked => { root.extra-langs-open = !root.extra-langs-open; }
+                                            }
+                                        }
+                                    }
+                                    if root.extra-langs-open: Rectangle {
+                                        border-radius: 8px;
+                                        background: #faf9fd;
+                                        border-width: 1px;
+                                        border-color: #ece9f5;
+                                        VerticalLayout {
+                                            padding: 10px;
+                                            spacing: 8px;
+                                            HelperText {
+                                                text: Locale.t("Select extra languages this voice can read (primary language is always included).", "Chọn thêm ngôn ngữ mà giọng này đọc tốt (ngôn ngữ chính luôn được giữ).");
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                alignment: start;
+                                                for idx in [0, 1, 2, 3]: HorizontalLayout {
+                                                    horizontal-stretch: 0;
+                                                    if idx < root.language-list.length: TagPill {
+                                                        label: root.language-list[idx];
+                                                        active: root.lang-on(idx);
+                                                        available: !root.busy && idx != root.language-index;
+                                                        clicked => { root.operation("profile-lang:" + idx); }
+                                                    }
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                alignment: start;
+                                                for idx in [4, 5, 6, 7]: HorizontalLayout {
+                                                    horizontal-stretch: 0;
+                                                    if idx < root.language-list.length: TagPill {
+                                                        label: root.language-list[idx];
+                                                        active: root.lang-on(idx);
+                                                        available: !root.busy && idx != root.language-index;
+                                                        clicked => { root.operation("profile-lang:" + idx); }
+                                                    }
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                alignment: start;
+                                                for idx in [8, 9, 10, 11]: HorizontalLayout {
+                                                    horizontal-stretch: 0;
+                                                    if idx < root.language-list.length: TagPill {
+                                                        label: root.language-list[idx];
+                                                        active: root.lang-on(idx);
+                                                        available: !root.busy && idx != root.language-index;
+                                                        clicked => { root.operation("profile-lang:" + idx); }
+                                                    }
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                alignment: start;
+                                                for idx in [12, 13]: HorizontalLayout {
+                                                    horizontal-stretch: 0;
+                                                    if idx < root.language-list.length: TagPill {
+                                                        label: root.language-list[idx];
+                                                        active: root.lang-on(idx);
+                                                        available: !root.busy && idx != root.language-index;
+                                                        clicked => { root.operation("profile-lang:" + idx); }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Group 3: Voice Tone (Q34 — optional tags + free-form note)
+                                VerticalLayout {
+                                    spacing: 8px;
+                                    FieldLabel { text: Locale.t("Voice tone", "Chất giọng"); }
+
+                                    // Compact active tag row (matching F6.png)
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        if root.first-age >= 0: TagPill {
+                                            label: root.tag-names[root.first-age];
+                                            active: true;
+                                            available: !root.busy;
+                                            clicked => { root.operation("profile-tag:" + root.first-age); }
+                                        }
+                                        if root.first-timbre >= 0: TagPill {
+                                            label: root.tag-names[root.first-timbre];
+                                            active: true;
+                                            available: !root.busy;
+                                            clicked => { root.operation("profile-tag:" + root.first-timbre); }
+                                        }
+                                        if root.first-manner >= 0: TagPill {
+                                            label: root.tag-names[root.first-manner];
+                                            active: true;
+                                            available: !root.busy;
+                                            clicked => { root.operation("profile-tag:" + root.first-manner); }
+                                        }
+                                        TagPill {
+                                            dashed: true;
+                                            available: !root.busy;
+                                            label: root.tags-expanded
+                                                ? Locale.t("Done tags", "Thu gọn thẻ")
+                                                : root.extra-tag-count > 0
+                                                    ? "+" + root.extra-tag-count + " · " + Locale.t("Tags", "Thêm thẻ")
+                                                    : Locale.t("+ Add tag", "+ Thêm thẻ");
+                                            clicked => { root.tags-expanded = !root.tags-expanded; }
+                                        }
+                                    }
+
+                                    // Expanded categorized Q34 tag picker (Age / Timbre / Manner)
+                                    if root.tags-expanded: Rectangle {
+                                        border-radius: 8px;
+                                        background: #faf9fd;
+                                        border-width: 1px;
+                                        border-color: #ece9f5;
+                                        VerticalLayout {
+                                            padding: 12px;
+                                            spacing: 10px;
+                                            HelperText {
+                                                text: Locale.t("Optional tags help AI match characters accurately without seeing file names.", "Các thẻ tùy chọn giúp AI phân vai chính xác mà không đọc tên tệp.");
+                                            }
+                                            // Age
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                Text {
+                                                    text: Locale.t("Age", "Tuổi");
+                                                    font-size: 12.5px;
+                                                    font-weight: 800;
+                                                    color: Sk.muted;
+                                                }
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    alignment: start;
+                                                    for i in [0, 1, 2]: TagPill {
+                                                        label: root.tag-names[i];
+                                                        active: root.tag-on(i);
+                                                        available: !root.busy;
+                                                        clicked => { root.operation("profile-tag:" + i); }
+                                                    }
+                                                }
+                                            }
+                                            // Timbre (2 rows of 3)
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                Text {
+                                                    text: Locale.t("Timbre", "Âm sắc");
+                                                    font-size: 12.5px;
+                                                    font-weight: 800;
+                                                    color: Sk.muted;
+                                                }
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    alignment: start;
+                                                    for i in [3, 4, 5]: TagPill {
+                                                        label: root.tag-names[i];
+                                                        active: root.tag-on(i);
+                                                        available: !root.busy;
+                                                        clicked => { root.operation("profile-tag:" + i); }
+                                                    }
+                                                }
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    alignment: start;
+                                                    for i in [6, 7, 8]: TagPill {
+                                                        label: root.tag-names[i];
+                                                        active: root.tag-on(i);
+                                                        available: !root.busy;
+                                                        clicked => { root.operation("profile-tag:" + i); }
+                                                    }
+                                                }
+                                            }
+                                            // Manner (rows of 3 + 2)
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                Text {
+                                                    text: Locale.t("Manner", "Phong thái");
+                                                    font-size: 12.5px;
+                                                    font-weight: 800;
+                                                    color: Sk.muted;
+                                                }
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    alignment: start;
+                                                    for i in [9, 10, 11]: TagPill {
+                                                        label: root.tag-names[i];
+                                                        active: root.tag-on(i);
+                                                        available: !root.busy;
+                                                        clicked => { root.operation("profile-tag:" + i); }
+                                                    }
+                                                }
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    alignment: start;
+                                                    for i in [12, 13]: TagPill {
+                                                        label: root.tag-names[i];
+                                                        active: root.tag-on(i);
+                                                        available: !root.busy;
+                                                        clicked => { root.operation("profile-tag:" + i); }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Free-form voice description (Q34)
+                                    LineEdit {
+                                        height: 44px;
+                                        enabled: !root.busy;
+                                        placeholder-text: Locale.t("Optional free-form note (e.g. Northern accent, clear diction.)", "Mô tả tự do tùy chọn (ví dụ: Giọng miền Bắc, phát âm rõ.)");
+                                        text <=> root.tone-note;
+                                        edited(v) => { root.unsaved = true; }
+                                    }
+                                }
+
+                                // Group 4: Emotion WAV Samples (Q21)
+                                VerticalLayout {
+                                    spacing: 10px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: Locale.t("Emotion samples", "Giọng cảm xúc");
+                                            font-size: 15.5px;
+                                            font-weight: 800;
+                                            color: Sk.ink;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                        }
+                                        if !root.all-emotions-present: Action {
+                                            link: true;
+                                            height: 34px;
+                                            size: 14px;
+                                            enabled: !root.busy;
+                                            label: Locale.t("+ Add emotion", "+ Thêm cảm xúc");
+                                            clicked => {
+                                                root.add-emotion-choice = !root.slot-at(1).present ? 0 : !root.slot-at(2).present ? 1 : 2;
+                                                root.add-emotion-open = true;
+                                            }
+                                        }
+                                    }
+
+                                    // 2x2 grid on wide/medium, stacked on tight
+                                    if !root.tight: VerticalLayout {
+                                        spacing: 10px;
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            EmotionTile {
+                                                title: root.emotion-names[0];
+                                                required-slot: true;
+                                                slot: root.slot-at(0);
+                                                busy: root.busy;
+                                                play => { root.operation("profile-play-slot:0"); }
+                                                pick => { root.operation("profile-pick-wav:0"); }
+                                            }
+                                            EmotionTile {
+                                                title: root.emotion-names[1];
+                                                slot: root.slot-at(1);
+                                                busy: root.busy;
+                                                play => { root.operation("profile-play-slot:1"); }
+                                                pick => { root.operation("profile-pick-wav:1"); }
+                                                remove => { root.operation("profile-remove-wav:1"); }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            EmotionTile {
+                                                title: root.emotion-names[2];
+                                                slot: root.slot-at(2);
+                                                busy: root.busy;
+                                                play => { root.operation("profile-play-slot:2"); }
+                                                pick => { root.operation("profile-pick-wav:2"); }
+                                                remove => { root.operation("profile-remove-wav:2"); }
+                                            }
+                                            EmotionTile {
+                                                title: root.emotion-names[3];
+                                                slot: root.slot-at(3);
+                                                busy: root.busy;
+                                                play => { root.operation("profile-play-slot:3"); }
+                                                pick => { root.operation("profile-pick-wav:3"); }
+                                                remove => { root.operation("profile-remove-wav:3"); }
+                                            }
+                                        }
+                                    }
+
+                                    if root.tight: VerticalLayout {
+                                        spacing: 8px;
+                                        for k in [0, 1, 2, 3]: EmotionTile {
+                                            title: root.emotion-names[k];
+                                            required-slot: k == 0;
+                                            slot: root.slot-at(k);
+                                            busy: root.busy;
+                                            compact: true;
+                                            play => { root.operation("profile-play-slot:" + k); }
+                                            pick => { root.operation("profile-pick-wav:" + k); }
+                                            remove => { root.operation("profile-remove-wav:" + k); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // ================================================
+                            // VIEW 2: F7 · Preview Text (Nghe thử văn bản)
+                            // ================================================
+                            if root.view == 2: VerticalLayout {
+                                spacing: 14px;
+                                padding-right: 6px;
+
+                                if !root.tight: HorizontalLayout {
+                                    spacing: 14px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        spacing: 6px;
+                                        FieldLabel { text: Locale.t("Voice", "Giọng đọc"); }
+                                        ComboBox {
+                                            height: 44px;
+                                            enabled: !root.busy && root.voice-labels.length > 0;
+                                            label: Locale.t("Voice", "Giọng đọc");
+                                            model: root.voice-labels;
+                                            current-index <=> root.preview-voice;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        spacing: 6px;
+                                        FieldLabel { text: Locale.t("Emotion", "Cảm xúc"); }
+                                        ComboBox {
+                                            height: 44px;
+                                            enabled: !root.busy;
+                                            label: Locale.t("Emotion", "Cảm xúc");
+                                            model: root.emotion-names;
+                                            current-index <=> root.preview-emotion;
+                                        }
+                                    }
+                                }
+
+                                if root.tight: VerticalLayout {
+                                    spacing: 10px;
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        FieldLabel { text: Locale.t("Voice", "Giọng đọc"); }
+                                        ComboBox {
+                                            height: 42px;
+                                            enabled: !root.busy && root.voice-labels.length > 0;
+                                            label: Locale.t("Voice", "Giọng đọc");
+                                            model: root.voice-labels;
+                                            current-index <=> root.preview-voice;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        FieldLabel { text: Locale.t("Emotion", "Cảm xúc"); }
+                                        ComboBox {
+                                            height: 42px;
+                                            enabled: !root.busy;
+                                            label: Locale.t("Emotion", "Cảm xúc");
+                                            model: root.emotion-names;
+                                            current-index <=> root.preview-emotion;
+                                        }
+                                    }
+                                }
+
+                                if root.preview-emotion-missing: Rectangle {
+                                    border-radius: 8px;
+                                    background: #fff3dd;
+                                    border-width: 1px;
+                                    border-color: #f3d7a3;
+                                    HorizontalLayout {
+                                        padding: 10px;
+                                        Text {
+                                            text: Locale.t("This profile has no sample for the selected emotion — the neutral sample will be used.", "Hồ sơ này chưa có mẫu cho cảm xúc đã chọn — sẽ dùng mẫu bình thường.");
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            color: #88530b;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: 6px;
+                                    FieldLabel { text: Locale.t("Sample text", "Văn bản nghe thử"); }
+                                    TextEdit {
+                                        height: root.short ? 86px : 126px;
+                                        enabled: !root.busy;
+                                        wrap: word-wrap;
+                                        font-size: 15px;
+                                        placeholder-text: Locale.t("Paste or enter a short passage to test this voice locally…", "Dán hoặc nhập đoạn văn ngắn để nghe thử giọng trên máy…");
+                                        text <=> root.preview-text;
+                                    }
+                                }
+
+                                // Audio player bar (F7)
+                                Rectangle {
+                                    border-radius: 8px;
+                                    background: #faf9fd;
+                                    border-width: 1px;
+                                    border-color: #ece9f5;
+                                    HorizontalLayout {
+                                        padding: 12px;
+                                        spacing: 12px;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 0;
+                                            PlaySquare {
+                                                available: root.busy ? root.interruptible : (root.voice-labels.length > 0 && root.preview-text != "");
+                                                playing: root.busy;
+                                                description: root.busy
+                                                    ? Locale.t("Stop preview", "Dừng nghe thử")
+                                                    : Locale.t("Speak sample text", "Đọc văn bản nghe thử");
+                                                clicked => {
+                                                    if root.busy {
+                                                        root.operation("cancel");
+                                                    } else {
+                                                        root.operation("profile-preview-tts");
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        PreviewWaveform {
+                                            progress: root.busy ? root.progress : 0;
+                                            active: root.busy;
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            horizontal-stretch: 0;
+                                            Action {
+                                                height: 36px;
+                                                enabled: !root.busy && root.voice-labels.length > 0;
+                                                label: Locale.t("Reference WAV", "Nghe mẫu gốc");
+                                                clicked => { root.operation("profile-preview-wav"); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sticky Footer Bar
+        Rectangle {
+            height: root.short ? 58px : 76px;
+            vertical-stretch: 0;
+            background: white;
+            Rectangle { x: 0px; y: 0px; width: parent.width; height: 1px; background: #dedbe9; }
+            HorizontalLayout {
+                padding-left: root.gutter;
+                padding-right: root.gutter;
+                spacing: 12px;
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: root.footer-hint;
+                    font-size: 13.5px;
+                    font-weight: 600;
+                    color: root.status-error ? #a6223b
+                        : root.status-text != "" ? #116345
+                        : Sk.muted;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Action {
+                            height: root.short ? 38px : 44px;
+                            enabled: !root.busy;
+                            label: Locale.t("Back", "Quay lại");
+                            clicked => { root.request-back(); }
+                        }
+                        if root.view == 0: Action {
+                            height: root.short ? 38px : 44px;
+                            primary: true;
+                            enabled: !root.busy;
+                            label: Locale.t("Add voice", "Thêm giọng");
+                            clicked => { root.operation("profile-new"); }
+                        }
+                        if root.view == 1: Action {
+                            height: root.short ? 38px : 44px;
+                            primary: true;
+                            enabled: root.can-save;
+                            label: root.creating
+                                ? Locale.t("Create profile", "Tạo hồ sơ")
+                                : Locale.t("Save changes", "Lưu thay đổi");
+                            description: Locale.t("Save · Ctrl+S", "Lưu · Ctrl+S");
+                            clicked => { root.operation("profile-save"); }
+                        }
+                        if root.view == 2: Action {
+                            height: root.short ? 38px : 44px;
+                            primary: true;
+                            enabled: !root.busy;
+                            label: Locale.t("Done", "Xong");
+                            clicked => { root.operation("profile-back"); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ========================================================================
+    // MODAL: F21 · Add Emotion Sample (Thêm mẫu cảm xúc)
+    // ========================================================================
+    if root.add-emotion-open: Rectangle {
+        z: 100;
+        background: #15112c75;
+        TouchArea { clicked => { root.add-emotion-open = false; } }
+        Rectangle {
+            width: min(540px, root.width - 32px);
+            height: add-box.preferred-height + 4px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: white;
+            border-radius: 12px;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #211b3b30;
+            TouchArea { }
+            add-box := VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+                Text {
+                    text: Locale.t("Add emotion sample", "Thêm mẫu cảm xúc");
+                    font-size: 22px;
+                    font-weight: 800;
+                    color: Sk.ink;
+                }
+                if root.name != "": HelperText {
+                    text: root.name + (root.language-index >= 0 && root.language-index < root.language-list.length
+                        ? "   ·   " + root.language-list[root.language-index]
+                        : "");
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 6px;
+                        FieldLabel { text: Locale.t("Emotion", "Cảm xúc"); }
+                        ComboBox {
+                            height: 44px;
+                            label: Locale.t("Emotion", "Cảm xúc");
+                            model: root.optional-emotion-names;
+                            current-index <=> root.add-emotion-choice;
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1.4;
+                        spacing: 6px;
+                        FieldLabel { text: Locale.t("Sample WAV", "Tệp mẫu"); }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            height: 44px;
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: Sk.border;
+                                background: #faf9fd;
+                                Text {
+                                    x: 10px;
+                                    width: max(0px, parent.width - 20px);
+                                    height: parent.height;
+                                    text: root.slot-at(root.add-emotion-choice + 1).file-name != ""
+                                        ? root.slot-at(root.add-emotion-choice + 1).file-name
+                                        : Locale.t("No file selected", "Chưa chọn tệp");
+                                    color: root.slot-at(root.add-emotion-choice + 1).file-name != "" ? Sk.ink : Sk.muted;
+                                    font-size: 13.5px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                            Action {
+                                height: 44px;
+                                enabled: !root.busy;
+                                label: Locale.t("Browse…", "Chọn…");
+                                clicked => { root.operation("profile-pick-wav:" + (root.add-emotion-choice + 1)); }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    height: 44px;
+                    alignment: end;
+                    spacing: 10px;
+                    Action {
+                        label: Locale.t("Close", "Đóng");
+                        clicked => { root.add-emotion-open = false; }
+                    }
+                    Action {
+                        primary: true;
+                        label: Locale.t("Done", "Xong");
+                        clicked => { root.add-emotion-open = false; }
+                    }
+                }
+            }
+        }
+    }
+
+    // ========================================================================
+    // MODAL: Safe Archive Confirmation (Lưu trữ an toàn)
+    // ========================================================================
+    if root.archive-open: Rectangle {
+        z: 105;
+        background: #15112c75;
+        TouchArea { clicked => { root.archive-open = false; } }
+        Rectangle {
+            width: min(520px, root.width - 32px);
+            height: arch-box.preferred-height + 4px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: white;
+            border-radius: 12px;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #211b3b30;
+            TouchArea { }
+            arch-box := VerticalLayout {
+                padding: 24px;
+                spacing: 12px;
+                Text {
+                    text: Locale.t("Archive this voice profile?", "Lưu trữ hồ sơ giọng này?");
+                    font-size: 22px;
+                    font-weight: 800;
+                    color: Sk.ink;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: root.name;
+                    font-size: 16px;
+                    font-weight: 700;
+                    color: #5031cb;
+                    wrap: word-wrap;
+                }
+                HelperText {
+                    text: Locale.t(
+                        "The profile will be moved safely to the archive folder (.deleted-presets) and hidden from voice lists. Archiving is blocked if any book or saved cast still uses this voice.",
+                        "Hồ sơ sẽ được chuyển an toàn vào thư mục lưu trữ (.deleted-presets) và ẩn khỏi danh sách giọng. Thao tác bị chặn nếu sách hoặc bản phân vai đã lưu vẫn đang dùng giọng này."
+                    );
+                }
+                HorizontalLayout {
+                    height: 44px;
+                    alignment: end;
+                    spacing: 10px;
+                    Action {
+                        label: Locale.t("Cancel", "Hủy");
+                        clicked => { root.archive-open = false; }
+                    }
+                    Action {
+                        primary: true;
+                        danger: true;
+                        enabled: !root.busy;
+                        label: Locale.t("Archive voice", "Lưu trữ giọng");
+                        clicked => {
+                            root.archive-open = false;
+                            root.operation("profile-archive");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ========================================================================
+    // MODAL: Discard Unsaved Edits Confirmation
+    // ========================================================================
+    if root.discard-open: Rectangle {
+        z: 110;
+        background: #15112c75;
+        TouchArea { clicked => { root.discard-open = false; } }
+        Rectangle {
+            width: min(480px, root.width - 32px);
+            height: disc-box.preferred-height + 4px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: white;
+            border-radius: 12px;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #211b3b30;
+            TouchArea { }
+            disc-box := VerticalLayout {
+                padding: 24px;
+                spacing: 12px;
+                Text {
+                    text: Locale.t("Discard unsaved changes?", "Bỏ thay đổi chưa lưu?");
+                    font-size: 21px;
+                    font-weight: 800;
+                    color: Sk.ink;
+                    wrap: word-wrap;
+                }
+                HelperText {
+                    text: Locale.t(
+                        "Unsaved edits and newly selected WAV files for this profile will not be applied.",
+                        "Các chỉnh sửa và tệp WAV vừa chọn cho hồ sơ này sẽ chưa được lưu."
+                    );
+                }
+                HorizontalLayout {
+                    height: 44px;
+                    alignment: end;
+                    spacing: 10px;
+                    Action {
+                        label: Locale.t("Keep editing", "Tiếp tục sửa");
+                        clicked => { root.discard-open = false; }
+                    }
+                    Action {
+                        primary: true;
+                        danger: true;
+                        label: Locale.t("Discard", "Bỏ thay đổi");
+                        clicked => {
+                            root.discard-open = false;
+                            root.unsaved = false;
+                            root.operation("profile-back");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

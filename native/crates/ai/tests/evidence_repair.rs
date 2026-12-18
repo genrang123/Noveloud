@@ -112,7 +112,8 @@ import json
 from pathlib import Path
 from story_audiobook.pipeline.script_repair import repair_fields, apply_patches
 from story_audiobook.pipeline.script_wire import ScriptValidationError
-schema = json.loads(Path('native/crates/script/src/prompts/analysis_fixed.json').read_text('utf-8'))
+import os
+schema = json.loads((Path(os.environ['READER_NATIVE_SOURCE']) / 'crates/script/src/prompts/analysis_fixed.json').read_text('utf-8'))
 results = []
 for mode in ['description', 'sample_context', 'facts', 'aliases', 'pauses']:
     texts = ['The younger lady appeared ', 'to be an office worker.', 'PRIVATE_OTHER'] if mode == 'description' else ['Mai waited.', 'An office worker spoke.', 'PRIVATE_OTHER']

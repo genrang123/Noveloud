@@ -145,25 +145,43 @@ fn shelf_search_filter_navigation_and_locales() -> Result<()> {
             i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
             let pixels = ui.window().take_snapshot().unwrap();
             assert_eq!((pixels.width(), pixels.height()), (size.width, size.height));
-            let button = info_button(ui.window(), "Mở sách của tôi");
+            let button = info_button(ui.window(), "Thêm sách");
             let point = button.map_to_window(button.geometry().center());
             assert!(point.x > 0. && point.x < w as f32 && point.y > 0. && point.y < h as f32);
+            for tool in ["Tải lại", "Chọn thư mục"] {
+                let item = info_button(ui.window(), tool);
+                let pos = item.map_to_window(item.geometry().center());
+                assert!(pos.x > 0. && pos.x < w as f32 && pos.y > 0. && pos.y < h as f32);
+            }
         }
     }
     ui.window()
         .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1. });
     ui.global::<Locale>().invoke_choose(0);
     ui.invoke_navigate(0);
-    assert_eq!(ui.get_panel(), 8);
+    assert_eq!(ui.get_panel(), 1);
     ui.invoke_navigate(2);
-    assert_eq!(ui.get_panel(), 0);
+    assert_eq!(ui.get_panel(), 4);
     ui.invoke_navigate(3);
-    assert_eq!(ui.get_panel(), 2);
+    assert_eq!(ui.get_panel(), 11);
     ui.invoke_navigate(4);
-    assert_eq!(ui.get_panel(), 2);
-    ui.invoke_navigate(5);
-    assert_eq!(ui.get_panel(), 3);
+    wait(&ui, || ui.get_panel() == 13);
+    assert_eq!(ui.get_panel(), 13);
+    for section in 0..7 {
+        ui.invoke_navigate(5 + section);
+        assert_eq!((ui.get_panel(), ui.get_settings_section()), (3, section));
+    }
     ui.invoke_navigate(1);
+    assert_eq!(ui.get_panel(), 9);
+    for legacy in [
+        "Mở sách của tôi",
+        "Open my book",
+        "Thêm tập",
+        "Add volume",
+        "Studio",
+    ] {
+        assert!(!has_accessible_item(ui.window(), legacy), "{legacy}");
+    }
     fs::create_dir(library.join("missing"))?;
     fs::write(library.join("missing/project.db"), b"broken")?;
     ui.invoke_refresh();
@@ -186,7 +204,7 @@ fn shelf_resumes_verified_recording_without_starting_playback() -> Result<()> {
     ui.set_en(false);
     ui.show()?;
     wait(&ui, || ui.get_playable());
-    ui.invoke_navigate(2);
+    assert_eq!(ui.get_panel(), 0);
     ui.set_sepia(true);
     shot(&ui, "read-paper", 1360., 790.);
     ui.invoke_seek(0.38);
@@ -230,7 +248,9 @@ fn shelf_resumes_verified_recording_without_starting_playback() -> Result<()> {
     );
     ui.invoke_navigate(1);
     wait(&ui, || ui.get_shelf_matches().row_count() == 1);
-    let item = info_button(ui.window(), "Tiếp tục · Chuyến đò đêm");
+    shift_f10(&ui);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    let item = info_button(ui.window(), "Sửa nội dung");
     item.accessible_action(&i_slint_core::accessibility::AccessibilityAction::Default);
     assert_eq!(ui.get_panel(), 0);
     ui.hide()?;
@@ -259,5 +279,224 @@ fn shelf_resumes_verified_recording_without_starting_playback() -> Result<()> {
     assert_eq!(changed.get_position(), 0.);
     assert!(changed.get_warning().contains("recording changed"));
     changed.hide()?;
+    Ok(())
+}
+
+#[test]
+fn shelf_delete_last_book_with_stopped_task() -> Result<()> {
+    use crate::queue::{AttentionKind, JobFailure, JobLane, NewJob, Queue};
+    use slint::platform::PointerEventButton;
+    let ui = software_studio()?;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let source = root.join("Light.txt");
+    fs::write(&source, "Light over the water.")?;
+    let project = local::import(root, &source, "en", "en", &Default::default())?;
+    {
+        let q = Queue::open(root)?;
+        let mut entry = NewJob::new("audio", JobLane::Audio, "Light", "{}");
+        entry.project_id = project.display().to_string();
+        q.enqueue(entry)?;
+        let job = q.claim_next()?.unwrap();
+        assert!(q.fail(
+            job.id,
+            job.generation,
+            JobFailure::needs_attention(AttentionKind::Other, "Stopped")
+        )?);
+    }
+    let _reader = connect_workspace(&ui, Some(root.join("Books")), None, root.to_owned());
+    ui.set_en(true);
+    ui.window().set_size(slint::LogicalSize::new(1120., 760.));
+    ui.invoke_navigate(1);
+    ui.show()?;
+    wait(&ui, || {
+        ui.get_book_index() == 0
+            && ui.get_shelf_items().row_count() == 1
+            && ui.get_shelf_items().row_data(0).unwrap().recorded != -1
+    });
+    let tick = || i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(50));
+    pointer_click(
+        ui.window(),
+        &info_button(ui.window(), "Create Audio · Light"),
+        PointerEventButton::Right,
+    );
+    tick();
+    press(&ui, Key::End);
+    press(&ui, Key::Return);
+    tick();
+    shot(&ui, "delete-stopped", 1120., 760.);
+    pointer_click(
+        ui.window(),
+        &info_button(ui.window(), "Delete book"),
+        PointerEventButton::Left,
+    );
+    wait(&ui, || {
+        !ui.get_busy() && (ui.get_failed() || ui.get_shelf_items().row_count() == 0)
+    });
+    assert!(!ui.get_failed(), "{}", ui.get_technical_error());
+    assert!(!project.exists());
+    assert_eq!(ui.get_tasks().row_count(), 0);
+    ui.invoke_refresh();
+    wait(&ui, || {
+        ui.get_library_state() == 0 && ui.get_shelf_items().row_count() == 0
+    });
+    assert_eq!(fs::read_to_string(source)?, "Light over the water.");
+    ui.hide()?;
+    Ok(())
+}
+
+#[test]
+fn shelf_keyboard_context_menu_rename_and_safe_delete() -> Result<()> {
+    use i_slint_core::accessibility::AccessibilityAction;
+    use slint::platform::PointerEventButton;
+    let ui = software_studio()?;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let folder = root.join("Books");
+    fs::create_dir(&folder)?;
+    let external_first = root.join("Ngọn đèn ven biển.txt");
+    let external_second = root.join("Hải đăng mùa đông.txt");
+    fs::write(&external_first, "Ngọn đèn sáng trên mỏm đá.")?;
+    fs::write(&external_second, "Tuyết rơi bên bờ vịnh.")?;
+    let exported_dir = root.join("Audiobooks");
+    fs::create_dir(&exported_dir)?;
+    let exported_file = exported_dir.join("Ngọn đèn ven biển.m4b");
+    fs::write(&exported_file, b"verified-m4b-placeholder")?;
+
+    let first = local::import(root, &external_first, "vi", "en", &Default::default())?;
+    let second = local::import(root, &external_second, "vi", "vi", &Default::default())?;
+    rusqlite::Connection::open(first.join("project.db"))?.execute_batch(
+        "INSERT INTO spans(id,chapter,start,end,role,segment_type,speaker_id) VALUES(1,1,0,(SELECT length(text) FROM active_chapters WHERE id=1),'narrator','narration','SYS_NARRATOR');
+         INSERT INTO translations VALUES(1,'en','The beacon shines.',NULL,0);",
+    )?;
+
+    let _reader = connect_workspace(&ui, Some(folder.clone()), None, root.to_owned());
+    ui.set_en(false);
+    ui.window().set_size(slint::LogicalSize::new(1120., 760.));
+    ui.invoke_navigate(1);
+    ui.show()?;
+    wait(&ui, || {
+        ui.get_shelf_items().row_count() == 2
+            && ui.get_shelf_items().iter().all(|b| b.recorded != -1)
+    });
+    assert!(ui.get_shelf_items().iter().any(|b| b.translated > 0));
+    assert!(!has_accessible_item(ui.window(), "Mở sách của tôi"));
+
+    let popups = || {
+        i_slint_core::window::WindowInner::from_pub(ui.window())
+            .active_popups()
+            .len()
+    };
+
+    // Ctrl+F focuses library search; Escape clears active search filter.
+    ctrl(&ui, "f");
+    press(&ui, "mùa đông");
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    assert_eq!(ui.get_shelf_matches().row_count(), 1);
+    press(&ui, Key::Escape);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    assert!(ui.get_shelf_query().is_empty());
+    assert_eq!(ui.get_shelf_matches().row_count(), 2);
+
+    // Right-clicking a different book row selects that book and opens its context menu.
+    let target_idx = ui
+        .get_shelf_items()
+        .iter()
+        .position(|b| b.title == "Hải đăng mùa đông")
+        .unwrap();
+    let other = 1 - target_idx;
+    ui.invoke_open_book(other as i32);
+    wait(&ui, || ui.get_book_index() == other as i32);
+    let target_title = ui
+        .get_shelf_items()
+        .row_data(target_idx)
+        .unwrap()
+        .title
+        .to_string();
+    let row_btn = info_button(ui.window(), &format!("Tạo Audio · {target_title}"));
+    pointer_click(ui.window(), &row_btn, PointerEventButton::Right);
+    wait(&ui, || ui.get_book_index() == target_idx as i32);
+    assert_eq!(popups(), 1);
+    shot(&ui, "shelf-context-menu", 1120., 760.);
+    press(&ui, Key::Escape);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    assert_eq!(popups(), 0);
+
+    // Shift+F10 opens context menu on the active book; Enter on entry 0 opens Create Audio (step 2).
+    shift_f10(&ui);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    assert_eq!(popups(), 1);
+    press(&ui, Key::Return);
+    wait(&ui, || ui.get_panel() == 1 && ui.get_import_step() == 2);
+    assert_eq!(ui.get_import_title().as_str(), target_title);
+
+    // Return to Library, open Edit book details via keyboard, cancel with Escape, then commit rename.
+    ui.invoke_navigate(1);
+    wait(&ui, || {
+        ui.get_panel() == 9 && ui.get_shelf_matches().row_count() == 2
+    });
+    shift_f10(&ui);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    for _ in 0..3 {
+        press(&ui, Key::DownArrow);
+    }
+    press(&ui, Key::Return);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    assert_eq!(popups(), 0);
+    assert_eq!(ui.get_project_title().as_str(), target_title);
+    press(&ui, Key::Escape);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+
+    shift_f10(&ui);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    info_button(ui.window(), "Sửa thông tin sách").accessible_action(&AccessibilityAction::Default);
+    ui.set_project_title("Hải đăng mùa đông · Tái bản".into());
+    ui.set_project_author("An Nhiên".into());
+    shot(&ui, "shelf-rename", 1120., 760.);
+    info_button(ui.window(), "Lưu thay đổi").accessible_action(&AccessibilityAction::Default);
+    wait(&ui, || {
+        !ui.get_busy()
+            && ui
+                .get_shelf_items()
+                .iter()
+                .any(|b| b.title == "Hải đăng mùa đông · Tái bản" && b.author == "An Nhiên")
+    });
+
+    // Select the translated book, open Delete modal via Shift+F10 -> End -> Return, test Cancel, then Delete.
+    let translated_idx = ui
+        .get_shelf_items()
+        .iter()
+        .position(|b| b.title == "Ngọn đèn ven biển")
+        .unwrap();
+    let trans_btn = info_button(ui.window(), "Tạo Audio · Ngọn đèn ven biển");
+    pointer_click(ui.window(), &trans_btn, PointerEventButton::Right);
+    wait(&ui, || ui.get_book_index() == translated_idx as i32);
+    press(&ui, Key::End);
+    press(&ui, Key::Return);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    shot(&ui, "shelf-delete-confirm", 1120., 760.);
+    press(&ui, Key::Escape);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    assert_eq!(ui.get_shelf_items().row_count(), 2);
+
+    shift_f10(&ui);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    info_button(ui.window(), "Xóa sách").accessible_action(&AccessibilityAction::Default);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(40));
+    info_button(ui.window(), "Xóa sách").accessible_action(&AccessibilityAction::Default);
+    wait(&ui, || {
+        !ui.get_busy() && ui.get_shelf_items().row_count() == 1
+    });
+    ui.invoke_refresh();
+    wait(&ui, || {
+        ui.get_library_state() == 0 && ui.get_shelf_items().row_count() == 1
+    });
+    assert_eq!(
+        ui.get_shelf_items().row_data(0).unwrap().title,
+        "Hải đăng mùa đông · Tái bản"
+    );
+    assert!(external_first.is_file() && external_second.is_file());
+    assert!(exported_file.is_file() && second.is_dir());
+    ui.hide()?;
     Ok(())
 }

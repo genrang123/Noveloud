@@ -1,0 +1,143 @@
+import { Locale } from "locale.slint";
+import { ScrollView } from "std-widgets.slint";
+import { Action } from "action.slint";
+import { CheckBox, ComboBox, LineEdit, TextEdit, ProgressIndicator } from "controls.slint";
+
+component Label inherits Text {color:#514a69;font-size:15px;font-weight:600;wrap:word-wrap;min-width:0px;}
+component Heading inherits Label {color:#111827;font-size:21px;font-weight:800;}
+export component Translation inherits FocusScope {
+    in property <bool> busy;
+    in property <bool> paused;
+    in property <bool> interruptible;
+    in property <bool> failed;
+    in property <bool> dropping;
+    in property <float> progress;
+    in property <string> status;
+    in property <string> title;
+    in property <string> provider;
+    in property <string> tokens;
+    in property <[string]> languages;
+    in-out property <int> source;
+    in-out property <int> target;
+    in-out property <bool> auto-audio;
+    in-out property <bool> multi;
+    in-out property <bool> epub;
+    in-out property <int> preset;
+    in-out property <string> prompt;
+    in-out property <string> glossary;
+    in property <string> output;
+    in property <string> file;
+    in property <bool> ready;
+    in property <bool> rebuild;
+    in property <string> original;
+    in property <string> reason;
+    in property <string> location;
+    in property <string> saved;
+    in-out property <string> draft;
+    in property <bool> can-prev;
+    in property <bool> can-next;
+    in property <bool> retry;
+    private property <bool> editing;
+    private property <bool> extra;
+    private property <bool> stopping;
+    out property <bool> dirty: root.editing && root.saved!=root.draft;
+    private property <bool> narrow:root.width<860px;
+    private property <length> pad:clamp((root.width - 992px)/2,24px,160px);
+    callback operation(string);
+    changed ready=>{root.editing=false;}
+    changed busy=>{root.stopping=false;}
+    Rectangle {background: #faf9fd;}
+    VerticalLayout {x:0px;y:0px;width:root.width;height:root.height;
+        ScrollView {vertical-stretch:1;
+            VerticalLayout {padding-left:root.pad;padding-right:root.pad;padding-top:20px;padding-bottom:24px;spacing:18px;alignment:start;
+                Heading {font-size:33px;text:root.editing?Locale.t("Review translation","Kiểm tra bản dịch"):root.ready?Locale.t("Translation ready","Bản dịch đã lưu"):Locale.t("Translate book","Dịch truyện");}
+                if root.title=="" && !root.busy: HorizontalLayout {spacing:20px;min-height:250px;
+                    Rectangle {background:white;border-radius:10px;horizontal-stretch:1;
+                        VerticalLayout {padding:20px;
+                            Rectangle {background:root.dropping?#f0ebff:#fbfaff;border-color:#b9a9ed;border-width:1px;border-radius:10px;
+                                VerticalLayout {padding:24px;spacing:14px;alignment:center;
+                                    Heading {text:Locale.t("Drop an EPUB here","Thả EPUB vào đây");font-size:27px;}
+                                    Label {text:Locale.t("Translate and clean up the text in one pass. Illustrations stay in the EPUB.","Dịch và làm sạch văn bản trong cùng một lượt. Giữ hình minh họa trong EPUB.");}
+                                    HorizontalLayout {alignment:start;height:44px;spacing:10px;
+                                        Action {primary:true;label:Locale.t("Choose EPUB","Chọn EPUB");clicked=>{root.operation("pick-translation");}}
+                                        Action {label:Locale.t("Library","Thư viện");clicked=>{root.operation("library");}}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !root.narrow: Image {width:274px;height:274px;source:@image-url("../packaging/art/lighthouse.png");image-fit:cover;}
+                }
+                if root.title!="": Heading {text:root.title;}
+                if !root.busy && root.title!="" && !root.ready: Rectangle {background:white;border-radius:10px;
+                    VerticalLayout {padding:24px;spacing:14px;
+                        HorizontalLayout {spacing:20px;
+                            VerticalLayout {spacing:6px;Label {text:Locale.t("Source language","Ngôn ngữ nguồn");} ComboBox {label:Locale.t("Source language","Ngôn ngữ nguồn");model:root.languages;current-index <=> root.source;}}
+                            VerticalLayout {spacing:6px;Label {text:Locale.t("Translate to","Dịch sang");} ComboBox {label:Locale.t("Translate to","Dịch sang");model:root.languages;current-index <=> root.target;}}
+                        }
+                        if root.source==root.target: Label {color:#a6223b;text:Locale.t("Choose a different language.","Hãy chọn ngôn ngữ đích khác ngôn ngữ nguồn.");}
+                        Label {text:Locale.t("Translation style","Phong cách dịch");}
+                        ComboBox {label:Locale.t("Translation style","Phong cách dịch");current-index <=> root.preset;model:[Locale.t("Automatic","Tự động"),Locale.t("Modern","Hiện đại"),Locale.t("Fantasy","Tiên hiệp, huyền huyễn"),Locale.t("Historical","Kiếm hiệp, cổ trang"),"Light novel",Locale.t("Western literature","Văn học phương Tây"),Locale.t("Literal","Sát nghĩa"),Locale.t("Custom","Tùy chỉnh")];}
+                        if root.preset==7 || root.extra: TextEdit {height:82px;placeholder-text:Locale.t("Additional instructions","Hướng dẫn bổ sung");text <=> root.prompt;}
+                        CheckBox {text:Locale.t("Export EPUB after translation","Xuất EPUB sau khi dịch");checked <=> root.epub;}
+                        CheckBox {text:Locale.t("Automatically create audio after translation","Tự động tạo Audio sau khi dịch");checked <=> root.auto-audio;}
+                        if root.auto-audio: HorizontalLayout {spacing:10px;alignment:start;height:44px;
+                            Action {tab:true;primary:!root.multi;label:Locale.t("One voice","Một giọng");clicked=>{root.multi=false;}}
+                            Action {tab:true;primary:root.multi;label:Locale.t("Multiple voices","Nhiều giọng");clicked=>{root.multi=true;}}
+                            Action {link:true;label:Locale.t("Audio settings","Cài đặt Audio");clicked=>{root.operation("audio-settings");}}
+                        }
+                        Label {text:root.output;}
+                        HorizontalLayout {height:44px;alignment:start;spacing:12px;
+                            Action {link:true;label:Locale.t("Glossary","Thuật ngữ");clicked=>{root.extra=!root.extra;}}
+                            if root.extra: Action {label:Locale.t("Import from file","Nhập từ tệp");clicked=>{root.operation("import-glossary");}}
+                            Action {link:true;label:root.provider==""?Locale.t("Set up API","Thiết lập API"):root.provider;clicked=>{root.operation("connection");}}
+                        }
+                        if root.extra: Label {text:Locale.t("Locked terms, one pair per line (source = translation)","Thuật ngữ khóa, mỗi dòng một cặp (gốc = bản dịch)");}
+                        if root.extra: TextEdit {height:110px;placeholder-text:"林安 = Lâm An";text <=> root.glossary;}
+                    }
+                }
+                if root.busy: Rectangle {background:white;border-radius:10px;
+                    VerticalLayout {padding:28px;spacing:20px;Heading {text:root.status;} ProgressIndicator {progress:root.progress;indeterminate:root.progress<=0;}Label {text:round(root.progress*100)+"%";horizontal-alignment:right;}}
+                }
+                if root.ready && !root.busy && !root.editing: Rectangle {background:white;border-radius:10px;
+                    VerticalLayout {padding:24px;spacing:16px;
+                        Heading {text:root.file!="" ? root.file : Locale.t("Saved to the library","Đã lưu vào thư viện");}
+                        if root.rebuild: Label {color:#85500b;text:Locale.t("The original layout cannot be preserved safely. Export a standard EPUB with illustrations and a new table of contents.","Không thể giữ an toàn bố cục gốc. Có thể dựng EPUB chuẩn với ảnh minh họa và mục lục mới.");}
+                        HorizontalLayout {height:44px;spacing:12px;alignment:start;
+                            Action {label:Locale.t("Review translation","Kiểm tra bản dịch");clicked=>{root.editing=true;}}
+                            Action {label:root.rebuild?Locale.t("Rebuild EPUB","Dựng lại EPUB"):Locale.t("Export EPUB","Xuất EPUB");clicked=>{root.operation("edition-export");}}
+                            if root.file!="": Action {label:Locale.t("Open folder","Mở thư mục");clicked=>{root.operation("results");}}
+                        }
+                        Label {text:root.reason;}
+                    }
+                }
+                if root.editing: VerticalLayout {spacing:14px;
+                    HorizontalLayout {spacing:12px;height:44px;Label {text:root.location;vertical-alignment:center;horizontal-stretch:1;}
+                        Action {enabled:!root.dirty&&root.can-prev;label:Locale.t("Previous","Trước");clicked=>{root.operation("edition-prev");}}
+                        Action {enabled:!root.dirty&&root.can-next;label:Locale.t("Next","Tiếp");clicked=>{root.operation("edition-next");}}
+                    }
+                    HorizontalLayout {spacing:16px;
+                        VerticalLayout {spacing:6px;Heading {text:Locale.t("Original","Nguyên tác");} TextEdit {read-only:true;text:root.original;height:238px;}}
+                        VerticalLayout {spacing:6px;Heading {text:Locale.t("Translation","Bản dịch");}TextEdit {enabled:!root.busy;text <=> root.draft;height:238px;}}
+                    }
+                    Label {text:Locale.t("Edit the translation directly in the text box.","Bạn có thể sửa trực tiếp trong ô dịch.");font-size:13px;}
+                    if root.reason!="": Rectangle {background:#f1edf9;border-radius:8px;VerticalLayout {padding:20px;spacing:6px;Heading {text:Locale.t("Cleaned text","Nội dung đã làm sạch");}Label {text:root.reason;}}}
+                }
+                if !root.busy && root.status!="": Label {text:root.status;color:root.failed?#a6223b:#514a69;}
+                if root.retry: Label {text:Locale.t("A previous request may have reached the provider. Resending may use additional tokens.","Yêu cầu trước có thể đã tới nhà cung cấp. Gửi lại có thể tốn thêm token.");color:#85500b;}
+            }
+        }
+        if root.title!="" || root.busy: Rectangle {background:white;height:76px;
+            HorizontalLayout {padding-left:root.pad;padding-right:root.pad;spacing:10px;
+                Label {text:root.stopping?Locale.t("Cancel this task?","Hủy tác vụ này?"):root.tokens;vertical-alignment:center;horizontal-stretch:1;overflow:elide;}
+                if root.busy && root.interruptible: Action {label:root.stopping?Locale.t("Back","Quay lại"):root.paused?Locale.t("Resume","Tiếp tục"):Locale.t("Pause","Tạm dừng");clicked=>{if root.stopping {root.stopping=false;}else{root.operation("pause");}}}
+                if root.busy && root.interruptible: Action {danger:true;primary:root.stopping;label:Locale.t("Cancel task","Hủy tác vụ");clicked=>{if root.stopping {root.operation("cancel");}root.stopping=!root.stopping;}}
+                if !root.busy && root.editing: Action {label:root.dirty?Locale.t("Discard changes","Bỏ thay đổi"):Locale.t("Done","Xong");clicked=>{root.draft=root.saved;root.editing=false;}}
+                if !root.busy && root.editing: Action {primary:true;enabled:root.dirty && root.draft!="";label:Locale.t("Save changes","Lưu thay đổi");clicked=>{root.operation("edition-save");}}
+                if !root.busy && !root.editing && root.title!="": Action {label:Locale.t("Change book","Đổi sách"); clicked=>{root.operation("pick-translation");}}
+                if !root.busy && !root.editing && root.ready: Action {primary:true;label:Locale.t("Create audio from translation","Tạo Audio từ bản dịch");clicked=>{root.operation("edition-audio");}}
+                if !root.busy && root.title!="" && !root.ready: Action {primary:true;enabled:root.source!=root.target;label:root.retry?Locale.t("Resend","Gửi lại"):Locale.t("Start translation","Bắt đầu dịch");clicked=>{root.operation(root.retry?"direct-retry":"direct-start");}}
+            }
+        }
+    }
+}

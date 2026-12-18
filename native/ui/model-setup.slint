@@ -22,9 +22,10 @@ export component ModelSetup inherits Window {
     preferred-height: 555px;
     min-width: 490px;
     min-height: 420px;
-    background: #ffffff;
+    background: Sk.paper;
     in property <string> locale-font: "Nunito";
     default-font-family: root.locale-font;
+    private property <bool> compact: self.width < 560px || self.height < 470px;
     hints := HoverLayer { z: 2100; }
     Effects { z: 2000; }
     in-out property <bool> system-reduced <=> Sk.system-reduced;
@@ -42,41 +43,104 @@ export component ModelSetup inherits Window {
     callback start();
     callback cancel();
     if root.guided: VerticalLayout {
+        x: 0px; y: 0px; width: root.width; height: root.height;
         Rectangle {
-            background: Sk.rail; height: 68px;
-            Text { x: 24px; width: parent.width - 48px; text: root.message("models"); color: white; font-size: 21px; font-weight: 700; vertical-alignment: center; }
+            background: Sk.rail; height: 52px;
+            HorizontalLayout {
+                padding-left: 24px; padding-right: 24px; spacing: 20px;
+                Text { text: "Noveloud"; font-family: "Nunito"; color: #fff2d5; font-size: 18px; font-weight: 800; vertical-alignment: center; }
+                Text { text: root.message("models"); color: white; font-size: 14px; font-weight: 800; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+            }
         }
         ScrollView {
             horizontal-scrollbar-policy: always-off;
             VerticalLayout {
-                padding: 24px; spacing: 10px;
-                Rectangle { vertical-stretch: 1; }
-                if root.busy: Text { text: root.message("installing_tts"); wrap: word-wrap; color: Sk.line; font-size: 20px; font-weight: 700; }
-                Text { text: root.status; color: root.problem ? #a13430 : Sk.ink; wrap: word-wrap; font-size: 16px; }
-                if root.busy: ProgressIndicator { indeterminate: true; }
-                for row in root.choices: HorizontalLayout {
-                    if row.selected: Text { text: row.title; color: Sk.muted; font-size: 14px; }
+                padding-left: 24px; padding-right: 24px;
+                padding-top: root.compact ? 16px : 24px; padding-bottom: 16px;
+                spacing: root.compact ? 12px : 16px;
+                Text {
+                    text: (root.message("setup") + " · " + root.message("models")).to-uppercase();
+                    color: #5031cb; font-size: 12px; font-weight: 700; wrap: word-wrap;
                 }
-                if root.disclosure: Text { text: root.message("license"); wrap: word-wrap; color: #794813; font-size: 13px; }
+                Text {
+                    text: root.busy ? root.message("installing_tts") : root.problem ? root.message("incomplete") : root.message("models");
+                    wrap: word-wrap; color: Sk.ink; font-size: root.compact ? 24px : 32px; font-weight: 800;
+                }
+                if !root.problem && root.status != "": Text {
+                    text: root.status; color: Sk.muted; wrap: word-wrap; font-size: root.compact ? 14px : 15px;
+                }
+                if root.problem: Rectangle {
+                    background: #fff7ed; border-radius: 6px;
+                    VerticalLayout {
+                        padding: 16px; spacing: 6px;
+                        Text { text: root.message("incomplete"); color: #934c1b; font-size: 15px; font-weight: 800; wrap: word-wrap; }
+                        if root.status != "": Text { text: root.status; color: Sk.ink; font-size: 14px; font-weight: 600; wrap: word-wrap; }
+                    }
+                }
+                if root.busy: Rectangle {
+                    background: white; border-radius: 8px;
+                    VerticalLayout {
+                        padding: 16px; spacing: 10px;
+                        ProgressIndicator { indeterminate: true; }
+                    }
+                }
+                Rectangle {
+                    background: white; border-radius: 8px;
+                    VerticalLayout {
+                        padding-left: 18px; padding-right: 18px; padding-top: 10px; padding-bottom: 10px;
+                        for row[i] in root.choices: VerticalLayout {
+                            if row.selected: VerticalLayout {
+                                padding-top: 8px; padding-bottom: 8px; spacing: 2px;
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1; min-width: 0px; spacing: 2px;
+                                        Text { text: row.title; color: Sk.ink; font-size: 14px; font-weight: 800; wrap: word-wrap; }
+                                        if row.languages != "": Text { text: row.languages; color: Sk.muted; font-size: 12.5px; font-weight: 600; overflow: elide; }
+                                    }
+                                    Text {
+                                        text: row.installed ? root.message("ready_model") : row.badge;
+                                        color: row.installed ? #216b50 : row.repair ? #934c1b : Sk.ink;
+                                        font-size: 14px; font-weight: 800; vertical-alignment: center;
+                                    }
+                                }
+                            }
+                            if row.selected && i < root.choices.length - 1: Rectangle { height: 1px; background: #dedbe9; }
+                        }
+                    }
+                }
+                if root.disclosure: Text { text: root.message("license"); wrap: word-wrap; color: Sk.muted; font-size: 13px; font-weight: 600; }
                 Rectangle { vertical-stretch: 1; }
             }
         }
-        Rectangle { height: 76px; background: #f6f5fb;
-            HorizontalLayout { padding: 18px; spacing: 12px;
+        Rectangle {
+            height: 68px; background: white;
+            HorizontalLayout {
+                padding-left: 20px; padding-right: 20px; padding-top: 12px; padding-bottom: 12px; spacing: 12px;
                 Rectangle { horizontal-stretch: 1; }
-                Action { width: 134px; primary: !root.problem && !root.busy; enabled: !root.stopping;
-                    label: root.message(root.busy || root.problem ? "cancel" : "finish"); clicked => { root.cancel(); } }
-                if !root.busy && root.problem: Action { width: 172px; primary: true; label: root.message("retry"); clicked => { root.start(); } }
+                Action {
+                    primary: !root.problem && !root.busy; enabled: !root.stopping;
+                    label: root.message(root.busy || root.problem ? "cancel" : "finish");
+                    clicked => { root.cancel(); }
+                }
+                if !root.busy && root.problem: Action {
+                    primary: true; label: root.message("retry");
+                    clicked => { root.start(); }
+                }
             }
         }
     }
     if !root.guided: VerticalLayout {
+        x: 0px; y: 0px; width: root.width; height: root.height;
         Rectangle {
-            height: 66px;
-            background: #201b3a;
+            height: 52px; background: Sk.rail;
             HorizontalLayout {
-                padding-left: 24px; padding-right: 20px; padding-top: 11px; padding-bottom: 11px; spacing: 10px;
-                Text { text: Locale.t("Choose a voice engine", "Chọn bộ giọng đọc"); min-width: 0px; overflow: elide; color: white; font-weight: 700; font-size: 22px; vertical-alignment: center; }
+                padding-left: 24px; padding-right: 20px; padding-top: 9px; padding-bottom: 9px; spacing: 12px;
+                Text { text: "Noveloud"; font-family: "Nunito"; color: #fff2d5; font-weight: 800; font-size: 18px; vertical-alignment: center; }
+                Text {
+                    text: Locale.t("Voices", "Giọng đọc"); min-width: 0px; overflow: elide;
+                    color: white; font-weight: 800; font-size: 14px; vertical-alignment: center;
+                }
                 Info {
                     dark: true;
                     subject: "TTS";
@@ -85,8 +149,7 @@ export component ModelSetup inherits Window {
                 Rectangle { horizontal-stretch: 1; }
                 Action {
                     dark: true;
-                    width: 112px;
-                    horizontal-stretch: 0;
+                    height: 34px;
                     enabled: !root.busy;
                     label: Locale.t("Inspect", "Kiểm tra");
                     description: Locale.t("Verify local model files (SHA-256) and CPU Python environments without downloading", "Kiểm tra sâu tệp model (SHA-256) và môi trường Python CPU cục bộ, không tải mạng");
@@ -97,30 +160,85 @@ export component ModelSetup inherits Window {
         ScrollView {
             horizontal-scrollbar-policy: always-off;
             VerticalLayout {
-                padding: 20px; spacing: 8px;
-                for item[i] in root.choices: ModelRow {
-                    item: item;
-                    busy: root.busy;
-                    toggle => { root.toggle(i); }
+                padding-left: root.compact ? 18px : 24px; padding-right: root.compact ? 18px : 24px;
+                padding-top: root.compact ? 10px : 18px; padding-bottom: 12px;
+                spacing: root.compact ? 8px : 12px;
+                VerticalLayout {
+                    spacing: root.compact ? 2px : 4px;
+                    Text {
+                        text: Locale.t("Voices", "Giọng đọc").to-uppercase();
+                        color: #5031cb; font-size: 12px; font-weight: 700;
+                    }
+                    Text {
+                        text: Locale.t("Choose a voice engine", "Chọn bộ giọng đọc");
+                        color: Sk.ink; font-size: root.compact ? 22px : 28px; font-weight: 800; wrap: word-wrap;
+                    }
+                    if !root.compact: Text {
+                        text: Locale.t("Local speech engine · CPU", "Bộ giọng nói cục bộ · CPU");
+                        color: Sk.muted; font-size: 14.5px; wrap: word-wrap;
+                    }
                 }
-                if root.disclosure: Text { text: Locale.t("Supertonic · Required disclosure of machine-generated audio (Open RAIL-M)", "Supertonic · Bắt buộc ghi rõ âm thanh do máy tạo (Open RAIL-M)"); color: #794813; font-size: 13px; wrap: word-wrap; }
+                if root.status != "" && root.problem: Rectangle {
+                    background: #fff7ed; border-radius: 6px;
+                    HorizontalLayout {
+                        padding: 14px; spacing: 8px;
+                        Text {
+                            text: root.status; wrap: word-wrap; vertical-alignment: center;
+                            color: #934c1b; font-size: 14px; font-weight: 700; horizontal-stretch: 1; min-width: 0px;
+                        }
+                        Info {
+                            subject: Locale.t("Retry", "Thử lại");
+                            detail: Locale.t("Completed models and valid files stay available. Close other installers, check your connection and disk space, or select items marked for repair.", "Các model và tệp hợp lệ vẫn được giữ nguyên. Đóng cửa sổ cài khác, kiểm tra kết nối và dung lượng trống, hoặc chọn các mục cần sửa.");
+                        }
+                    }
+                }
+                if root.busy || (root.status != "" && !root.problem): Rectangle {
+                    background: white; border-radius: 8px;
+                    VerticalLayout {
+                        padding: 14px; spacing: 8px;
+                        if root.status != "": Text {
+                            text: root.status; wrap: word-wrap; color: Sk.ink; font-size: 14px; font-weight: 700;
+                        }
+                        if root.busy: ProgressIndicator { indeterminate: true; }
+                    }
+                }
+                Rectangle {
+                    background: white; border-radius: 8px;
+                    VerticalLayout {
+                        padding-left: 12px; padding-right: 12px; padding-top: 6px; padding-bottom: 6px;
+                        for item[i] in root.choices: ModelRow {
+                            item: item;
+                            busy: root.busy;
+                            divider: i < root.choices.length - 1;
+                            toggle => { root.toggle(i); }
+                        }
+                    }
+                }
+                if root.disclosure: Text {
+                    text: Locale.t("Supertonic · Required disclosure of machine-generated audio (Open RAIL-M)", "Supertonic · Bắt buộc ghi rõ âm thanh do máy tạo (Open RAIL-M)");
+                    color: Sk.muted; font-size: 13px; font-weight: 600; wrap: word-wrap;
+                }
                 Rectangle { vertical-stretch: 1; }
             }
         }
         Rectangle {
-            height: root.busy ? 118px : root.status == "" ? 66px : 98px; background: #f6f5fb;
-            VerticalLayout {
-                padding-left: 20px; padding-right: 20px; padding-top: 9px; padding-bottom: 14px; spacing: 7px;
-                if root.status != "": HorizontalLayout { spacing: 6px;
-                    Text { text: root.status; wrap: word-wrap; overflow: elide; vertical-alignment: center; color: root.problem ? #a13430 : #373051; font-size: 14px; }
-                    if root.problem: Info {subject: Locale.t("Retry", "Thử lại"); detail: Locale.t("Completed models and valid files stay available. Close other installers, check your connection and disk space, or select items marked for repair.", "Các model và tệp hợp lệ vẫn được giữ nguyên. Đóng cửa sổ cài khác, kiểm tra kết nối và dung lượng trống, hoặc chọn các mục cần sửa.");}
+            height: 68px; background: white;
+            HorizontalLayout {
+                padding-left: 20px; padding-right: 20px; padding-top: 12px; padding-bottom: 12px; spacing: 12px;
+                Text {
+                    text: root.en ? root.selected-count + Locale.t(" selected", "") : "Đã chọn " + root.selected-count + " model";
+                    color: Sk.muted; font-size: 13px; font-weight: 600;
+                    vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; overflow: elide;
                 }
-                if root.busy: ProgressIndicator { indeterminate: true; }
-                HorizontalLayout {
-                    height: 36px; spacing: 12px;
-                    Text { text: root.en ? root.selected-count + Locale.t(" selected", "") : "Đã chọn " + root.selected-count + " model"; color: #5b5671; vertical-alignment: center; horizontal-stretch: 1; }
-                    Action { width: 114px; enabled: !root.stopping; label: root.busy ? (Locale.t("Cancel", "Dừng")) : (Locale.t("Close", "Đóng")); clicked => { root.cancel(); } }
-                    if !root.busy: Action { width: 164px; primary: true; enabled: root.selected-count > 0; label: root.repair-selected ? (Locale.t("Repair & install", "Sửa và cài đặt")) : (Locale.t("Download & install", "Tải và cài đặt")); clicked => { root.start(); } }
+                Action {
+                    enabled: !root.stopping;
+                    label: root.busy ? Locale.t("Cancel", "Dừng") : Locale.t("Close", "Đóng");
+                    clicked => { root.cancel(); }
+                }
+                if !root.busy: Action {
+                    primary: true; enabled: root.selected-count > 0;
+                    label: root.repair-selected ? Locale.t("Repair & install", "Sửa và cài đặt") : Locale.t("Download & install", "Tải và cài đặt");
+                    clicked => { root.start(); }
                 }
             }
         }

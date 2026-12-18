@@ -3,13 +3,14 @@
 import argparse
 import hashlib
 import json
-from pathlib import Path
 import subprocess
 import tempfile
 import time
 import winreg
+from pathlib import Path
+
+from check_setup import NATIVE, USER, ct, find, visible_windows, wait_for
 from PIL import ImageGrab
-from check_setup import USER, NATIVE, find, wait_for, ct, visible_windows
 
 ARGS = ["/VERYSILENT", "/NORESTART", "/SUPPRESSMSGBOXES"]
 
@@ -379,8 +380,21 @@ foreach($link in @($local,'./Start/Uninstall Noveloud.lnk')) {
 
         try:
             snap("-only")
+            # Long translations wrap the explanation above both radio options.
+            frame = ImageGrab.grab(window=w).convert("RGB")
+            scale = USER.GetDpiForWindow(w) / 96
+            marked = [
+                y for y in range(185, 300)
+                if any(
+                    r < 130 and g < 110 and b > 200
+                    for r, g, b in [frame.getpixel((round(29 * scale), round(y * scale)))]
+                )
+            ]
+            assert marked, "The app-only option should be selected by default"
+            only = (min(marked) + max(marked)) // 2
+            both, consent = only + 50, only + 105
             if case in ("missing", "bad-marker", "bad-digest"):
-                click(w, 395, 323)
+                click(w, 115, both)
             if case not in (
                 "legacy",
                 "keep",
@@ -389,24 +403,25 @@ foreach($link in @($local,'./Start/Uninstall Noveloud.lnk')) {
                 "bad-marker",
                 "bad-digest",
             ):
-                click(w, 395, 323)
-                click(w, 745, 560)
-                click(w, 358, 378)
-                click(w, 395, 255)
-                click(w, 395, 323)
-                click(w, 745, 560)
-                click(w, 358, 378)
+                click(w, 115, both)
+                click(w, 500, 456)
+                click(w, 100, consent)
+                click(w, 105, only)
+                click(w, 115, both)
+                click(w, 500, 456)
+                click(w, 100, consent)
                 snap("")
             if case == "cancel":
-                click(w, 400, 561)
+                click(w, 376, 456)
             else:
-                click(w, 745, 560)
+                click(w, 500, 456)
                 time.sleep(0.5)
                 snap("-review")
                 if case == "decline":
-                    click(w, 400, 561)
+                    click(w, 390, 456)  # Back to the choice screen, clearing consent.
+                    click(w, 390, 456)  # Cancel the wizard.
                 else:
-                    click(w, 745, 560)
+                    click(w, 500, 456)
                     outcome = folder / "outcome"
                     wait_for(lambda: outcome.is_file() and outcome.stat().st_size)
                     snap("-finish")
@@ -414,7 +429,7 @@ foreach($link in @($local,'./Start/Uninstall Noveloud.lnk')) {
                         outcome.read_text()
                     )
                     assert find(pid) == w
-                    click(w, 745, 560)
+                    click(w, 500, 456)
             wait_for(lambda: w not in visible_windows(pid))
         finally:
             if w in visible_windows(pid):
@@ -477,7 +492,7 @@ def language_repairs(folder):
     assert process.wait(timeout=10) != 0
     # A corrupted helper must fail closed before any removal.
     (app / "Maintenance/wizard.exe").write_bytes(b"fixture")
-    assert subprocess.run((folder / "settings").read_text(), timeout=12).returncode != 0
+    assert subprocess.run((folder / "settings").read_text(), check=False, timeout=12).returncode != 0
     assert (app / "fixture.txt").is_file()
     subprocess.run([next(app.rglob("unins???.exe")), *ARGS], check=True, timeout=15)
     wait_for(lambda: not app.exists())
@@ -532,6 +547,7 @@ def verify_locations(folder):
                     "/STORYLANG=en",
                     f"/STORYDATA={bad}",
                 ],
+                check=False,
                 timeout=20,
             ).returncode
             != 0
@@ -572,7 +588,7 @@ def verify_locations(folder):
             subprocess.run(
                 [next(app.rglob("unins???.exe")), *ARGS], check=True, timeout=20
             )
-            wait_for(lambda: not app.exists())
+            wait_for(lambda app=app: not app.exists())
             assert not (root / "Uninstall.lnk").exists()
             assert (new / "settings.fixture").read_bytes() == b"keep"
             print(

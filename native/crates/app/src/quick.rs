@@ -78,22 +78,47 @@ pub fn bind(ui: &Studio) {
 }
 
 pub fn engine(ui: &Studio) -> Result<&'static str> {
-    let engines = available(&ui.get_engines(), ui.get_source_index());
+    selected(
+        &ui.get_engines(),
+        ui.get_source_index(),
+        ui.get_quick_engine_index(),
+    )
+}
+pub fn index(ui: &Studio, source: i32, key: &str) -> i32 {
+    available(&ui.get_engines(), source)
+        .iter()
+        .position(|(k, _)| *k == key)
+        .unwrap_or(0) as i32
+}
+pub fn selected(list: &ModelRc<SharedString>, source: i32, index: i32) -> Result<&'static str> {
+    let engines = available(list, source);
     let (key, _) = engines
-        .get(ui.get_quick_engine_index() as usize)
+        .get(index as usize)
         .context("Choose a voice engine")?;
     Ok(key)
 }
 
 pub fn voices(ctx: &ContextJob, engine: &str, language: &str) -> Result<Outcome> {
-    let _lease = (engine == OMNI_LOCAL)
-        .then(|| super::voices::lease(&ctx.workspace, false))
-        .transpose()?;
+    // The local preset catalog has the same base voice metadata as the worker.
+    // Loading a book must not initialize the synthesis model just to list profiles.
+    if engine == OMNI_LOCAL {
+        let _lease = super::voices::lease(&ctx.workspace, false)?;
+        let store = reader_speech::PresetStore::new(ctx.workspace.join("voices"))?;
+        let voices = store
+            .list_user_presets()?
+            .into_iter()
+            .map(|preset| preset.to_base_voice())
+            .filter(|voice| voice.supports_language(language))
+            .map(|voice| (voice.id, voice.label))
+            .collect();
+        return Ok(Outcome::QuickVoices(voices));
+    }
     let worker = jobs::worker(engine, false, &ctx.control.cancel, &ctx.workspace)?;
     Ok(Outcome::QuickVoices(
         worker
             .voices_for_language(language)
             .into_iter()
+            .filter(|v| v.is_base_voice())
             .map(|v| {
                 let name = if v.label.trim().is_empty() {
                     &v.id
@@ -108,8 +133,12 @@ pub fn voices(ctx: &ContextJob, engine: &str, language: &str) -> Result<Outcome>
 
 pub fn options(ui: &Studio) -> Result<Audio> {
     let index = ui.get_quick_format();
-    ensure!((0..10).contains(&index), "Invalid output format");
-    let format = if index >= 2 { index + 2 } else { index };
+    ensure!((0..11).contains(&index), "Invalid output format");
+    let format = match index {
+        2 => 0,
+        3.. => index + 1,
+        _ => index,
+    };
     Ok(Audio {
         destination: Default::default(),
         format,

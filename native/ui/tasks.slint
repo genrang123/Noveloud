@@ -1,0 +1,87 @@
+import { Locale } from "locale.slint";
+import { Action } from "action.slint";
+import { ProgressIndicator, CheckBox } from "controls.slint";
+import { ListView } from "std-widgets.slint";
+
+export struct TaskRow { key: string, title: string, detail: string, status: string, state: string, progress: float, current: bool, held:bool, }
+component Copy inherits Text { color: #514a69; font-size: 15px; min-width: 0px; overflow: elide; vertical-alignment: center; }
+export component Tasks inherits FocusScope {
+    in property <[TaskRow]> rows;
+    in property <bool> busy;
+    in property <bool> paused;
+    in property <bool> interruptible;
+    in property <float> progress;
+    in property <string> message;
+    in property <int> count;
+    in property <bool> failed;
+    callback operation(string);
+    private property <string> cancel-key;
+    private property <string> cancel-title;
+    private property <bool> narrow: root.width < 820px;
+    private property <length> gutter: clamp((root.width - 1000px) / 2, 22px, 140px);
+    capture-key-pressed(e) => {
+        if root.cancel-key != "" && e.text==Key.Escape {root.cancel-key="";return accept;}
+        return reject;
+    }
+    Rectangle { background: #faf9fd; }
+    FocusScope { enabled: root.cancel-key=="";
+    VerticalLayout { x:0px; y:0px; width:root.width; height:root.height;
+        HorizontalLayout { padding-left: root.gutter; padding-right: root.gutter; spacing: 18px; height: root.height<480px?76px:108px;
+            Copy { text: Locale.t("Tasks","Tác vụ"); font-size: 33px; font-weight: 800; color: #111827; horizontal-stretch: 0; }
+            Copy { horizontal-stretch: 1; text: root.count>0?root.count+" · "+Locale.t("Active and queued","Đang chạy và đang chờ"):""; }
+            Action { enabled: !root.busy; label: Locale.t("Add books","Thêm sách"); clicked => {root.operation("new");} }
+        }
+        if root.rows.length==0: Rectangle {
+            background: white; vertical-stretch: 1;
+            Copy { text: root.busy ? root.message : Locale.t("No tasks yet. Add a book to get started.","Chưa có tác vụ. Thêm sách để bắt đầu."); horizontal-alignment: center; }
+        }
+        if root.rows.length>0: HorizontalLayout { padding-left:root.gutter; padding-right:root.gutter; padding-bottom:18px; vertical-stretch:1;
+            ListView { for row in root.rows: Rectangle { height: root.narrow ? 132px : 100px; background:white;
+                property <bool> active-job: row.current && root.busy;
+                property <bool> stopped: row.state=="paused" || (self.active-job && root.paused);
+                property <bool> needs: row.state=="needs_attention" || row.state=="failed";
+                property <bool> queued: row.state=="queued";
+                property <bool> terminal: row.state=="completed" || row.state=="cancelled" || row.state=="failed";
+                property <length> actions-width: 334px;
+                Rectangle {x: 16px; width: parent.width - 32px; height: 1px; background: #dedbe9; y: parent.height - 1px;}
+                VerticalLayout { x: 18px; y: 14px; height: 62px; spacing: 4px; width: parent.width - (root.narrow ? 204px : parent.actions-width + 202px);
+                    Copy { text: row.title; font-weight: 700; color:#111827; font-size:17px; }
+                    Copy { text: row.current && root.busy ? root.message : row.detail; }
+                    ProgressIndicator { height: 6px; progress: row.current && root.busy ? root.progress : row.progress; }
+                }
+                Rectangle { x: parent.width - (root.narrow?170px:parent.actions-width + 163px); y:root.narrow?23px:32px; width:150px; height:34px; border-radius:8px;
+                    background: parent.needs ? #fff0d4 : row.state=="completed" ? #dcf4ec : parent.active-job ? #f0ebff : #f1eff6;
+                    Copy {horizontal-alignment:center; font-size:13px; font-weight:700; color:(row.state=="needs_attention" || row.state=="failed")?#86510d:row.state=="completed"?#146647:#514a69; text:(row.state=="paused" || (row.current && root.paused))?Locale.t("Paused","Tạm dừng"):row.status;}
+                }
+                HorizontalLayout { x:parent.width - parent.actions-width; width:parent.actions-width - 12px; y:root.narrow?79px:26px; height:44px; spacing:10px; alignment:end;
+                    if row.state=="resend": Action {label:Locale.t("Resend","Gửi lại");clicked=>{root.operation("resend:"+row.key);}}
+                    if row.state=="queued": Action { label:Locale.t("Move up","Đưa lên"); clicked=>{root.operation("up:"+row.key);} }
+                    if row.state=="running" && root.busy && (!row.current || root.interruptible): Action { label:(row.current ? root.paused : row.held)?Locale.t("Resume","Tiếp tục"):Locale.t("Pause","Tạm dừng"); clicked=>{root.operation("pause:"+row.key);} }
+                    if !row.current && (row.state=="paused" || row.state=="needs_attention"): Action { label: Locale.t("Resume","Tiếp tục"); clicked=>{root.operation("resume:"+row.key);} }
+                    if row.state=="completed": Action { label: Locale.t("Open folder","Mở thư mục"); clicked=>{root.operation("open:"+row.key);} }
+                    if row.state!="cancelled" && row.state!="completed" && row.state!="failed": Action { danger:true; link:true; label:Locale.t("Cancel task","Hủy tác vụ"); enabled:!row.current || root.interruptible; clicked=>{root.cancel-title=row.title;root.cancel-key=row.key;root.focus();} }
+                }
+            } }
+        }
+        Rectangle { height: 72px; background:white;
+            HorizontalLayout { padding-left:root.gutter; padding-right:root.gutter; spacing:12px;
+                Copy {text:root.failed || root.busy?root.message:Locale.t("Progress is saved locally.","Tiến độ được lưu trên máy."); color:root.failed?#a6223b:#514a69; horizontal-stretch:1;}
+                Action {enabled: !root.busy; label:Locale.t("Task settings","Cài đặt tác vụ"); clicked=>{root.operation("settings");}}
+            }
+        }
+    }
+    }
+    if root.cancel-key!="": Rectangle { background: #15112c75; TouchArea {}
+        Rectangle {width:min(540px,root.width - 32px);height:min(254px,root.height - 22px);background:white;border-radius:12px;
+            VerticalLayout {padding:24px;spacing:12px;
+                Copy {text:Locale.t("Cancel this task?","Hủy tác vụ này?");font-size:23px;font-weight:800;color:#111827;}
+                Copy {text:root.cancel-title; font-weight:700;}
+                Copy {text:Locale.t("The project and exported files will be kept.","Dự án và tệp đã xuất vẫn được giữ."); wrap:word-wrap;}
+                HorizontalLayout {height:44px;spacing:12px;alignment:end;
+                    Action {label:Locale.t("Keep running","Tiếp tục chạy"); clicked=>{root.cancel-key="";}}
+                    Action {primary:true;danger:true; label:Locale.t("Cancel task","Hủy tác vụ");clicked=>{root.operation("cancel:"+root.cancel-key);root.cancel-key="";}}
+                }
+            }
+        }
+    }
+}

@@ -251,6 +251,43 @@ pub(super) fn ready(root: &Path, id: EngineId) -> Result<WorkerConfig> {
     Ok(cfg)
 }
 
+pub(super) fn choose_cuda(engine: &str, mode: i32) -> bool {
+    let engine = if engine == super::jobs::OMNI_LOCAL {
+        "omnivoice"
+    } else {
+        engine
+    };
+    if !matches!(engine, "omnivoice" | "vieneu") || mode == 2 {
+        return false;
+    }
+    if mode == 1 {
+        return true;
+    }
+    // The managed runtime is CPU-only. Only use CUDA if a separate supported
+    // installation exists and the device meets the engine's VRAM requirement.
+    if super::DEV_DATA.is_some() {
+        return false;
+    }
+    let Ok(id) = engine.parse::<EngineId>() else {
+        return false;
+    };
+    let bundle = ManifestBundle::builtin();
+    let Ok(spec) = bundle.engine(id) else {
+        return false;
+    };
+    static CAPS: std::sync::LazyLock<reader_runtime::HardwareCapabilities> =
+        std::sync::LazyLock::new(reader_runtime::detect_system_hardware);
+    reader_runtime::recommend_device(spec, &CAPS).recommended == DeviceKind::Cuda
+        && config(engine, true).is_ok_and(|cfg| {
+            cfg.python.parent().is_some_and(|p| {
+                p.join("Lib/site-packages/torch/lib/torch_cuda.dll")
+                    .is_file()
+                    || p.join("../Lib/site-packages/torch/lib/torch_cuda.dll")
+                        .is_file()
+            })
+        })
+}
+
 pub fn config(engine: &str, cuda: bool) -> Result<WorkerConfig> {
     if !cuda && let Ok(cfg) = root().and_then(|p| ready(&p, engine.parse()?)) {
         return Ok(cfg);

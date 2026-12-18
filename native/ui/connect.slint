@@ -1,0 +1,56 @@
+import { Action } from "action.slint";
+import { CheckBox, LineEdit, ComboBox } from "controls.slint";
+import { Locale } from "locale.slint";
+component Label inherits Text { color:#514a69; font-size:15px; min-width:0px; wrap:word-wrap; }
+export component Connections inherits FocusScope {
+    horizontal-stretch:1;
+    in-out property <string> url;
+    in-out property <string> model-name;
+    in-out property <string> api-name;
+    in-out property <int> index;
+    in property <[string]> profiles;
+    in-out property <int> usage;
+    in-out property <string> secret;
+    in-out property <bool> stored;
+    in-out property <bool> streaming;
+    in-out property <bool> schema;
+    in property <bool> busy;
+    in property <string> status;
+    in property <bool> failed;
+    in property <[string]> history;
+    private property <bool> deleting;
+    callback operation(string);
+    changed visible => { if !root.visible {root.secret="";root.deleting=false;} }
+    changed url => { root.secret=""; root.deleting=false; }
+    VerticalLayout {spacing:12px;alignment:start;
+        HorizontalLayout {height:44px;spacing:12px;
+            Label {horizontal-stretch:1;text:Locale.t("API connections","Kết nối API");color:#211b3b;font-size:21px;font-weight:800;vertical-alignment:center;}
+            Action {enabled:!root.busy;label:Locale.t("New connection","Thêm kết nối");clicked=>{root.operation("new-api");}}
+        }
+        VerticalLayout {spacing:10px; padding:6px;alignment:start;
+                Label {text:Locale.t("Use for","Dùng cho");}
+                ComboBox {label:Locale.t("Use for","Dùng cho");enabled:!root.busy;model:[Locale.t("All AI tasks","Tất cả tác vụ AI"),Locale.t("Translate book","Dịch truyện"),Locale.t("Character analysis","Phân tích nhân vật"),Locale.t("Voice selection","Chọn giọng")]; current-index <=> root.usage;selected(v)=>{root.operation("api-scope");}}
+                if root.profiles.length>0: ComboBox {label:Locale.t("Saved connections","Kết nối đã lưu");model:root.profiles;current-index <=> root.index;enabled:!root.busy;selected(v)=>{root.operation("load-api");}}
+                Label {text:Locale.t("Connection name","Tên kết nối");}
+                LineEdit {enabled:!root.busy;placeholder-text:Locale.t("Connection name","Tên kết nối");text <=> root.api-name;}
+                Label {text:Locale.t("API URL","Địa chỉ API")+"   ·   OpenAI";}
+                LineEdit {enabled:!root.busy;placeholder-text:"https://api.example.com/v1"; text <=> root.url;edited(v)=>{root.stored=false;root.secret="";root.deleting=false;}}
+                Label {text:Locale.t("Model","Model");}
+                LineEdit {enabled:!root.busy;placeholder-text:Locale.t("Model","Model");text <=> root.model-name;}
+                Label {text:Locale.t("API key","Khóa API")+"   ·   Windows Credential Manager";}
+                LineEdit {enabled:!root.busy;password:true;placeholder-text:Locale.t("API key","Khóa API");text <=> root.secret;}
+                CheckBox {enabled:!root.busy;checked <=> root.stored;text:Locale.t("Use saved key for this URL","Dùng khóa đã lưu cho địa chỉ này");}
+                CheckBox {enabled:!root.busy;checked <=> root.streaming;text:Locale.t("Streaming responses","Nhận phản hồi liên tục");}
+                CheckBox {enabled:!root.busy;checked <=> root.schema;text:"JSON Schema";}
+                Label {text:Locale.t("Connection tests do not send book text.","Kiểm tra kết nối không gửi nội dung sách.");}
+                HorizontalLayout {alignment:start;spacing:12px;height:44px;
+                    Action {enabled:!root.busy && root.url!="" && root.model-name!="" && root.secret=="";label:Locale.t("Test connection","Kiểm tra kết nối"); clicked=>{root.operation("probe-ai");}}
+                    Action {danger:true;link:true;enabled:!root.busy && root.url!="";label:root.deleting?Locale.t("Confirm deletion","Xác nhận xóa"):Locale.t("Delete key","Xóa khóa");clicked=>{if root.deleting {root.operation("delete-key");}root.deleting=!root.deleting;}}
+                }
+                Action {label:Locale.t("Token history","Lịch sử token");enabled:!root.busy;clicked=>{root.operation("native-history");}}
+                for entry in root.history: Label { text:entry; }
+        }
+        if root.status!="": Label {color:root.failed?#a6223b:#514a69;text:root.status;max-height:56px;overflow:elide;}
+
+    }
+}

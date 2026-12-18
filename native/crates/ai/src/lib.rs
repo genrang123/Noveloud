@@ -1,5 +1,6 @@
 //! Consent-checked chat completions and durable per-unit results for the native reader.
 
+pub mod direct;
 mod journal;
 mod prompt;
 mod repair;
