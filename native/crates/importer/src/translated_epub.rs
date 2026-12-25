@@ -31,6 +31,7 @@ use percent_encoding::percent_decode_str;
 use regex::Regex;
 use roxmltree::{Document as XmlDoc, Node, ParsingOptions};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -1118,6 +1119,16 @@ impl Document {
             )?,
         };
 
+        let translated_chapters = resolved_map.len();
+        let mut translated_units = 0usize;
+        let mut merged_units = 0usize;
+        let mut omitted_units = 0usize;
+        for r in resolved_map.into_values() {
+            translated_units += r.preview.translated_count;
+            merged_units += r.preview.merged_count;
+            omitted_units += r.preview.omitted_count;
+        }
+
         // Write atomically via sibling temp file, then run full post-write verification.
         let mut temp_file = TempFileBuilder::new()
             .prefix(".noveloud-epub-")
@@ -1126,7 +1137,13 @@ impl Document {
             .with_context(|| {
                 format!("Failed to create staging EPUB in {}", parent_dir.display())
             })?;
-        write_epub_zip(temp_file.as_file_mut(), &built.entries)?;
+        write_epub_zip(
+            temp_file.as_file_mut(),
+            &built.entries,
+            &mut source_archive,
+            strategy,
+        )?;
+        drop(built.entries);
         temp_file.as_file_mut().flush()?;
         temp_file.as_file_mut().sync_all()?;
 
@@ -1152,19 +1169,10 @@ impl Document {
             })?;
         }
 
-        let mut translated_units = 0usize;
-        let mut merged_units = 0usize;
-        let mut omitted_units = 0usize;
-        for r in resolved_map.values() {
-            translated_units += r.preview.translated_count;
-            merged_units += r.preview.merged_count;
-            omitted_units += r.preview.omitted_count;
-        }
-
         Ok(ExportReport {
             strategy,
             output_sha256,
-            translated_chapters: resolved_map.len(),
+            translated_chapters,
             total_chapters: built.expected_chapters,
             translated_units,
             merged_units,
@@ -1603,25 +1611,18 @@ impl Document {
         let mut out_entries: Vec<ZipOutEntry> = Vec::new();
         out_entries.push(ZipOutEntry {
             name: "mimetype".to_owned(),
-            data: EPUB_MIMETYPE.to_vec(),
+            data: ZipOutData::Generated(EPUB_MIMETYPE.to_vec()),
             compress: false,
         });
 
-        let mut total_bytes = EPUB_MIMETYPE.len();
         for name in source_archive.ordered_names() {
             if name == "mimetype" {
                 continue;
             }
-            let data = if let Some(replaced) = overrides.remove(&name) {
-                replaced
-            } else {
-                source_archive.read(&name, MAX_ASSET_BYTES)?
+            let data = match overrides.remove(&name) {
+                Some(replaced) => ZipOutData::Generated(replaced),
+                None => ZipOutData::Source(name.clone()),
             };
-            total_bytes = total_bytes.saturating_add(data.len());
-            ensure!(
-                total_bytes <= MAX_TOTAL_EPUB_BYTES,
-                "Exported EPUB exceeds safety size budget ({MAX_TOTAL_EPUB_BYTES} bytes)"
-            );
             let compress = should_compress_entry(&name);
             out_entries.push(ZipOutEntry {
                 name,
@@ -1632,15 +1633,10 @@ impl Document {
 
         // Add any overrides not previously present (none expected in preserve mode, defensive).
         for (name, data) in overrides {
-            total_bytes = total_bytes.saturating_add(data.len());
-            ensure!(
-                total_bytes <= MAX_TOTAL_EPUB_BYTES,
-                "Exported EPUB exceeds safety size budget"
-            );
             let compress = should_compress_entry(&name);
             out_entries.push(ZipOutEntry {
                 name,
-                data,
+                data: ZipOutData::Generated(data),
                 compress,
             });
         }
@@ -1704,23 +1700,25 @@ impl Document {
         }
 
         // Collect all valid internal images (cover + chapter images), deduplicating cleanly.
-        let mut image_map: HashMap<String, (String, String, Vec<u8>)> = HashMap::new(); // old_path -> (new_path, media_type, bytes)
+        let mut image_map: HashMap<String, (String, String)> = HashMap::new(); // old_path -> (new_path, media_type)
         let mut image_order: Vec<String> = Vec::new();
         let mut next_img_idx = 1usize;
+        let mut image_bytes = 0usize;
 
         let mut register_image = |old_path: &str,
                                   media_hint: Option<&str>,
                                   archive: &mut BudgetedArchive|
          -> Result<String> {
-            if let Some((existing_new, _, _)) = image_map.get(old_path) {
+            if let Some((existing_new, _)) = image_map.get(old_path) {
                 return Ok(existing_new.clone());
             }
-            let data = archive.read(old_path, MAX_ASSET_BYTES)?;
-            let mt = infer_image_media_type(old_path, media_hint, &self.manifest_by_href, &data);
+            // Only signatures are needed for naming. The writer validates the entire member.
+            let header = archive.image_header(old_path, &mut image_bytes)?;
+            let mt = infer_image_media_type(old_path, media_hint, &self.manifest_by_href, &header);
             let ext = extension_for_media_type(&mt, old_path);
             let new_path = format!("OEBPS/Images/img_{:04}{ext}", next_img_idx);
             next_img_idx += 1;
-            image_map.insert(old_path.to_owned(), (new_path.clone(), mt, data));
+            image_map.insert(old_path.to_owned(), (new_path.clone(), mt));
             image_order.push(old_path.to_owned());
             Ok(new_path)
         };
@@ -1818,69 +1816,60 @@ blockquote { margin: 1em 1.5em; font-style: italic; }\n"
         let mut out_entries: Vec<ZipOutEntry> = vec![
             ZipOutEntry {
                 name: "mimetype".to_owned(),
-                data: EPUB_MIMETYPE.to_vec(),
+                data: ZipOutData::Generated(EPUB_MIMETYPE.to_vec()),
                 compress: false,
             },
             ZipOutEntry {
                 name: "META-INF/container.xml".to_owned(),
-                data: container_xml,
+                data: ZipOutData::Generated(container_xml),
                 compress: true,
             },
             ZipOutEntry {
                 name: "OEBPS/package.opf".to_owned(),
-                data: opf_xml.into_bytes(),
+                data: ZipOutData::Generated(opf_xml.into_bytes()),
                 compress: true,
             },
             ZipOutEntry {
                 name: "OEBPS/nav.xhtml".to_owned(),
-                data: nav_xhtml.into_bytes(),
+                data: ZipOutData::Generated(nav_xhtml.into_bytes()),
                 compress: true,
             },
             ZipOutEntry {
                 name: "OEBPS/toc.ncx".to_owned(),
-                data: ncx_xml.into_bytes(),
+                data: ZipOutData::Generated(ncx_xml.into_bytes()),
                 compress: true,
             },
             ZipOutEntry {
                 name: "OEBPS/Styles/noveloud.css".to_owned(),
-                data: css,
+                data: ZipOutData::Generated(css),
                 compress: true,
             },
         ];
 
-        for old_img in &image_order {
-            if let Some((new_path, _, data)) = image_map.get(old_img) {
+        for old_img in image_order {
+            if let Some((new_path, _)) = image_map.get(&old_img) {
                 out_entries.push(ZipOutEntry {
                     name: new_path.clone(),
-                    data: data.clone(),
+                    data: ZipOutData::Source(old_img),
                     compress: should_compress_entry(new_path),
                 });
             }
         }
-        for (_, href, _, _, bytes) in &chapter_files {
+        let mut expected_links = Vec::with_capacity(chapter_files.len());
+        for (_, href, _, _, bytes) in chapter_files {
+            expected_links.push(href.clone());
             out_entries.push(ZipOutEntry {
-                name: href.clone(),
-                data: bytes.clone(),
+                name: href,
+                data: ZipOutData::Generated(bytes),
                 compress: true,
             });
         }
-
-        let total_bytes: usize = out_entries.iter().map(|e| e.data.len()).sum();
-        ensure!(
-            total_bytes <= MAX_TOTAL_EPUB_BYTES,
-            "Rebuilt EPUB exceeds safety size budget ({MAX_TOTAL_EPUB_BYTES} bytes)"
-        );
-
-        let expected_links: Vec<String> = chapter_files
-            .iter()
-            .map(|(_, href, _, _, _)| href.clone())
-            .collect();
 
         Ok(BuiltPackage {
             entries: out_entries,
             expected_images,
             expected_links,
-            expected_chapters: chapter_files.len(),
+            expected_chapters: kept_chapters.len(),
         })
     }
 }
@@ -1927,21 +1916,39 @@ impl BudgetedArchive {
         items.into_iter().map(|m| m.name.clone()).collect()
     }
 
-    fn read(&mut self, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
+    fn member_with_limit(
+        &self,
+        path: &str,
+        max_bytes: usize,
+        used: usize,
+    ) -> Result<(ZipMember, usize)> {
         let member = self
             .archive
             .members
             .get(path)
             .with_context(|| format!("Archive member not found: {path}"))?
             .clone();
-        let remaining = MAX_TOTAL_EPUB_BYTES.saturating_sub(self.total_read);
+        let remaining = MAX_TOTAL_EPUB_BYTES.saturating_sub(used);
         if remaining == 0
             || (member.uncompressed_size <= max_bytes as u64
                 && member.uncompressed_size > remaining as u64)
         {
             bail!("EPUB uncompressed content exceeds safety limit");
         }
-        let limit = max_bytes.min(remaining);
+        Ok((member, max_bytes.min(remaining)))
+    }
+
+    fn image_header(&mut self, path: &str, image_bytes: &mut usize) -> Result<Vec<u8>> {
+        // Preflight unique images against the source budget. The writer counts and
+        // validates the full payload once, including the bytes inspected here.
+        let (member, limit) = self.member_with_limit(path, MAX_ASSET_BYTES, *image_bytes)?;
+        let header = self.archive.read_member_prefix(&member, limit, 12)?;
+        *image_bytes += member.uncompressed_size as usize;
+        Ok(header)
+    }
+
+    fn read(&mut self, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        let (member, limit) = self.member_with_limit(path, max_bytes, self.total_read)?;
         match self.archive.read_member(&member, limit) {
             Ok(data) => {
                 self.total_read = self.total_read.saturating_add(data.len());
@@ -1961,9 +1968,14 @@ impl BudgetedArchive {
     }
 }
 
+enum ZipOutData {
+    Generated(Vec<u8>),
+    Source(String),
+}
+
 struct ZipOutEntry {
     name: String,
-    data: Vec<u8>,
+    data: ZipOutData,
     compress: bool,
 }
 
@@ -1981,7 +1993,12 @@ fn should_compress_entry(name: &str) -> bool {
         || lower.ends_with(".m4a"))
 }
 
-fn write_epub_zip<W: Write>(writer: &mut W, entries: &[ZipOutEntry]) -> Result<()> {
+fn write_epub_zip<W: Write>(
+    writer: &mut W,
+    entries: &[ZipOutEntry],
+    source: &mut BudgetedArchive,
+    strategy: ExportStrategy,
+) -> Result<()> {
     ensure!(
         !entries.is_empty() && entries[0].name == "mimetype" && !entries[0].compress,
         "EPUB archive must start with an uncompressed mimetype entry"
@@ -1994,6 +2011,7 @@ fn write_epub_zip<W: Write>(writer: &mut W, entries: &[ZipOutEntry]) -> Result<(
     let mut seen: HashSet<&str> = HashSet::with_capacity(entries.len());
     let mut central: Vec<u8> = Vec::new();
     let mut offset: u64 = 0;
+    let mut total_bytes = 0usize;
 
     // Fixed valid DOS date (1980-01-01 00:00:00) for reproducible valid headers.
     const DOS_TIME: u16 = 0x0000;
@@ -2021,26 +2039,40 @@ fn write_epub_zip<W: Write>(writer: &mut W, entries: &[ZipOutEntry]) -> Result<(
             entry.name
         );
 
+        let data: Cow<'_, [u8]> = match &entry.data {
+            ZipOutData::Generated(bytes) => Cow::Borrowed(bytes),
+            ZipOutData::Source(path) => Cow::Owned(source.read(path, MAX_ASSET_BYTES)?),
+        };
+        total_bytes = total_bytes.saturating_add(data.len());
+        ensure!(
+            total_bytes <= MAX_TOTAL_EPUB_BYTES,
+            "{} EPUB exceeds safety size budget ({MAX_TOTAL_EPUB_BYTES} bytes)",
+            match strategy {
+                ExportStrategy::PreservedInPlace => "Exported",
+                ExportStrategy::RebuiltStandard => "Rebuilt",
+            }
+        );
+
         let local_offset = u32::try_from(offset)
             .context("ZIP archive offset exceeds 32-bit standard ZIP limit")?;
-        let uncomp_len = u32::try_from(entry.data.len())
+        let uncomp_len = u32::try_from(data.len())
             .context("ZIP entry uncompressed size exceeds 32-bit limit")?;
 
         let mut hasher = Hasher::new();
-        hasher.update(&entry.data);
+        hasher.update(&data);
         let crc = hasher.finalize();
 
-        let (method, payload): (u16, Vec<u8>) = if entry.compress && idx > 0 {
+        let (method, payload): (u16, _) = if entry.compress && idx > 0 {
             let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
-            enc.write_all(&entry.data)?;
+            enc.write_all(&data)?;
             let deflated = enc.finish()?;
-            if deflated.len() < entry.data.len() {
-                (8, deflated)
+            if deflated.len() < data.len() {
+                (8, Cow::Owned(deflated))
             } else {
-                (0, entry.data.clone())
+                (0, data)
             }
         } else {
-            (0, entry.data.clone())
+            (0, data)
         };
         let comp_len = u32::try_from(payload.len())
             .context("ZIP entry compressed size exceeds 32-bit limit")?;
@@ -5106,7 +5138,7 @@ fn render_rebuilt_chapter_xhtml(
     title: &str,
     lang: &str,
     old_to_new_chapter: &HashMap<String, String>,
-    image_map: &HashMap<String, (String, String, Vec<u8>)>,
+    image_map: &HashMap<String, (String, String)>,
 ) -> String {
     let mut body = String::new();
     let esc_lang = escape_xml_attr(lang);
@@ -5135,7 +5167,7 @@ fn render_rebuilt_chapter_xhtml(
     let emit_images = |slot: usize, body: &mut String| {
         if let Some(imgs) = images_at.get(&slot) {
             for img in imgs {
-                if let Some((new_img_path, _, _)) = image_map.get(&img.archive_path) {
+                if let Some((new_img_path, _)) = image_map.get(&img.archive_path) {
                     let rel = relative_href_from_text_dir(new_img_path);
                     let alt = img.alt.as_deref().unwrap_or("");
                     body.push_str(&format!(
@@ -5419,7 +5451,7 @@ fn render_rebuilt_opf_xml(
     metadata: &BookMetadata,
     cover: Option<&(String, String)>,
     image_order: &[String],
-    image_map: &HashMap<String, (String, String, Vec<u8>)>,
+    image_map: &HashMap<String, (String, String)>,
     chapters: &[(String, String, String, bool, Vec<u8>)],
 ) -> String {
     let mut meta = String::new();
@@ -5488,7 +5520,7 @@ fn render_rebuilt_opf_xml(
 
     let cover_path = cover.map(|(_, p)| p.as_str());
     for (idx, old_path) in image_order.iter().enumerate() {
-        if let Some((new_path, mt, _)) = image_map.get(old_path) {
+        if let Some((new_path, mt)) = image_map.get(old_path) {
             let rel = new_path.strip_prefix("OEBPS/").unwrap_or(new_path);
             let is_cover = cover_path == Some(new_path.as_str());
             let item_id = if is_cover {

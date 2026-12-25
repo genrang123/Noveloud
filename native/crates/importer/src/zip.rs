@@ -129,7 +129,14 @@ impl ZipArchive {
         })
     }
 
-    pub fn read_member(&mut self, member: &ZipMember, max_bytes: usize) -> Result<Vec<u8>> {
+    /// Read up to `length` decoded bytes for format detection only. The full
+    /// member must still pass size and CRC checks in `read_member` before use.
+    pub(crate) fn read_member_prefix(
+        &mut self,
+        member: &ZipMember,
+        max_bytes: usize,
+        length: u64,
+    ) -> Result<Vec<u8>> {
         if member.flags & 0x1 != 0 {
             bail!("Encrypted ZIP entry is not supported: {}", member.name);
         }
@@ -168,7 +175,9 @@ impl ZipArchive {
         self.file.seek(SeekFrom::Start(data_offset))?;
         let bounded = (&mut self.file).take(member.compressed_size);
 
-        let mut out = Vec::with_capacity(member.uncompressed_size.min(64 * 1024) as usize);
+        let length = length.min((max_bytes as u64).saturating_add(1));
+        let mut out =
+            Vec::with_capacity(member.uncompressed_size.min(length).min(64 * 1024) as usize);
         match member.method {
             0 => {
                 ensure!(
@@ -176,12 +185,12 @@ impl ZipArchive {
                     "Archive member exceeds uncompressed limit: {}",
                     member.name
                 );
-                let mut reader = bounded.take((max_bytes as u64) + 1);
+                let mut reader = bounded.take(length);
                 reader.read_to_end(&mut out)?;
             }
             8 => {
                 let decoder = DeflateDecoder::new(bounded);
-                let mut reader = decoder.take((max_bytes as u64) + 1);
+                let mut reader = decoder.take(length);
                 reader.read_to_end(&mut out).with_context(|| {
                     format!(
                         "Failed to read encrypted or invalid ZIP entry: {}",
@@ -197,6 +206,12 @@ impl ZipArchive {
             }
         }
 
+        Ok(out)
+    }
+
+    pub fn read_member(&mut self, member: &ZipMember, max_bytes: usize) -> Result<Vec<u8>> {
+        let out =
+            self.read_member_prefix(member, max_bytes, (max_bytes as u64).saturating_add(1))?;
         if out.len() > max_bytes {
             bail!("Archive member exceeds uncompressed limit: {}", member.name);
         }
