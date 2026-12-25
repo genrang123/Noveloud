@@ -1,0 +1,2 @@
+# Standalone dev copies have no .git, so rg skips .gitignore there.
+/target/
