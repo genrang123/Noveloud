@@ -544,6 +544,92 @@ impl Book {
         })
     }
 
+    /// A plain import cannot have translated rows in the original edition. Only
+    /// rule out project audio here. Local recordings have a separate index.
+    pub fn plain_unrecorded_original(&self, cancelled: impl Fn() -> bool) -> Result<bool> {
+        if !self.languages.iter().any(|s| s == "original") || cancelled() {
+            return Ok(false);
+        }
+        check_path(&self.output)?;
+        read_db(&self.output.join("project.db"), |db| {
+            if setting(db, "native_workspace")?.as_deref() != Some("import-v1")
+                || db.prepare("SELECT 1 FROM spans LIMIT 1")?.exists([])?
+                || db
+                    .prepare("SELECT chapter,version,fingerprint,current FROM audio LIMIT 1")?
+                    .exists([])?
+                || db
+                    .prepare(
+                        "SELECT chapter,version,unit,offset,level FROM reading_pauses LIMIT 1",
+                    )?
+                    .exists([])?
+            {
+                return Ok(false);
+            }
+            // A broken span/translation schema must still fail the normal read.
+            self.prepare_spans(db)?;
+            let mut stmt =
+                db.prepare("SELECT text,volume_id FROM active_chapters WHERE id=? AND included=1")?;
+            for chapter in &self.chapters {
+                if cancelled() {
+                    return Ok(false);
+                }
+                let mut rows = stmt.query([chapter.id])?;
+                let Some(row) = rows.next()? else {
+                    return Ok(false);
+                };
+                // Validate SQLite TEXT and UTF-8 without building a Source or allocating rows.
+                row.get_ref(0)?.as_str()?;
+                if row.get::<_, i64>(1)? != chapter.volume {
+                    return Ok(false);
+                }
+            }
+            Ok(!cancelled())
+        })
+    }
+
+    fn prepare_spans<'db>(&self, db: &'db Connection) -> Result<rusqlite::Statement<'db>> {
+        // Early v12 databases may predate translation_origins. A source copy
+        // must never appear as a generated translation in the comparison view.
+        let (generated, origins) = if db.table_exists(None, "translation_origins")? {
+            (
+                "CASE WHEN o.origin='source_copy' THEN NULL ELSE t.generated END",
+                "LEFT JOIN translation_origins o ON o.span=t.span AND o.language=t.language",
+            )
+        } else {
+            ("t.generated", "")
+        };
+        let segment = if db
+            .prepare("SELECT 1 FROM pragma_table_info('spans') WHERE name='segment_type'")?
+            .exists([])?
+        {
+            "coalesce(s.segment_type,'')"
+        } else {
+            "''"
+        };
+        let modern = db
+            .prepare("SELECT 1 FROM pragma_table_info('spans') WHERE name='emotion'")?
+            .exists([])?;
+        let emotion = if modern { "s.emotion" } else { "''" };
+        let actor = if modern {
+            "CASE WHEN s.segment_type IN ('narration','inner_thought') AND s.pov_type='first_person' THEN (SELECT id FROM characters WHERE public_id=s.pov_character_id) ELSE s.character END"
+        } else {
+            "s.character"
+        };
+        let cast = if self.migrated {
+            "CASE WHEN c.id IS NULL AND s.role IN ('crowd','extra_male','extra_female','unknown') THEN 'SYS_'||upper(s.role) ELSE (SELECT value FROM settings WHERE name='native_cast_role:'||c.id) END"
+        } else if self.analyzed {
+            "(SELECT value FROM settings WHERE name='native_cast_role:'||c.id)"
+        } else {
+            "NULL"
+        };
+        Ok(db.prepare(&format!(
+            "SELECT s.id,s.start,s.end,coalesce(t.edited,{generated}),t.edited IS NOT NULL,
+            coalesce(t.stale,0),coalesce(c.name,''),{generated},t.edited,{segment},{cast},{emotion},s.role FROM spans s
+            LEFT JOIN translations t ON s.id=t.span AND t.language=? {origins}
+            LEFT JOIN characters c ON c.id=({actor}) WHERE s.chapter=? ORDER BY s.start"
+        ))?)
+    }
+
     /// Return text immediately, leaving the expensive MP3 hash outside the SQLite read guard.
     pub fn read_parts(&self, chapter: i64, language: &str) -> Result<(Vec<Row>, PendingAudio)> {
         ensure!(
@@ -561,33 +647,6 @@ impl Book {
             let editable = (language == "vi"
                 && setting(db, "native_demo")?.as_deref() == Some(editing::DEMO))
                 || editing::native_edition(db, language)?;
-            // Early v12 databases may predate translation_origins. A source copy
-            // must never appear as a generated translation in the comparison view.
-            let (generated, origins) = if db.table_exists(None, "translation_origins")? {
-                (
-                    "CASE WHEN o.origin='source_copy' THEN NULL ELSE t.generated END",
-                    "LEFT JOIN translation_origins o ON o.span=t.span AND o.language=t.language",
-                )
-            } else {
-                ("t.generated", "")
-            };
-            let segment = if db
-                .prepare("SELECT 1 FROM pragma_table_info('spans') WHERE name='segment_type'")?
-                .exists([])?
-            {
-                "coalesce(s.segment_type,'')"
-            } else {
-                "''"
-            };
-            let modern = db
-                .prepare("SELECT 1 FROM pragma_table_info('spans') WHERE name='emotion'")?
-                .exists([])?;
-            let emotion = if modern { "s.emotion" } else { "''" };
-            let actor = if modern {
-                "CASE WHEN s.segment_type IN ('narration','inner_thought') AND s.pov_type='first_person' THEN (SELECT id FROM characters WHERE public_id=s.pov_character_id) ELSE s.character END"
-            } else {
-                "s.character"
-            };
             let original_edition = language == "original"
                 || self.chapters.iter().any(|c| {
                     c.id == chapter && c.source_language.split('-').next() == Some(language)
@@ -618,19 +677,7 @@ impl Book {
                     }
                 }
             }
-            let cast = if self.migrated {
-                "CASE WHEN c.id IS NULL AND s.role IN ('crowd','extra_male','extra_female','unknown') THEN 'SYS_'||upper(s.role) ELSE (SELECT value FROM settings WHERE name='native_cast_role:'||c.id) END"
-            } else if self.analyzed {
-                "(SELECT value FROM settings WHERE name='native_cast_role:'||c.id)"
-            } else {
-                "NULL"
-            };
-            let mut stmt = db.prepare(&format!(
-                "SELECT s.id,s.start,s.end,coalesce(t.edited,{generated}),t.edited IS NOT NULL,
-                coalesce(t.stale,0),coalesce(c.name,''),{generated},t.edited,{segment},{cast},{emotion},s.role FROM spans s
-                LEFT JOIN translations t ON s.id=t.span AND t.language=? {origins}
-                LEFT JOIN characters c ON c.id=({actor}) WHERE s.chapter=? ORDER BY s.start"
-            ))?;
+            let mut stmt = self.prepare_spans(db)?;
             let mut spans = stmt.query(params![language, chapter])?;
             let mut rows = Vec::new();
             let mut cursor = 0;

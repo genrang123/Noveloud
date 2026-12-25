@@ -351,6 +351,14 @@ fn measure(
     let mut recorded = 0;
     let mut duration = Duration::ZERO;
     let local = root.join("recordings/index.sqlite3").is_file();
+    if !local
+        && lang == "original"
+        && book
+            .plain_unrecorded_original(|| cancel.load(Ordering::Acquire))
+            .unwrap_or(false)
+    {
+        return Ok((0, 0, Duration::ZERO));
+    }
     for ch in &book.chapters {
         anyhow::ensure!(!cancel.load(Ordering::Acquire), "Cancelled");
         let (rows, pending) = book.read_parts(ch.id, lang)?;
@@ -388,6 +396,9 @@ fn measure(
     }
     Ok((translated, recorded, duration))
 }
+
+#[cfg(test)]
+mod tests;
 
 pub fn bind(ui: &Studio) {
     ui.on_match_books(|items, order, query, filter| {
