@@ -8,6 +8,7 @@ rust-version.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 anyhow.workspace = true
 reader-core.workspace = true
+reader-queue = { path = "../queue" }
 reader-storage.workspace = true
 reader-ai = { path = "../ai" }
 reader-pipeline = { path = "../pipeline" }

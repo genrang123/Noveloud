@@ -1,7 +1,5 @@
-use story_audiobook_native::queue;
-
 use anyhow::Result;
-use queue::*;
+use reader_queue::*;
 use rusqlite::Connection;
 use std::{
     fs::File,

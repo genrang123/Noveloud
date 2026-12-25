@@ -3861,6 +3861,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "reader-queue"
+version = "0.1.0-alpha.42"
+dependencies = [
+ "anyhow",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "reader-recovery"
 version = "0.1.0-alpha.42"
 dependencies = [
@@ -4771,6 +4782,7 @@ dependencies = [
  "reader-history",
  "reader-importer",
  "reader-pipeline",
+ "reader-queue",
  "reader-recovery",
  "reader-runtime",
  "reader-script",
