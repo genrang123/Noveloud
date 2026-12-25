@@ -90,8 +90,60 @@ pub(crate) fn quiet_edge(path: &Path, limit: u64, tail: bool, cancel: &AtomicBoo
     Ok(quiet)
 }
 
+// Python wave.writeframes emits exactly one fmt chunk followed by one data chunk.
+// Derive both 32-bit lengths from the open file, never trusting a declared size.
+fn worker_wav(path: &Path) -> Option<(File, u32)> {
+    let mut input = File::open(path).ok()?;
+    let metadata = input.metadata().ok()?;
+    let riff_size = u32::try_from(metadata.len().checked_sub(8)?).ok()?;
+    let data_size = riff_size.checked_sub(36)?;
+    if !metadata.is_file() || data_size == 0 || !data_size.is_multiple_of(2) {
+        return None;
+    }
+    let mut header = [0; 44];
+    input.read_exact(&mut header).ok()?;
+    if &header[..4] != b"RIFF"
+        || header[4..8] != riff_size.to_le_bytes()
+        || &header[8..16] != b"WAVEfmt "
+        || header[16..20] != 16u32.to_le_bytes()
+        || header[20..22] != 1u16.to_le_bytes() // PCM
+        || header[22..24] != 1u16.to_le_bytes() // mono
+        || header[24..28] != SAMPLE_RATE.to_le_bytes()
+        || header[28..32] != (SAMPLE_RATE * 2).to_le_bytes()
+        || header[32..34] != 2u16.to_le_bytes()
+        || header[34..36] != 16u16.to_le_bytes()
+        || &header[36..40] != b"data"
+        || header[40..] != data_size.to_le_bytes()
+    {
+        return None;
+    }
+    Some((input, data_size))
+}
+
+pub(crate) fn try_copy_worker_wav(path: &Path, output: &Path, cancel: &AtomicBool) -> Result<bool> {
+    checkpoint(cancel)?;
+    let Some((input, data_size)) = worker_wav(path) else {
+        return Ok(false);
+    };
+    let mut payload = input.take(u64::from(data_size));
+    copy_stream(path, &mut payload, &mut File::create(output)?, cancel)?;
+    ensure!(
+        payload.limit() == 0 && payload.get_ref().metadata()?.len() == u64::from(data_size) + 44,
+        "WAV size changed during copy"
+    );
+    Ok(true)
+}
+
 pub(crate) fn copy_pcm(path: &Path, output: &mut impl Write, cancel: &AtomicBool) -> Result<()> {
-    let mut reader = File::open(path)?;
+    copy_stream(path, &mut File::open(path)?, output, cancel)
+}
+
+fn copy_stream(
+    path: &Path,
+    reader: &mut impl Read,
+    output: &mut impl Write,
+    cancel: &AtomicBool,
+) -> Result<()> {
     let mut buffer = vec![0; CHUNK];
     loop {
         checkpoint(cancel)?;
