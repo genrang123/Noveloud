@@ -9,7 +9,7 @@
 //!   recovery, optimistic `expected_revision` concurrency, and preservation of unrelated
 //!   custom files, custom JSON metadata keys, `.legacy-backup`, and distinct `base.wav`.
 
-use crate::sha256::{Sha256, random_hex_32, sha256_file_hex, sha256_hex};
+use crate::sha256::{random_hex_32, sha256_file_hex, sha256_hex};
 use crate::types::{
     Voice, VoiceEmotion, clean_absolute, has_control_chars, is_reparse_or_symlink,
     is_valid_lang_tag, language_matches, normalize_language_tag, normalize_supported_languages,
@@ -18,6 +18,7 @@ use crate::wav::validate_wav_source;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -2158,6 +2159,24 @@ fn is_extra_neutral_name(name: &str) -> bool {
 }
 
 fn compute_preset_revision(preset: &ResolvedPreset) -> Result<String> {
+    preset_revision_with(preset, sha256_file_hex)
+}
+
+fn preset_revision_with(
+    preset: &ResolvedPreset,
+    mut hash_file: impl FnMut(&Path) -> Result<String>,
+) -> Result<String> {
+    // The base, first neutral clip and neutral variant can share a file.
+    // Keep each role in the revision, but read its bytes only once per scan.
+    let mut hashes = HashMap::new();
+    let mut read_hash = |path: &Path| -> Result<String> {
+        if let Some(hash) = hashes.get(path) {
+            return Ok(String::clone(hash));
+        }
+        let hash = hash_file(path)?;
+        hashes.insert(path.to_owned(), hash.clone());
+        Ok(hash)
+    };
     let mut hasher = Sha256::new();
     hasher.update(b"omni-preset-rev-v1\0");
     let explicit_flag = if preset.explicit_supported_languages.is_some() {
@@ -2183,7 +2202,7 @@ fn compute_preset_revision(preset: &ResolvedPreset) -> Result<String> {
         hasher.update(format!("base_audio:{}\0", preset.base_audio_name).as_bytes());
     }
     if let Some(preview) = &preset.base.preview {
-        hasher.update(format!("base_wav:{}\0", sha256_file_hex(preview)?).as_bytes());
+        hasher.update(format!("base_wav:{}\0", read_hash(preview)?).as_bytes());
     }
     for (idx, clip) in preset.neutral_clips.iter().enumerate() {
         let fname = clip.path.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -2192,7 +2211,7 @@ fn compute_preset_revision(preset: &ResolvedPreset) -> Result<String> {
                 "neutral:{}:{fname}:{}:{}\0",
                 idx + 1,
                 clip.sample_text,
-                sha256_file_hex(&clip.path)?
+                read_hash(&clip.path)?
             )
             .as_bytes(),
         );
@@ -2206,7 +2225,7 @@ fn compute_preset_revision(preset: &ResolvedPreset) -> Result<String> {
                 .and_then(|n| n.to_str())
                 .unwrap_or("");
             let wav_hash = match &var.preview {
-                Some(p) => sha256_file_hex(p)?,
+                Some(p) => read_hash(p)?,
                 None => String::new(),
             };
             hasher.update(
@@ -2220,7 +2239,7 @@ fn compute_preset_revision(preset: &ResolvedPreset) -> Result<String> {
             hasher.update(format!("var:{emo}:none\0").as_bytes());
         }
     }
-    Ok(hasher.finalize_hex()[..32].to_string())
+    Ok(format!("{:x}", hasher.finalize())[..32].to_string())
 }
 
 fn collect_related_ids(preset: &ResolvedPreset) -> Vec<String> {
@@ -2694,6 +2713,27 @@ fn modified_ns(meta: &fs::Metadata) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revision_hashes_each_sample_once_and_observes_same_length_edits() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let folder = root.path().join("Voice00");
+        fs::create_dir(&folder)?;
+        let sample = folder.join("neutral.wav");
+        fs::write(&sample, vec![0; 1024 * 1024])?;
+        let preset = resolve_all_presets(root.path())?.pop().unwrap();
+        let mut reads = 0;
+        let revision = preset_revision_with(&preset, |path| {
+            reads += 1;
+            sha256_file_hex(path)
+        })?;
+        assert_eq!(reads, 1);
+        // Captured before the change, including all three roles of neutral.wav.
+        assert_eq!(revision, "d72a8c8f5d8a7d6f4eb53834aa01add1");
+        fs::write(sample, vec![1; 1024 * 1024])?;
+        assert_ne!(compute_preset_revision(&preset)?, revision);
+        Ok(())
+    }
 
     #[test]
     fn preset_name_validation_rejects_reserved_and_forbidden_names() {
