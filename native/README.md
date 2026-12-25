@@ -318,6 +318,8 @@ Trình đọc hiện văn bản ngay khi có dữ liệu. Trong lúc kiểm tra 
 
 ## Build từ mã nguồn
 
+Để kiểm thử riêng hàng đợi, chạy `cargo test --locked -p reader-queue` từ `native/`. Lệnh này chạy cả kiểm thử đơn vị và tích hợp SQLite mà không biên dịch Studio. Khi sửa phần gọi từ Studio, chạy thêm kiểm thử ứng dụng tương ứng.
+
 Chỉ cần cây mã nguồn `native/` để biên dịch Studio, công cụ quản lý model và adapter MCP. Bốn tệp trong `worker/` được nhúng theo byte, nên cần giữ nguyên cả dấu xuống dòng để tiếp tục nhận diện các bộ đọc đã cài. Dùng `python -I -S -B worker/test_standalone.py` để kiểm tra việc nạp các tệp này trong thư mục trống.
 
 Dùng Rust stable 1.95 trở lên và bộ công cụ C/C++ phù hợp với target Windows x64. Workspace dùng Slint 1.19.1 với Winit và software renderer. SQLite được biên dịch kèm `rusqlite`. Chạy các lệnh sau từ `native/`.
