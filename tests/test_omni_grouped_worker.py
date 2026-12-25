@@ -15,6 +15,7 @@ import wave
 
 import pytest
 
+from _omni_library import add_test_speaker
 from story_audiobook.pipeline.backend import Runner
 from story_audiobook.projects.importers import DraftChapter
 from story_audiobook.projects.store import AnalysisSpan, Project
@@ -517,7 +518,7 @@ def test_probe_counts_33_unique_base_voices_not_165_and_leaves_vieneu_kokoro_unc
     sources = _make_four_wav_sources(tmp_path / "uploads", "seed")
 
     for idx in range(33):
-        omni_presets.create_omni_preset(voice_dir, f"Giong {idx:02d}", sources, language="vi")
+        add_test_speaker(voice_dir, f"Giong {idx:02d}", sources)
 
     all_disk = local_tts.list_omnivoice_voices(voice_dir, "vi")
     assert len(all_disk) == 165  # 33 base + 33 * 4 internal emotion variants
