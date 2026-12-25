@@ -21,6 +21,26 @@ function Reject([scriptblock]$Action, [string]$Message) {
     Check $rejected $Message
 }
 
+# A partial prefix can precede the real payload, including across a scan boundary.
+$sample = [byte[]]::new(70000)
+[Random]::new(42).NextBytes($sample)
+$outer = [IO.MemoryStream]::new()
+$inner = [IO.MemoryStream]::new($sample)
+try {
+    $outer.Write($sample, 0, 32765)
+    $outer.Write($sample, 0, $sample.Length)
+    Check (Test-EmbeddedBytes $outer $inner) 'Exact binary payload ending at EOF'
+    $sample[-1] = $sample[-1] -bxor 1
+    Check (!(Test-EmbeddedBytes $outer $inner)) 'Reject a difference in the final payload byte'
+    $outer.SetLength(12)
+    Check (!(Test-EmbeddedBytes $outer $inner)) 'Reject truncated launcher'
+} finally { $outer.Dispose(); $inner.Dispose() }
+$devFixture = Join-Path $root 'dev.bin'
+[IO.File]::WriteAllBytes($devFixture, [byte[]]::new(32765))
+[IO.File]::AppendAllText($devFixture, '.noveloud-dev')
+Check (Test-DevelopmentBinary $devFixture) 'Detect split development marker'
+Check (!(Test-DevelopmentBinary $exe)) 'Release binary has no development marker'
+
 $started = [datetime]::Now
 $candidates = @(
     [pscustomobject]@{Name='previous'; CreationDate=$started.AddSeconds(-1)}

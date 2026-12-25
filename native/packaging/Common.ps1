@@ -19,6 +19,46 @@ function Get-Sha256([string]$Path) {
     (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
+# Search seekable binary streams with bounded memory. Latin-1 maps each byte to
+# one character so ordinal search offsets are also byte offsets.
+function Test-EmbeddedBytes([IO.Stream]$Outer, [IO.Stream]$Inner) {
+    if (!$Inner.Length -or $Inner.Length -gt $Outer.Length) { return $false }
+    $latin = [Text.Encoding]::GetEncoding(28591)
+    $block = 32768
+    $reader = [IO.BinaryReader]::new($Outer, $latin, $true)
+    $payload = [IO.BinaryReader]::new($Inner, $latin, $true)
+    try {
+        $Inner.Position = 0
+        $prefix = $latin.GetString($payload.ReadBytes(64))
+        $last = $Outer.Length - $Inner.Length
+        for ($offset = 0L; $offset -le $last; $offset += $block) {
+            $Outer.Position = $offset
+            # Overlap adjacent blocks so the prefix can straddle a boundary.
+            $window = $latin.GetString($reader.ReadBytes($block + $prefix.Length - 1))
+            $index = $window.IndexOf($prefix, [StringComparison]::Ordinal)
+            while ($index -ge 0 -and $offset + $index -le $last) {
+                $Outer.Position = $offset + $index + $prefix.Length
+                $Inner.Position = $prefix.Length
+                while ($Inner.Position -lt $Inner.Length) {
+                    $part = $payload.ReadBytes($block)
+                    $actual = $reader.ReadBytes($part.Length)
+                    if (!$latin.GetString($part).Equals($latin.GetString($actual))) { break }
+                    if ($Inner.Position -eq $Inner.Length) { return $true }
+                }
+                if ($prefix.Length -eq $Inner.Length) { return $true }
+                $index = $window.IndexOf($prefix, $index + 1, [StringComparison]::Ordinal)
+            }
+        }
+        return $false
+    } finally { $reader.Dispose(); $payload.Dispose() }
+}
+
+function Test-DevelopmentBinary([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    $marker = [IO.MemoryStream]::new([Text.Encoding]::ASCII.GetBytes('.noveloud-dev'))
+    try { Test-EmbeddedBytes $stream $marker } finally { $stream.Dispose(); $marker.Dispose() }
+}
+
 function Assert-SafeRelativePath([string]$Path) {
     if ([string]::IsNullOrWhiteSpace($Path) -or $Path.Contains('\') -or
         $Path.StartsWith('/') -or $Path.Contains(':') -or

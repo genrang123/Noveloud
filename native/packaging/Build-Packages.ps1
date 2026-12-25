@@ -42,7 +42,7 @@ function Assert-ReleaseVersion([string]$Path) {
 }
 Assert-ReleaseVersion $exe
 if ($env:NOVELOUD_DEV_DATA -or (Test-Path -LiteralPath (Join-Path $nativeRoot '../.noveloud-dev') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $nativeRoot '.cargo/config.toml'))) { throw 'Use a release tree outside the dev Cargo configuration.' }
-if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe)).Contains('.noveloud-dev')) { throw 'Development binary cannot be packaged.' }
+if (Test-DevelopmentBinary $exe) { throw 'Development binary cannot be packaged.' }
 foreach ($part in $PackageVersion.Split('.')) {
     if ([uint64]$part -gt 65535) { throw 'Installer version components must fit in 16 bits.' }
 }
