@@ -28,6 +28,7 @@ from ..speech.audio import (
     clip_key,
     encode_chapter,
     merge_chapters,
+    pcm16_has_definite_peak,
     wav_has_audible_signal,
 )
 from ..chat.chat_client import ChatClient, is_clean_cancel
@@ -177,22 +178,25 @@ def _usable_cached_clip(path: Path) -> bool:
                 expected_bytes = frames * frame_bytes
                 read_bytes = 0
                 has_signal = False
-                while read_bytes < expected_bytes:
-                    chunk = wf.readframes(65_536)
-                    if not chunk:
-                        break
+                # Read to EOF even after a loud peak. getnframes() rounds down partial frames.
+                while chunk := wf.readframes(65_536):
+                    if len(chunk) % frame_bytes:
+                        return False
                     read_bytes += len(chunk)
-                    if sampwidth != 2 and not has_signal:
-                        if sampwidth == 1:
+                    if not has_signal:
+                        if sampwidth == 2:
+                            has_signal = pcm16_has_definite_peak(chunk)
+                        elif sampwidth == 1:
                             has_signal = any(byte != 128 for byte in chunk)
                         else:
                             has_signal = any(chunk)
                 if read_bytes != expected_bytes:
                     return False
-                if sampwidth == 2:
+                if sampwidth == 2 and not has_signal:
                     return wav_has_audible_signal(path)
                 return has_signal
-        except (wave.Error, EOFError, OSError):
+        except (wave.Error, EOFError, OSError, RuntimeError):
+            # wave raises RuntimeError when a chunk seeks beyond the RIFF boundary.
             return False
     return True
 

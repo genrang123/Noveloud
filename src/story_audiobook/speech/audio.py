@@ -35,6 +35,7 @@ __all__ = [
     "encode_chapter",
     "ffprobe_for_ffmpeg",
     "merge_chapters",
+    "pcm16_has_definite_peak",
     "wav_has_audible_signal",
 ]
 
@@ -315,6 +316,16 @@ def _is_audible_pcm(peak_abs: int, sum_sq: int, frame_count: int) -> bool:
     if peak_abs >= _MIN_LOW_PEAK_PCM:
         return True
     return math.sqrt(sum_sq / frame_count) >= _MIN_LOW_PEAK_RMS_PCM
+
+
+def pcm16_has_definite_peak(raw: bytes) -> bool:
+    """A single high peak proves audibility. A miss still requires the full PCM check."""
+    if byteorder != "little" or len(raw) % TARGET_SAMPLE_WIDTH:
+        return False
+    samples = memoryview(raw).cast("h")
+    stride = max(1, len(samples) // 256)
+    threshold = max(_MIN_AUDIBLE_PEAK_PCM, _MIN_LOW_PEAK_PCM)
+    return any(abs(sample) >= threshold for sample in samples[::stride])
 
 
 def _wav_pcm_signal_stats(wav_path: Path) -> tuple[int, int, float, bool]:
