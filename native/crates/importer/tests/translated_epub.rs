@@ -94,6 +94,10 @@ fn build_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
 }
 
 fn rich_epub3_fixture() -> Vec<u8> {
+    rich_epub3_with_scene(&minimal_jpeg(), false)
+}
+
+fn rich_epub3_with_scene(scene: &[u8], deflate: bool) -> Vec<u8> {
     let container = br#"<?xml version="1.0" encoding="utf-8"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
   <rootfiles>
@@ -225,7 +229,6 @@ fn rich_epub3_fixture() -> Vec<u8> {
         .as_bytes();
 
     let png = minimal_png();
-    let jpg = minimal_jpeg();
     let css = b"body { color: #222; } .dup { font-weight: bold; }";
     let font = b"wOF2-synthetic-font-bytes";
 
@@ -239,11 +242,61 @@ fn rich_epub3_fixture() -> Vec<u8> {
         ("OEBPS/Fonts/serif.woff2", font, false),
         ("OEBPS/Images/cover.png", &png, false),
         ("OEBPS/Images/scene01.png", &png, false),
-        ("OEBPS/Images/scene02.jpg", &jpg, false),
+        ("OEBPS/Images/scene02.jpg", scene, deflate),
         ("OEBPS/Text/cover.xhtml", cover_xhtml, true),
         ("OEBPS/Text/ch128.xhtml", ch128, true),
         ("OEBPS/Text/ch129.xhtml", ch129, true),
     ])
+}
+
+#[test]
+fn export_copies_large_deflated_image_and_rebuild_uses_signature_over_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.epub");
+    let mut image = b"RIFF1234WEBP".to_vec();
+    image.resize(2 * 1024 * 1024, 0x42);
+    fs::write(&source, rich_epub3_with_scene(&image, true)).unwrap();
+    let doc = Document::open(&source).unwrap();
+
+    for (mode, path) in [
+        (ExportMode::PreserveOnly, "OEBPS/Images/scene02.jpg"),
+        (ExportMode::RebuildStandard, "OEBPS/Images/img_0003.webp"),
+    ] {
+        let dest = dir.path().join(format!("{mode:?}.epub"));
+        let mut request = ExportRequest::new(vec![]);
+        request.mode = mode;
+        let report = doc.export(&dest, &request).unwrap();
+        assert_eq!(report.preserved_images, 3);
+        let mut zip = BudgetedZipReader::open(&dest, 4 * 1024 * 1024, image.len()).unwrap();
+        assert!(zip.read(path, image.len()).unwrap() == image);
+    }
+}
+
+#[test]
+fn corrupt_image_after_signature_fails_export_without_replacing_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.epub");
+    let dest = dir.path().join("existing.epub");
+    let mut bytes = rich_epub3_fixture();
+    let jpeg = minimal_jpeg();
+    let pos = bytes.windows(jpeg.len()).position(|w| w == jpeg).unwrap();
+    bytes[pos + jpeg.len() - 1] ^= 1;
+    fs::write(&source, bytes).unwrap();
+    fs::write(&dest, b"original").unwrap();
+    let doc = Document::open(&source).unwrap();
+
+    for mode in [ExportMode::PreserveOnly, ExportMode::RebuildStandard] {
+        let mut request = ExportRequest::new(vec![]);
+        request.mode = mode;
+        request.overwrite = true;
+        let error = doc.export(&dest, &request).unwrap_err().to_string();
+        assert!(
+            error.contains("CRC-32 mismatch in ZIP entry: OEBPS/Images/scene02.jpg"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&dest).unwrap(), b"original");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
 }
 
 #[test]
