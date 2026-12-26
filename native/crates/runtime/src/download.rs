@@ -169,6 +169,7 @@ pub fn download_artifact_resumable(
 
     let attempts = config.max_attempts.max(1);
     let mut last_error: Option<RuntimeError> = None;
+    let mut range_rejected = false;
 
     for attempt in 1..=attempts {
         if cancel.load(Ordering::Relaxed) {
@@ -184,6 +185,7 @@ pub fn download_artifact_resumable(
             base_downloaded,
             total_bytes,
             config,
+            &mut range_rejected,
             progress_cb,
         ) {
             Ok(()) => {
@@ -265,10 +267,15 @@ fn attempt_resumable_download(
     base_downloaded: u64,
     total_bytes: u64,
     config: &DownloadConfig,
+    range_rejected: &mut bool,
     progress: &mut dyn FnMut(ProgressEvent),
 ) -> Result<()> {
     let cancel = client.cancel;
-    let mut resume_from = inspect_resumable_part(part_path, meta_path, artifact);
+    let mut resume_from = if *range_rejected {
+        0
+    } else {
+        inspect_resumable_part(part_path, meta_path, artifact)
+    };
     if resume_from == artifact.size_bytes {
         // Already downloaded completely in .part; verify SHA-256 directly.
         let digest = sha256_file_cancellable(part_path, cancel);
@@ -289,11 +296,8 @@ fn attempt_resumable_download(
         resume_from = 0;
     }
 
-    let saved_meta = read_part_meta(meta_path);
     let if_range = if resume_from > 0 {
-        saved_meta
-            .as_ref()
-            .and_then(|m| m.etag.clone().or_else(|| m.last_modified.clone()))
+        read_part_meta(meta_path).and_then(|m| m.etag.or(m.last_modified))
     } else {
         None
     };
@@ -308,7 +312,10 @@ fn attempt_resumable_download(
 
     let status = resp.status();
     if status == StatusCode::RANGE_NOT_SATISFIABLE && resume_from > 0 {
-        clear_part_files(part_path, meta_path);
+        // Retry without Range, but keep the prefix if the replacement request
+        // fails or is cancelled before the server accepts it.
+        drop(resp);
+        *range_rejected = true;
         resume_from = 0;
         resp = open_allowlisted_url(client, &artifact.url, &config.allowlist, 0, None)?;
     }
@@ -326,8 +333,9 @@ fn attempt_resumable_download(
             true
         }
         StatusCode::OK => {
-            if resume_from > 0 {
+            if resume_from > 0 || *range_rejected {
                 clear_part_files(part_path, meta_path);
+                *range_rejected = false;
                 resume_from = 0;
             }
             false
@@ -351,16 +359,20 @@ fn attempt_resumable_download(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    write_part_meta(
-        meta_path,
-        &PartialDownloadMeta {
-            url: artifact.url.clone(),
-            expected_size: artifact.size_bytes,
-            expected_sha256: artifact.sha256.clone(),
-            etag,
-            last_modified,
-        },
-    )?;
+    // A 206 honoring If-Range can omit validators. Keep the previous one for
+    // another interruption, but never carry it over to a fresh 200 response.
+    if !append_mode || etag.is_some() || last_modified.is_some() {
+        write_part_meta(
+            meta_path,
+            &PartialDownloadMeta {
+                url: artifact.url.clone(),
+                expected_size: artifact.size_bytes,
+                expected_sha256: artifact.sha256.clone(),
+                etag,
+                last_modified,
+            },
+        )?;
+    }
 
     let part_fs = extended_fs_path(part_path);
     let mut out = if append_mode {
@@ -723,17 +735,17 @@ mod tests {
         (listener, artifact, config)
     }
 
-    fn accept_request(listener: &TcpListener) -> std::net::TcpStream {
+    fn accept_request(listener: &TcpListener) -> (std::net::TcpStream, Vec<String>) {
         let (stream, _) = listener.accept().unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
-        for line in BufReader::new(&stream).lines() {
-            if line.unwrap().is_empty() {
-                break;
-            }
-        }
-        stream
+        let headers = BufReader::new(&stream)
+            .lines()
+            .map(|line| line.unwrap().to_ascii_lowercase())
+            .take_while(|line| !line.is_empty())
+            .collect();
+        (stream, headers)
     }
 
     fn cancel_stalled_download(send_headers: bool) {
@@ -745,7 +757,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         std::thread::scope(|scope| {
             let server = scope.spawn(|| {
-                let mut stream = accept_request(&listener);
+                let (mut stream, _) = accept_request(&listener);
                 if send_headers {
                     stream
                         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nETag: v1\r\n\r\nabc")
@@ -799,7 +811,7 @@ mod tests {
             let dest = tmp.path().join("model.bin");
             let cache = tmp.path().join("cache");
             let server = std::thread::spawn(move || {
-                let mut stream = accept_request(&listener);
+                let (mut stream, _) = accept_request(&listener);
                 stream
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\na")
                     .unwrap();
@@ -835,6 +847,104 @@ mod tests {
                 assert_eq!(fs::read(&dest).unwrap(), b"abcdef");
             }
         }
+    }
+
+    #[test]
+    fn repeated_resume_keeps_if_range_when_partial_response_omits_validator() {
+        let (listener, artifact, cfg) = serve_once();
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("model.bin");
+        let cache = tmp.path().join("cache");
+        let server = std::thread::spawn(move || {
+            for (offset, response) in [
+                (0, "200 OK\r\nContent-Length: 6\r\nETag: \"v1\"\r\n\r\nab"),
+                (
+                    2,
+                    "206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 2-5/6\r\n\r\ncd",
+                ),
+                (
+                    4,
+                    "206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 4-5/6\r\n\r\nef",
+                ),
+            ] {
+                let (mut stream, headers) = accept_request(&listener);
+                if offset > 0 {
+                    assert!(headers.contains(&format!("range: bytes={offset}-")));
+                    assert!(headers.contains(&"if-range: \"v1\"".to_string()));
+                }
+                write!(stream, "HTTP/1.1 {response}").unwrap();
+            }
+        });
+        let run = || {
+            download_artifact_resumable(
+                &artifact,
+                &dest,
+                &cache,
+                (0, 6),
+                &cfg,
+                None,
+                &AtomicBool::new(false),
+            )
+        };
+        for _ in 0..2 {
+            assert!(matches!(run(), Err(RuntimeError::DownloadFailed { .. })));
+            assert!(!dest.exists());
+        }
+        let result = run();
+        server.join().unwrap();
+        result.unwrap();
+        assert_eq!(fs::read(dest).unwrap(), b"abcdef");
+    }
+
+    #[test]
+    fn failed_full_request_after_416_keeps_partial_and_does_not_retry_range() {
+        let (listener, artifact, mut cfg) = serve_once();
+        cfg.max_attempts = 2;
+        cfg.retry_base_delay = Duration::ZERO;
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("model.bin");
+        let (part, meta) = part_paths(tmp.path(), &artifact);
+        fs::write(&part, b"abc").unwrap();
+        let saved = PartialDownloadMeta {
+            url: artifact.url.clone(),
+            expected_size: 6,
+            expected_sha256: artifact.sha256.clone(),
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+        };
+        write_part_meta(&meta, &saved).unwrap();
+        let server = std::thread::spawn(move || {
+            for status in [416, 503, 503] {
+                let (mut stream, headers) = accept_request(&listener);
+                assert_eq!(
+                    headers.iter().any(|h| h.starts_with("range:")),
+                    status == 416
+                );
+                assert_eq!(
+                    headers.iter().any(|h| h.starts_with("if-range:")),
+                    status == 416
+                );
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+        });
+        let result = download_artifact_resumable(
+            &artifact,
+            &dest,
+            tmp.path(),
+            (0, 6),
+            &cfg,
+            None,
+            &AtomicBool::new(false),
+        );
+        server.join().unwrap();
+        assert!(matches!(result, Err(RuntimeError::DownloadFailed { .. })));
+        assert!(!dest.exists());
+        assert_eq!(fs::read(part).unwrap(), b"abc");
+        assert_eq!(read_part_meta(&meta), Some(saved));
     }
 
     #[test]
