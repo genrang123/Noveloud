@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 
 pub const MAX_PDF_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_PDF_PAGES: usize = 5000;
@@ -575,7 +576,7 @@ impl<'a> PdfDoc<'a> {
         let subtype = dict.get("Subtype").and_then(PdfObj::as_name).unwrap_or("");
         let is_type0 = subtype == "Type0";
 
-        let mut to_unicode: Option<ToUnicodeCMap> = None;
+        let mut to_unicode = None;
         if let Some(tu_obj) = dict.get("ToUnicode")
             && let PdfObj::Stream {
                 dict: tu_dict,
@@ -583,7 +584,7 @@ impl<'a> PdfDoc<'a> {
             } = self.resolve(tu_obj, 0)?
             && let Ok(decoded) = decode_stream_bytes(&tu_dict, &tu_data)
         {
-            to_unicode = Some(ToUnicodeCMap::parse(&decoded));
+            to_unicode = Some(Arc::new(ToUnicodeCMap::parse(&decoded)));
         }
 
         let mut encoding_kind = BaseEncoding::WinAnsi;
@@ -889,7 +890,8 @@ struct PdfFont {
     is_type0: bool,
     encoding: BaseEncoding,
     differences: HashMap<u8, String>,
-    to_unicode: Option<ToUnicodeCMap>,
+    // Pages and nested forms clone fonts, but the decoded CMap can be large and is immutable.
+    to_unicode: Option<Arc<ToUnicodeCMap>>,
 }
 
 impl Default for PdfFont {
@@ -995,7 +997,7 @@ fn decode_single_byte(b: u8, enc: BaseEncoding) -> char {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct ToUnicodeCMap {
     map: HashMap<Vec<u8>, String>,
     code_lengths: Vec<usize>,
@@ -2146,4 +2148,47 @@ fn is_pdf_delim_or_ws(b: u8) -> bool {
             b,
             b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_fonts_share_cmaps_only_for_the_same_font_reference() {
+        fn font(cmap: &[u8]) -> PdfObj {
+            let stream = PdfObj::Stream {
+                dict: HashMap::new(),
+                data: cmap.to_vec(),
+            };
+            PdfObj::Dict(HashMap::from([("ToUnicode".into(), stream)]))
+        }
+        let mut doc = PdfDoc {
+            data: &[],
+            xref: HashMap::new(),
+            root_ref: (1, 0),
+            obj_cache: HashMap::from([
+                (2, font(b"1 beginbfchar <41> <03B1> endbfchar")),
+                (3, font(b"1 beginbfchar <41> <03B2> endbfchar")),
+            ]),
+            objstm_cache: HashMap::new(),
+            font_cache: HashMap::new(),
+        };
+        let mut resolve = |num| {
+            let fonts = PdfObj::Dict(HashMap::from([("F1".into(), PdfObj::Ref(num, 0))]));
+            doc.resolve_fonts(&HashMap::from([("Font".into(), fonts)]))
+                .unwrap()
+                .remove("F1")
+                .unwrap()
+        };
+        let first = resolve(2);
+        let other = resolve(3);
+        let repeated = resolve(2);
+        assert!(Arc::ptr_eq(
+            first.to_unicode.as_ref().unwrap(),
+            repeated.to_unicode.as_ref().unwrap(),
+        ));
+        assert_eq!(other.decode_bytes(b"A"), "β");
+        assert_eq!(repeated.decode_bytes(b"A"), "α");
+    }
 }
