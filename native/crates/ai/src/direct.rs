@@ -1471,14 +1471,16 @@ fn validate_part_internal(
     let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
     let mut cursor = 0usize;
 
-    let locked_terms: Vec<&GlossaryEntry> = context
+    // Preserve glossary order for missing-term errors, including duplicate keys.
+    let locked_terms: Vec<_> = context
         .glossary
         .iter()
         .filter(|entry| entry.locked)
+        .map(|entry| (normalize_key(&entry.source), entry))
         .collect();
-    let locked_glossary_map: BTreeMap<String, &GlossaryEntry> = locked_terms
+    let locked_glossary_map: BTreeMap<&str, &GlossaryEntry> = locked_terms
         .iter()
-        .map(|entry| (normalize_key(&entry.source), *entry))
+        .map(|(key, entry)| (key.as_str(), *entry))
         .collect();
     let locked_address_map: BTreeMap<(String, String), &AddressRule> = context
         .address_rules
@@ -1621,17 +1623,9 @@ fn validate_part_internal(
 
         if limits.enforce_locked_terms && row.action != UnitAction::Omit && !locked_terms.is_empty()
         {
-            let combined_source = if covered.len() == 1 {
-                covered[0].text.as_str().to_owned()
-            } else {
-                covered
-                    .iter()
-                    .map(|u| u.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            for term in &locked_terms {
-                if source_contains_term(&combined_source, &term.source)
+            let source = normalized_source_text(covered);
+            for (key, term) in &locked_terms {
+                if contains_normalized_term(&source, key)
                     && !target_contains_term(&row.text, &term.target)
                 {
                     return Err(ValidationIssue::LockedTermMissingInText {
@@ -1698,7 +1692,7 @@ fn validate_part_internal(
         }
         let key = normalize_key(source);
         let norm_target = normalize_key(target);
-        if let Some(locked) = locked_glossary_map.get(&key) {
+        if let Some(locked) = locked_glossary_map.get(key.as_str()) {
             if normalize_key(&locked.target) != norm_target {
                 return Err(ValidationIssue::LockedTermOverridden {
                     source: locked.source.clone(),
@@ -1960,12 +1954,11 @@ fn select_glossary_for_part(
     if max_entries == 0 || glossary.is_empty() {
         return Vec::new();
     }
-    let part_text: String = part_units
-        .iter()
-        .map(|u| u.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let neighbor_text = format!("{preceding_source}\n{following_source}");
+    let part_text = normalized_source_text(part_units);
+    let neighbor_text = normalize_key(&format!("{preceding_source}\n{following_source}"));
+    let mentions = |text: &str, entry: &GlossaryEntry| {
+        contains_normalized_term(text, &normalize_key(&entry.source))
+    };
 
     let mut chosen_indices = Vec::new();
     let mut picked = vec![false; glossary.len()];
@@ -1973,7 +1966,7 @@ fn select_glossary_for_part(
     // Tier 1: locked terms appearing in this part's primary units are always sent
     // so the model can satisfy locked-term enforcement.
     for (i, entry) in glossary.iter().enumerate() {
-        if entry.locked && source_contains_term(&part_text, &entry.source) {
+        if entry.locked && mentions(&part_text, entry) {
             picked[i] = true;
             chosen_indices.push(i);
         }
@@ -1983,7 +1976,7 @@ fn select_glossary_for_part(
         if chosen_indices.len() >= max_entries {
             break;
         }
-        if !picked[i] && !entry.locked && source_contains_term(&part_text, &entry.source) {
+        if !picked[i] && !entry.locked && mentions(&part_text, entry) {
             picked[i] = true;
             chosen_indices.push(i);
         }
@@ -1993,7 +1986,7 @@ fn select_glossary_for_part(
         if chosen_indices.len() >= max_entries {
             break;
         }
-        if !picked[i] && entry.locked && source_contains_term(&neighbor_text, &entry.source) {
+        if !picked[i] && entry.locked && mentions(&neighbor_text, entry) {
             picked[i] = true;
             chosen_indices.push(i);
         }
@@ -2003,7 +1996,7 @@ fn select_glossary_for_part(
         if chosen_indices.len() >= max_entries {
             break;
         }
-        if !picked[i] && !entry.locked && source_contains_term(&neighbor_text, &entry.source) {
+        if !picked[i] && !entry.locked && mentions(&neighbor_text, entry) {
             picked[i] = true;
             chosen_indices.push(i);
         }
@@ -2062,9 +2055,10 @@ fn select_address_for_part(
         haystack.push_str(&entry.target);
     }
 
+    let haystack = normalize_key(&haystack);
     let mentions = |rule: &AddressRule| {
-        source_contains_term(&haystack, &rule.speaker)
-            || source_contains_term(&haystack, &rule.listener)
+        contains_normalized_term(&haystack, &normalize_key(&rule.speaker))
+            || contains_normalized_term(&haystack, &normalize_key(&rule.listener))
     };
 
     let mut chosen = Vec::new();
@@ -2276,16 +2270,27 @@ fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() && !is_cjk(ch)
 }
 
-fn source_contains_term(haystack: &str, term: &str) -> bool {
-    let needle = normalize_key(term);
-    if needle.is_empty() {
+fn normalized_source_text(units: &[SourceUnit]) -> String {
+    if let [unit] = units {
+        return normalize_key(&unit.text);
+    }
+    let text = units
+        .iter()
+        .map(|unit| unit.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    normalize_key(&text)
+}
+
+fn contains_normalized_term(hay: &str, needle: &str) -> bool {
+    // Most glossary terms are absent. Use the fast substring check before scanning boundaries.
+    if needle.is_empty() || !hay.contains(needle) {
         return false;
     }
-    let hay = normalize_key(haystack);
     let left_word = needle.chars().next().is_some_and(is_word_char);
     let right_word = needle.chars().next_back().is_some_and(is_word_char);
 
-    for (start, _) in hay.match_indices(&needle) {
+    for (start, _) in hay.match_indices(needle) {
         let end = start + needle.len();
         let left_ok = !left_word
             || hay[..start]
@@ -3351,6 +3356,68 @@ mod tests {
         assert!(
             validate_part_value(&reply, &units, &context, &ValidationLimits::default()).is_ok()
         );
+    }
+
+    #[test]
+    fn glossary_selection_preserves_tiers_boundaries_and_wire_order() {
+        let glossary = [
+            GlossaryEntry::locked("Fallback", "Khác", TermKind::Term),
+            GlossaryEntry::unlocked("arc", "Cung", TermKind::Term),
+            GlossaryEntry::locked("North Bay", "Vịnh Bắc", TermKind::Place),
+            GlossaryEntry::unlocked("Blue Moon", "Trăng Xanh", TermKind::Term),
+            GlossaryEntry::locked("掌门", "Chưởng môn", TermKind::Title),
+            GlossaryEntry::locked("  ÉLAN ", "Đà", TermKind::Term),
+        ];
+        let units = [
+            SourceUnit::new("a", "The architect saw the BLUE"),
+            SourceUnit::new("b", "Moon. 那位掌门来了。Élan2, then élan!"),
+        ];
+        let select = |cap| select_glossary_for_part(&glossary, &units, "NORTH\u{3000}bay", "", cap);
+        assert!(select(0).is_empty());
+        // All primary locked terms survive even when they exceed the cap.
+        assert_eq!(select(1), glossary[4..]);
+        assert_eq!(select(3), glossary[3..]);
+        assert_eq!(select(4), glossary[2..]);
+    }
+
+    #[test]
+    fn merged_source_checks_duplicate_locked_terms_in_order_and_keeps_update_guard() {
+        let context = TranslationContext {
+            glossary: vec![
+                GlossaryEntry::locked("Zoo Gate", "Cổng Vườn", TermKind::Place),
+                GlossaryEntry::locked("ZOO\tGATE", "CỔNG VƯỜN", TermKind::Place),
+                GlossaryEntry::locked("安", "An", TermKind::ProperNoun),
+            ],
+            ..TranslationContext::default()
+        };
+        let units = [
+            SourceUnit::new("a", "Zoo"),
+            SourceUnit::new("b", "gate 在长安城"),
+        ];
+        let mut reply = json!({
+            "items": [{"source_ids":["a","b"],"action":"merge","text":"Thiếu.","reason":"one sentence"}],
+            "glossary_updates": [], "address_updates": [], "summary_update": null
+        });
+        let mut limits = ValidationLimits::default();
+        assert!(matches!(
+            validate_part_value(&reply, &units, &context, &limits),
+            Err(ValidationIssue::LockedTermMissingInText { unit_id, source_term, .. })
+                if unit_id == "a" && source_term == "Zoo Gate"
+        ));
+        reply["items"][0]["text"] = json!("Cổng\u{a0}Vườn");
+        assert!(matches!(
+            validate_part_value(&reply, &units, &context, &limits),
+            Err(ValidationIssue::LockedTermMissingInText { source_term, .. }) if source_term == "安"
+        ));
+        limits.enforce_locked_terms = false;
+        assert!(validate_part_value(&reply, &units, &context, &limits).is_ok());
+        reply["glossary_updates"] = json!([
+            {"source":" zoo  gate ","target":"Khác","kind":"place","note":null}
+        ]);
+        assert!(matches!(
+            validate_part_value(&reply, &units, &context, &limits),
+            Err(ValidationIssue::LockedTermOverridden { source, .. }) if source == "ZOO\tGATE"
+        ));
     }
 
     #[test]
