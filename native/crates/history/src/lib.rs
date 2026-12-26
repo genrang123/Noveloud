@@ -36,6 +36,14 @@ fn production_rows() -> String {
  LEFT JOIN h_attempts a ON a.job_id=m.job_id GROUP BY p.id ORDER BY p.last_job DESC")
 }
 
+const ATTEMPT_JSON_FIELDS: [&str; 2] = ["timings", "payload_sizes"];
+
+struct AttemptPage {
+    failures_only: bool,
+    offset: usize,
+    limit: usize,
+}
+
 pub struct History {
     db: Connection,
     session: String,
@@ -110,6 +118,35 @@ impl History {
     }
 
     pub fn run_detail(&self, id: &str, production: bool) -> Result<Option<Value>> {
+        self.detail(id, production, None)
+    }
+
+    /// Production detail with a page of attempts and the count before paging.
+    /// Filtering does not change any of the summaries.
+    pub fn production_page(
+        &self,
+        id: &str,
+        failures_only: bool,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Option<Value>> {
+        self.detail(
+            id,
+            true,
+            Some(AttemptPage {
+                failures_only,
+                offset,
+                limit,
+            }),
+        )
+    }
+
+    fn detail(
+        &self,
+        id: &str,
+        production: bool,
+        page: Option<AttemptPage>,
+    ) -> Result<Option<Value>> {
         let tx = self.db.unchecked_transaction()?;
         let condition = if production {
             "COALESCE(production_id,job_id)=? AND mode <> 'probe'"
@@ -147,17 +184,17 @@ impl History {
             JOIN members r ON r.job_id=l.job_id CROSS JOIN members m
             LEFT JOIN h_attempts a ON a.job_id=m.job_id AND a.phase=s.phase GROUP BY s.phase ORDER BY s.first_step"), [id])?
             .into_iter().map(|v| self.summary(v)).collect();
-        let mut attempts = query(&tx, &format!("{members} SELECT job_id,phase,kind,operation,chapter,chapter_title,volume_id,unit,
+        let (mut attempts, count) = read_attempts(&tx, &format!("{members} SELECT job_id,phase,kind,operation,chapter,chapter_title,volume_id,unit,
             batch_index,batch_count,model,status,recorded_at,started_at,sent,input AS incoming,output AS outgoing,
             input+output AS total,reasoning_tokens,cached_tokens,timings,payload_chars,instruction_chars,
             schema_chars,payload_sizes,request_id,http_status,connection_attempt,failure_code
-            FROM h_attempts WHERE job_id IN (SELECT job_id FROM members) ORDER BY COALESCE(started_at,recorded_at),seq"), [id])?;
+            FROM h_attempts WHERE job_id IN (SELECT job_id FROM members) ORDER BY COALESCE(started_at,recorded_at),seq"), id, page.as_ref())?;
         for a in &mut attempts {
             a["sent"] = json!(a["sent"] != json!(0));
             if let Some(stamp) = a["recorded_at"].as_str() {
                 a["recorded_at"] = json!(format!("{}Z", stamp.replace(' ', "T")));
             }
-            for field in ["timings", "payload_sizes"] {
+            for field in ATTEMPT_JSON_FIELDS {
                 a[field] = match a[field].as_str() {
                     Some(s) => serde_json::from_str(s)?,
                     None => json!({}),
@@ -166,6 +203,9 @@ impl History {
             a["duration_ms"] = a["timings"].get("total").cloned().unwrap_or(Value::Null);
         }
         let mut result = json!({"run":run,"phases":phases,"attempts":attempts});
+        if page.is_some() {
+            result["attempt_count"] = json!(count);
+        }
         if production {
             result["jobs"] = json!(jobs);
         }
@@ -265,25 +305,74 @@ fn query(db: &Connection, sql: &str, params: impl Params) -> Result<Vec<Value>> 
         .map(|s| s.to_string())
         .collect::<Vec<_>>();
     Ok(stmt
-        .query_map(params, |row| {
-            let mut out = Map::new();
-            for (i, n) in names.iter().enumerate() {
-                let v = match row.get_ref(i)? {
-                    ValueRef::Null => Value::Null,
-                    ValueRef::Integer(v) => json!(v),
-                    ValueRef::Real(v) => json!(v),
-                    ValueRef::Text(v) => json!(String::from_utf8_lossy(v)),
-                    ValueRef::Blob(_) => {
-                        return Err(rusqlite::Error::InvalidColumnType(
-                            i,
-                            n.clone(),
-                            rusqlite::types::Type::Blob,
-                        ));
-                    }
-                };
-                out.insert(n.clone(), v);
-            }
-            Ok(Value::Object(out))
-        })?
+        .query_map(params, |row| json_row(row, &names))?
         .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn json_row(row: &rusqlite::Row<'_>, names: &[String]) -> rusqlite::Result<Value> {
+    let mut out = Map::new();
+    for (i, n) in names.iter().enumerate() {
+        let v = match row.get_ref(i)? {
+            ValueRef::Null => Value::Null,
+            ValueRef::Integer(v) => json!(v),
+            ValueRef::Real(v) => json!(v),
+            ValueRef::Text(v) => json!(String::from_utf8_lossy(v)),
+            ValueRef::Blob(_) => {
+                return Err(rusqlite::Error::InvalidColumnType(
+                    i,
+                    n.clone(),
+                    rusqlite::types::Type::Blob,
+                ));
+            }
+        };
+        out.insert(n.clone(), v);
+    }
+    Ok(Value::Object(out))
+}
+
+fn read_attempts(
+    db: &Connection,
+    sql: &str,
+    id: &str,
+    page: Option<&AttemptPage>,
+) -> Result<(Vec<Value>, usize)> {
+    let mut stmt = db.prepare(sql)?;
+    let names: Vec<_> = stmt.column_names().map(str::to_owned).collect();
+    let status = stmt.column_index("status")?;
+    let failures_only = page.is_some_and(|p| p.failures_only);
+    let mut rows = stmt.query([id])?;
+    let mut attempts = Vec::new();
+    let mut count = 0;
+    while let Some(row) = rows.next()? {
+        // Only a literal "ok" is successful. Legacy NULLs count as failures.
+        let matches = !failures_only || row.get_ref(status)? != ValueRef::Text(b"ok");
+        if matches && page.is_none_or(|p| count >= p.offset && attempts.len() < p.limit) {
+            attempts.push(json_row(row, &names)?);
+        } else {
+            validate_skipped_attempt(row, &names)?;
+        }
+        count += usize::from(matches);
+    }
+    Ok((attempts, count))
+}
+
+// Preserve full-detail errors without allocating a JSON object for every attempt.
+fn validate_skipped_attempt(row: &rusqlite::Row<'_>, names: &[String]) -> Result<()> {
+    for (i, name) in names.iter().enumerate() {
+        match row.get_ref(i)? {
+            ValueRef::Blob(_) => {
+                return Err(rusqlite::Error::InvalidColumnType(
+                    i,
+                    name.clone(),
+                    rusqlite::types::Type::Blob,
+                )
+                .into());
+            }
+            ValueRef::Text(bytes) if ATTEMPT_JSON_FIELDS.contains(&name.as_str()) => {
+                serde_json::from_str::<Value>(&String::from_utf8_lossy(bytes))?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
