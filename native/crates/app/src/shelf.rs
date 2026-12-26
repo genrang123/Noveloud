@@ -2,7 +2,7 @@ use super::*;
 use anyhow::Context;
 use rusqlite::{Connection, params};
 use slint::{Image, Model, Rgb8Pixel, SharedPixelBuffer};
-use std::{io::Cursor, path::Path, time::Instant};
+use std::{io::Cursor, path::Path, sync::Mutex, time::Instant};
 
 #[derive(Default, Clone, PartialEq)]
 struct Place {
@@ -31,6 +31,7 @@ pub(super) struct Shelf {
     active: Option<(usize, Place)>,
     cancel: Arc<AtomicBool>,
     scanning: Option<Vec<String>>,
+    covers: Arc<CoverCache>,
 }
 
 impl Drop for Shelf {
@@ -259,15 +260,11 @@ impl Shelf {
         self.cancel = Arc::default();
         let cancel = self.cancel.clone();
         let books = books.to_vec();
+        let covers = self.covers.clone();
         thread::spawn(move || {
-            for &i in &order {
-                if cancel.load(Ordering::Acquire) {
-                    return;
-                }
-                if let Some(cover) = thumbnail(&books[i]) {
-                    tx.send(Event::Shelf(cancel.clone(), i, Detail::Cover(cover)));
-                }
-            }
+            covers.scan(&books, &order, &cancel, |i, cover| {
+                tx.send(Event::Shelf(cancel.clone(), i, Detail::Cover(cover)));
+            });
             for i in order {
                 if cancel.load(Ordering::Acquire) {
                     return;
@@ -312,8 +309,96 @@ impl Shelf {
 }
 
 pub(super) enum Detail {
-    Cover(image::RgbImage),
+    Cover(Arc<image::RgbImage>),
     Stats(Option<(i32, i32, Duration)>),
+}
+
+// At most 48 × 252 × 360 × 3 bytes of RGB pixels (under 13 MiB) per shelf.
+const COVER_LIMIT: usize = 48;
+
+struct CachedCover {
+    digest: [u8; 32],
+    pixels: Arc<image::RgbImage>,
+}
+
+#[derive(Default)]
+struct CoverCache {
+    entries: Mutex<Vec<CachedCover>>,
+}
+
+impl CoverCache {
+    fn scan(
+        &self,
+        books: &[Arc<Book>],
+        order: &[usize],
+        cancel: &AtomicBool,
+        mut send: impl FnMut(usize, Arc<image::RgbImage>),
+    ) {
+        // Keep the first distinct covers in reading order. A long sequential scan
+        // must not evict its own prefix before the next refresh.
+        let mut used = 0;
+        for &i in order {
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            if let Some(cover) = self.load(&books[i], &mut used, cancel)
+                && !cancel.load(Ordering::Acquire)
+            {
+                send(i, cover);
+            }
+        }
+        let mut entries = self.entries.lock().unwrap();
+        if !cancel.load(Ordering::Acquire) {
+            entries.truncate(used);
+        }
+    }
+
+    fn load(
+        &self,
+        book: &Book,
+        used: &mut usize,
+        cancel: &AtomicBool,
+    ) -> Option<Arc<image::RgbImage>> {
+        use sha2::{Digest, Sha256};
+        if *used == COVER_LIMIT {
+            return thumbnail(book).map(Arc::new);
+        }
+        // Refresh and library switches both clear the shelf. Only reuse pixels
+        // after a fresh guarded read, even for the same path and file size.
+        let bytes = book.cover_bytes().ok()??;
+        let digest = Sha256::digest(&bytes).into();
+        {
+            let mut entries = self.entries.lock().unwrap();
+            if cancel.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(index) = entries.iter().position(|e| e.digest == digest) {
+                let pixels = entries[index].pixels.clone();
+                if index >= *used {
+                    entries.swap(*used, index);
+                    *used += 1;
+                }
+                return Some(pixels);
+            }
+        }
+        let pixels = Arc::new(thumbnail_bytes(&bytes)?);
+        let mut entries = self.entries.lock().unwrap();
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        if entries.len() == COVER_LIMIT {
+            entries.pop();
+        }
+        entries.insert(
+            *used,
+            CachedCover {
+                digest,
+                pixels: pixels.clone(),
+            },
+        );
+        *used += 1;
+        Some(pixels)
+    }
 }
 
 pub(super) fn thumbnail(book: &Book) -> Option<image::RgbImage> {

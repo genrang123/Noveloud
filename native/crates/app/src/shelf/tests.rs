@@ -15,6 +15,108 @@ fn load_book(root: &Path) -> Result<Book> {
         .context("Missing import")
 }
 
+fn covers(cache: &CoverCache, books: &[Arc<Book>]) -> Vec<Arc<image::RgbImage>> {
+    let mut out = Vec::new();
+    let order = (0..books.len()).collect::<Vec<_>>();
+    cache.scan(books, &order, &AtomicBool::new(false), |_, p| out.push(p));
+    out
+}
+
+#[test]
+fn shelf_covers_recheck_guarded_bytes_and_decode_limits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let books = [Arc::new(imported(dir.path())?)];
+    let path = books[0].project_root()?.join("source/cover.png");
+    let cache = CoverCache::default();
+    let scan = || covers(&cache, &books);
+    assert!(scan().is_empty());
+    let write = |red| -> Result<()> {
+        let png = image::RgbaImage::from_pixel(8, 12, image::Rgba([red, 20, 30, 128]));
+        png.save(&path)?;
+        fs::File::options().write(true).open(&path)?.set_len(512)?;
+        Ok(())
+    };
+    write(40)?;
+    let first = scan();
+    assert_eq!(Some(&*first[0]), thumbnail(&books[0]).as_ref());
+    assert!(Arc::ptr_eq(&first[0], &scan()[0]));
+    write(200)?;
+    let changed = scan();
+    assert_ne!(first, changed);
+    assert_eq!(Some(&*changed[0]), thumbnail(&books[0]).as_ref());
+    #[cfg(windows)]
+    {
+        let _writer = fs::File::options().write(true).open(&path)?;
+        assert!(scan().is_empty());
+    }
+    assert_eq!(scan(), changed);
+    fs::write(&path, b"broken")?;
+    assert!(scan().is_empty());
+    image::RgbImage::new(6001, 1).save(&path)?;
+    assert!(scan().is_empty());
+    write(40)?;
+    fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_len(16 * 1024 * 1024 + 1)?;
+    assert!(scan().is_empty());
+    write(200)?;
+    assert_eq!(scan(), changed);
+    fs::remove_file(path)?;
+    assert!(scan().is_empty());
+    Ok(())
+}
+
+#[test]
+fn shelf_covers_reuse_the_prefix_across_long_and_cancelled_scans() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let book = imported(dir.path())?;
+    let db = book.project_root()?.join("project.db");
+    let library = dir.path().join("second");
+    for i in 0..COVER_LIMIT + 2 {
+        let project = library.join(format!("book-{i}"));
+        fs::create_dir_all(project.join("source"))?;
+        fs::copy(&db, project.join("project.db"))?;
+        image::RgbImage::from_pixel(8, 12, image::Rgb([i as u8, 0, 0]))
+            .save(project.join("source/cover.png"))?;
+    }
+    let books: Vec<_> = reader_storage::library(&library)?
+        .books
+        .into_iter()
+        .map(Arc::new)
+        .collect();
+    let mut shelf = Shelf::default();
+    let cache = shelf.covers.clone();
+    let first = covers(&cache, &books);
+    assert_eq!(first.len(), COVER_LIMIT + 2);
+    for _ in 0..3 {
+        shelf.cancel = Arc::default();
+        let cancel = shelf.cancel.clone();
+        cache.scan(&books, &[1, 0], &cancel, |i, p| {
+            assert_eq!(i, 1);
+            assert!(Arc::ptr_eq(&first[1], &p));
+            shelf.invalidate();
+        });
+        assert!(cancel.load(Ordering::Acquire));
+        let next = covers(&cache, &books);
+        assert_eq!(next, first);
+        assert_eq!(cache.entries.lock().unwrap().len(), COVER_LIMIT);
+        for i in 0..COVER_LIMIT {
+            assert!(Arc::ptr_eq(&first[i], &next[i]));
+        }
+    }
+    let other = [Arc::new(book)];
+    image::RgbImage::from_pixel(8, 12, image::Rgb([0, 9, 9]))
+        .save(other[0].project_root()?.join("source/cover.png"))?;
+    let switched = covers(&cache, &other);
+    assert_eq!(Some(&*switched[0]), thumbnail(&other[0]).as_ref());
+    let duplicate = covers(&cache, &[other[0].clone(), other[0].clone()]);
+    assert!(Arc::ptr_eq(&duplicate[0], &duplicate[1]));
+    assert_eq!(cache.entries.lock().unwrap().len(), 1);
+    assert!(Arc::ptr_eq(&switched[0], &covers(&cache, &other)[0]));
+    Ok(())
+}
+
 #[test]
 fn plain_import_checks_every_chapter_and_cancellation() -> Result<()> {
     let dir = tempfile::tempdir()?;
