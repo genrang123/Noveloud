@@ -659,7 +659,8 @@ def _write_mono_wav(output: Path, samples: Any, sample_rate: int) -> None:
         raise
 
 
-def _validate_mono_pcm16(pcm_bytes: bytes, sample_rate: int) -> None:
+def _write_mono_pcm16_wav(output: Path, pcm_bytes: bytes, sample_rate: int) -> None:
+    """Validate little-endian 16-bit mono PCM audio without requiring numpy and write WAV atomically."""
     if sample_rate <= 0:
         raise ValueError("TTS engine returned invalid sample_rate")
     if len(pcm_bytes) < 2 or (len(pcm_bytes) % 2) != 0:
@@ -674,20 +675,11 @@ def _validate_mono_pcm16(pcm_bytes: bytes, sample_rate: int) -> None:
         })
         raise error
 
-    # One sample at or above both peak thresholds rules out silence regardless of RMS.
-    # A missed peak proves nothing, so keep the full scan and diagnostics below.
-    count = len(pcm_bytes) // 2
-    probe_limit = 256
-    stride = (count + probe_limit - 1) // probe_limit
-    audible_peak = max(_MIN_AUDIBLE_PEAK_PCM, _MIN_LOW_PEAK_PCM)
-    for offset in range(0, len(pcm_bytes), 2 * stride):
-        if abs(struct.unpack_from("<h", pcm_bytes, offset)[0]) >= audible_peak:
-            return
-
     samples = array.array("h")
     samples.frombytes(pcm_bytes)
     if sys.byteorder != "little":
         samples.byteswap()
+    count = len(samples)
     peak_pcm = max(abs(int(val)) for val in samples)
     rms_pcm = math.sqrt(sum(int(val) * int(val) for val in samples) / count)
     if peak_pcm < _MIN_AUDIBLE_PEAK_PCM or (
@@ -705,11 +697,6 @@ def _validate_mono_pcm16(pcm_bytes: bytes, sample_rate: int) -> None:
             "inf_samples": 0,
         })
         raise error
-
-
-def _write_mono_pcm16_wav(output: Path, pcm_bytes: bytes, sample_rate: int) -> None:
-    """Validate little-endian 16-bit mono PCM audio without requiring numpy and write WAV atomically."""
-    _validate_mono_pcm16(pcm_bytes, sample_rate)
 
     output.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".tts-", suffix=".wav.tmp", dir=str(output.parent))

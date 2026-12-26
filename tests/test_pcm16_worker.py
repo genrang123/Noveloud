@@ -1,6 +1,5 @@
-"""Exercise the standalone eSpeak PCM16 writer in both distributions."""
+"""Exercise the web eSpeak PCM16 writer and its compatibility with Native."""
 
-from collections.abc import Callable
 from pathlib import Path
 import runpy
 import struct
@@ -9,13 +8,26 @@ import wave
 
 import pytest
 
-Writer = Callable[[Path, bytes, int], None]
+from story_audiobook.speech.tts_worker import _write_mono_pcm16_wav as write_pcm16
 
 
-@pytest.fixture(scope="module", params=["native/worker", "src/story_audiobook/speech"])
-def write_pcm16(request: pytest.FixtureRequest) -> Writer:
-    path = Path(__file__).resolve().parents[1] / request.param / "tts_worker.py"
-    return runpy.run_path(str(path))["_write_mono_pcm16_wav"]
+def test_web_pcm16_matches_native_writer(tmp_path: Path) -> None:
+    path = Path(__file__).resolve().parents[1] / "native/worker/tts_worker.py"
+    native_writer = runpy.run_path(str(path))["_write_mono_pcm16_wav"]
+    native_output = tmp_path / "native.wav"
+    web_output = tmp_path / "web.wav"
+    pcm = bytes(2048) + struct.pack("<4h", -64, 0, 32767, -32768) * 512
+    native_writer(native_output, pcm, 22050)
+    write_pcm16(web_output, pcm, 22050)
+    assert web_output.read_bytes() == native_output.read_bytes()
+
+    quiet = bytes(2046) + struct.pack("<h", -63)
+    with pytest.raises(ValueError) as native_error:
+        native_writer(native_output, quiet, 22050)
+    with pytest.raises(ValueError) as web_error:
+        write_pcm16(web_output, quiet, 22050)
+    assert web_error.value.args == native_error.value.args
+    assert getattr(web_error.value, "_tts_diagnostics") == getattr(native_error.value, "_tts_diagnostics")
 
 
 @pytest.mark.parametrize("pcm", [
@@ -24,7 +36,7 @@ def write_pcm16(request: pytest.FixtureRequest) -> Writer:
     bytes(2046) + struct.pack("<h", 64),  # Only the last, unprobed sample is audible.
     struct.pack("<h", 32) + bytes(30),  # RMS exactly 8.
 ])
-def test_pcm16_preserves_audible_samples(write_pcm16: Writer, tmp_path: Path, pcm: bytes) -> None:
+def test_pcm16_preserves_audible_samples(tmp_path: Path, pcm: bytes) -> None:
     output = tmp_path / "clip.wav"
     write_pcm16(output, pcm, 22050)
     with wave.open(str(output), "rb") as wav:
@@ -32,7 +44,7 @@ def test_pcm16_preserves_audible_samples(write_pcm16: Writer, tmp_path: Path, pc
         assert wav.readframes(wav.getnframes()) == pcm
 
 
-def test_pcm16_clear_peak_skips_rms_and_publishes_atomically(write_pcm16: Writer, tmp_path: Path) -> None:
+def test_pcm16_clear_peak_skips_rms_and_publishes_atomically(tmp_path: Path) -> None:
     output = tmp_path / "clip.wav"
     output.write_bytes(b"previous")
     pcm = bytes(4096) + struct.pack("<h", -64) + bytes(4094)
@@ -49,7 +61,7 @@ def test_pcm16_clear_peak_skips_rms_and_publishes_atomically(write_pcm16: Writer
     (bytes(2046) + struct.pack("<h", 63), 63, 1.9688),
 ])
 def test_pcm16_retains_full_silence_diagnostics(
-    write_pcm16: Writer, tmp_path: Path, pcm: bytes, peak: int, rms: float,
+    tmp_path: Path, pcm: bytes, peak: int, rms: float,
 ) -> None:
     output = tmp_path / "clip.wav"
     output.write_bytes(b"previous")
@@ -64,9 +76,7 @@ def test_pcm16_retains_full_silence_diagnostics(
 
 
 @pytest.mark.parametrize(("pcm", "problem"), [(b"", "empty"), (b"\xff\x7f\x00", "shape")])
-def test_pcm16_rejects_invalid_size_before_probing(
-    write_pcm16: Writer, tmp_path: Path, pcm: bytes, problem: str,
-) -> None:
+def test_pcm16_rejects_invalid_size_before_probing(tmp_path: Path, pcm: bytes, problem: str) -> None:
     output = tmp_path / "clip.wav"
     with pytest.raises(ValueError, match="invalid mono") as exc:
         write_pcm16(output, pcm, 22050)
