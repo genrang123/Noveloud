@@ -49,9 +49,26 @@ pub(super) fn profiles(db: &Connection) -> Result<Vec<Profile>> {
     } else {
         "'legacy_char_'||c.id,'unknown',''"
     };
+    // The character index skips narration efficiently in sparse books. Above roughly
+    // eight attributed spans per chapter, scanning in table order avoids repeated
+    // random reads of spans and chapter text. Bound the index probe by chapter count.
+    let spans = if db
+        .prepare(
+            "SELECT 1 FROM spans WHERE character IS NOT NULL
+             LIMIT 1 OFFSET 8 * (SELECT count(*) FROM chapters)",
+        )?
+        .exists([])?
+    {
+        "spans s NOT INDEXED WHERE s.character IS NOT NULL
+         AND s.chapter IN (SELECT id FROM active_chapters WHERE included=1)"
+    } else {
+        "spans s JOIN active_chapters a ON a.id=s.chapter
+         WHERE s.character IS NOT NULL AND a.included=1"
+    };
     let mut query = db.prepare(&format!("SELECT c.id,c.name,{fields},coalesce(v.value,c.name),coalesce(n.total,0),coalesce(n.chapters,0)
         FROM characters c LEFT JOIN settings v ON v.name='native_cast_role:'||c.id
-        LEFT JOIN (SELECT s.character,count(*) total,count(DISTINCT s.chapter) chapters FROM spans s JOIN active_chapters a ON a.id=s.chapter WHERE a.included=1 AND s.character IS NOT NULL GROUP BY s.character) n ON n.character=c.id
+        LEFT JOIN (SELECT s.character,count(*) total,count(DISTINCT s.chapter) chapters
+                   FROM {spans} GROUP BY s.character) n ON n.character=c.id
         ORDER BY c.id"))?;
     let mut people = query
         .query_map([], |r| {
@@ -285,5 +302,42 @@ impl Directory {
             aliases: aliases.into_values().collect(),
             ..previous.clone()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profiles_count_only_included_chapters_in_active_volume_runs() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("../../../importer/src/project-v12.sql"))?;
+        db.execute_batch(
+            "INSERT INTO settings VALUES ('novel_id','test');
+             INSERT INTO volumes(id,title) VALUES (1,'First'),(2,'Second');
+             INSERT INTO volume_runs(volume_id,number,active) VALUES (2,2,0);
+             INSERT INTO chapters(id,title,text,included,volume_id,run_number) VALUES
+                (1,'First','abc',1,1,1), (2,'Second','ab',1,2,1),
+                (3,'Excluded','ab',0,1,1), (4,'Inactive','abcdefghijklmnopqrstuvwxyz123456',1,2,2);
+             INSERT INTO characters(id,name) VALUES (1,'Nora'),(2,'Sam');
+             INSERT INTO spans(chapter,start,end,role,character) VALUES
+                (1,0,1,'character',1), (1,1,2,'character',1), (1,2,3,'narrator',NULL),
+                (2,0,1,'character',1);",
+        )?;
+        let sparse = profiles(&db)?;
+        assert_eq!((sparse[0].passages, sparse[0].chapter_count), (3, 2));
+        assert_eq!((sparse[1].passages, sparse[1].chapter_count), (0, 0));
+
+        // Cross the scan threshold using only excluded and inactive passages.
+        db.execute_batch(
+            "INSERT INTO spans(chapter,start,end,role,character) VALUES
+                (3,0,1,'character',1), (3,1,2,'character',2);
+             WITH RECURSIVE offsets(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM offsets WHERE i<31)
+             INSERT INTO spans(chapter,start,end,role,character)
+                SELECT 4,i,i+1,'character',1+i%2 FROM offsets;",
+        )?;
+        assert_eq!(profiles(&db)?, sparse);
+        Ok(())
     }
 }
