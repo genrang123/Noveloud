@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use reader_ai::{Prompt, fingerprint};
 use reader_script::analysis::{Pov, PovType};
@@ -442,6 +442,15 @@ pub(crate) fn validate_partition(
         return Err(PipelineError::Input("expected one POV per chapter"));
     }
     let mut merged = registry.clone();
+    // A single lookup is cheaper as a scan, especially for early conflicts.
+    let mut owners = match scan.new_or_updated_characters.as_slice() {
+        [] => LabelOwners::Scan,
+        [row] if row.character.aliases.is_empty() => LabelOwners::Scan,
+        [row] if row.character.aliases.len() == 1 && registry.contains_key(&row.character.id) => {
+            LabelOwners::Scan
+        }
+        _ => LabelOwners::Indexed(HashMap::new()),
+    };
     let mut ids = BTreeSet::new();
     let mut provisional = BTreeMap::new();
     for CharacterRow {
@@ -490,7 +499,7 @@ pub(crate) fn validate_partition(
                         "new prescan alias is absent from evidence",
                     ));
                 }
-                add_alias(&mut merged, &character.id, alias)?;
+                owners.add_alias(&mut merged, &character.id, alias)?;
             }
             let target = merged.get_mut(&character.id).unwrap();
             if target.gender == "unknown" && character.gender != "unknown" {
@@ -507,7 +516,7 @@ pub(crate) fn validate_partition(
                     "new prescan labels are absent from evidence",
                 ));
             }
-            let id = insert_character(
+            let id = owners.insert_character(
                 &mut merged,
                 book,
                 character.canonical_name,
@@ -551,66 +560,135 @@ pub(crate) fn insert_character(
     traits: String,
     aliases: Vec<String>,
 ) -> Result<String> {
-    let key = check_label(registry, &name, None)?;
-    let id = format!("char_native_{}", fingerprint(&[json!(book), json!(key)])?);
-    if registry.contains_key(&id) {
-        return Err(PipelineError::Input(
-            "allocated character ID already exists",
-        ));
-    }
-    registry.insert(
-        id.clone(),
-        Character {
-            id: id.clone(),
-            canonical_name: name,
-            gender,
-            traits,
-            aliases: Vec::new(),
-        },
-    );
-    for alias in aliases {
-        add_alias(registry, &id, alias)?;
-    }
-    Ok(id)
+    LabelOwners::Scan.insert_character(registry, book, name, gender, traits, aliases)
 }
 
 pub(crate) fn add_alias(registry: &mut Registry, id: &str, alias: String) -> Result<()> {
-    let existing = registry.get(id).ok_or(PipelineError::Input(
-        "alias owner is absent from the roster",
-    ))?;
-    if existing.canonical_name == alias || existing.aliases.contains(&alias) {
-        return Ok(());
-    }
-    let key = check_label(registry, &alias, Some(id))?;
-    if name_key(&existing.canonical_name) != key
-        && existing.aliases.iter().all(|label| name_key(label) != key)
-    {
-        registry.get_mut(id).unwrap().aliases.push(alias);
-    }
-    Ok(())
+    LabelOwners::Scan.add_alias(registry, id, alias)
 }
 
-fn check_label(registry: &Registry, label: &str, owner: Option<&str>) -> Result<String> {
-    let key = name_key(label);
-    if label != label.trim() || key.is_empty() || !valid_alias(label) {
-        return Err(PipelineError::Input(
-            "character label must identify an individual",
-        ));
+// Only populate the partition index on the first non-exact label check.
+// A key with multiple distinct owners maps to None, so no owner can claim it.
+enum LabelOwners {
+    Scan,
+    Indexed(HashMap<String, Option<String>>),
+}
+
+impl LabelOwners {
+    fn insert_character(
+        &mut self,
+        registry: &mut Registry,
+        book: &str,
+        name: String,
+        gender: String,
+        traits: String,
+        aliases: Vec<String>,
+    ) -> Result<String> {
+        let key = self.check_label(registry, &name, None)?;
+        let id = format!("char_native_{}", fingerprint(&[json!(book), json!(key)])?);
+        if registry.contains_key(&id) {
+            return Err(PipelineError::Input(
+                "allocated character ID already exists",
+            ));
+        }
+        if let Self::Indexed(owners) = self {
+            owners.insert(key, Some(id.clone()));
+        }
+        registry.insert(
+            id.clone(),
+            Character {
+                id: id.clone(),
+                canonical_name: name,
+                gender,
+                traits,
+                aliases: Vec::new(),
+            },
+        );
+        for alias in aliases {
+            self.add_alias(registry, &id, alias)?;
+        }
+        Ok(id)
     }
-    if registry
-        .values()
-        .filter(|entry| Some(entry.id.as_str()) != owner)
-        .any(|entry| {
-            std::iter::once(&entry.canonical_name)
-                .chain(&entry.aliases)
-                .any(|label| name_key(label) == key)
-        })
-    {
-        return Err(PipelineError::Input(
-            "character label belongs to another registry ID",
-        ));
+
+    fn add_alias(&mut self, registry: &mut Registry, id: &str, alias: String) -> Result<()> {
+        let existing = registry.get(id).ok_or(PipelineError::Input(
+            "alias owner is absent from the roster",
+        ))?;
+        if existing.canonical_name == alias || existing.aliases.contains(&alias) {
+            return Ok(());
+        }
+        let key = self.check_label(registry, &alias, Some(id))?;
+        match self {
+            Self::Indexed(owners) => {
+                if owners.contains_key(&key) {
+                    return Ok(());
+                }
+                owners.insert(key, Some(id.to_owned()));
+            }
+            Self::Scan => {
+                if name_key(&existing.canonical_name) == key
+                    || existing.aliases.iter().any(|label| name_key(label) == key)
+                {
+                    return Ok(());
+                }
+            }
+        }
+        registry.get_mut(id).unwrap().aliases.push(alias);
+        Ok(())
     }
-    Ok(key)
+
+    fn index_registry(registry: &Registry) -> HashMap<String, Option<String>> {
+        let mut owners = HashMap::with_capacity(registry.len());
+        for entry in registry.values() {
+            for label in std::iter::once(&entry.canonical_name).chain(&entry.aliases) {
+                let prior = owners
+                    .entry(name_key(label))
+                    .or_insert_with(|| Some(entry.id.clone()));
+                if prior.as_ref() != Some(&entry.id) {
+                    *prior = None;
+                }
+            }
+        }
+        owners
+    }
+
+    fn check_label(
+        &mut self,
+        registry: &Registry,
+        label: &str,
+        owner: Option<&str>,
+    ) -> Result<String> {
+        let key = name_key(label);
+        if label != label.trim() || key.is_empty() || !valid_alias(label) {
+            return Err(PipelineError::Input(
+                "character label must identify an individual",
+            ));
+        }
+        let conflict = match self {
+            Self::Scan => registry
+                .values()
+                .filter(|entry| Some(entry.id.as_str()) != owner)
+                .any(|entry| {
+                    std::iter::once(&entry.canonical_name)
+                        .chain(&entry.aliases)
+                        .any(|label| name_key(label) == key)
+                }),
+            Self::Indexed(owners) => {
+                if owners.is_empty() {
+                    *owners = Self::index_registry(registry);
+                }
+                owners
+                    .get(&key)
+                    .is_some_and(|id| id.is_none() || id.as_deref() != owner)
+            }
+        };
+        if conflict {
+            return Err(PipelineError::Input(
+                "character label belongs to another registry ID",
+            ));
+        }
+        Ok(key)
+    }
 }
 
 #[cfg(test)]
@@ -633,6 +711,104 @@ mod tests {
             registry: Vec::new(),
             edits: Vec::new(),
             address_preferences: Vec::new(),
+        }
+    }
+
+    fn character_row(id: &str, name: &str, aliases: &[&str], quote: &str) -> Value {
+        json!({"id":id, "canonical_name":name, "aliases":aliases, "gender":"female",
+            "traits":"", "evidence":[{"chapter":1, "quote":quote}]})
+    }
+
+    fn validate_rows(
+        registry: &Registry,
+        rows: &[Value],
+        text: &str,
+    ) -> Result<(Registry, BTreeMap<i64, Pov>)> {
+        let scan = json!({
+            "new_or_updated_characters": rows,
+            "chapter_povs":[{"chapter":1,"pov_type":"first_person","pov_character_id":rows[0]["id"]}]
+        });
+        validate_volume(&[chapter_input(1, text.into())], registry, &scan)
+    }
+
+    #[test]
+    fn partition_tracks_new_names_and_aliases_by_allocated_id() {
+        let text = "Mai, MAI, Chị Mai, CHỊ  MAI, Lan";
+        let mai = character_row("char_mai", "Mai", &["MAI", "Chị Mai", "CHỊ  MAI"], text);
+        let (mut registry, povs) =
+            validate_rows(&Registry::new(), std::slice::from_ref(&mai), text).unwrap();
+        let id = povs[&1].pov_character_id.as_ref().unwrap();
+        assert!(id.starts_with("char_native_"));
+        assert_eq!(registry[id].aliases, ["Chị Mai"]);
+
+        for lan in [
+            character_row("char_lan", "Lan", &["MAI"], text),
+            character_row("char_lan", "CHỊ  MAI", &[], text),
+        ] {
+            assert!(matches!(
+                validate_rows(&Registry::new(), &[mai.clone(), lan], text),
+                Err(PipelineError::Input(
+                    "character label belongs to another registry ID"
+                ))
+            ));
+        }
+
+        registry.get_mut(id).unwrap().aliases.clear();
+        let update = character_row(id, "Mai", &["Chị Mai"], text);
+        let lan = character_row("char_lan", "Lan", &["CHỊ  MAI"], text);
+        assert!(matches!(
+            validate_rows(&registry, &[update, lan], text),
+            Err(PipelineError::Input(
+                "character label belongs to another registry ID"
+            ))
+        ));
+    }
+
+    #[test]
+    fn shared_labels_allow_only_exact_repeats_and_check_evidence_first() {
+        let mut registry = Registry::new();
+        for (id, name) in [("char_lan", "Lan"), ("char_mai", "Mai")] {
+            registry.insert(
+                id.into(),
+                Character {
+                    id: id.into(),
+                    canonical_name: name.into(),
+                    aliases: vec!["Chị Hai".into()],
+                    gender: "female".into(),
+                    traits: String::new(),
+                },
+            );
+        }
+        let text = "Mai, Lan, CHỊ HAI và Chị Hai ";
+        for person in registry.values() {
+            let check = |alias, quote| {
+                let row = character_row(
+                    &person.id,
+                    &person.canonical_name,
+                    &["Chị Hai", alias],
+                    quote,
+                );
+                validate_rows(&registry, &[row], text)
+            };
+            assert_eq!(check("Chị Hai", "Mai").unwrap().0, registry);
+            assert!(matches!(
+                check("CHỊ HAI", "Mai"),
+                Err(PipelineError::Input(
+                    "new prescan alias is absent from evidence"
+                ))
+            ));
+            assert!(matches!(
+                check("Chị Hai ", text),
+                Err(PipelineError::Input(
+                    "character label must identify an individual"
+                ))
+            ));
+            assert!(matches!(
+                check("CHỊ HAI", text),
+                Err(PipelineError::Input(
+                    "character label belongs to another registry ID"
+                ))
+            ));
         }
     }
 
