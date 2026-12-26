@@ -98,6 +98,42 @@ fn scoped_codes_bind_fixed_pov_and_restore_analysis_defaults() {
 }
 
 #[test]
+fn aliases_check_all_registered_owners_but_do_not_register_each_other() {
+    let mut a = person("char_a", "Sudō");
+    a.aliases = vec!["SUDOU".into(), "Straße".into()];
+    let mut ids =
+        IdentityMap::new([a, person("char_b", "Lan"), person("char_c", "Strasse")]).unwrap();
+    let payload = json!({"registry":[{"id":"char_a"},{"id":"char_b"}]});
+    ids.encode_payload(payload.as_object().unwrap()).unwrap();
+    let source = "Sudo\u{304} Kim STRASSE.";
+    let chunks = plan(source, &[]).unwrap();
+    let context = AnalysisContext {
+        chunk: &chunks[0],
+        source,
+        identities: &ids,
+        prior_temps: &BTreeMap::new(),
+        chapter_pov: Some(&Pov {
+            pov_type: PovType::ThirdPerson,
+            pov_character_id: None,
+        }),
+        mode: AnalysisMode::Metadata,
+    };
+    let mut raw = json!({"segments":[{"first":1,"last":1,"type":"narration","speaker_id":"n"}],
+    "temp_entities":[], "aliases":[
+        {"sentence":1,"quote":source,"alias":"Sudo\u{304}","canonical_id":"c1"},
+        {"sentence":1,"quote":source,"alias":"Kim","canonical_id":"c1"},
+        {"sentence":1,"quote":source,"alias":"Kim","canonical_id":"c2"}
+    ]});
+    let checked = context.validate_wire(&raw).unwrap();
+    assert_eq!(context.validate_receipt(&json!(checked)).unwrap(), checked);
+    raw["aliases"][2]["alias"] = json!("STRASSE");
+    raw["aliases"][2]["canonical_id"] = json!("c1");
+    let error = context.validate_wire(&raw).unwrap_err();
+    assert_eq!(error.path.as_deref(), Some("/aliases/2"));
+    assert_eq!(error.message, "Alias belongs to another character");
+}
+
+#[test]
 fn validates_protected_ranges_and_temp_evidence() {
     let source = "Aiko attends. “Lan!”";
     let chunks = plan(source, &[(5, 13)]).unwrap();
@@ -286,6 +322,50 @@ fn temp(id: &str, description: &str) -> TempEntity {
         sample_context: description.into(),
         gender: Gender::Female,
         canonical_name: String::new(),
+    }
+}
+
+#[test]
+fn reconciliation_distinguishes_repeated_labels_from_multiple_owners() {
+    let mut a = person("char_a", "Sudō");
+    a.aliases = vec!["SUDOU".into(), "Straße".into()];
+    let ids = IdentityMap::new([a, person("char_b", "Lan"), person("char_c", "Strasse")]).unwrap();
+    let temps = BTreeMap::from([
+        ("TEMP_a".into(), temp("TEMP_a", "Sudou")),
+        ("TEMP_b".into(), temp("TEMP_b", "Visitor")),
+    ]);
+    let source = "Visitor Sudou Sudō Lan STRASSE.";
+    let context = ReconcileContext {
+        source,
+        identities: &ids,
+        temps: &temps,
+        verified_short_names: &BTreeMap::new(),
+    };
+    let mut raw = json!({"mappings":[
+        {"temp_id":"TEMP_a","action":"fallback","speaker_id":"f","canonical_name":null,"gender":"unknown","aliases":[],"evidence":[]},
+        {"temp_id":"TEMP_b","action":"promote","speaker_id":null,"canonical_name":"Sudou","gender":"unknown","aliases":[],"evidence":[{"quote":source}]}
+    ]});
+    let checked = context.validate_wire(&raw).unwrap();
+    assert!(
+        checked
+            .mappings
+            .iter()
+            .all(|row| row.action == Action::Merge && row.speaker_id.as_deref() == Some("char_a"))
+    );
+    let mut saved = json!(checked);
+    saved["mappings"][0]["action"] = json!("fallback");
+    saved["mappings"][0]["speaker_id"] = json!(EXTRA_FEMALE);
+    saved["mappings"][0]["review"] = json!("Keep for review");
+    let receipt = context.validate_receipt(&saved).unwrap();
+    assert_eq!(json!(receipt), saved);
+    for alias in ["Lan", "STRASSE"] {
+        raw["mappings"][1]["aliases"] = json!([alias]);
+        let error = context.validate_wire(&raw).unwrap_err();
+        assert_eq!(error.path.as_deref(), Some("/mappings/1"));
+        assert_eq!(
+            error.message,
+            "Labels point to multiple registered characters"
+        );
     }
 }
 

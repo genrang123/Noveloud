@@ -1,6 +1,6 @@
 //! Request-local identity codes and canonical registry checks.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 use icu_normalizer::ComposingNormalizer;
@@ -359,25 +359,109 @@ pub fn valid_alias(alias: &str) -> bool {
         )
 }
 
-pub(crate) fn check_alias(
-    roster: &BTreeMap<String, Character>,
-    alias: &str,
-    owner: Option<&str>,
-) -> Result<(), ScriptError> {
-    if !valid_alias(alias) {
-        return Err(ScriptError::new(
-            "alias",
-            "Alias must identify one individual",
-        ));
+/// Track only labels requested by this response, even for a very large roster.
+/// The first check scans the registry, stopping early on a conflict. Later
+/// checks use the same snapshot, without adding any newly proposed aliases.
+pub(crate) struct LabelOwners<'a> {
+    roster: Option<&'a BTreeMap<String, Character>>,
+    requested: HashMap<String, Owner<'a>>,
+}
+
+#[derive(Clone, Copy)]
+enum Owner<'a> {
+    Unknown,
+    One(&'a Character),
+    Multiple,
+}
+
+impl<'a> Owner<'a> {
+    fn union(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unknown, owner) | (owner, Self::Unknown) => owner,
+            (Self::One(a), Self::One(b)) if a.id == b.id => self,
+            _ => Self::Multiple,
+        }
     }
-    let key = name_key(alias);
-    if roster.values().any(|row| {
-        Some(row.id.as_str()) != owner && row.labels().any(|label| name_key(label) == key)
-    }) {
-        return Err(ScriptError::new(
-            "alias",
-            "Alias belongs to another character",
-        ));
+}
+
+impl<'a> LabelOwners<'a> {
+    /// Only later rows need cached answers. The first row is checked directly.
+    pub(crate) fn new<'b>(
+        roster: &'a BTreeMap<String, Character>,
+        later_labels: impl Iterator<Item = &'b str>,
+    ) -> Self {
+        Self {
+            roster: Some(roster),
+            requested: later_labels
+                .map(|label| (name_key(label), Owner::Unknown))
+                .collect(),
+        }
     }
-    Ok(())
+
+    pub(crate) fn check_alias(
+        &mut self,
+        alias: &str,
+        owner: &'a Character,
+    ) -> Result<(), ScriptError> {
+        if !valid_alias(alias) {
+            return Err(ScriptError::new(
+                "alias",
+                "Alias must identify one individual",
+            ));
+        }
+        let key = name_key(alias);
+        let conflict = if let Some(roster) = self.roster.filter(|_| self.requested.is_empty()) {
+            // A single analysis alias needs no index or scan of its own character.
+            roster
+                .values()
+                .any(|row| row.id != owner.id && row.labels().any(|label| name_key(label) == key))
+        } else {
+            self.find(&BTreeSet::from([key]), Some(owner)).is_err()
+        };
+        if conflict {
+            return Err(ScriptError::new(
+                "alias",
+                "Alias belongs to another character",
+            ));
+        }
+        Ok(())
+    }
+
+    /// An analysis alias already has a claimed owner. Reconciliation must
+    /// discover a single owner across the description, aliases and proposed name.
+    pub(crate) fn find(
+        &mut self,
+        keys: &BTreeSet<String>,
+        claimed: Option<&'a Character>,
+    ) -> Result<Option<&'a Character>, ()> {
+        let mut owner = claimed.map_or(Owner::Unknown, Owner::One);
+        if let Some(roster) = self.roster.take() {
+            for row in roster.values() {
+                for label in row.labels() {
+                    let key = name_key(label);
+                    if let Some(entry) = self.requested.get_mut(&key) {
+                        *entry = entry.union(Owner::One(row));
+                    }
+                    if keys.contains(&key) {
+                        owner = owner.union(Owner::One(row));
+                        if matches!(owner, Owner::Multiple) {
+                            return Err(());
+                        }
+                        if self.requested.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            for key in keys {
+                owner = owner.union(self.requested[key]);
+            }
+        }
+        match owner {
+            Owner::Unknown => Ok(None),
+            Owner::One(row) => Ok(Some(row)),
+            Owner::Multiple => Err(()),
+        }
+    }
 }
