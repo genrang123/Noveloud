@@ -27,13 +27,17 @@ try {
     Assert-X64Executable $launcher
     # The outer executable must contain exactly the engine that was staged here.
     # An ordinary workspace build contains no payload and cannot be published.
-    $bytes = [IO.File]::ReadAllBytes($launcher)
-    $inner = [IO.File]::ReadAllBytes($Engine)
-    $latin = [Text.Encoding]::GetEncoding(28591)
-    if ($latin.GetString($bytes).IndexOf($latin.GetString($inner), [StringComparison]::Ordinal) -lt 0) {
-        throw 'Setup engine and launcher do not match.'
-    }
-    [IO.File]::WriteAllBytes($Destination, $bytes)
+    $outer = [IO.File]::OpenRead($launcher)
+    try {
+        $inner = [IO.File]::OpenRead($Engine)
+        try {
+            if (!(Test-EmbeddedBytes $outer $inner)) { throw 'Setup engine and launcher do not match.' }
+        } finally { $inner.Dispose() }
+        # Keep the verified launcher open through the copy to prevent replacement.
+        $outer.Position = 0
+        $output = [IO.File]::Open($Destination, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        try { $outer.CopyTo($output) } finally { $output.Dispose() }
+    } finally { $outer.Dispose() }
 } finally {
     Pop-Location
     $env:STORY_SETUP_ENGINE = $previousEngine
