@@ -637,9 +637,14 @@ impl LabelOwners {
         Ok(())
     }
 
-    fn index_registry(registry: &Registry) -> HashMap<String, Option<String>> {
+    fn index_registry(registry: &Registry) -> Self {
         let mut owners = HashMap::with_capacity(registry.len());
-        for entry in registry.values() {
+        for (id, entry) in registry {
+            // Updates target map keys, but the scan checks the stored IDs.
+            // A single owner index can only represent both when they agree.
+            if id != &entry.id {
+                return Self::Scan;
+            }
             for label in std::iter::once(&entry.canonical_name).chain(&entry.aliases) {
                 let prior = owners
                     .entry(name_key(label))
@@ -649,7 +654,7 @@ impl LabelOwners {
                 }
             }
         }
-        owners
+        Self::Indexed(owners)
     }
 
     fn check_label(
@@ -664,6 +669,9 @@ impl LabelOwners {
                 "character label must identify an individual",
             ));
         }
+        if matches!(self, Self::Indexed(owners) if owners.is_empty()) {
+            *self = Self::index_registry(registry);
+        }
         let conflict = match self {
             Self::Scan => registry
                 .values()
@@ -673,14 +681,9 @@ impl LabelOwners {
                         .chain(&entry.aliases)
                         .any(|label| name_key(label) == key)
                 }),
-            Self::Indexed(owners) => {
-                if owners.is_empty() {
-                    *owners = Self::index_registry(registry);
-                }
-                owners
-                    .get(&key)
-                    .is_some_and(|id| id.is_none() || id.as_deref() != owner)
-            }
+            Self::Indexed(owners) => owners
+                .get(&key)
+                .is_some_and(|id| id.is_none() || id.as_deref() != owner),
         };
         if conflict {
             return Err(PipelineError::Input(
@@ -764,8 +767,7 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn shared_labels_allow_only_exact_repeats_and_check_evidence_first() {
+    fn shared_registry() -> Registry {
         let mut registry = Registry::new();
         for (id, name) in [("char_lan", "Lan"), ("char_mai", "Mai")] {
             registry.insert(
@@ -779,6 +781,43 @@ mod tests {
                 },
             );
         }
+        registry
+    }
+
+    #[test]
+    fn indexed_alias_updates_match_scans_even_with_mismatched_roster_keys() {
+        for swapped in [false, true] {
+            let mut expected = shared_registry();
+            if swapped {
+                expected.get_mut("char_mai").unwrap().id = "char_lan".into();
+                expected.get_mut("char_lan").unwrap().id = "char_mai".into();
+            }
+            let mut actual = expected.clone();
+            let mut owners = LabelOwners::Indexed(HashMap::new());
+            for (id, alias) in [
+                ("char_mai", "Chị Hai"),
+                ("char_mai", "CHỊ  HAI"),
+                ("char_mai", "Hồng"),
+                ("char_mai", "HỒNG"),
+                ("char_lan", "HỒNG"),
+                ("char_mai", "LAN"),
+                ("char_lan", "Hồng "),
+            ] {
+                let scan = add_alias(&mut expected, id, alias.into());
+                let indexed = owners.add_alias(&mut actual, id, alias.into());
+                assert_eq!(
+                    indexed.map_err(|e| e.to_string()),
+                    scan.map_err(|e| e.to_string()),
+                    "swapped={swapped} {id} {alias:?}"
+                );
+                assert_eq!(actual, expected, "swapped={swapped} {id} {alias:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn shared_labels_allow_only_exact_repeats_and_check_evidence_first() {
+        let registry = shared_registry();
         let text = "Mai, Lan, CHỊ HAI và Chị Hai ";
         for person in registry.values() {
             let check = |alias, quote| {
