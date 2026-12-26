@@ -1492,6 +1492,58 @@ fn http_errors_invalid_json_and_local_json_repair() -> Result<()> {
 }
 
 #[test]
+fn locked_glossary_restores_first_matches_and_reuses_appended_entries() {
+    let duplicate = GlossaryEntry::unlocked("élan", "second", TermKind::Other);
+    let mut context = TranslationContext {
+        glossary: vec![
+            GlossaryEntry::unlocked(" ÉLAN ", "old", TermKind::Term).with_note("keep"),
+            duplicate.clone(),
+            GlossaryEntry::locked("山", "old", TermKind::Term).with_note("replace"),
+        ],
+        ..Default::default()
+    };
+    let mut entries: Vec<_> = (0..32)
+        .map(|i| GlossaryEntry::locked(format!("掌门第{i}号"), "master", TermKind::Title))
+        .collect();
+    let mut expected = vec![
+        GlossaryEntry::locked("Élan", "first", TermKind::Title).with_note("keep"),
+        duplicate,
+        GlossaryEntry::locked("山", "mountain", TermKind::Place).with_note("new"),
+    ];
+    expected.extend(entries.iter().cloned());
+    expected.extend([
+        GlossaryEntry::locked("river", "final", TermKind::Place).with_note("river note"),
+        GlossaryEntry::locked("FOREST", "forest", TermKind::Place),
+    ]);
+    entries.extend([
+        GlossaryEntry::locked("Élan", "first", TermKind::Title),
+        GlossaryEntry::locked(" River ", "initial", TermKind::Term).with_note("river note"),
+        GlossaryEntry::unlocked("Élan", "ignored", TermKind::Term),
+        GlossaryEntry::locked("山", "mountain", TermKind::Place).with_note("new"),
+        GlossaryEntry::locked("FOREST", "forest", TermKind::Place),
+        GlossaryEntry::locked("river", "final", TermKind::Place),
+    ]);
+
+    for _ in 0..2 {
+        storage::ensure_locked_glossary(&mut context, &entries);
+        assert_eq!(context.glossary, expected);
+    }
+}
+
+#[test]
+fn locked_glossary_ignores_unlocked_entries_in_small_batches() {
+    let mut context = TranslationContext::default();
+    let entries = [
+        GlossaryEntry::unlocked("skip", "unused", TermKind::Term),
+        GlossaryEntry::locked(" A ", "old", TermKind::Term).with_note("keep"),
+        GlossaryEntry::locked("a", "new", TermKind::Title),
+    ];
+    storage::ensure_locked_glossary(&mut context, &entries);
+    storage::ensure_locked_glossary(&mut context, &[]);
+    assert_eq!(context.glossary, [entries[2].clone().with_note("keep")]);
+}
+
+#[test]
 fn input_validation_and_glossary_parsing_rules() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let workspace = tmp.path().join("workspace");
