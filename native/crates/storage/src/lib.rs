@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 pub use audio::{PendingAudio, Track};
 use reader_core::Source;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use url::Url;
@@ -313,12 +314,17 @@ impl Book {
         }
         self.validate_active()?;
         read_db(&self.output.join("project.db"), |db| {
+            // Check for a second assignment via the voices key. For a lone voice,
+            // filter in SQLite instead of caching every name and label in the book.
             let mut query = db.prepare(
-                "SELECT role,voice,locked FROM voices WHERE version=? AND engine=? ORDER BY role",
+                "SELECT role,voice,locked,NOT EXISTS(
+                    SELECT 1 FROM voices WHERE version=?1 AND engine=?2 LIMIT 1 OFFSET 1
+                 ) FROM voices WHERE version=?1 AND engine=?2 ORDER BY role",
             )?;
             let mut rows = query.query([language, engine])?;
             let mut result = Vec::new();
             let mut used = std::collections::BTreeSet::new();
+            let mut roles = WebVoiceRoles::default();
             while let Some(row) = rows.next()? {
                 let role: String = row.get(0)?;
                 let voice: String = row.get(1)?;
@@ -327,17 +333,7 @@ impl Book {
                     "crowd" | "extra_male" | "extra_female" | "unknown" => {
                         format!("SYS_{}", role.to_ascii_uppercase())
                     }
-                    _ => {
-                        let id = role
-                            .strip_prefix("character:")
-                            .map(str::parse::<i64>)
-                            .transpose()?;
-                        let mut names=db.prepare("SELECT coalesce(s.value,c.name) FROM characters c LEFT JOIN settings s ON s.name='native_cast_role:'||c.id WHERE (?1 IS NOT NULL AND c.id=?1) OR (?1 IS NULL AND c.name=?2)")?;
-                        let mut hits = names.query(params![id, role])?;
-                        let label: String = hits.next()?.context("Missing voice role")?.get(0)?;
-                        ensure!(hits.next()?.is_none() && !label.trim().is_empty() && !label.starts_with("SYS_") && db.query_row("SELECT count(*) FROM characters c LEFT JOIN settings s ON s.name='native_cast_role:'||c.id WHERE trim(coalesce(s.value,c.name))=?",[label.trim()],|r|r.get::<_,i64>(0))?==1,"Ambiguous voice role");
-                        label.trim().to_owned()
-                    }
+                    _ => roles.resolve(db, &role, row.get(3)?)?,
                 };
                 ensure!(
                     used.insert(name.clone())
@@ -720,6 +716,67 @@ impl Book {
             let audio = PendingAudio(audio::load(db, &self.output, chapter, language, &rows));
             Ok((rows, audio))
         })
+    }
+}
+
+#[derive(Default)]
+struct WebVoiceRoles {
+    legacy_ids: HashMap<String, (i64, bool)>,
+    label_counts: HashMap<String, usize>,
+}
+
+impl WebVoiceRoles {
+    fn resolve(&mut self, db: &Connection, role: &str, single: bool) -> Result<String> {
+        let (id, duplicate) = if let Some(id) = role.strip_prefix("character:") {
+            (id.parse::<i64>()?, false)
+        } else {
+            if self.legacy_ids.is_empty() {
+                let mut query =
+                    db.prepare("SELECT name,id FROM characters WHERE ?1 IS NULL OR name=?1")?;
+                let mut rows = query.query([single.then_some(role)])?;
+                while let Some(row) = rows.next()? {
+                    // Non-text names cannot match a bound legacy role.
+                    if let Ok(name) = row.get_ref(0)?.as_str() {
+                        self.legacy_ids
+                            .entry(name.to_owned())
+                            .and_modify(|(_, duplicate)| *duplicate = true)
+                            .or_insert((row.get(1)?, false));
+                    }
+                }
+            }
+            *self.legacy_ids.get(role).context("Missing voice role")?
+        };
+        let mut query = db.prepare_cached(
+            "SELECT coalesce(s.value,c.name) FROM characters c
+             LEFT JOIN settings s ON s.name='native_cast_role:'||c.id WHERE c.id=?",
+        )?;
+        let mut hits = query.query([id])?;
+        let label: String = hits.next()?.context("Missing voice role")?.get(0)?;
+        let name = label.trim();
+        ensure!(
+            !duplicate && hits.next()?.is_none() && !name.is_empty() && !label.starts_with("SYS_"),
+            "Ambiguous voice role"
+        );
+        if self.label_counts.is_empty() {
+            // Count even unassigned characters. SQLite trim removes only spaces,
+            // while the assigned label above uses Rust's Unicode trim.
+            let mut query = db.prepare(
+                "SELECT trim(coalesce(s.value,c.name)) FROM characters c
+                 LEFT JOIN settings s ON s.name='native_cast_role:'||c.id
+                 WHERE ?1 IS NULL OR trim(coalesce(s.value,c.name))=?1",
+            )?;
+            let mut rows = query.query([single.then_some(name)])?;
+            while let Some(row) = rows.next()? {
+                if let Ok(label) = row.get_ref(0)?.as_str() {
+                    *self.label_counts.entry(label.to_owned()).or_default() += 1;
+                }
+            }
+        }
+        ensure!(
+            self.label_counts.get(name) == Some(&1),
+            "Ambiguous voice role"
+        );
+        Ok(name.to_owned())
     }
 }
 
