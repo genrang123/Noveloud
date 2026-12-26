@@ -61,15 +61,14 @@ impl Cast {
             .filter(|r| r.lead)
             .filter_map(|r| r.voice)
             .collect();
-        let mut minor: Vec<_> = self
-            .roles
-            .iter()
-            .filter(|r| !r.lead)
-            .filter_map(|r| r.voice)
-            .filter(|v| !main.contains(v))
-            .collect();
-        minor.sort();
-        minor.dedup();
+        let mut counts = BTreeMap::new();
+        for voice in self.roles.iter().filter_map(|r| r.voice) {
+            if !main.contains(&voice) {
+                *counts.entry(voice).or_insert(0usize) += 1;
+            }
+        }
+        // Keep candidates in voice ID order so the first minimum wins ties.
+        let mut minor: Vec<_> = counts.into_iter().collect();
         ensure!(
             !minor.is_empty() && self.roles.iter().all(|r| r.voice.is_some() || !r.lead),
             "Additional voices needed for main roles"
@@ -78,20 +77,19 @@ impl Cast {
             if self.roles[i].voice.is_some() {
                 continue;
             }
-            let voices = &self.roles;
-            let voice = minor
-                .iter()
-                .copied()
-                .min_by_key(|&v| {
-                    voices
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, r)| r.voice == Some(v))
-                        .map(|(j, _)| if j.abs_diff(i) == 1 { 100usize } else { 1 })
-                        .sum::<usize>()
+            let left = i.checked_sub(1).and_then(|j| self.roles[j].voice);
+            let right = self.roles.get(i + 1).and_then(|r| r.voice);
+            let (voice, count) = minor
+                .iter_mut()
+                .min_by_key(|(voice, count)| {
+                    // Each adjacent use already contributes 1 of its weight of 100.
+                    *count
+                        + 99 * usize::from(left == Some(*voice))
+                        + 99 * usize::from(right == Some(*voice))
                 })
                 .context("Missing supporting role")?;
-            self.roles[i].voice = Some(voice);
+            *count += 1;
+            self.roles[i].voice = Some(*voice);
             self.roles[i].near = true;
         }
         Ok(())
@@ -369,4 +367,100 @@ fn rejects_unknown_or_duplicate_voice_assignments() {
     );
     assert!(validate(&v, 2, 0).is_err());
     assert!(validate(&v, 1, 1).is_err());
+}
+
+#[test]
+fn reuse_matches_full_role_scoring() {
+    let mut cast = Cast {
+        project: PathBuf::new(),
+        recipe: Recipe {
+            folder: PathBuf::new(),
+            language: String::new(),
+            voice: String::new(),
+            engine: String::new(),
+            format: 0,
+            split: false,
+            stereo: false,
+            cuda: false,
+            cover: false,
+            markup: false,
+            speed: 1.0,
+            bitrate: 0,
+            pause_ms: 0,
+            intro: false,
+            preface: false,
+            notes: false,
+            roles: BTreeMap::new(),
+        },
+        ids: Vec::new(),
+        labels: Vec::new(),
+        roles: Vec::new(),
+        edition: String::new(),
+    };
+    let mut check = |voices: &[Option<usize>], lead: Option<usize>| {
+        cast.roles = voices
+            .iter()
+            .enumerate()
+            .map(|(i, &voice)| Choice {
+                name: String::new(),
+                description: String::new(),
+                voice,
+                lead: Some(i) == lead,
+                locked: i % 2 == 0,
+                near: i % 3 == 0,
+            })
+            .collect();
+        let mut expected = cast.roles.clone();
+        let reserved = lead.and_then(|i| voices[i]);
+        let candidates: BTreeSet<_> = voices
+            .iter()
+            .copied()
+            .flatten()
+            .filter(|&v| Some(v) != reserved)
+            .collect();
+        if candidates.is_empty() || (lead.is_some() && reserved.is_none()) {
+            assert_eq!(
+                cast.reuse().unwrap_err().to_string(),
+                "Additional voices needed for main roles"
+            );
+        } else {
+            for i in 0..expected.len() {
+                if expected[i].voice.is_none() {
+                    expected[i].voice = candidates.iter().copied().min_by_key(|&voice| {
+                        expected
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, r)| r.voice == Some(voice))
+                            .map(|(j, _)| if j.abs_diff(i) == 1 { 100usize } else { 1 })
+                            .sum::<usize>()
+                    });
+                    expected[i].near = true;
+                }
+            }
+            cast.reuse().unwrap();
+        }
+        let state = |r: &Choice| (r.voice, r.near, r.locked, r.lead);
+        assert_eq!(
+            cast.roles.iter().map(state).collect::<Vec<_>>(),
+            expected.iter().map(state).collect::<Vec<_>>(),
+            "{voices:?}, lead {lead:?}"
+        );
+    };
+    check(&[], None);
+    let options = [None, Some(0), Some(7), Some(usize::MAX)];
+    for mut pattern in 0..options.len().pow(5) {
+        let voices: [_; 5] = std::array::from_fn(|_| {
+            let voice = options[pattern % options.len()];
+            pattern /= options.len();
+            voice
+        });
+        check(&voices, None);
+        check(&voices, Some(2));
+    }
+    // Two adjacent uses weigh exactly as much as 200 distant uses.
+    for count in 199..=201 {
+        let mut voices = vec![Some(7); count];
+        voices.extend([Some(0), None, Some(0)]);
+        check(&voices, None);
+    }
 }
