@@ -8,6 +8,7 @@ use crate::{
     studio::LANGUAGES,
 };
 use anyhow::{Context, Result, bail, ensure};
+pub use reader_storage::open_project;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -202,14 +203,6 @@ pub fn next_path(folder: &Path, title: &str, ext: &str, reserved: &[PathBuf]) ->
     bail!("Too many output versions")
 }
 
-pub fn open_project(project: &Path) -> Result<Book> {
-    let root = project.parent().context("Invalid library")?;
-    crate::library(root)?
-        .books
-        .into_iter()
-        .find(|b| b.belongs_to(project))
-        .context("Project unavailable")
-}
 impl Plan {
     pub fn build(
         recipe: Recipe,

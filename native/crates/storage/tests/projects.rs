@@ -1,5 +1,5 @@
 use anyhow::Result;
-use reader_storage::{library, projects};
+use reader_storage::{library, open_project, projects};
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 use std::{
@@ -139,6 +139,58 @@ fn create_junction(link: &Path, target: &Path) -> Result<()> {
         "mklink /J failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    Ok(())
+}
+
+#[test]
+fn open_project_matches_the_library_entry_and_active_run() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let books = tmp.path().join("Books");
+    let project = create_project(
+        &books,
+        "Đèn-Biển",
+        "novel_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        Some("import-v1"),
+        "Đèn biển",
+        None,
+        b"Synthetic chapter",
+    )?;
+    let broken = books.join("broken");
+    fs::create_dir(&broken)?;
+    fs::write(broken.join("project.db"), b"invalid")?;
+
+    // Keep a forward slash in the requested Windows path. Cache keys depend on raw bytes.
+    let requested = tmp.path().join("Books/Đèn-Biển");
+    let check = |run| -> Result<()> {
+        let scanned = library(&books)?;
+        assert_eq!(scanned.unavailable.len(), 1);
+        let expected = &scanned.books[0];
+        let book = open_project(&requested)?;
+        assert_eq!(book.run, run);
+        assert_eq!(&book, expected);
+        assert_eq!(book.cache_id(1), expected.cache_id(1));
+        assert_eq!(book.revision_digest()?, expected.revision_digest()?);
+        Ok(())
+    };
+    check(1)?;
+    let runs = project.join(".project-runs");
+    let second = runs.join("run-000002");
+    fs::create_dir(&second)?;
+    fs::copy(project.join("project.db"), second.join("project.db"))?;
+    Connection::open(runs.join("catalog.sqlite3"))?.execute_batch(
+        "UPDATE runs SET active=0; INSERT INTO runs(number,active,main) VALUES(2,1,0);",
+    )?;
+    check(2)?;
+
+    for path in [broken, books.join("missing"), books.join("Đèn-biển")] {
+        assert_eq!(
+            open_project(&path).unwrap_err().to_string(),
+            "Project unavailable"
+        );
+    }
+    // Even an active second run needs a project.db at the library entry.
+    fs::remove_file(project.join("project.db"))?;
+    assert!(open_project(&requested).is_err());
     Ok(())
 }
 
@@ -603,6 +655,7 @@ fn blocks_junctions_reparse_points_and_hard_links() -> Result<()> {
     )?;
     let proj_junction = books.join("bo-linked");
     create_junction(&proj_junction, &ext_project)?;
+    assert!(open_project(&proj_junction).is_err());
     let ext_probe = outside.join("outside-match.txt");
     fs::write(&ext_probe, b"outside bytes")?;
     assert_eq!(projects::duplicate(&books, &ext_probe)?, None);
@@ -614,7 +667,8 @@ fn blocks_junctions_reparse_points_and_hard_links() -> Result<()> {
 
     // 2. Library itself is a junction (both live and dangling).
     let linked_lib = tmp.path().join("LinkedBooks");
-    create_junction(&linked_lib, &books)?;
+    create_junction(&linked_lib, &outside)?;
+    assert!(open_project(&linked_lib.join("bo-real-outside")).is_err());
     let input_file = outside.join("probe.txt");
     fs::write(&input_file, b"probe")?;
     assert!(projects::duplicate(&linked_lib, &input_file).is_err());

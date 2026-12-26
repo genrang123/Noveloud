@@ -237,13 +237,33 @@ pub fn voice_in_use(books: &Path, ids: &[String]) -> Result<bool> {
 }
 
 pub fn library(path: &Path) -> Result<Library> {
+    let mut library = scan_library(path, None)?;
+    library.books.sort_by_key(|b| b.title.to_lowercase());
+    Ok(library)
+}
+
+/// Reopen one library entry with the same path spelling and active run as a full scan.
+pub fn open_project(project: &Path) -> Result<Book> {
+    let root = project.parent().context("Invalid library")?;
+    scan_library(root, Some(project))?
+        .books
+        .into_iter()
+        .find(|b| b.belongs_to(project))
+        .context("Project unavailable")
+}
+
+fn scan_library(path: &Path, requested: Option<&Path>) -> Result<Library> {
     let path = std::path::absolute(path)?;
     check_path(&path)?;
     let mut books = Vec::new();
     let mut unavailable = Vec::new();
     for item in fs::read_dir(path)? {
         let entry = item?;
+        // Path equality accepts mixed separators, but cache_id hashes the entry's raw bytes.
         let root = entry.path();
+        if requested.is_some_and(|project| project != root) {
+            continue;
+        }
         if !entry.file_type()?.is_dir()
             || check_path(&root).is_err()
             || !root.join("project.db").exists()
@@ -254,9 +274,23 @@ pub fn library(path: &Path) -> Result<Library> {
             Ok(book) => books.push(book),
             Err(e) => unavailable.push(format!("{} · {e}", entry.file_name().to_string_lossy())),
         }
+        if requested.is_some() {
+            break;
+        }
     }
-    books.sort_by_key(|b| b.title.to_lowercase());
     Ok(Library { books, unavailable })
+}
+
+#[test]
+fn targeted_scan_skips_unavailable_siblings() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let sibling = dir.path().join("sibling");
+    fs::create_dir(&sibling)?;
+    fs::write(sibling.join("project.db"), b"invalid")?;
+    assert_eq!(library(dir.path())?.unavailable.len(), 1);
+    let result = scan_library(dir.path(), Some(&dir.path().join("missing")))?;
+    assert!(result.unavailable.is_empty());
+    Ok(())
 }
 
 impl Book {
