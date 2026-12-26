@@ -104,13 +104,7 @@ pub fn voices(ctx: &ContextJob, engine: &str, language: &str) -> Result<Outcome>
     if engine == OMNI_LOCAL {
         let _lease = super::voices::lease(&ctx.workspace, false)?;
         let store = reader_speech::PresetStore::new(ctx.workspace.join("voices"))?;
-        let voices = store
-            .list_user_presets()?
-            .into_iter()
-            .map(|preset| preset.to_base_voice())
-            .filter(|voice| voice.supports_language(language))
-            .map(|voice| (voice.id, voice.label))
-            .collect();
+        let voices = store.list_base_voice_choices(language)?;
         return Ok(Outcome::QuickVoices(voices));
     }
     let worker = jobs::worker(engine, false, &ctx.control.cancel, &ctx.workspace)?;

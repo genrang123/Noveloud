@@ -398,13 +398,29 @@ impl PresetStore {
         &self.root
     }
 
-    /// Lists all active user base presets read-only, sorted deterministically by folder name.
-    pub fn list_user_presets(&self) -> Result<Vec<UserPreset>> {
+    fn resolved_user_presets(&self) -> Result<Vec<ResolvedPreset>> {
         if !self.root.exists() {
             return Ok(Vec::new());
         }
-        let resolved = resolve_all_presets(&self.root)?;
+        resolve_all_presets(&self.root)
+    }
+
+    /// Lists all active user base presets read-only, sorted deterministically by folder name.
+    pub fn list_user_presets(&self) -> Result<Vec<UserPreset>> {
+        let resolved = self.resolved_user_presets()?;
         Ok(resolved.iter().map(UserPreset::from).collect())
+    }
+
+    /// Returns display-only (ID, label) pairs in catalog order for the requested language.
+    /// Skips hashing samples for edit revisions. Use [`Self::list_user_presets`] for full presets.
+    pub fn list_base_voice_choices(&self, language: &str) -> Result<Vec<(String, String)>> {
+        Ok(self
+            .resolved_user_presets()?
+            .into_iter()
+            .map(|preset| preset.base)
+            .filter(|voice| voice.supports_language(language))
+            .map(|voice| (voice.id, voice.label))
+            .collect())
     }
 
     /// Lists flattened user voices (base voices followed by emotion variants) read-only,
@@ -2713,6 +2729,59 @@ fn modified_ns(meta: &fs::Metadata) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_voice_choices_match_the_ordered_catalog_without_variants() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("voices");
+        let store = PresetStore::new(&root)?;
+        assert!(store.list_base_voice_choices("vi")?.is_empty());
+        assert!(!root.exists());
+
+        let manual = root.join("B");
+        fs::create_dir_all(&manual)?;
+        for name in ["neutral.wav", "happy.wav"] {
+            fs::write(manual.join(name), b"sample")?;
+        }
+        let legacy_id = "1234567890abcdef1234567890abcdef";
+        let legacy = root.join(legacy_id);
+        fs::create_dir(&legacy)?;
+        fs::write(legacy.join("reference.wav"), b"sample")?;
+        fs::write(
+            legacy.join("voice.json"),
+            json!({"label":"Legacy", "language":"vi", "text":"sample"}).to_string(),
+        )?;
+        // A grouped preset wins over a legacy folder with the same ID.
+        let grouped = root.join("A");
+        fs::create_dir(&grouped)?;
+        fs::write(grouped.join("neutral.wav"), b"sample")?;
+        fs::write(
+            grouped.join("voice.json"),
+            json!({
+                "format":"grouped", "version":1, "id":legacy_id, "label":"Grouped",
+                "language":"en", "supported_languages":["en", "vi"]
+            })
+            .to_string(),
+        )?;
+        let incomplete = root.join("MissingNeutral");
+        fs::create_dir(&incomplete)?;
+        fs::write(incomplete.join("happy.wav"), b"sample")?;
+
+        let presets = store.list_user_presets()?;
+        assert_eq!(presets.len(), 2);
+        assert_eq!(presets[0].label, "Grouped");
+        assert!(presets[1].samples.happy);
+        for lang in ["vi", "en-US", "ja", ""] {
+            let expected = presets
+                .iter()
+                .map(UserPreset::to_base_voice)
+                .filter(|v| v.supports_language(lang))
+                .map(|v| (v.id, v.label))
+                .collect::<Vec<_>>();
+            assert_eq!(store.list_base_voice_choices(lang)?, expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn revision_hashes_each_sample_once_and_observes_same_length_edits() -> Result<()> {
