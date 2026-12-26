@@ -55,18 +55,24 @@ try {
   UNICODE_CTRL_RE = /[\u0000-\u001F\u007F]/;
 }
 
-export function naturalCompare(a, b) {
+export function naturalCompare(a, b, collator) {
   const sa = String(a || "");
   const sb = String(b || "");
-  const cmp = sa.localeCompare(sb, undefined, { numeric: true, sensitivity: "base" });
+  const cmp = collator
+    ? collator.compare(sa, sb)
+    : sa.localeCompare(sb, undefined, { numeric: true, sensitivity: "base" });
   if (cmp !== 0) return cmp;
   return sa < sb ? -1 : (sa > sb ? 1 : 0);
 }
 
-export function getBaseName(rawName) {
+export function getBaseName(rawName, cache) {
+  const cached = cache?.get(rawName);
+  if (cached !== undefined) return cached;
   const cleaned = String(rawName || "").replace(/\\/g, "/");
   const idx = cleaned.lastIndexOf("/");
-  return idx >= 0 ? cleaned.slice(idx + 1) : cleaned;
+  const baseName = idx >= 0 ? cleaned.slice(idx + 1) : cleaned;
+  cache?.set(rawName, baseName);
+  return baseName;
 }
 
 export function splitFileName(baseName) {
@@ -241,10 +247,14 @@ export function createRow({
 
 export function parseFlatFiles(fileList) {
   const files = Array.from(fileList || []).filter(Boolean);
-  files.sort((a, b) => naturalCompare(getBaseName(a.name), getBaseName(b.name)));
+  const names = new Map();
+  if (files.length > 1) {
+    const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+    files.sort((a, b) => naturalCompare(getBaseName(a.name, names), getBaseName(b.name, names), collator));
+  }
   const rows = [];
   for (const file of files) {
-    const baseName = getBaseName(file.name);
+    const baseName = getBaseName(file.name, names);
     const { stem, ext } = splitFileName(baseName);
     if (isSupportedAudioName(baseName)) {
       rows.push(createRow({

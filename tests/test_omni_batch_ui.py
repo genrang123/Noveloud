@@ -381,6 +381,20 @@ const distinctFolders = parseDirectoryFiles([
 assert.equal(distinctFolders.length, 2);
 assert.ok(distinctFolders.every((row) => row.neutral.length === 1));
 
+// Flat imports sort by basename, break collation ties deterministically and keep exact ties stable.
+const picks = ["Mai 10.wav", "z/Mai 2.wav", "mai 2.wav", "a\\Mai 2.wav", "Mai 02.wav"]
+  .map((name) => ({ name, size: 1024 }));
+const ordered = parseFlatFiles([null, ...picks]);
+assert.deepEqual(
+  ordered.map((row) => row.sourceLabel),
+  ["Mai 02.wav", "Mai 2.wav", "Mai 2.wav", "mai 2.wav", "Mai 10.wav"],
+);
+assert.equal(ordered[1].neutral[0].file, picks[1]);
+assert.equal(ordered[2].neutral[0].file, picks[3]);
+const unicodeRows = parseFlatFiles([mkFile("Mãi.wav"), mkFile("Ma\u0303i.wav")]);
+assert.deepEqual(unicodeRows.map((row) => row.sourceLabel), ["Ma\u0303i.wav", "Mãi.wav"]);
+assert.deepEqual(unicodeRows.map((row) => row.name), ["Mãi", "Mãi"]);
+
 // Revalidation catches case-insensitive collisions & unsupported flat formats cleanly
 const revalidatedFolders = revalidateRows(
   distinctFolders.map((row) => ({ ...row, supportedLanguages: ["vi"] })),
