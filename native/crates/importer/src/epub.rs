@@ -1053,27 +1053,47 @@ fn tokenize_html(input: &str) -> Vec<HtmlToken> {
         });
 
         if is_raw_text && !self_closing {
-            let close_pat = format!("</{name}");
-            let mut search = i;
-            while search < len {
-                if let Some(rel) = input[search..].to_ascii_lowercase().find(&close_pat) {
-                    let abs = search + rel;
-                    let after = abs + close_pat.len();
-                    if let Some(gt) = input[after..].find('>') {
-                        i = after + gt + 1;
-                        tokens.push(HtmlToken::End { name });
-                        break;
-                    }
-                    search = abs + 1;
-                } else {
-                    i = len;
-                    break;
-                }
-            }
+            let Some(end) = raw_text_end(&input[i..], &name) else {
+                break;
+            };
+            i += end;
+            tokens.push(HtmlToken::End { name });
         }
     }
 
     tokens
+}
+
+fn raw_text_end(input: &str, name: &str) -> Option<usize> {
+    // Compare only candidate prefixes instead of lowercasing the rest of the book per block.
+    let len = 2 + name.len();
+    let start = input.as_bytes().windows(len).position(|window| {
+        window.starts_with(b"</") && window[2..].eq_ignore_ascii_case(name.as_bytes())
+    })?;
+    let end = start + len;
+    input[end..].find('>').map(|gt| end + gt + 1)
+}
+
+#[test]
+fn raw_text_closes_at_the_first_ascii_case_insensitive_prefix() {
+    let tokens = tokenize_html(concat!(
+        "<ScRiPt>隠す</scri🙂</ script>hidden</SCRIPTmore>Xin chào",
+        "<STYLE>p { color: red }</sTyLe \t>世界",
+    ));
+    assert!(matches!(
+        tokens.as_slice(),
+        [HtmlToken::Start { .. }, HtmlToken::End { name: script }, HtmlToken::Text(first),
+         HtmlToken::Start { .. }, HtmlToken::End { name: style }, HtmlToken::Text(last)]
+            if script == "script" && first == "Xin chào" && style == "style" && last == "世界"
+    ));
+}
+
+#[test]
+fn unclosed_raw_text_consumes_the_rest_without_an_end_token() {
+    for tail in ["</scr", "</script</SCRIPT", "</ script><p>hidden</p>"] {
+        let tokens = tokenize_html(&format!("<script>hidden{tail}"));
+        assert!(matches!(tokens.as_slice(), [HtmlToken::Start { .. }]));
+    }
 }
 
 fn parse_tag_name_and_attrs(raw: &str) -> (String, Vec<(String, String)>) {
