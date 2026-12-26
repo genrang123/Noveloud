@@ -598,7 +598,7 @@ def _assert_expected_run(project: Project, expected_run_number: int) -> int:
 
 
 def _assert_active_chapter(project: Project, chapter_id: int) -> Chapter:
-    chapter = next((c for c in project.chapters() if c.id == chapter_id), None)
+    chapter = project.active_chapter(chapter_id)
     if chapter is None:
         raise WebServiceError(
             t("Chương không còn tồn tại trong phiên bản hiện hành."),
