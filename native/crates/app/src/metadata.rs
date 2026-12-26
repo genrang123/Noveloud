@@ -299,18 +299,13 @@ fn usage(folder: &Path, method: &str, args: &Value, skip: usize, take: usize) ->
         .as_str()
         .context("Missing production")?;
     let data = history
-        .run_detail(id, true)?
+        .production_page(id, args["failures_only"] == true, skip, take)?
         .context("Unknown production")?;
-    let failures = args["failures_only"] == true;
-    let rows = data["attempts"]
+    let count = &data["attempt_count"];
+    let attempts: Vec<_> = data["attempts"]
         .as_array()
         .context("Missing attempts")?
         .iter()
-        .filter(|row| !failures || row["status"] != "ok");
-    let count = rows.clone().count();
-    let attempts: Vec<_> = rows
-        .skip(skip)
-        .take(take)
         .map(|row| public(row, ATTEMPT))
         .collect();
     let phases: Vec<_> = data["phases"]
@@ -510,11 +505,13 @@ fn production_metadata_filters_before_paging_and_does_not_leak_other_fields() ->
     run.production_id = Some("prod".into());
     run.project_title = Some(r"C:\private\test".into());
     writer.start_run(&run)?;
-    for status in ["ok", "failed", "failed"] {
+    for status in ["ok", "failed", "invalid"] {
         let mut item = Attempt::new("script", Some(100), Some(30));
         item.job_id = Some("job1".into());
         item.status = Some(status.into());
         item.host = Some("internal-host".into());
+        item.operation = Some("/private/path".into());
+        item.timings = Some(json!({"total":12.5,"private":"debug"}));
         writer.record(&item)?;
     }
     drop(writer);
@@ -530,6 +527,10 @@ fn production_metadata_filters_before_paging_and_does_not_leak_other_fields() ->
     )?;
     assert_eq!(data["attempt_count"], 2);
     assert_eq!(data["attempts"].as_array().unwrap().len(), 1);
+    assert_eq!(data["attempts"][0]["status"], "invalid");
+    assert_eq!(data["attempts"][0]["duration_ms"], 12.5);
+    assert_eq!(data["production"]["requests"], 3);
+    assert!(!data.to_string().contains("private"));
     assert!(!data.to_string().contains("internal-host"));
     Ok(())
 }

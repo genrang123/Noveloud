@@ -99,6 +99,71 @@ fn continuation_metering_duration_and_read_only_reopen() {
 }
 
 #[test]
+fn production_pages_match_full_detail_with_legacy_nulls_and_tied_timestamps() {
+    let temp = scratch();
+    let path = temp.path().join("old.db");
+    Connection::open(&path).unwrap().execute_batch(
+        "CREATE TABLE usage_runs(job_id TEXT PRIMARY KEY,production_id TEXT,mode TEXT,phase TEXT,status TEXT,started_at TEXT,session_id TEXT);
+         INSERT INTO usage_runs VALUES ('a','p','continue','translate','running','2026-01-01','old'),
+                                      ('b','p','continue','translate','running','2026-01-02','old');
+         CREATE TABLE attempts(kind TEXT,job_id TEXT,recorded_at TEXT,started_at TEXT,input INTEGER,output INTEGER,status TEXT,timings TEXT);
+         INSERT INTO attempts VALUES ('last','a','2026-01-03',NULL,4,1,'failed',NULL),
+                                     ('first','b','2026-01-04','2026-01-01',3,1,'ok',NULL),
+                                     ('second','b','2026-01-01',NULL,NULL,1,NULL,'{\"total\":12.5}'),
+                                     ('third','a','2026-01-02',NULL,2,1,'invalid',NULL);",
+    ).unwrap();
+    let h = History::open_read_only(&path, "live").unwrap();
+    let full = h.run_detail("p", true).unwrap().unwrap();
+    assert!(full.get("attempt_count").is_none());
+    assert_eq!(full["attempts"][1]["kind"], "second");
+    assert_eq!(full["attempts"][1]["sent"], true);
+    for failures in [false, true] {
+        let rows: Vec<_> = full["attempts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| !failures || row["status"] != "ok")
+            .collect();
+        for (offset, limit) in [(0, 0), (0, 1), (1, 2), (2, 10), (usize::MAX, 10)] {
+            let page = h
+                .production_page("p", failures, offset, limit)
+                .unwrap()
+                .unwrap();
+            let mut expected = full.clone();
+            expected["attempt_count"] = json!(rows.len());
+            expected["attempts"] = json!(rows.iter().skip(offset).take(limit).collect::<Vec<_>>());
+            assert_eq!(page, expected);
+        }
+    }
+    assert!(h.production_page("unknown", false, 0, 1).unwrap().is_none());
+}
+
+#[test]
+fn production_pages_still_reject_corrupt_skipped_attempts() {
+    let temp = scratch();
+    let mut writer = SyntheticHistory::create(&temp.path().join("library")).unwrap();
+    writer.start_run(&run("a", 1)).unwrap();
+    let path = writer.path().to_owned();
+    drop(writer);
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "INSERT INTO attempts(kind,job_id,status) VALUES ('first','a','failed'),('last','a','ok');",
+    )
+    .unwrap();
+    for bad in ["timings='{'", "payload_sizes='[1,]'", "request_id=x'FF'"] {
+        db.execute_batch(&format!(
+            "UPDATE attempts SET timings=NULL,payload_sizes=NULL,request_id=NULL;
+             UPDATE attempts SET {bad} WHERE kind='last';"
+        ))
+        .unwrap();
+        let h = History::open_read_only(&path, "live").unwrap();
+        assert!(h.run_detail("p", true).is_err(), "{bad}");
+        assert!(h.production_page("p", false, 0, 1).is_err());
+        assert!(h.production_page("p", true, 0, 10).is_err());
+    }
+}
+
+#[test]
 fn missing_database_is_empty_without_creating_file() {
     let temp = scratch();
     let path = temp.path().join("absent/token-usage.db");
