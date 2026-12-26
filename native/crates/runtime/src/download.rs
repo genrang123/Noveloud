@@ -5,10 +5,9 @@ use crate::manifest::{DownloadArtifact, HostAllowlist};
 use crate::paths::{
     atomic_publish_file, check_no_reparse_point, ensure_safe_dir, extended_fs_path,
 };
-use reqwest::StatusCode;
-use reqwest::blocking::{Client, Response};
 use reqwest::header::{CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, LOCATION, RANGE, USER_AGENT};
 use reqwest::redirect::Policy;
+use reqwest::{Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -20,6 +19,7 @@ use url::Url;
 
 const CHUNK_BYTES: usize = 256 * 1024;
 const MAX_REDIRECTS: usize = 10;
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
 const CLIENT_USER_AGENT: &str = "StoryAudiobook-Runtime-Manager/1.0";
 
@@ -147,12 +147,25 @@ pub fn download_artifact_resumable(
     let (part_path, meta_path) = part_paths(resume_cache_dir, artifact);
     let client = Client::builder()
         .redirect(Policy::none())
-        .timeout(config.timeout)
+        // As with blocking reqwest, headers and each body read get their own timeout.
+        .read_timeout(config.timeout)
         .build()
         .map_err(|e| RuntimeError::DownloadFailed {
             artifact: artifact.rel_path.clone(),
             reason: format!("Failed to construct HTTP client: {e}"),
         })?;
+
+    let client = DownloadClient {
+        http: client,
+        runtime: tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| RuntimeError::DownloadFailed {
+                artifact: artifact.rel_path.clone(),
+                reason: format!("Failed to construct HTTP runtime: {e}"),
+            })?,
+        cancel,
+    };
 
     let attempts = config.max_attempts.max(1);
     let mut last_error: Option<RuntimeError> = None;
@@ -172,7 +185,6 @@ pub fn download_artifact_resumable(
             total_bytes,
             config,
             progress_cb,
-            cancel,
         ) {
             Ok(()) => {
                 let _ = fs::remove_file(extended_fs_path(&meta_path));
@@ -210,9 +222,42 @@ pub fn download_artifact_resumable(
     }))
 }
 
+struct DownloadClient<'a> {
+    http: Client,
+    runtime: tokio::runtime::Runtime,
+    cancel: &'a AtomicBool,
+}
+
+impl DownloadClient<'_> {
+    // Drive only HTTP on this thread. Pin one operation across cancellation checks
+    // so a timer tick never resends a GET or resets the configured read timeout.
+    fn wait<T>(
+        &self,
+        artifact: &str,
+        operation: impl Future<Output = reqwest::Result<T>>,
+    ) -> Result<T> {
+        self.runtime.block_on(async {
+            let mut operation = std::pin::pin!(operation);
+            while !self.cancel.load(Ordering::Relaxed) {
+                if let Ok(result) = tokio::time::timeout(CANCEL_POLL_INTERVAL, &mut operation).await
+                {
+                    if self.cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    return result.map_err(|e| RuntimeError::DownloadFailed {
+                        artifact: artifact.to_owned(),
+                        reason: e.to_string(),
+                    });
+                }
+            }
+            Err(RuntimeError::Cancelled)
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn attempt_resumable_download(
-    client: &Client,
+    client: &DownloadClient<'_>,
     artifact: &DownloadArtifact,
     part_path: &Path,
     meta_path: &Path,
@@ -221,14 +266,16 @@ fn attempt_resumable_download(
     total_bytes: u64,
     config: &DownloadConfig,
     progress: &mut dyn FnMut(ProgressEvent),
-    cancel: &AtomicBool,
 ) -> Result<()> {
+    let cancel = client.cancel;
     let mut resume_from = inspect_resumable_part(part_path, meta_path, artifact);
     if resume_from == artifact.size_bytes {
         // Already downloaded completely in .part; verify SHA-256 directly.
-        if let Ok(actual) = sha256_file_cancellable(part_path, cancel)
-            && actual == artifact.sha256
-        {
+        let digest = sha256_file_cancellable(part_path, cancel);
+        if cancel.load(Ordering::Relaxed) || matches!(digest, Err(RuntimeError::Cancelled)) {
+            return Err(RuntimeError::Cancelled);
+        }
+        if digest.is_ok_and(|actual| actual == artifact.sha256) {
             atomic_publish_file(part_path, dest_path)?;
             emit_dl_progress(
                 progress,
@@ -334,23 +381,9 @@ fn attempt_resumable_download(
     let mut written_total = if append_mode { resume_from } else { 0 };
     let mut last_report_time = Instant::now();
     let mut last_report_bytes = written_total;
-    let mut buf = vec![0u8; CHUNK_BYTES];
 
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = out.flush();
-            return Err(RuntimeError::Cancelled);
-        }
-        let n = resp
-            .read(&mut buf)
-            .map_err(|e| RuntimeError::DownloadFailed {
-                artifact: artifact.rel_path.clone(),
-                reason: e.to_string(),
-            })?;
-        if n == 0 {
-            break;
-        }
-        written_total = written_total.saturating_add(n as u64);
+    while let Some(chunk) = client.wait(&artifact.rel_path, resp.chunk())? {
+        written_total = written_total.saturating_add(chunk.len() as u64);
         if written_total > artifact.size_bytes {
             return Err(RuntimeError::SizeMismatch {
                 artifact: artifact.rel_path.clone(),
@@ -358,7 +391,7 @@ fn attempt_resumable_download(
                 actual: written_total,
             });
         }
-        out.write_all(&buf[..n])
+        out.write_all(&chunk)
             .map_err(|e| RuntimeError::io(part_path, e))?;
 
         let now = Instant::now();
@@ -397,6 +430,9 @@ fn attempt_resumable_download(
         });
     }
 
+    if cancel.load(Ordering::Relaxed) {
+        return Err(RuntimeError::Cancelled);
+    }
     atomic_publish_file(part_path, dest_path)?;
     emit_dl_progress(
         progress,
@@ -408,7 +444,7 @@ fn attempt_resumable_download(
 }
 
 fn open_allowlisted_url(
-    client: &Client,
+    client: &DownloadClient<'_>,
     initial_url: &str,
     allowlist: &HostAllowlist,
     resume_from: u64,
@@ -418,6 +454,7 @@ fn open_allowlisted_url(
 
     for _hop in 0..=MAX_REDIRECTS {
         let mut req = client
+            .http
             .get(current.as_str())
             .header(USER_AGENT, CLIENT_USER_AGENT);
         if resume_from > 0 {
@@ -426,10 +463,8 @@ fn open_allowlisted_url(
                 req = req.header(IF_RANGE, tag);
             }
         }
-        let resp = req.send().map_err(|e| RuntimeError::DownloadFailed {
-            artifact: initial_url.to_string(),
-            reason: e.to_string(),
-        })?;
+        // Construct the request future inside the runtime for reqwest's read timer.
+        let resp = client.wait(initial_url, async { req.send().await })?;
 
         if resp.status().is_redirection() {
             let loc = resp
@@ -667,6 +702,139 @@ mod tests {
 
     fn shutdown_mock_http(port: u16) {
         let _ = reqwest::blocking::get(format!("http://127.0.0.1:{port}/__shutdown"));
+    }
+
+    fn serve_once() -> (TcpListener, DownloadArtifact, DownloadConfig) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let artifact = DownloadArtifact {
+            rel_path: "model.bin".into(),
+            url: format!("http://127.0.0.1:{port}/model.bin"),
+            size_bytes: 6,
+            sha256: sha256_hex(b"abcdef"),
+            archive_format: ArchiveFormat::File,
+        };
+        let config = DownloadConfig {
+            allowlist: HostAllowlist::loopback_for_tests(Some(port)),
+            timeout: Duration::from_secs(3),
+            max_attempts: 1,
+            ..DownloadConfig::default()
+        };
+        (listener, artifact, config)
+    }
+
+    fn accept_request(listener: &TcpListener) -> std::net::TcpStream {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        for line in BufReader::new(&stream).lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        stream
+    }
+
+    fn cancel_stalled_download(send_headers: bool) {
+        let (listener, artifact, cfg) = serve_once();
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("model.bin");
+        let cache = tmp.path().join("cache");
+        let (part, meta) = part_paths(&cache, &artifact);
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let mut stream = accept_request(&listener);
+                if send_headers {
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nETag: v1\r\n\r\nabc")
+                        .unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while fs::metadata(&part).map_or(0, |m| m.len()) != 3 {
+                        assert!(Instant::now() < deadline, "prefix was never saved");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                let start = Instant::now();
+                cancel.store(true, Ordering::Relaxed);
+                // Keep the response open until the downloader closes the connection.
+                assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+                start
+            });
+            let result =
+                download_artifact_resumable(&artifact, &dest, &cache, (0, 6), &cfg, None, &cancel);
+            let end = Instant::now();
+            let latency = end.duration_since(server.join().unwrap());
+            assert!(matches!(result, Err(RuntimeError::Cancelled)), "{result:?}");
+            // Allow scheduling slack on slow CI, well below the 3s network timeout.
+            assert!(latency < Duration::from_millis(500), "{latency:?}");
+        });
+        assert!(!dest.exists());
+        if send_headers {
+            assert_eq!(fs::read(part).unwrap(), b"abc");
+            assert_eq!(read_part_meta(&meta).unwrap().etag.as_deref(), Some("v1"));
+        } else {
+            assert!(!part.exists() && !meta.exists());
+        }
+    }
+
+    #[test]
+    fn cancels_while_waiting_for_headers() {
+        cancel_stalled_download(false);
+    }
+
+    #[test]
+    fn cancels_stalled_body_and_keeps_resume_state() {
+        cancel_stalled_download(true);
+    }
+
+    #[test]
+    fn timeout_resets_on_progress_and_expires_on_a_stall() {
+        for stall in [false, true] {
+            let (listener, artifact, mut cfg) = serve_once();
+            cfg.timeout = Duration::from_millis(600);
+            let tmp = tempfile::tempdir().unwrap();
+            let dest = tmp.path().join("model.bin");
+            let cache = tmp.path().join("cache");
+            let server = std::thread::spawn(move || {
+                let mut stream = accept_request(&listener);
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\na")
+                    .unwrap();
+                if stall {
+                    // A cancellation poll must not restart the pending read's timer.
+                    let start = Instant::now();
+                    assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+                    assert!(start.elapsed() >= Duration::from_millis(500));
+                } else {
+                    // The total transfer outlasts the timeout, but each read is timely.
+                    for byte in b"bcdef" {
+                        std::thread::sleep(Duration::from_millis(200));
+                        stream.write_all(&[*byte]).unwrap();
+                    }
+                }
+            });
+            let result = download_artifact_resumable(
+                &artifact,
+                &dest,
+                &cache,
+                (0, 6),
+                &cfg,
+                None,
+                &AtomicBool::new(false),
+            );
+            server.join().unwrap();
+            if stall {
+                assert!(matches!(result, Err(RuntimeError::DownloadFailed { .. })));
+                assert!(!dest.exists());
+                assert_eq!(fs::read(part_paths(&cache, &artifact).0).unwrap(), b"a");
+            } else {
+                result.unwrap();
+                assert_eq!(fs::read(&dest).unwrap(), b"abcdef");
+            }
+        }
     }
 
     #[test]

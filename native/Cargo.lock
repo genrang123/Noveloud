@@ -3902,6 +3902,7 @@ dependencies = [
  "tar",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "url",
  "windows-sys 0.61.2",
 ]
