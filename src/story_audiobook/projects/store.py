@@ -940,13 +940,26 @@ class Project:
             self.db.execute('''INSERT INTO settings(name,value) VALUES (?,?)
                 ON CONFLICT(name) DO UPDATE SET value=excluded.value''', (name, value))
 
-    def chapters(self) -> list[Chapter]:
+    def _active_chapters(self, chapter_id: int | None) -> Generator[Chapter, None, None]:
         src = active_chapters_source(self.db)
-        if src == 'chapters' and is_legacy_schema(self.db, 6) and 'volume_id' not in table_columns(self.db, 'chapters'):
-            return [Chapter(i, title, text, bool(included), 1) for i, title, text, included in
-                    self.db.execute('SELECT id,title,text,included FROM chapters ORDER BY id')]
-        return [Chapter(i, title, text, bool(included), volume) for i, title, text, included, volume in
-                self.db.execute(f'SELECT id,title,text,included,volume_id FROM {src} ORDER BY volume_id,id')]
+        legacy = src == 'chapters' and is_legacy_schema(self.db, 6) and 'volume_id' not in table_columns(self.db, 'chapters')
+        volume = '1' if legacy else 'volume_id'
+        sql = f'SELECT id,title,text,included,{volume} FROM {src}'
+        if chapter_id is None:
+            rows = self.db.execute(sql + (' ORDER BY id' if legacy else ' ORDER BY volume_id,id'))
+        else:
+            rows = self.db.execute(sql + ' WHERE id=?', (chapter_id,))
+        for i, title, text, included, volume_id in rows:
+            yield Chapter(i, title, text, bool(included), volume_id)
+
+    def chapters(self) -> list[Chapter]:
+        return list(self._active_chapters(None))
+
+    def active_chapter(self, chapter_id: int) -> Chapter | None:
+        # SQLite rowids are signed 64-bit integers. Larger request IDs cannot match.
+        if not -(2**63) <= chapter_id < 2**63:
+            return None
+        return next(self._active_chapters(chapter_id), None)
 
     def volumes(self) -> list[Volume]:
         if is_legacy_schema(self.db, 6) and not table_exists(self.db, 'volumes'):

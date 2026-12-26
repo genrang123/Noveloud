@@ -30,7 +30,8 @@ from story_audiobook.pipeline.workflow import (
 from story_audiobook.projects import project_runs
 from story_audiobook.projects.importers import DraftChapter
 from story_audiobook.projects.registry import register_character, voice_role
-from story_audiobook.projects.store import AnalysisSpan, Project
+from story_audiobook.projects.store import AnalysisSpan, Chapter, Project
+from story_audiobook.projects.volume_runs import new_run
 from story_audiobook.speech.audio import (
     MAX_WAVEFORM_PEAKS,
     TARGET_CHANNELS,
@@ -39,7 +40,45 @@ from story_audiobook.speech.audio import (
 )
 from story_audiobook.speech.local_tts import TtsConfig, Voice, model_identity
 from story_audiobook.web import WebServer, WebService, create_server
-from story_audiobook.web.studio import WebStudioController
+from story_audiobook.web.service import WebServiceError, _open_standalone_readonly
+from story_audiobook.web.studio import WebStudioController, _assert_active_chapter
+
+
+def test_active_chapter_lookup_skips_other_text_and_respects_run(tmp_path: Path) -> None:
+    def decode(value: bytes) -> str:
+        assert value != b"Unrelated chapter body"
+        return value.decode()
+
+    with Project(tmp_path / "book", create=True) as project:
+        project.edit_chapters([DraftChapter("One", "Unrelated chapter body")])
+        source = tmp_path / "notes.txt"
+        source.write_text("Main text\nAppendix", encoding="utf-8")
+        project.append_volume(source, [DraftChapter("Two", "Main text"), DraftChapter("Notes", "Appendix", False)])
+        old_id = project.chapters()[-1].id
+        new_run(project, 2)
+        notes = project.chapters()[-1]
+        assert notes.volume_id == 2 and notes.included is False
+        with project.open_read_only() as reader:
+            reader.db.text_factory = decode
+            assert _assert_active_chapter(reader, notes.id) == notes
+            for missing in (old_id, notes.id + 1, 2**63):
+                with pytest.raises(WebServiceError) as exc:
+                    _assert_active_chapter(reader, missing)
+                assert (exc.value.status, exc.value.code) == (404, "chapter_not_found")
+
+
+def test_active_chapter_lookup_keeps_v5_read_only(tmp_path: Path) -> None:
+    database = tmp_path / "project.db"
+    with closing(sqlite3.connect(database)) as db:
+        db.executescript("""
+            PRAGMA user_version=5;
+            CREATE TABLE chapters(id INTEGER PRIMARY KEY,title TEXT,text TEXT,included INTEGER);
+            INSERT INTO chapters VALUES(7,'Notes','Appendix',0);
+        """)
+    before = database.read_bytes()
+    with _open_standalone_readonly(tmp_path) as reader:
+        assert _assert_active_chapter(reader, 7) == Chapter(7, "Notes", "Appendix", False, 1)
+    assert database.read_bytes() == before
 
 
 class _FakeMachine:
