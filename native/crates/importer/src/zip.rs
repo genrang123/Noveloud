@@ -3,9 +3,10 @@
 use anyhow::{Context, Result, bail, ensure};
 use crc32fast::Hasher;
 use flate2::read::DeflateDecoder;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 const MAX_ZIP_ENTRIES: usize = 100_000;
@@ -129,14 +130,28 @@ impl ZipArchive {
         })
     }
 
-    /// Read up to `length` decoded bytes for format detection only. The full
-    /// member must still pass size and CRC checks in `read_member` before use.
-    pub(crate) fn read_member_prefix(
+    /// Hash the same file handle used to read the central directory and members.
+    pub(crate) fn sha256(&mut self) -> Result<String> {
+        self.file.rewind()?;
+        let mut hasher = Sha256::new();
+        let mut reader = std::io::BufReader::with_capacity(
+            64 * 1024,
+            (&mut self.file).take(self.file_len.saturating_add(1)),
+        );
+        let size = std::io::copy(&mut reader, &mut hasher)?;
+        ensure!(
+            size == self.file_len,
+            "EPUB archive size changed while reading"
+        );
+        Ok(format!("{:x}", hasher.finalize()))
+    }
+
+    fn with_member_reader<T>(
         &mut self,
         member: &ZipMember,
         max_bytes: usize,
-        length: u64,
-    ) -> Result<Vec<u8>> {
+        consume: impl FnOnce(&mut dyn Read) -> Result<T>,
+    ) -> Result<T> {
         if member.flags & 0x1 != 0 {
             bail!("Encrypted ZIP entry is not supported: {}", member.name);
         }
@@ -173,11 +188,8 @@ impl ZipArchive {
         );
 
         self.file.seek(SeekFrom::Start(data_offset))?;
-        let bounded = (&mut self.file).take(member.compressed_size);
+        let mut bounded = (&mut self.file).take(member.compressed_size);
 
-        let length = length.min((max_bytes as u64).saturating_add(1));
-        let mut out =
-            Vec::with_capacity(member.uncompressed_size.min(length).min(64 * 1024) as usize);
         match member.method {
             0 => {
                 ensure!(
@@ -185,52 +197,100 @@ impl ZipArchive {
                     "Archive member exceeds uncompressed limit: {}",
                     member.name
                 );
-                let mut reader = bounded.take(length);
-                reader.read_to_end(&mut out)?;
+                consume(&mut bounded)
             }
-            8 => {
-                let decoder = DeflateDecoder::new(bounded);
-                let mut reader = decoder.take(length);
-                reader.read_to_end(&mut out).with_context(|| {
-                    format!(
-                        "Failed to read encrypted or invalid ZIP entry: {}",
-                        member.name
-                    )
-                })?;
-            }
-            other => {
-                bail!(
-                    "Unsupported ZIP compression method {other} for entry: {}",
-                    member.name
-                );
-            }
+            8 => consume(&mut DeflateDecoder::new(bounded)),
+            other => bail!(
+                "Unsupported ZIP compression method {other} for entry: {}",
+                member.name
+            ),
         }
+    }
 
-        Ok(out)
+    /// Read up to `length` decoded bytes for format detection only. The full
+    /// member must still pass size and CRC checks in `read_member` or `copy_member` before use.
+    pub(crate) fn read_member_prefix(
+        &mut self,
+        member: &ZipMember,
+        max_bytes: usize,
+        length: u64,
+    ) -> Result<Vec<u8>> {
+        let length = length.min((max_bytes as u64).saturating_add(1));
+        self.with_member_reader(member, max_bytes, |reader| {
+            let mut out =
+                Vec::with_capacity(member.uncompressed_size.min(length).min(64 * 1024) as usize);
+            reader.take(length).read_to_end(&mut out).with_context(|| {
+                format!(
+                    "Failed to read encrypted or invalid ZIP entry: {}",
+                    member.name
+                )
+            })?;
+            Ok(out)
+        })
+    }
+
+    /// The destination must be discardable until both size and CRC have passed.
+    pub(crate) fn copy_member(
+        &mut self,
+        member: &ZipMember,
+        max_bytes: usize,
+        writer: &mut impl Write,
+    ) -> Result<()> {
+        self.with_member_reader(member, max_bytes, |reader| {
+            let mut reader = reader.take(member.uncompressed_size.saturating_add(1));
+            let mut buf = [0u8; 64 * 1024];
+            let mut crc = Hasher::new();
+            let mut size = 0u64;
+            loop {
+                let n = match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!(
+                                "Failed to read encrypted or invalid ZIP entry: {}",
+                                member.name
+                            )
+                        });
+                    }
+                };
+                size += n as u64;
+                if size > member.uncompressed_size {
+                    break;
+                }
+                crc.update(&buf[..n]);
+                writer.write_all(&buf[..n])?;
+            }
+            member.verify(size, max_bytes, crc.finalize())
+        })
     }
 
     pub fn read_member(&mut self, member: &ZipMember, max_bytes: usize) -> Result<Vec<u8>> {
         let out =
             self.read_member_prefix(member, max_bytes, (max_bytes as u64).saturating_add(1))?;
-        if out.len() > max_bytes {
-            bail!("Archive member exceeds uncompressed limit: {}", member.name);
+        member.verify(out.len() as u64, max_bytes, crc32fast::hash(&out))?;
+        Ok(out)
+    }
+}
+
+impl ZipMember {
+    fn verify(&self, size: u64, max_bytes: usize, crc: u32) -> Result<()> {
+        if size > max_bytes as u64 {
+            bail!("Archive member exceeds uncompressed limit: {}", self.name);
         }
-        if out.len() as u64 != member.uncompressed_size {
+        if size != self.uncompressed_size {
             bail!(
                 "Archive member size mismatch for {}: expected {}, got {}",
-                member.name,
-                member.uncompressed_size,
-                out.len()
+                self.name,
+                self.uncompressed_size,
+                size
             );
         }
-
-        let mut hasher = Hasher::new();
-        hasher.update(&out);
-        if hasher.finalize() != member.crc32 {
-            bail!("CRC-32 mismatch in ZIP entry: {}", member.name);
+        if crc != self.crc32 {
+            bail!("CRC-32 mismatch in ZIP entry: {}", self.name);
         }
-
-        Ok(out)
+        Ok(())
     }
 }
 

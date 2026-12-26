@@ -24,13 +24,11 @@ use crate::project::validate_language_code;
 use crate::txt::{collapse_whitespace, decode_text_bytes};
 use crate::zip::{ZipArchive, ZipMember, normalize_posix_path};
 use anyhow::{Context, Result, bail, ensure};
-use crc32fast::Hasher;
 use flate2::Compression;
 use flate2::write::DeflateEncoder;
 use percent_encoding::percent_decode_str;
 use regex::Regex;
 use roxmltree::{Document as XmlDoc, Node, ParsingOptions};
-use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -549,7 +547,7 @@ impl Document {
         );
 
         let mut archive = BudgetedArchive::open(path)?;
-        let source_sha256 = archive.source_sha256.clone();
+        let source_sha256 = archive.archive.sha256()?;
 
         for drm_marker in [
             "META-INF/rights.xml",
@@ -1101,6 +1099,10 @@ impl Document {
         };
 
         let mut source_archive = BudgetedArchive::open(&self.source_path)?;
+        ensure!(
+            source_archive.archive.sha256()? == self.source_sha256,
+            "Source EPUB changed since it was opened. Reopen it before exporting."
+        );
 
         let built = match strategy {
             ExportStrategy::PreservedInPlace => self.build_preserved_entries(
@@ -1880,7 +1882,6 @@ blockquote { margin: 1em 1.5em; font-style: italic; }\n"
 
 struct BudgetedArchive {
     archive: ZipArchive,
-    source_sha256: String,
     total_read: usize,
 }
 
@@ -1893,7 +1894,6 @@ impl BudgetedArchive {
             "EPUB archive exceeds safety size limit: {}",
             path.display()
         );
-        let source_sha256 = sha256_file(path)?;
         let archive = ZipArchive::open(path, MAX_TOTAL_EPUB_BYTES as u64)?;
         ensure!(
             archive.members.len() <= MAX_EPUB_ENTRIES,
@@ -1901,7 +1901,6 @@ impl BudgetedArchive {
         );
         Ok(Self {
             archive,
-            source_sha256,
             total_read: 0,
         })
     }
@@ -1948,10 +1947,28 @@ impl BudgetedArchive {
     }
 
     fn read(&mut self, path: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        self.consume(path, max_bytes, ZipArchive::read_member)
+    }
+
+    fn copy_asset(&mut self, path: &str, writer: &mut impl Write) -> Result<()> {
+        self.consume(path, MAX_ASSET_BYTES, |archive, member, limit| {
+            archive.copy_member(member, limit, writer)
+        })
+    }
+
+    fn consume<T>(
+        &mut self,
+        path: &str,
+        max_bytes: usize,
+        read: impl FnOnce(&mut ZipArchive, &ZipMember, usize) -> Result<T>,
+    ) -> Result<T> {
         let (member, limit) = self.member_with_limit(path, max_bytes, self.total_read)?;
-        match self.archive.read_member(&member, limit) {
+        match read(&mut self.archive, &member, limit) {
             Ok(data) => {
-                self.total_read = self.total_read.saturating_add(data.len());
+                // Both readers check the decoded size against the central directory.
+                self.total_read = self
+                    .total_read
+                    .saturating_add(member.uncompressed_size as usize);
                 ensure!(
                     self.total_read <= MAX_TOTAL_EPUB_BYTES,
                     "EPUB uncompressed content exceeds safety limit"
@@ -1971,6 +1988,11 @@ impl BudgetedArchive {
 enum ZipOutData {
     Generated(Vec<u8>),
     Source(String),
+}
+
+enum Payload<'a> {
+    Buffered(Cow<'a, [u8]>),
+    Copy(&'a str),
 }
 
 struct ZipOutEntry {
@@ -2039,11 +2061,28 @@ fn write_epub_zip<W: Write>(
             entry.name
         );
 
-        let data: Cow<'_, [u8]> = match &entry.data {
-            ZipOutData::Generated(bytes) => Cow::Borrowed(bytes),
-            ZipOutData::Source(path) => Cow::Owned(source.read(path, MAX_ASSET_BYTES)?),
+        let mut payload = match &entry.data {
+            ZipOutData::Generated(bytes) => Payload::Buffered(Cow::Borrowed(bytes)),
+            ZipOutData::Source(path) if !entry.compress => Payload::Copy(path),
+            ZipOutData::Source(path) => {
+                Payload::Buffered(Cow::Owned(source.read(path, MAX_ASSET_BYTES)?))
+            }
         };
-        total_bytes = total_bytes.saturating_add(data.len());
+        let (size, crc) = match &payload {
+            Payload::Buffered(bytes) => (bytes.len(), crc32fast::hash(bytes)),
+            Payload::Copy(path) => {
+                // The local record precedes the payload. Check these declarations
+                // against the decoded bytes as we copy to the staging file.
+                let (member, limit) =
+                    source.member_with_limit(path, MAX_ASSET_BYTES, source.total_read)?;
+                ensure!(
+                    member.uncompressed_size <= limit as u64,
+                    "Archive member exceeds size limit: {path}"
+                );
+                (member.uncompressed_size as usize, member.crc32)
+            }
+        };
+        total_bytes = total_bytes.saturating_add(size);
         ensure!(
             total_bytes <= MAX_TOTAL_EPUB_BYTES,
             "{} EPUB exceeds safety size budget ({MAX_TOTAL_EPUB_BYTES} bytes)",
@@ -2055,27 +2094,25 @@ fn write_epub_zip<W: Write>(
 
         let local_offset = u32::try_from(offset)
             .context("ZIP archive offset exceeds 32-bit standard ZIP limit")?;
-        let uncomp_len = u32::try_from(data.len())
-            .context("ZIP entry uncompressed size exceeds 32-bit limit")?;
-
-        let mut hasher = Hasher::new();
-        hasher.update(&data);
-        let crc = hasher.finalize();
-
-        let (method, payload): (u16, _) = if entry.compress && idx > 0 {
+        let uncomp_len =
+            u32::try_from(size).context("ZIP entry uncompressed size exceeds 32-bit limit")?;
+        let mut method = 0u16;
+        if entry.compress
+            && let Payload::Buffered(bytes) = &mut payload
+        {
             let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
-            enc.write_all(&data)?;
+            enc.write_all(bytes)?;
             let deflated = enc.finish()?;
-            if deflated.len() < data.len() {
-                (8, Cow::Owned(deflated))
-            } else {
-                (0, data)
+            if deflated.len() < size {
+                method = 8;
+                *bytes = Cow::Owned(deflated);
             }
-        } else {
-            (0, data)
+        }
+        let comp_len = match &payload {
+            Payload::Buffered(bytes) => u32::try_from(bytes.len())
+                .context("ZIP entry compressed size exceeds 32-bit limit")?,
+            Payload::Copy(_) => uncomp_len,
         };
-        let comp_len = u32::try_from(payload.len())
-            .context("ZIP entry compressed size exceeds 32-bit limit")?;
 
         let name_bytes = entry.name.as_bytes();
         let name_len = u16::try_from(name_bytes.len())
@@ -2099,9 +2136,12 @@ fn write_epub_zip<W: Write>(
 
         writer.write_all(&lfh)?;
         writer.write_all(name_bytes)?;
-        writer.write_all(&payload)?;
+        match payload {
+            Payload::Buffered(bytes) => writer.write_all(&bytes)?,
+            Payload::Copy(path) => source.copy_asset(path, writer)?,
+        }
         offset = offset
-            .checked_add(30 + name_bytes.len() as u64 + payload.len() as u64)
+            .checked_add(30 + name_bytes.len() as u64 + u64::from(comp_len))
             .context("ZIP size overflow")?;
 
         // Central directory header (46 bytes + name)
@@ -2178,7 +2218,7 @@ fn verify_exported_epub(
     // 2. Verify every ZIP entry decompresses with valid CRC-32 within total size budget.
     let mut archive = BudgetedArchive::open(temp_path)?;
     for name in archive.ordered_names() {
-        let _ = archive.read(&name, MAX_ASSET_BYTES)?;
+        archive.copy_asset(&name, &mut std::io::sink())?;
     }
 
     // 3. Re-open with `Document::open` to verify container, OPF, spine, NAV, NCX, and all XHTML.
@@ -2287,21 +2327,7 @@ fn verify_exported_epub(
         );
     }
 
-    Ok(archive.source_sha256)
-}
-
-fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 16 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(reopened.source_sha256)
 }
 
 fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
