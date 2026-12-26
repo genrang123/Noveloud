@@ -251,13 +251,13 @@ fn find_direct_vieneu_dir(models_dir: &Path) -> Option<PathBuf> {
     let entries = fs::read_dir(extended_fs_path(models_dir)).ok()?;
     let mut dirs: Vec<PathBuf> = entries
         .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_dir()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("VieNeu"))
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("VieNeu"))
         })
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
         .collect();
     dirs.sort();
     dirs.into_iter().next()
@@ -267,13 +267,13 @@ fn find_kokoro_dir(models_dir: &Path) -> Option<PathBuf> {
     let entries = fs::read_dir(extended_fs_path(models_dir)).ok()?;
     let mut dirs: Vec<PathBuf> = entries
         .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_dir()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.to_ascii_lowercase().starts_with("kokoro"))
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.to_ascii_lowercase().starts_with("kokoro"))
         })
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
         .collect();
     dirs.sort();
     dirs.into_iter().next()
@@ -1810,6 +1810,29 @@ mod tests {
             fs::write(dir.join("__init__.py"), b"").unwrap();
         }
         py
+    }
+
+    #[test]
+    fn direct_model_discovery_preserves_prefix_rules_and_path_order() {
+        let tmp = TempDir::new().unwrap();
+        let models = tmp.path();
+        for name in ["VieNeu-0", "KOKORO-0"] {
+            fs::write(models.join(name), b"").unwrap();
+        }
+        fs::create_dir(models.join("VIENEU-1")).unwrap();
+        fs::create_dir(models.join("models--org--Kokoro")).unwrap();
+        assert_eq!(find_direct_vieneu_dir(models), None);
+        assert_eq!(find_kokoro_dir(models), None);
+
+        for name in ["VieNeu-z", "VieNeu-a", "kokoro-a", "KoKoRo-z"] {
+            fs::create_dir(models.join(name)).unwrap();
+        }
+
+        assert_eq!(
+            find_direct_vieneu_dir(models),
+            Some(models.join("VieNeu-a"))
+        );
+        assert_eq!(find_kokoro_dir(models), Some(models.join("KoKoRo-z")));
     }
 
     #[test]
