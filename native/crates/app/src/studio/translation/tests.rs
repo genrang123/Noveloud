@@ -34,6 +34,7 @@ fn make_test_reader(root: &Path) -> Result<(Studio, Reader, mpsc::Receiver<Event
         selected: 0,
         chapter: 0,
         filtered: vec![],
+        chapter_search: Default::default(),
         edition: 0,
         timeline: None,
         spans: vec![],

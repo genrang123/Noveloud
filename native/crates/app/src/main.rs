@@ -2,6 +2,7 @@
 
 mod analysis;
 mod casting;
+mod chapter_search;
 #[path = "../../data_location.rs"]
 mod data_location;
 mod defaults;
@@ -157,6 +158,7 @@ struct Reader {
     books: Vec<Arc<Book>>,
     selected: usize,
     filtered: Vec<usize>,
+    chapter_search: chapter_search::ChapterSearch,
     chapter: usize,
     edition: usize,
     timeline: Option<Timeline>,
@@ -216,28 +218,7 @@ impl Reader {
         let Some(book) = self.books.get(self.selected) else {
             return;
         };
-        let query = search_key(filter);
-        self.filtered = book
-            .chapters
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                query.is_empty()
-                    || search_key(&c.title).contains(&query)
-                    || search_key(&c.volume_title).contains(&query)
-            })
-            .map(|(i, _)| i)
-            .collect();
-        ui.set_chapters(model(
-            self.filtered
-                .iter()
-                .map(|i| {
-                    let c = &book.chapters[*i];
-                    let first = book.chapters.partition_point(|row| row.volume < c.volume);
-                    format!("{:02}.{:02}   {}", c.volume, i - first + 1, c.title).into()
-                })
-                .collect(),
-        ));
+        ui.set_chapters(self.chapter_search.filter(book, filter, &mut self.filtered));
         ui.set_chapter_index(
             self.filtered
                 .iter()
@@ -659,7 +640,8 @@ impl Reader {
                 self.reset(ui);
                 self.shelf.clear(ui);
                 self.books.clear();
-                self.filtered.clear();
+                self.chapter_search = Default::default();
+                self.filtered = Vec::new();
                 ui.set_book_index(-1);
                 ui.set_books(Default::default());
                 ui.set_chapters(Default::default());
@@ -1206,6 +1188,7 @@ fn connect_events(
         selected: 0,
         chapter: 0,
         filtered: vec![],
+        chapter_search: Default::default(),
         edition: 0,
         timeline: None,
         spans: vec![],
