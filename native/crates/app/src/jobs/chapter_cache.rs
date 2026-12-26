@@ -1229,6 +1229,118 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn clip_hit_rechecks_after_cleanup_wins_the_writer_lock() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut clips = Clips::open(tmp.path())?;
+        clips.begin_run("live", "book")?;
+        let make = |p: &Path| write_tone_wav(p, 440.0, 4800);
+        let path = clips.render_for_run("live", &["same"], false, make)?;
+        clips.db.execute("DELETE FROM clip_refs", [])?;
+
+        // Hold the writer lock until the renderer tries to register the hit.
+        // The old renderer validated the WAV before waiting and returned a dead path.
+        let cleaner = Clips::open(tmp.path())?;
+        cleaner
+            .db
+            .execute_batch("BEGIN IMMEDIATE; DELETE FROM clips")?;
+        clips.db.busy_handler(Some(move |attempt| {
+            attempt == 0
+                && fs::remove_file(&path).is_ok()
+                && cleaner.db.execute_batch("COMMIT").is_ok()
+        }))?;
+        let hit = clips.render_for_run("live", &["same"], false, make)?;
+        reader_speech::validate_wav(&hit)?;
+        assert_eq!(
+            cleanup_ephemeral_clips(&clips.dir, &clips.db)?,
+            (0, fs::metadata(&hit)?.len())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn clip_publish_preserves_a_preview_promoted_during_synthesis() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        let preview = Clips::open(tmp.path())?;
+        preview.db.busy_timeout(std::time::Duration::ZERO)?;
+        clips.begin_run("live", "book")?;
+        let first =
+            clips.render_for_run("live", &["key"], false, |p| write_tone_wav(p, 440.0, 4800))?;
+        let second = clips.render_for_run("live", &["key"], true, |p| {
+            let hit = preview.render(&["key"], |_| anyhow::bail!("expected hit"))?;
+            assert_eq!(hit, first);
+            write_tone_wav(p, 550.0, 4800)
+        })?;
+        assert_ne!(first, second);
+        assert_eq!(clips.finish_run_and_cleanup("live", "book")?, 0);
+        assert!(first.is_file());
+        assert!(second.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn clip_publish_reuses_staged_audio_if_cleanup_removes_the_target() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        let cleaner = Clips::open(tmp.path())?;
+        cleaner.db.busy_timeout(std::time::Duration::ZERO)?;
+        clips.begin_run("old", "a")?;
+        clips.begin_run("live", "b")?;
+        let make = |p: &Path| write_tone_wav(p, 440.0, 4800);
+        let path = clips.render_for_run("old", &["first"], false, make)?;
+        let size = fs::metadata(&path)?.len();
+        let published = clips.render_for_run("live", &["second"], false, |p| {
+            make(p)?;
+            assert_eq!(cleaner.finish_run_and_cleanup("old", "a")?, size);
+            assert!(!path.exists());
+            Ok(())
+        })?;
+        assert_eq!(published, path);
+        reader_speech::validate_wav(&published)?;
+        assert_eq!(cleanup_ephemeral_clips(&clips.dir, &clips.db)?, (0, size));
+        Ok(())
+    }
+
+    #[test]
+    fn clip_replacement_preserves_the_old_wav_for_another_run() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        clips.begin_run("a", "first")?;
+        clips.begin_run("b", "second")?;
+        let old = clips.render_for_run("a", &["key"], false, |p| write_tone_wav(p, 440.0, 4800))?;
+        clips.render_for_run("b", &["key"], false, |_| anyhow::bail!("expected hit"))?;
+        let new = clips.render_for_run("a", &["key"], true, |p| write_tone_wav(p, 550.0, 4800))?;
+        assert_ne!(old, new);
+        reader_speech::validate_wav(&old)?;
+        reader_speech::validate_wav(&new)?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_clip_registration_keeps_previous_receipt_and_wav() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        clips.begin_run("live", "book")?;
+        let old =
+            clips.render_for_run("live", &["key"], false, |p| write_tone_wav(p, 440.0, 4800))?;
+        clips.db.execute_batch(
+            "CREATE TRIGGER fail_ref BEFORE INSERT ON clip_refs
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )?;
+        assert!(
+            clips
+                .render_for_run("live", &["key"], true, |p| write_tone_wav(p, 550.0, 4800))
+                .is_err()
+        );
+        clips.db.execute_batch("DROP TRIGGER fail_ref")?;
+        let hit =
+            clips.render_for_run("live", &["key"], false, |_| anyhow::bail!("expected hit"))?;
+        assert_eq!(hit, old);
+        assert!(old.is_file());
+        Ok(())
+    }
+
     fn seed_ephemeral(clips: &Clips, digest: &str) -> Result<PathBuf> {
         let path = clips.dir.join(format!("{digest}.wav"));
         fs::write(&path, b"wav")?;
