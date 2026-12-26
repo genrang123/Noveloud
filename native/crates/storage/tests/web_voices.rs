@@ -138,6 +138,54 @@ fn role_errors_follow_database_order_and_invalid_ids_never_fall_back_to_names() 
 }
 
 #[test]
+fn sparse_cast_checks_the_last_unassigned_character_for_name_and_label_conflicts() -> Result<()> {
+    let (ws, book, path) = migrated(
+        "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<100000)
+         INSERT INTO characters(id,name,public_id) SELECT i,'Name '||i,'c'||i FROM ids;
+         INSERT INTO settings VALUES ('native_cast_role:1','  First  '),('native_cast_role:2','Second');
+         INSERT INTO voices VALUES ('e','vi','Name 1','','A',1),('e','vi','character:2','','B',0),
+            ('e','en','Name 100000','','C',0),('other','vi','Name 2','','D',1);",
+    )?;
+    let cast = || book.web_voices(ws.path(), "vi", "e");
+    let expected = [
+        ("First".into(), "A".into(), true),
+        ("Second".into(), "B".into(), false),
+    ];
+    assert_eq!(cast()?, expected);
+    // A repeated source name is ambiguous for a legacy role, but not for an ID.
+    Connection::open(&path)?
+        .execute_batch("UPDATE characters SET name='Name 1' WHERE id=100000;")?;
+    assert_eq!(cast().unwrap_err().to_string(), "Ambiguous voice role");
+    Connection::open(&path)?
+        .execute_batch("UPDATE characters SET name='Name 2' WHERE id=100000;")?;
+    assert_eq!(cast()?, expected);
+    Connection::open(&path)?
+        .execute_batch("INSERT INTO settings VALUES ('native_cast_role:100000',' Second ');")?;
+    assert_eq!(cast().unwrap_err().to_string(), "Ambiguous voice role");
+    Ok(())
+}
+
+#[test]
+fn label_conflicts_take_precedence_only_after_their_role_is_reached() -> Result<()> {
+    let (ws, book, path) = migrated(
+        "INSERT INTO characters(id,name,public_id) VALUES (1,'Ana','a'),(2,' Ana ','b');
+         INSERT INTO voices VALUES ('e','vi','Ana','','V',1),('e','vi','Zed','','W',0);",
+    )?;
+    let error = || {
+        book.web_voices(ws.path(), "vi", "e")
+            .unwrap_err()
+            .to_string()
+    };
+    assert_eq!(error(), "Ambiguous voice role");
+    Connection::open(&path)?.execute_batch("UPDATE voices SET role='Absent' WHERE role='Zed';")?;
+    assert_eq!(error(), "Missing voice role");
+    Connection::open(&path)?
+        .execute_batch("DELETE FROM voices WHERE role='Absent'; UPDATE voices SET voice='';")?;
+    assert_eq!(error(), "Ambiguous voice role");
+    Ok(())
+}
+
+#[test]
 fn empty_and_system_casts_do_not_query_character_labels() -> Result<()> {
     let (ws, book, _) = migrated(
         "ALTER TABLE characters RENAME COLUMN name TO unused;
