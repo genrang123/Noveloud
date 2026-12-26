@@ -229,8 +229,11 @@ pub(super) fn job_key(
     format!("{:x}", hash.finalize())
 }
 
+#[derive(Default)]
 pub(super) struct VoiceCatalog {
     presets: Vec<UserPreset>,
+    scanned: AtomicU64,
+    by_id: OnceLock<HashMap<String, usize>>,
 }
 
 impl VoiceCatalog {
@@ -249,7 +252,38 @@ impl VoiceCatalog {
             .and_then(|p| PresetStore::new(p).ok())
             .and_then(|store| store.list_user_presets().ok())
             .unwrap_or_default();
-        Self { presets }
+        Self {
+            presets,
+            ..Self::default()
+        }
+    }
+
+    fn explicit_preset(&self, spec: &str) -> Option<&UserPreset> {
+        // Short jobs and voices near the front rarely repay copying every ID.
+        // Index larger catalogs after the equivalent of 64 full scans.
+        let small = self.presets.len() <= 8;
+        if small || self.scanned.load(Ordering::Relaxed) < 64 * self.presets.len() as u64 {
+            let mut presets = self.presets.iter();
+            let found = presets.find(|p| p.id == spec || p.variants.iter().any(|v| v.id == spec));
+            if !small {
+                let visited = self.presets.len() - presets.len();
+                self.scanned.fetch_add(visited as u64, Ordering::Relaxed);
+            }
+            return found;
+        }
+        let index = self.by_id.get_or_init(|| {
+            let ids = self.presets.iter().map(|p| 1 + p.variants.len()).sum();
+            let mut index = HashMap::with_capacity(ids);
+            for (i, preset) in self.presets.iter().enumerate() {
+                // An earlier variant wins even over a later base with the same ID.
+                index.entry(preset.id.clone()).or_insert(i);
+                for variant in &preset.variants {
+                    index.entry(variant.id.clone()).or_insert(i);
+                }
+            }
+            index
+        });
+        index.get(spec).map(|&i| &self.presets[i])
     }
 
     pub(super) fn fingerprint(
@@ -260,18 +294,18 @@ impl VoiceCatalog {
         row_emotion: &str,
         tag_emotion: Option<&str>,
     ) -> String {
-        if self.presets.is_empty() {
+        let Some(first) = self.presets.first() else {
             return String::new();
-        }
+        };
         let spec = voice_spec.trim();
         let preset = if spec.is_empty() {
             self.presets
                 .iter()
                 .find(|p| p.to_base_voice().supports_language(language))
+        } else if first.id == spec {
+            Some(first)
         } else {
-            self.presets
-                .iter()
-                .find(|p| p.id == spec || p.variants.iter().any(|v| v.id == spec))
+            self.explicit_preset(spec)
         };
         let Some(preset) = preset else {
             return String::new();
@@ -1073,6 +1107,93 @@ mod tests {
             },
         )?;
         Ok((stage, out, idx))
+    }
+
+    fn catalog_preset(id: &str, language: &str) -> UserPreset {
+        UserPreset {
+            id: id.into(),
+            label: id.into(),
+            language: language.into(),
+            supported_languages: vec![],
+            origin: reader_speech::PresetOrigin::User,
+            kind: reader_speech::PresetKind::Grouped,
+            folder_name: id.into(),
+            preview: PathBuf::new(),
+            revision: String::new(),
+            audio_revision: "r1".into(),
+            description: String::new(),
+            sample_text: String::new(),
+            samples: reader_speech::PresetSamplesSummary {
+                neutral: 1,
+                happy: false,
+                sad: false,
+                angry: false,
+            },
+            variants: vec![],
+        }
+    }
+
+    #[test]
+    fn voice_catalog_keeps_first_match_and_emotion_fallback_after_indexing() {
+        let mut earlier = catalog_preset("earlier", "vi");
+        for (id, emotion, language) in [
+            ("collision", "happy", "en"),
+            ("calm", "neutral", "vi"),
+            ("joy", "happy", "vi"),
+        ] {
+            let mut variant = earlier.to_base_voice();
+            variant.id = id.into();
+            variant.emotion = emotion.into();
+            variant.language = language.into();
+            earlier.variants.push(variant);
+        }
+        let mut later = catalog_preset("collision", "en");
+        later.audio_revision = "r2".into();
+        later.variants = earlier.variants.clone();
+        later.variants[0].id = earlier.id.clone();
+        let mut presets = vec![catalog_preset("first", "en"), earlier, later];
+        presets.extend((0..10).map(|i| catalog_preset(&format!("other-{i}"), "vi")));
+        let catalog = VoiceCatalog {
+            presets,
+            ..VoiceCatalog::default()
+        };
+        let check = || {
+            let fp =
+                |spec, lang, dialogue, tag| catalog.fingerprint(spec, lang, dialogue, "happy", tag);
+            assert_eq!(fp(" collision ", "vi", false, None), "earlier:r1");
+            assert_eq!(fp("joy", "vi", true, None), "earlier:r1|joy:happy:r1");
+            assert_eq!(
+                fp("earlier", "vi", true, Some("sad")),
+                "earlier:r1|calm:neutral:r1"
+            );
+            assert_eq!(
+                fp("calm", "en", false, Some("happy")),
+                "earlier:r1|collision:happy:r1"
+            );
+            assert_eq!(fp("collision", "ja", true, None), "earlier:r1");
+            assert_eq!(fp("  ", "vi", false, None), "earlier:r1");
+            assert_eq!(fp("", "ja", false, None), "");
+            assert_eq!(fp("unknown", "vi", false, None), "");
+        };
+        check();
+        assert!(catalog.by_id.get().is_none());
+        for _ in 0..100 {
+            assert!(catalog.explicit_preset("unknown").is_none());
+        }
+        assert!(catalog.by_id.get().is_some());
+        check();
+    }
+
+    #[test]
+    fn voice_catalog_skips_index_for_empty_short_and_first_voice_jobs() {
+        let mut catalog = VoiceCatalog::default();
+        assert_eq!(catalog.fingerprint("a", "vi", false, "", None), "");
+        catalog.presets = vec![catalog_preset("a", "vi"); 32];
+        for _ in 0..4096 {
+            assert_eq!(catalog.fingerprint("a", "vi", false, "", None), "a:r1");
+        }
+        assert_eq!(catalog.fingerprint("missing", "vi", false, "", None), "");
+        assert!(catalog.by_id.get().is_none());
     }
 
     #[test]
