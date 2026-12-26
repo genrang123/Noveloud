@@ -36,6 +36,13 @@ pub fn assign_role(current: &str, name: &str, voice: Option<&str>) -> Result<Str
     if existing.get(name).map(String::as_str) == voice {
         return Ok(current.to_owned());
     }
+    if !existing.contains_key(name)
+        && let Some(id) = voice
+    {
+        let mut result = current.to_owned();
+        append_role(&mut result, name, id)?;
+        return Ok(result);
+    }
     let mut result = String::new();
     for line in current.split_inclusive('\n') {
         if line
@@ -55,16 +62,20 @@ pub fn assign_role(current: &str, name: &str, voice: Option<&str>) -> Result<Str
             result.push_str(line);
         }
     }
-    if !existing.contains_key(name)
-        && let Some(id) = voice
-    {
-        if !result.is_empty() && !result.ends_with('\n') {
-            result.push('\n');
-        }
-        result.push_str(&format!("{name} = {id}"));
-    }
     ensure!(result.len() < 1024 * 1024, "Invalid cast size");
     Ok(result)
+}
+
+/// Append a validated assignment whose speaker is absent from the draft.
+pub(super) fn append_role(draft: &mut String, name: &str, id: &str) -> Result<()> {
+    if !draft.is_empty() && !draft.ends_with('\n') {
+        draft.push('\n');
+    }
+    draft.push_str(name);
+    draft.push_str(" = ");
+    draft.push_str(id);
+    ensure!(draft.len() < 1024 * 1024, "Invalid cast size");
+    Ok(())
 }
 
 #[test]
@@ -263,7 +274,8 @@ fn web_cast(root: &Path, book: &Book, edition: usize, engine: &str) -> Result<Op
         if name.is_empty() {
             cast.voice = id;
         } else {
-            cast.speakers = assign_role(&cast.speakers, &name, Some(&id))?;
+            // web_voices validates the assignments and rejects duplicate names.
+            append_role(&mut cast.speakers, &name, &id)?;
         }
     }
     Ok(Some(cast))
@@ -531,6 +543,50 @@ pub fn append_txt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn web_cast_keeps_database_order_locks_and_byte_limit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let copy = root.join("Migrations/000000000000000000000001");
+        let books = copy.join("Books");
+        let project = books.join("Test");
+        fs::create_dir_all(&project)?;
+        fs::write(
+            copy.join("migration.json"),
+            r#"{"schema":1,"library":"000000000000000000000001"}"#,
+        )?;
+        let path = project.join("project.db");
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch(include_str!("../../importer/src/project-v12.sql"))?;
+        db.execute_batch(
+            "INSERT INTO settings VALUES ('native_workspace','web-copy-v1'),('novel_id','test');
+             INSERT INTO characters(id,name,public_id) VALUES (1,'  Bình  ','a'),(2,'An','b');
+             INSERT INTO voices VALUES ('e','original','character:2','','two',0),
+                ('e','original','narrator','','reader',0),('e','original','character:1','','id=one',1);",
+        )?;
+        drop(db);
+        let book = reader_storage::library(&books)?.books.remove(0);
+        assert_eq!(web_cast(root, &book, 0, "missing")?, None);
+        let load = || web_cast(root, &book, 0, "e");
+        let cast = load()?.unwrap();
+        assert_eq!(cast.voice, "reader");
+        assert!(cast.locked);
+        assert_eq!(cast.speakers, "Bình = id=one\nAn = two");
+
+        let padding = "x".repeat(1024 * 1024 - cast.speakers.len() - 1);
+        let extend = |suffix: &str| {
+            rusqlite::Connection::open(&path)?.execute(
+                "UPDATE voices SET voice=voice||? WHERE role='character:2'",
+                [suffix],
+            )
+        };
+        extend(&padding)?;
+        assert_eq!(load()?.unwrap().speakers.len(), 1024 * 1024 - 1);
+        extend("x")?;
+        assert_eq!(load().unwrap_err().to_string(), "Invalid cast size");
+        Ok(())
+    }
+
     #[test]
     fn cast_is_scoped_and_unlock_does_not_replace_saved_roles() -> Result<()> {
         let temp = tempfile::tempdir()?;
