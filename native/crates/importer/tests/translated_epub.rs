@@ -6,6 +6,7 @@ use reader_importer::translated_epub::{
     MAX_XML_DEPTH, MergeBarrier, PreservationIssueKind, UnitKind, UnitTranslation,
 };
 use reader_importer::{BudgetedZipReader, CoverFormat, parse_epub, read_epub_metadata};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
 
@@ -267,6 +268,10 @@ fn export_copies_large_deflated_image_and_rebuild_uses_signature_over_manifest()
         request.mode = mode;
         let report = doc.export(&dest, &request).unwrap();
         assert_eq!(report.preserved_images, 3);
+        assert_eq!(
+            report.output_sha256,
+            format!("{:x}", Sha256::digest(fs::read(&dest).unwrap()))
+        );
         let mut zip = BudgetedZipReader::open(&dest, 4 * 1024 * 1024, image.len()).unwrap();
         assert!(zip.read(path, image.len()).unwrap() == image);
     }
@@ -274,26 +279,69 @@ fn export_copies_large_deflated_image_and_rebuild_uses_signature_over_manifest()
 
 #[test]
 fn corrupt_image_after_signature_fails_export_without_replacing_destination() {
+    let mut jpeg = minimal_jpeg();
+    jpeg.resize(128 * 1024, 0x42);
+    let mut bytes = rich_epub3_with_scene(&jpeg, false);
+    let marker = minimal_jpeg();
+    let pos = bytes
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .unwrap();
+    bytes[pos + jpeg.len() - 1] ^= 1;
+    assert_export_rejected(
+        &bytes,
+        None,
+        "CRC-32 mismatch in ZIP entry: OEBPS/Images/scene02.jpg",
+    );
+}
+
+#[test]
+fn rejects_changed_source_even_when_the_replacement_has_valid_crcs_and_same_length() {
+    let mut jpeg = minimal_jpeg();
+    jpeg[5] ^= 1;
+    let replacement = rich_epub3_with_scene(&jpeg, false);
+    let original = rich_epub3_fixture();
+    assert_eq!(original.len(), replacement.len());
+    assert_export_rejected(&original, Some(&replacement), "Source EPUB changed");
+}
+
+#[test]
+fn rejects_short_or_long_deflated_images_without_publishing_partial_output() {
+    let mut image = minimal_jpeg();
+    image.resize(128 * 1024, 0x42);
+    let mut bytes = rich_epub3_with_scene(&image, true);
+    let name = b"OEBPS/Images/scene02.jpg";
+    let header = bytes
+        .windows(46 + name.len())
+        .position(|w| w.starts_with(b"PK\x01\x02") && &w[46..] == name)
+        .unwrap();
+    for declared in [image.len() as u32 - 1, image.len() as u32 + 1] {
+        bytes[header + 24..header + 28].copy_from_slice(&declared.to_le_bytes());
+        assert_export_rejected(
+            &bytes,
+            None,
+            "Archive member size mismatch for OEBPS/Images/scene02.jpg",
+        );
+    }
+}
+
+fn assert_export_rejected(bytes: &[u8], replacement: Option<&[u8]>, expected: &str) {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source.epub");
     let dest = dir.path().join("existing.epub");
-    let mut bytes = rich_epub3_fixture();
-    let jpeg = minimal_jpeg();
-    let pos = bytes.windows(jpeg.len()).position(|w| w == jpeg).unwrap();
-    bytes[pos + jpeg.len() - 1] ^= 1;
     fs::write(&source, bytes).unwrap();
     fs::write(&dest, b"original").unwrap();
     let doc = Document::open(&source).unwrap();
+    if let Some(replacement) = replacement {
+        fs::write(&source, replacement).unwrap();
+    }
 
     for mode in [ExportMode::PreserveOnly, ExportMode::RebuildStandard] {
         let mut request = ExportRequest::new(vec![]);
         request.mode = mode;
         request.overwrite = true;
         let error = doc.export(&dest, &request).unwrap_err().to_string();
-        assert!(
-            error.contains("CRC-32 mismatch in ZIP entry: OEBPS/Images/scene02.jpg"),
-            "{error}"
-        );
+        assert!(error.contains(expected), "{error}");
         assert_eq!(fs::read(&dest).unwrap(), b"original");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
