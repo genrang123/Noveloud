@@ -680,68 +680,83 @@ pub(super) fn init_clips_schema(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+const CLIP_CLEANUP_BATCH_SIZE: usize = 64;
+
 /// Remove verified-completed ephemeral WAVs that are not shared (`ephemeral=0`)
 /// and not referenced by any unfinished run. Returns `(freed_bytes, protected_ephemeral_bytes)`.
 pub(super) fn cleanup_ephemeral_clips(dir: &Path, db: &Connection) -> Result<(u64, u64)> {
     db.execute("DELETE FROM clip_runs WHERE completed_at IS NOT NULL", [])?;
-    let mut shared_digests = HashSet::<String>::new();
-    {
-        let mut stmt = db.prepare("SELECT DISTINCT digest FROM clips WHERE ephemeral=0")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            shared_digests.insert(row.get(0)?);
-        }
-    }
-    let mut unfinished_digests = HashSet::<String>::new();
-    {
-        let mut stmt = db.prepare(
-            "SELECT DISTINCT rc.digest FROM clip_refs rc
-             JOIN clip_runs r ON r.run_id = rc.run_id
-             WHERE r.completed_at IS NULL",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            unfinished_digests.insert(row.get(0)?);
-        }
-    }
-    let mut ephemeral_digests = Vec::<String>::new();
-    {
-        let mut stmt = db.prepare("SELECT DISTINCT digest FROM clips WHERE ephemeral=1")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            ephemeral_digests.push(row.get(0)?);
-        }
-    }
+    // Take a finite snapshot of candidates only. Other runs may change their
+    // receipts or references between batches, so eligibility must be checked again.
+    let digests = db
+        .prepare("SELECT DISTINCT digest FROM clips WHERE ephemeral=1")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut freed = 0u64;
     let mut protected_bytes = 0u64;
-    for digest in ephemeral_digests {
-        if !is_sha256_hex(&digest) {
-            db.execute(
-                "DELETE FROM clips WHERE digest=? AND ephemeral=1",
-                [&digest],
-            )?;
+    // Amortize FULL sync without holding the writer lock for the entire cache.
+    let mut started = std::time::Instant::now();
+    for batch in digests.chunks(CLIP_CLEANUP_BATCH_SIZE) {
+        // Immediate reacquisition can starve a competing render past its 5 s
+        // busy timeout. On long sweeps leave the lock free for one SQLite
+        // retry interval (up to 100 ms) plus scheduling slack.
+        if started.elapsed() >= std::time::Duration::from_secs(2) {
+            std::thread::sleep(std::time::Duration::from_millis(125));
+            started = std::time::Instant::now();
+        }
+        let (removed, protected) = cleanup_clip_batch(dir, db, batch)?;
+        freed = freed.saturating_add(removed);
+        protected_bytes = protected_bytes.saturating_add(protected);
+    }
+    Ok((freed, protected_bytes))
+}
+
+fn cleanup_clip_batch(dir: &Path, db: &Connection, digests: &[String]) -> Result<(u64, u64)> {
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    let mut status = tx.prepare(
+        "SELECT EXISTS(SELECT 1 FROM clip_refs rc JOIN clip_runs r ON r.run_id=rc.run_id
+                       WHERE rc.digest=?1 AND r.completed_at IS NULL),
+                EXISTS(SELECT 1 FROM clips WHERE digest=?1 AND ephemeral=0)
+         FROM clips WHERE digest=?1 AND ephemeral=1 LIMIT 1",
+    )?;
+    let mut delete = tx.prepare("DELETE FROM clips WHERE digest=? AND ephemeral=1")?;
+    let mut freed = 0u64;
+    let mut protected_bytes = 0u64;
+    for digest in digests {
+        let Some((unfinished, shared)) = status
+            .query_row([digest], |row| {
+                Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?))
+            })
+            .optional()?
+        else {
+            continue;
+        };
+        if !is_sha256_hex(digest) {
+            delete.execute([digest])?;
             continue;
         }
         let path = dir.join(format!("{digest}.wav"));
-        if unfinished_digests.contains(&digest) {
+        if unfinished {
             if let Ok(len) = check_regular_file(&path) {
                 protected_bytes = protected_bytes.saturating_add(len);
             }
             continue;
         }
-        if shared_digests.contains(&digest) {
+        if shared {
             continue;
         }
+        // A rollback cannot restore WAVs. Keep receipts until removal succeeds
+        // so a later cleanup can safely reconcile missing files after interruption.
         if let Some(bytes) = remove_tracked_file(&path)? {
             freed = freed.saturating_add(bytes);
-            db.execute(
-                "DELETE FROM clips WHERE digest=? AND ephemeral=1",
-                [&digest],
-            )?;
+            delete.execute([digest])?;
         } else if let Ok(len) = check_regular_file(&path) {
             protected_bytes = protected_bytes.saturating_add(len);
         }
     }
+    drop(delete);
+    drop(status);
+    tx.commit()?;
     Ok((freed, protected_bytes))
 }
 
@@ -1211,6 +1226,237 @@ mod tests {
         bytes[last] ^= 0xFF;
         fs::write(&saved.path, bytes)?;
         assert!(cache.get("key-1", run.id(), &cancel)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn clip_hit_rechecks_after_cleanup_wins_the_writer_lock() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut clips = Clips::open(tmp.path())?;
+        clips.begin_run("live", "book")?;
+        let make = |p: &Path| write_tone_wav(p, 440.0, 4800);
+        let path = clips.render_for_run("live", &["same"], false, make)?;
+        clips.db.execute("DELETE FROM clip_refs", [])?;
+
+        // Hold the writer lock until the renderer tries to register the hit.
+        // The old renderer validated the WAV before waiting and returned a dead path.
+        let cleaner = Clips::open(tmp.path())?;
+        cleaner
+            .db
+            .execute_batch("BEGIN IMMEDIATE; DELETE FROM clips")?;
+        clips.db.busy_handler(Some(move |attempt| {
+            attempt == 0
+                && fs::remove_file(&path).is_ok()
+                && cleaner.db.execute_batch("COMMIT").is_ok()
+        }))?;
+        let hit = clips.render_for_run("live", &["same"], false, make)?;
+        reader_speech::validate_wav(&hit)?;
+        assert_eq!(
+            cleanup_ephemeral_clips(&clips.dir, &clips.db)?,
+            (0, fs::metadata(&hit)?.len())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn clip_publish_preserves_a_preview_promoted_during_synthesis() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        let preview = Clips::open(tmp.path())?;
+        preview.db.busy_timeout(std::time::Duration::ZERO)?;
+        clips.begin_run("live", "book")?;
+        let first =
+            clips.render_for_run("live", &["key"], false, |p| write_tone_wav(p, 440.0, 4800))?;
+        let second = clips.render_for_run("live", &["key"], true, |p| {
+            let hit = preview.render(&["key"], |_| anyhow::bail!("expected hit"))?;
+            assert_eq!(hit, first);
+            write_tone_wav(p, 550.0, 4800)
+        })?;
+        assert_ne!(first, second);
+        assert_eq!(clips.finish_run_and_cleanup("live", "book")?, 0);
+        assert!(first.is_file());
+        assert!(second.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn clip_publish_reuses_staged_audio_if_cleanup_removes_the_target() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        let cleaner = Clips::open(tmp.path())?;
+        cleaner.db.busy_timeout(std::time::Duration::ZERO)?;
+        clips.begin_run("old", "a")?;
+        clips.begin_run("live", "b")?;
+        let make = |p: &Path| write_tone_wav(p, 440.0, 4800);
+        let path = clips.render_for_run("old", &["first"], false, make)?;
+        let size = fs::metadata(&path)?.len();
+        let published = clips.render_for_run("live", &["second"], false, |p| {
+            make(p)?;
+            assert_eq!(cleaner.finish_run_and_cleanup("old", "a")?, size);
+            assert!(!path.exists());
+            Ok(())
+        })?;
+        assert_eq!(published, path);
+        reader_speech::validate_wav(&published)?;
+        assert_eq!(cleanup_ephemeral_clips(&clips.dir, &clips.db)?, (0, size));
+        Ok(())
+    }
+
+    #[test]
+    fn clip_replacement_preserves_the_old_wav_for_another_run() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        clips.begin_run("a", "first")?;
+        clips.begin_run("b", "second")?;
+        let old = clips.render_for_run("a", &["key"], false, |p| write_tone_wav(p, 440.0, 4800))?;
+        clips.render_for_run("b", &["key"], false, |_| anyhow::bail!("expected hit"))?;
+        let new = clips.render_for_run("a", &["key"], true, |p| write_tone_wav(p, 550.0, 4800))?;
+        assert_ne!(old, new);
+        reader_speech::validate_wav(&old)?;
+        reader_speech::validate_wav(&new)?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_clip_registration_keeps_previous_receipt_and_wav() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        clips.begin_run("live", "book")?;
+        let old =
+            clips.render_for_run("live", &["key"], false, |p| write_tone_wav(p, 440.0, 4800))?;
+        clips.db.execute_batch(
+            "CREATE TRIGGER fail_ref BEFORE INSERT ON clip_refs
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )?;
+        assert!(
+            clips
+                .render_for_run("live", &["key"], true, |p| write_tone_wav(p, 550.0, 4800))
+                .is_err()
+        );
+        clips.db.execute_batch("DROP TRIGGER fail_ref")?;
+        let hit =
+            clips.render_for_run("live", &["key"], false, |_| anyhow::bail!("expected hit"))?;
+        assert_eq!(hit, old);
+        assert!(old.is_file());
+        Ok(())
+    }
+
+    fn seed_ephemeral(clips: &Clips, digest: &str) -> Result<PathBuf> {
+        let path = clips.dir.join(format!("{digest}.wav"));
+        fs::write(&path, b"wav")?;
+        clips.db.execute(
+            "INSERT INTO clips(key,digest,ephemeral) VALUES(?1,?1,1)",
+            [digest],
+        )?;
+        Ok(path)
+    }
+
+    #[test]
+    fn clip_cleanup_rechecks_stale_candidates_after_another_writer_commits() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        let writer = Clips::open(tmp.path())?;
+        let candidates = ["a".repeat(64), "b".repeat(64), "c".repeat(64)];
+        let paths = candidates
+            .iter()
+            .map(|digest| seed_ephemeral(&clips, digest))
+            .collect::<Result<Vec<_>>>()?;
+
+        let tx = writer.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM clips WHERE key=?", [&candidates[0]])?;
+        tx.execute(
+            "INSERT INTO clips(key,digest,ephemeral) VALUES('preview',?,0)",
+            [&candidates[1]],
+        )?;
+        writer.begin_run("live", "book")?;
+        tx.execute(
+            "INSERT INTO clip_refs(run_id,clip_key,digest) VALUES('live','other',?)",
+            [&candidates[2]],
+        )?;
+        // A deferred transaction could unlink a WAV before noticing the writer.
+        clips.db.busy_timeout(std::time::Duration::ZERO)?;
+        assert!(cleanup_clip_batch(&clips.dir, &clips.db, &candidates).is_err());
+        assert!(paths.iter().all(|path| path.is_file()));
+        tx.commit()?;
+        assert_eq!(
+            cleanup_clip_batch(&clips.dir, &clips.db, &candidates)?,
+            (0, 3)
+        );
+        assert!(paths.iter().all(|path| path.is_file()));
+        Ok(())
+    }
+
+    #[test]
+    fn clip_cleanup_reconciles_unlinked_wavs_after_batch_rollback() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        let tx = clips.db.unchecked_transaction()?;
+        for i in 0..CLIP_CLEANUP_BATCH_SIZE + 3 {
+            seed_ephemeral(&clips, &format!("{i:064x}"))?;
+        }
+        // Abort the second delete in the last batch, after two files are gone.
+        tx.execute_batch(
+            "CREATE TRIGGER fail_cleanup BEFORE DELETE ON clips
+             WHEN (SELECT count(*) FROM clips)=2
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )?;
+        tx.commit()?;
+        assert!(cleanup_ephemeral_clips(&clips.dir, &clips.db).is_err());
+        drop(clips);
+
+        let clips = Clips::open(tmp.path())?;
+        let remaining = || {
+            clips
+                .db
+                .query_row("SELECT count(*) FROM clips", [], |r| r.get::<_, i64>(0))
+        };
+        assert_eq!(remaining()?, 3);
+        clips.db.execute_batch("DROP TRIGGER fail_cleanup")?;
+        assert_eq!(cleanup_ephemeral_clips(&clips.dir, &clips.db)?, (3, 0));
+        assert_eq!(remaining()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn clip_cleanup_keeps_unsafe_paths_and_counts_duplicate_wavs_once() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        let outside = tmp.path().join("outside.wav");
+        fs::write(&outside, b"keep")?;
+        let wav = seed_ephemeral(&clips, &"a".repeat(64))?;
+        let unsafe_path = seed_ephemeral(&clips, &"b".repeat(64))?;
+        fs::remove_file(&unsafe_path)?;
+        fs::create_dir(&unsafe_path)?;
+        clips.db.execute(
+            "INSERT INTO clips(key,digest,ephemeral) VALUES('duplicate',?,1),('bad','../outside',1)",
+            ["a".repeat(64)],
+        )?;
+        assert_eq!(cleanup_ephemeral_clips(&clips.dir, &clips.db)?, (3, 0));
+        assert!(!wav.exists());
+        assert!(unsafe_path.is_dir());
+        assert_eq!(fs::read(&outside)?, b"keep");
+        let keys = clips
+            .db
+            .prepare("SELECT key FROM clips")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(keys, ["b".repeat(64)]);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clip_cleanup_retries_locked_wavs() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        let path = seed_ephemeral(&clips, &"a".repeat(64))?;
+        let lock = File::options().read(true).share_mode(1).open(&path)?;
+        assert_eq!(cleanup_ephemeral_clips(&clips.dir, &clips.db)?, (0, 3));
+        assert!(path.is_file());
+        drop(lock);
+        assert_eq!(cleanup_ephemeral_clips(&clips.dir, &clips.db)?, (3, 0));
+        assert!(!path.exists());
         Ok(())
     }
 

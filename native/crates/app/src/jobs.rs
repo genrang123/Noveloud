@@ -316,87 +316,129 @@ impl Clips {
         make: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<PathBuf> {
         let key = format!("{:x}", Sha256::digest(serde_json::to_vec(spec)?));
-        let receipt: Option<(String, i64)> = self
-            .db
-            .query_row(
-                "SELECT digest, ephemeral FROM clips WHERE key=?",
-                [&key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if !force
-            && let Some((hash, ephemeral)) = &receipt
-            && chapter_cache::is_sha256_hex(hash)
-        {
-            let path = self.dir.join(format!("{hash}.wav"));
-            if chapter_cache::check_regular_file(&path).is_ok()
-                && digest(&path).is_ok_and(|d| d == *hash)
-                && reader_speech::validate_wav(&path).is_ok()
+        if !force {
+            // Cleanup takes the same writer lock. Look up and validate the current
+            // receipt under that lock, then protect the WAV before releasing it.
+            let tx = self.clip_transaction()?;
+            if let Some((hash, ephemeral)) = Self::receipt(&tx, &key)?
+                && chapter_cache::is_sha256_hex(&hash)
             {
-                if let Some(run_id) = run_id {
-                    self.db.execute(
-                        "INSERT OR REPLACE INTO clip_refs(run_id,clip_key,digest) VALUES (?,?,?)",
-                        params![run_id, &key, hash],
-                    )?;
-                } else if *ephemeral != 0 {
-                    self.db
-                        .execute("UPDATE clips SET ephemeral=0 WHERE key=?", [&key])?;
+                let path = self.dir.join(format!("{hash}.wav"));
+                if chapter_cache::check_regular_file(&path).is_ok()
+                    && digest(&path).is_ok_and(|d| d == hash)
+                    && reader_speech::validate_wav(&path).is_ok()
+                {
+                    if let Some(run_id) = run_id {
+                        Self::protect_clip(&tx, run_id, &key, &hash)?;
+                    } else if ephemeral != 0 {
+                        tx.execute("UPDATE clips SET ephemeral=0 WHERE key=?", [&key])?;
+                    }
+                    tx.commit()?;
+                    return Ok(path);
                 }
-                return Ok(path);
             }
         }
+
+        // Never hold the writer lock across synthesis. Keep the staged WAV
+        // until publication so cleanup cannot force another synthesis call.
         let stage = tempfile::tempdir_in(&self.dir)?;
         let tmp = stage.path().join("clip.wav");
         make(&tmp)?;
+        chapter_cache::check_regular_file(&tmp)?;
         reader_speech::validate_wav(&tmp)?;
         let hash = digest(&tmp)?;
         let path = self.dir.join(format!("{hash}.wav"));
-        if !digest(&path).is_ok_and(|d| d == hash)
-            && let Err(err) = fs::hard_link(&tmp, &path)
-            && (err.kind() != io::ErrorKind::AlreadyExists
-                || !digest(&path).is_ok_and(|d| d == hash))
-        {
-            let _ = chapter_cache::remove_tracked_file(&path);
-            fs::rename(&tmp, &path)?;
-        }
-        let ephemeral = match run_id {
-            None => 0i64,
-            Some(_) => match receipt {
-                Some((_, 0)) => 0,
-                _ => 1,
-            },
-        };
-        self.db.execute(
+        let tx = self.clip_transaction()?;
+        // A preview may have promoted the receipt while synthesis was running.
+        let receipt = Self::receipt(&tx, &key)?;
+        let ephemeral = run_id.is_some() && !matches!(receipt, Some((_, 0)));
+        tx.execute(
             "INSERT OR REPLACE INTO clips(key,digest,ephemeral) VALUES (?,?,?)",
             params![&key, &hash, ephemeral],
         )?;
         if let Some(run_id) = run_id {
-            self.db.execute(
-                "INSERT OR REPLACE INTO clip_refs(run_id,clip_key,digest) VALUES (?,?,?)",
-                params![run_id, &key, &hash],
-            )?;
+            Self::protect_clip(&tx, run_id, &key, &hash)?;
         }
+        if fs::hard_link(&tmp, &path).is_err() {
+            // Reuse identical content, or replace corrupt bytes directly from
+            // staging. Never unlink a live target before a fallible rename.
+            let replace = match fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    chapter_cache::check_regular_file(&path)?;
+                    digest(&path)? != hash
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+                Err(err) => return Err(err.into()),
+            };
+            if replace {
+                fs::rename(&tmp, &path)?;
+            }
+        }
+        tx.commit()?;
+
+        // Only retire the previous WAV after the replacement is durable. A
+        // rollback must never restore a receipt whose file we already removed.
         if let Some((old_hash, 1)) = receipt
             && old_hash != hash
             && chapter_cache::is_sha256_hex(&old_hash)
         {
-            let referenced: i64 = self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM clips WHERE digest=?)
-                     OR EXISTS(
-                         SELECT 1 FROM clip_refs rc
-                         JOIN clip_runs r ON r.run_id = rc.run_id
-                         WHERE r.completed_at IS NULL AND rc.digest = ?
-                     )",
-                params![&old_hash, &old_hash],
-                |r| r.get(0),
-            )?;
-            if referenced == 0 {
-                let _ =
-                    chapter_cache::remove_tracked_file(&self.dir.join(format!("{old_hash}.wav")));
-            }
+            self.remove_unused_clip(&old_hash);
         }
         Ok(path)
     }
+
+    fn clip_transaction(&self) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+        rusqlite::Transaction::new_unchecked(&self.db, rusqlite::TransactionBehavior::Immediate)
+    }
+
+    fn receipt(
+        db: &rusqlite::Transaction<'_>,
+        key: &str,
+    ) -> rusqlite::Result<Option<(String, i64)>> {
+        db.query_row(
+            "SELECT digest, ephemeral FROM clips WHERE key=?",
+            [key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+    }
+
+    fn protect_clip(
+        db: &rusqlite::Transaction<'_>,
+        run_id: &str,
+        key: &str,
+        hash: &str,
+    ) -> Result<()> {
+        let inserted = db.execute(
+            "INSERT OR REPLACE INTO clip_refs(run_id,clip_key,digest)
+             SELECT run_id,?2,?3 FROM clip_runs WHERE run_id=?1 AND completed_at IS NULL",
+            params![run_id, key, hash],
+        )?;
+        ensure!(inserted == 1, "Clip run is no longer active");
+        Ok(())
+    }
+
+    fn remove_unused_clip(&self, hash: &str) {
+        // Best effort after publication. If another writer wins, never unlink
+        // without rechecking references while holding the writer lock.
+        let Ok(tx) = self.clip_transaction() else {
+            return;
+        };
+        let referenced = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM clips WHERE digest=?1)
+                 OR EXISTS(
+                     SELECT 1 FROM clip_refs rc
+                     JOIN clip_runs r ON r.run_id = rc.run_id
+                     WHERE r.completed_at IS NULL AND rc.digest = ?1
+                 )",
+            [hash],
+            |r| r.get::<_, bool>(0),
+        );
+        if matches!(referenced, Ok(false)) {
+            let _ = chapter_cache::remove_tracked_file(&self.dir.join(format!("{hash}.wav")));
+        }
+    }
+
     fn finish_run_and_cleanup(&self, run_id: &str, job_key: &str) -> Result<u64> {
         let now = chapter_cache::now_unix();
         let mut to_complete = vec![run_id.to_owned()];
