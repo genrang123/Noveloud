@@ -34,6 +34,7 @@ fn harness_with_book() -> Result<(Studio, Reader, mpsc::Receiver<Event>, tempfil
         selected: 0,
         chapter: 0,
         filtered: vec![],
+        chapter_search: Default::default(),
         edition: 0,
         timeline: None,
         spans: vec![],
