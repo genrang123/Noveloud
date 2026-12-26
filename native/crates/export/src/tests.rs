@@ -184,6 +184,71 @@ fn write_tone_wav(path: &Path, frames: u32) {
 }
 
 #[test]
+fn worker_wav_matches_ffmpeg_and_only_bypasses_unfiltered_segment_decode() {
+    let tmp = sandbox();
+    let wav = tmp.path().join("segment.wav");
+    let pcm = tmp.path().join("segment.pcm");
+    let cancel = AtomicBool::new(false);
+    let missing = AudioTools {
+        ffmpeg: tmp.path().join("missing-ffmpeg"),
+        ..Default::default()
+    };
+    write_tone_wav(&wav, 48_001); // More than one copy buffer, with a partial last block.
+    decode(&missing, &wav, Some("wav"), &pcm, None, &cancel).unwrap();
+    let samples = fs::read(&pcm).unwrap();
+    assert_eq!(samples, &fs::read(&wav).unwrap()[44..]);
+
+    // An unspecified format is the full verification path, even for a canonical WAV.
+    assert!(decode(&missing, &wav, None, &pcm, None, &cancel).is_err());
+    let tools = AudioTools::default();
+    decode(&tools, &wav, None, &pcm, None, &cancel).unwrap();
+    assert_eq!(fs::read(&pcm).unwrap(), samples);
+    let tempo = atempo_filter(2.0).unwrap();
+    decode(&tools, &wav, Some("wav"), &pcm, tempo.as_deref(), &cancel).unwrap();
+    assert!(pcm::frame_count(&pcm).unwrap().abs_diff(24_000) < 1200);
+
+    // A valid extra chunk must go through FFmpeg, which skips it without losing frames.
+    let mut extra = fs::read(&wav).unwrap();
+    extra.splice(36..36, *b"JUNK\x02\0\0\0ab");
+    let size = (extra.len() as u32 - 8).to_le_bytes();
+    extra[4..8].copy_from_slice(&size);
+    fs::write(&wav, extra).unwrap();
+    assert!(decode(&missing, &wav, Some("wav"), &pcm, None, &cancel).is_err());
+    decode(&tools, &wav, Some("wav"), &pcm, None, &cancel).unwrap();
+    assert_eq!(fs::read(&pcm).unwrap(), samples);
+}
+
+#[test]
+fn worker_wav_requires_exact_header_and_complete_nonempty_frames() {
+    let tmp = sandbox();
+    let wav = tmp.path().join("segment.wav");
+    let output = tmp.path().join("segment.pcm");
+    let cancel = AtomicBool::new(false);
+    write_tone_wav(&wav, 2);
+    let valid = fs::read(&wav).unwrap();
+    let check_fallback = |bytes: &[u8]| {
+        fs::write(&wav, bytes).unwrap();
+        assert!(!pcm::try_copy_worker_wav(&wav, &output, &cancel).unwrap());
+        assert!(!output.exists());
+    };
+    for offset in 0..44 {
+        let mut changed = valid.clone();
+        changed[offset] ^= 1;
+        check_fallback(&changed);
+    }
+    check_fallback(&valid[..20]);
+    check_fallback(&valid[..46]);
+    check_fallback(&[&valid[..], &[0, 0]].concat());
+    for bytes in [0u32, 3, u32::MAX - 1] {
+        let mut changed = valid.clone();
+        changed[4..8].copy_from_slice(&bytes.wrapping_add(36).to_le_bytes());
+        changed[40..44].copy_from_slice(&bytes.to_le_bytes());
+        changed.truncate(44 + bytes.min(4) as usize);
+        check_fallback(&changed);
+    }
+}
+
+#[test]
 fn atempo_filter_decomposes_and_validates_speed() {
     assert_eq!(atempo_filter(1.0).unwrap(), None);
     assert_eq!(

@@ -442,6 +442,13 @@ fn decode(
     audio_filter: Option<&str>,
     cancel: &AtomicBool,
 ) -> Result<()> {
+    // Only input segments specify a format. Verification always decodes through FFmpeg.
+    if format == Some("wav")
+        && audio_filter.is_none()
+        && pcm::try_copy_worker_wav(source, output, cancel)?
+    {
+        return Ok(());
+    }
     let mut command = ffmpeg(tools);
     command.args(["-err_detect", "explode"]);
     if let Some(format) = format {
