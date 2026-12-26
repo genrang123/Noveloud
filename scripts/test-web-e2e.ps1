@@ -309,11 +309,13 @@ foreach ($jsFile in $jsFiles) {
     if (-not (Test-Path -LiteralPath $jsFile -PathType Leaf)) {
         Fail-Prereq "Expected JavaScript file missing: $jsFile"
     }
-    & $nodeCmd.Source --check $jsFile
-    if ($LASTEXITCODE -ne 0) {
-        Write-Error "[web-e2e] node --check failed for $jsFile"
-        exit $LASTEXITCODE
-    }
+}
+# Parse each file in its own scope, paying Node startup once for the entire batch.
+$syntaxChecker = Join-Path $PSScriptRoot "check-web-syntax.mjs"
+& $nodeCmd.Source --experimental-vm-modules $syntaxChecker @jsFiles
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "[web-e2e] JavaScript syntax check failed."
+    exit $LASTEXITCODE
 }
 
 # 6. Prepare isolated env + temp JUnit report and run pytest from RepoRoot
