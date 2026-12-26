@@ -1868,16 +1868,7 @@ fn chapter_checkpoints(
     unit_id: &str,
     input_hash: &str,
 ) -> Result<Vec<CheckpointRecord>> {
-    Ok(queue
-        .checkpoints(job_id)?
-        .into_iter()
-        .filter(|c| {
-            c.phase == PHASE_TRANSLATE
-                && c.chapter_id == chapter_id
-                && c.unit_id == unit_id
-                && c.input_hash == input_hash
-        })
-        .collect())
+    queue.checkpoints_for_key(job_id, PHASE_TRANSLATE, chapter_id, unit_id, input_hash)
 }
 
 fn queue_approved_retry(

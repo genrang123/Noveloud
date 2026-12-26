@@ -1630,6 +1630,24 @@ impl Queue {
             .collect()
     }
 
+    /// Return the exact step's history in ascending ID order, as in [`Self::checkpoints`].
+    /// Only matching rows are decoded and validated.
+    pub fn checkpoints_for_key(
+        &self,
+        job_id: i64,
+        phase: &str,
+        chapter_id: i64,
+        unit_id: &str,
+        input_hash: &str,
+    ) -> Result<Vec<CheckpointRecord>> {
+        let db = open_conn(&self.db_path)?;
+        let mut records =
+            fetch_checkpoints_for_key(&db, job_id, phase, chapter_id, unit_id, input_hash)?;
+        // The retry decision uses descending attempt order, which can differ from ID order.
+        records.sort_unstable_by_key(|record| record.id);
+        Ok(records)
+    }
+
     pub fn latest_checkpoint(&self, job_id: i64) -> Result<Option<CheckpointRecord>> {
         let db = open_conn(&self.db_path)?;
         let row = db
@@ -2315,6 +2333,74 @@ fn map_checkpoint_row(row: &Row<'_>) -> rusqlite::Result<Result<CheckpointRecord
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoints_for_key_matches_filtered_job_history_in_id_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let queue = Queue::open(dir.path())?;
+        let job = queue.enqueue(NewJob::new("translation", JobLane::Ai, "Book", "{}"))?;
+        let other = queue.enqueue(NewJob::new("translation", JobLane::Ai, "Other", "{}"))?;
+        let db = open_conn(queue.db_path())?;
+        db.execute(
+            "INSERT INTO queue_checkpoints(
+                job_id, job_generation, kind, phase, chapter_id, unit_id, input_hash,
+                attempt, state, created_at_ms, updated_at_ms
+             ) VALUES
+                (?1, 1, 'ai',    'translate', 7, 'unit', 'hash', 3, 'unsent_error', 1, 1),
+                (?2, 1, 'ai',    'translate', 7, 'unit', 'hash', 1, 'done', 1, 1),
+                (?1, 1, 'ai',    'other',     7, 'unit', 'hash', 1, 'done', 1, 1),
+                (?1, 1, 'ai',    'translate', 8, 'unit', 'hash', 1, 'done', 1, 1),
+                (?1, 1, 'ai',    'translate', 7, 'Unit', 'hash', 1, 'done', 1, 1),
+                (?1, 1, 'ai',    'translate', 7, 'unit', 'old',  1, 'done', 1, 1),
+                (?1, 1, 'local', 'translate', 7, 'unit', 'hash', 1, 'done', 1, 1),
+                (?1, 2, 'ai',    'translate', 7, 'unit', 'hash', 2, 'retry_approved', 1, 1)",
+            params![job.id, other.id],
+        )?;
+        let expected: Vec<_> = queue
+            .checkpoints(job.id)?
+            .into_iter()
+            .filter(|c| {
+                c.phase == "translate"
+                    && c.chapter_id == 7
+                    && c.unit_id == "unit"
+                    && c.input_hash == "hash"
+            })
+            .collect();
+        let history = queue.checkpoints_for_key(job.id, "translate", 7, "unit", "hash")?;
+        assert_eq!(history, expected);
+        assert_eq!(
+            history.last().unwrap().state,
+            CheckpointState::RetryApproved
+        );
+        assert!(
+            queue
+                .checkpoints_for_key(job.id, "translate", 7, "unit", "missing")?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoints_for_key_rejects_malformed_matching_history() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let queue = Queue::open(dir.path())?;
+        let job = queue.enqueue(NewJob::new("translation", JobLane::Ai, "Book", "{}"))?;
+        let db = open_conn(queue.db_path())?;
+        db.execute(
+            "INSERT INTO queue_checkpoints(
+                job_id, job_generation, kind, phase, chapter_id, unit_id, input_hash,
+                attempt, state, created_at_ms, updated_at_ms
+             ) VALUES
+                (?1, 1, 'ai', 'translate', 7, 'unit', 'hash', 4294967296, 'unsent_error', 1, 1),
+                (?1, 1, 'ai', 'translate', 7, 'unit', 'hash', 1, 'done', 1, 1)",
+            [job.id],
+        )?;
+        let error = queue
+            .checkpoints_for_key(job.id, "translate", 7, "unit", "hash")
+            .unwrap_err();
+        assert!(error.to_string().contains("Invalid checkpoint attempt"));
+        Ok(())
+    }
 
     #[test]
     fn enum_wire_tags_round_trip() -> Result<()> {
