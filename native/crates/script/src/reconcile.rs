@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::analysis::{ListenerKind, PovType, Segment, SegmentType, TempEntity};
 use crate::identities::{
-    CROWD, EXTRA_FEMALE, EXTRA_MALE, Gender, IdentityMap, NARRATOR, check_alias, is_group,
+    CROWD, EXTRA_FEMALE, EXTRA_MALE, Gender, IdentityMap, LabelOwners, NARRATOR, is_group,
     is_system, name_key, valid_alias,
 };
 use crate::unicode::{is_alpha, trim};
@@ -53,6 +53,16 @@ pub struct Reconciliation {
 }
 
 impl Mapping {
+    fn labels<'a>(&'a self, entity: &'a TempEntity) -> impl Iterator<Item = &'a str> {
+        std::iter::once(entity.description.as_str())
+            .chain(self.aliases.iter().map(String::as_str))
+            .chain(
+                self.canonical_name
+                    .as_deref()
+                    .filter(|_| self.action == Action::Promote),
+            )
+    }
+
     fn fallback(&mut self, id: &str, review: Option<&str>) {
         self.action = Action::Fallback;
         self.speaker_id = Some(id.into());
@@ -88,6 +98,15 @@ impl ReconcileContext<'_> {
     fn validate(&self, raw: &Value, wire: bool) -> Result<Reconciliation, ScriptError> {
         let mut result: Reconciliation =
             serde_json::from_value(raw.clone()).map_err(schema_error)?;
+        let mut owners = LabelOwners::new(
+            self.identities.roster(),
+            result
+                .mappings
+                .iter()
+                .skip(1)
+                .filter_map(|row| Some((row, self.temps.get(&row.temp_id)?)))
+                .flat_map(|(row, entity)| row.labels(entity)),
+        );
         let mut seen = BTreeSet::new();
         for (i, row) in result.mappings.iter_mut().enumerate() {
             let path = format!("/mappings/{i}");
@@ -135,7 +154,7 @@ impl ReconcileContext<'_> {
                 row.merge(&id);
                 saved_review = None;
             }
-            self.validate_mapping(row, entity, saved_review)
+            self.validate_mapping(row, entity, saved_review, &mut owners)
                 .map_err(|error| error.at(path))?;
         }
         if seen.len() != self.temps.len() {
@@ -152,6 +171,7 @@ impl ReconcileContext<'_> {
         row: &mut Mapping,
         entity: &TempEntity,
         saved_review: Option<String>,
+        owners: &mut LabelOwners<'_>,
     ) -> Result<(), ScriptError> {
         let mut quotes = Vec::new();
         for evidence in &row.evidence {
@@ -186,7 +206,14 @@ impl ReconcileContext<'_> {
         if is_group(&entity.description) || row.canonical_name.as_deref().is_some_and(is_group) {
             row.fallback(CROWD, None);
         } else {
-            self.choose_mapping(row, entity, &quotes, &evidence, saved_review.is_some())?;
+            self.choose_mapping(
+                row,
+                entity,
+                &quotes,
+                &evidence,
+                saved_review.is_some(),
+                owners,
+            )?;
         }
         if row.action == Action::Fallback && saved_review.is_some() {
             row.review = saved_review;
@@ -201,27 +228,13 @@ impl ReconcileContext<'_> {
         quotes: &[String],
         evidence: &str,
         saved_review: bool,
+        owners: &mut LabelOwners<'_>,
     ) -> Result<(), ScriptError> {
         let roster = self.identities.roster();
-        let mut labels = BTreeSet::from([name_key(&entity.description)]);
-        labels.extend(row.aliases.iter().map(|alias| name_key(alias)));
-        if row.action == Action::Promote
-            && let Some(name) = &row.canonical_name
-        {
-            labels.insert(name_key(name));
-        }
-        let mut owners = roster.values().filter(|character| {
-            character
-                .labels()
-                .any(|label| labels.contains(&name_key(label)))
-        });
-        let owner = owners.next();
-        if owners.next().is_some() {
-            return Err(ScriptError::new(
-                "alias",
-                "Labels point to multiple registered characters",
-            ));
-        }
+        let labels = row.labels(entity).map(name_key).collect();
+        let owner = owners.find(&labels, None).map_err(|()| {
+            ScriptError::new("alias", "Labels point to multiple registered characters")
+        })?;
         let mut check_merge = None;
         if let Some(owner) = owner.filter(|_| !saved_review) {
             let belongs = |label: &str| {
@@ -331,8 +344,13 @@ impl ReconcileContext<'_> {
             }
         }
         if matches!(row.action, Action::Merge | Action::Promote) {
-            for alias in std::iter::once(&entity.description).chain(&row.aliases) {
-                check_alias(roster, alias, row.speaker_id.as_deref())?;
+            // Ownership was checked together above. The aliases already passed
+            // valid_alias during evidence validation.
+            if !valid_alias(&entity.description) {
+                return Err(ScriptError::new(
+                    "alias",
+                    "Alias must identify one individual",
+                ));
             }
             if let Some(target) = check_merge {
                 let verified =

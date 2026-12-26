@@ -514,6 +514,10 @@ impl AnalysisContext<'_> {
                     .at(format!("/facts/{i}/claim")));
             }
         }
+        let mut owners = identities::LabelOwners::new(
+            self.identities.roster(),
+            result.aliases.iter().skip(1).map(|row| row.alias.as_str()),
+        );
         for (i, alias) in result.aliases.iter_mut().enumerate() {
             let path = format!("/aliases/{i}");
             anchor(self.chunk, &mut alias.sentence, &alias.quote)
@@ -525,17 +529,14 @@ impl AnalysisContext<'_> {
                 )
                 .at(path));
             }
-            if !self.identities.roster().contains_key(&alias.canonical_id) {
+            let Some(owner) = self.identities.roster().get(&alias.canonical_id) else {
                 return Err(
                     ScriptError::new("alias", "Alias requires a registered character").at(path),
                 );
-            }
-            identities::check_alias(
-                self.identities.roster(),
-                &alias.alias,
-                Some(&alias.canonical_id),
-            )
-            .map_err(|error| error.at(path))?;
+            };
+            owners
+                .check_alias(&alias.alias, owner)
+                .map_err(|error| error.at(path))?;
         }
         for (i, pause) in result.pauses.iter_mut().enumerate() {
             anchor(self.chunk, &mut pause.sentence, &pause.after_quote)
