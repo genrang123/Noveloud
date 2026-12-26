@@ -15,6 +15,7 @@ import wave
 
 import pytest
 
+from _omni_library import add_test_speaker
 from story_audiobook.pipeline import workflow
 from story_audiobook.pipeline.backend import Runner
 from story_audiobook.projects.importers import DraftChapter
@@ -650,7 +651,7 @@ def test_worker_prompt_avoids_whole_library_scans_notices_mutations_and_bounds_c
     ids: list[str] = []
     for idx in range(total_speakers):
         bundle: dict[str, Path | list[Path]] = {"neutral": [n1, n2], "happy": h1} if idx == 0 else {"neutral": n1}
-        ids.append(omni_presets.create_omni_preset(voice_dir, f"Speaker {idx:03d}", bundle, language="vi"))
+        ids.append(add_test_speaker(voice_dir, f"Speaker {idx:03d}", bundle))
 
     fake_model = _RecordingOmniModel()
     _install_fake_omni_worker(monkeypatch, fake_model)
