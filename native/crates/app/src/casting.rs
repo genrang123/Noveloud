@@ -460,6 +460,8 @@ fn reuse_matches_full_role_scoring() {
     let mut cast = Cast {
         project: PathBuf::new(),
         recipe: Recipe {
+            series: None,
+            chapters: None,
             folder: PathBuf::new(),
             language: String::new(),
             voice: String::new(),
@@ -483,6 +485,20 @@ fn reuse_matches_full_role_scoring() {
         roles: Vec::new(),
         edition: String::new(),
     };
+    cast.roles.push(Choice {
+        name: String::new(),
+        description: String::new(),
+        voice: None,
+        lead: false,
+        locked: true,
+        near: false,
+    });
+    assert_eq!(
+        cast.reuse().unwrap_err().to_string(),
+        "Giọng đã khóa không khả dụng"
+    );
+    assert!(cast.roles[0].voice.is_none());
+
     let mut check = |voices: &[Option<usize>], lead: Option<usize>| {
         cast.roles = voices
             .iter()
@@ -492,7 +508,7 @@ fn reuse_matches_full_role_scoring() {
                 description: String::new(),
                 voice,
                 lead: Some(i) == lead,
-                locked: i % 2 == 0,
+                locked: voice.is_some() && i % 2 == 0,
                 near: i % 3 == 0,
             })
             .collect();
