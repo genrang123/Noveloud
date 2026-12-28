@@ -7,8 +7,8 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use reader_speech::{
     CANONICAL_SUPPORTED_LANGUAGES, CreateUserPresetRequest, PresetLockCheck, PresetLockStatus,
-    PresetMutationOp, PresetStore, UpdateUserPresetRequest, UserPreset, VoiceEmotion,
-    validate_preset_name,
+    PresetMutationOp, PresetSamplesSummary, PresetStore, UpdateUserPresetRequest, UserPreset,
+    Voice, VoiceEmotion, validate_preset_name,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -158,6 +158,14 @@ impl LocalVoiceMeta {
 #[derive(Debug, Clone)]
 pub struct ProfileRecord {
     pub preset: UserPreset,
+    pub traits: Traits,
+    pub meta: LocalVoiceMeta,
+}
+
+/// Display-only profile. Open the full record with `get_profile` before editing.
+pub struct ProfileSummary {
+    pub voice: Voice,
+    pub samples: PresetSamplesSummary,
     pub traits: Traits,
     pub meta: LocalVoiceMeta,
 }
@@ -779,23 +787,54 @@ fn remove_local_meta_if_present_locked(root: &Path, voice_id: &str) -> Result<()
     Ok(())
 }
 
+fn profile_metadata(
+    id: &str,
+    description: &str,
+    catalog: &BTreeMap<String, Traits>,
+    meta_catalog: &BTreeMap<String, LocalVoiceMeta>,
+) -> (Traits, LocalVoiceMeta) {
+    let traits = catalog
+        .get(id)
+        .cloned()
+        .unwrap_or_else(|| infer_traits_from_description(description));
+    let meta = meta_catalog
+        .get(id)
+        .cloned()
+        .unwrap_or_else(|| LocalVoiceMeta {
+            age: infer_age(&traits, description),
+            ..Default::default()
+        });
+    (traits, meta)
+}
+
+/// Scan the voice library under a shared lease without computing edit revisions.
+pub fn list_profile_summaries(root: &Path) -> Result<Vec<ProfileSummary>> {
+    let _lease = lease(root, false)?;
+    let store = PresetStore::new(root.join("voices"))?;
+    let summaries = store.list_user_preset_summaries()?;
+    let catalog = read_traits_checked(root)?;
+    let meta_catalog = local_meta_catalog(root)?;
+    Ok(summaries
+        .into_iter()
+        .map(|(voice, samples)| {
+            let (traits, meta) =
+                profile_metadata(&voice.id, &voice.description, &catalog, &meta_catalog);
+            ProfileSummary {
+                voice,
+                samples,
+                traits,
+                meta,
+            }
+        })
+        .collect())
+}
+
 fn build_record(
     preset: UserPreset,
     catalog: &BTreeMap<String, Traits>,
     meta_catalog: &BTreeMap<String, LocalVoiceMeta>,
 ) -> ProfileRecord {
-    let traits = catalog
-        .get(&preset.id)
-        .cloned()
-        .unwrap_or_else(|| infer_traits_from_description(&preset.description));
-    let meta = meta_catalog
-        .get(&preset.id)
-        .cloned()
-        .unwrap_or_else(|| LocalVoiceMeta {
-            age: infer_age(&traits, &preset.description),
-            favorite: false,
-            ai_enabled: true,
-        });
+    let (traits, meta) = profile_metadata(&preset.id, &preset.description, catalog, meta_catalog);
     ProfileRecord {
         preset,
         traits,
@@ -1304,6 +1343,57 @@ mod tests {
         let plain = infer_traits_from_description("Female voice named Mai");
         assert!(plain.gender.is_empty());
         assert!(plain.tone.is_empty());
+    }
+
+    #[test]
+    fn profile_summaries_refresh_metadata_and_leave_edit_revisions_to_full_reads() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let folder = root.join("voices/Mai");
+        fs::create_dir_all(&folder)?;
+        let sample = folder.join("neutral.wav");
+        write_test_wav(&sample, 220.);
+        fs::write(
+            folder.join("voice.json"),
+            r#"{"format":"grouped","version":1,"id":"mai","label":"Mai","language":"vi",
+                "description":"Labels: gender=female; age=young; style=warm."}"#,
+        )?;
+        let check_summary = || -> Result<ProfileRecord> {
+            let full = get_profile(root, "mai")?;
+            let rows = list_profile_summaries(root)?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].voice, full.preset.to_base_voice());
+            assert_eq!(rows[0].samples, full.preset.samples);
+            assert_eq!(rows[0].traits, full.traits);
+            assert_eq!(rows[0].meta, full.meta);
+            Ok(full)
+        };
+        let original = check_summary()?;
+        assert_eq!(original.meta.age, "young");
+        assert_eq!(original.traits.gender, "female");
+        fs::write(
+            root.join("voice-traits.json"),
+            r#"{"mai":{"gender":"neutral","tone":"Deep"}}"#,
+        )?;
+        fs::write(
+            root.join(LOCAL_VOICE_META_FILE),
+            r#"{"mai":{"age":"","favorite":true,"ai_enabled":false}}"#,
+        )?;
+        write_test_wav(&sample, 440.);
+        let changed = check_summary()?;
+        assert_eq!(changed.traits.gender, "neutral");
+        assert_eq!(changed.traits.tone, "Deep");
+        assert!(changed.meta.favorite && !changed.meta.ai_enabled);
+        assert_eq!(changed.meta.age, "");
+        assert_ne!(original.preset.revision, changed.preset.revision);
+        assert_eq!(
+            list_profiles(root)?[0].preset.revision,
+            changed.preset.revision
+        );
+        assert!(archive(root, "mai", &original.preset.revision, "").is_err());
+        let _writer = lease(root, true)?;
+        assert!(list_profile_summaries(root).is_err());
+        Ok(())
     }
 
     #[test]

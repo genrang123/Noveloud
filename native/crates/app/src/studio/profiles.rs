@@ -1,6 +1,6 @@
 use super::*;
-use crate::voices::{self, ProfileDraft, ProfileRecord, TONE_TAGS};
-use reader_speech::VoiceEmotion;
+use crate::voices::{self, ProfileDraft, ProfileRecord, ProfileSummary, TONE_TAGS};
+use reader_speech::{Voice, VoiceEmotion};
 use slint::{ComponentHandle, Model};
 
 const DEFAULT_PREVIEW_VI: &str =
@@ -20,19 +20,14 @@ fn lang_index(code: &str) -> i32 {
         .unwrap_or(0) as i32
 }
 
-fn primary_lang_code(record: &ProfileRecord) -> &str {
-    record
-        .preset
-        .supported_languages
-        .first()
-        .map(String::as_str)
-        .unwrap_or(record.preset.language.as_str())
+fn primary_lang_code<'a>(language: &'a str, supported: &'a [String]) -> &'a str {
+    supported.first().map(String::as_str).unwrap_or(language)
 }
 
-fn format_languages(record: &ProfileRecord) -> String {
-    let primary = primary_lang_code(record);
+fn format_languages(voice: &Voice) -> String {
+    let primary = primary_lang_code(&voice.language, &voice.supported_languages);
     let base = language_name(primary);
-    let extra = record.preset.supported_languages.len().saturating_sub(1);
+    let extra = voice.supported_languages.len().saturating_sub(1);
     if extra > 0 {
         format!("{base} +{extra}")
     } else {
@@ -40,16 +35,16 @@ fn format_languages(record: &ProfileRecord) -> String {
     }
 }
 
-fn record_to_item(record: &ProfileRecord, vi: bool) -> VoiceProfileItem {
-    let s = record.preset.samples;
+fn record_to_item(record: &ProfileSummary, vi: bool) -> VoiceProfileItem {
+    let s = record.samples;
     let emotions = 1 + i32::from(s.happy) + i32::from(s.sad) + i32::from(s.angry);
     VoiceProfileItem {
-        id: record.preset.id.as_str().into(),
-        name: record.preset.label.as_str().into(),
+        id: record.voice.id.as_str().into(),
+        name: record.voice.label.as_str().into(),
         gender: voices::gender_label(&record.traits.gender, vi).into(),
         age: voices::age_label(&record.meta.age, vi).into(),
         tone: voices::tone_summary(&record.traits.tone, vi).into(),
-        language: format_languages(record).into(),
+        language: format_languages(&record.voice).into(),
         emotions,
         has_happy: s.happy,
         has_sad: s.sad,
@@ -103,7 +98,7 @@ fn set_status(ui: &Studio, msg: impl Into<SharedString>, error: bool) {
 }
 
 fn refresh_list(ui: &Studio, root: &Path) -> Result<()> {
-    let mut all = voices::list_profiles(root)?;
+    let mut all = voices::list_profile_summaries(root)?;
     all.sort_by_key(|record| !record.meta.favorite);
     let total = all.len() as i32;
     let vi = is_vi(ui);
@@ -117,7 +112,7 @@ fn refresh_list(ui: &Studio, root: &Path) -> Result<()> {
     let mut labels = Vec::new();
     for record in &all {
         if let Some(code) = lang_filter
-            && !record.preset.to_base_voice().supports_language(code)
+            && !record.voice.supports_language(code)
         {
             continue;
         }
@@ -147,7 +142,7 @@ fn refresh_list(ui: &Studio, root: &Path) -> Result<()> {
 
 fn load_into_editor(ui: &Studio, record: &ProfileRecord) {
     let (tone_flags, tone_note) = voices::parse_tone(&record.traits.tone);
-    let primary = primary_lang_code(record);
+    let primary = primary_lang_code(&record.preset.language, &record.preset.supported_languages);
     let primary_idx = lang_index(primary);
     let mut lang_flags = vec![false; LANGUAGES.len()];
     for tag in &record.preset.supported_languages {
@@ -562,7 +557,9 @@ impl Reader {
                 let emotion = VoiceEmotion::ALL[emo_idx];
                 let record = voices::get_profile(&root, item.id.as_str())?;
                 let (voice_id, fallback) = voices::emotion_voice_id(&record.preset, emotion);
-                let language = primary_lang_code(&record).to_owned();
+                let language =
+                    primary_lang_code(&record.preset.language, &record.preset.supported_languages)
+                        .to_owned();
                 let text = ui.get_profile_preview_text().to_string();
                 ensure!(
                     !text.trim().is_empty(),
@@ -613,4 +610,61 @@ impl Reader {
         }
         Ok(true)
     }
+}
+
+#[test]
+fn profile_search_keeps_favorites_localized_traits_and_secondary_languages() -> Result<()> {
+    use std::fs;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = Studio::new()?;
+    ui.set_en(false);
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let manual = root.join("voices/An");
+    let grouped = root.join("voices/Mai");
+    fs::create_dir_all(&manual)?;
+    fs::create_dir_all(&grouped)?;
+    fs::write(manual.join("neutral.wav"), b"sample")?;
+    fs::write(grouped.join("neutral.wav"), b"sample")?;
+    fs::write(grouped.join("sad.wav"), b"sample")?;
+    fs::write(
+        grouped.join("voice.json"),
+        r#"{"format":"grouped","version":1,"id":"mai","label":"Mai","language":"vi",
+            "supported_languages":["vi","en-US"],"description":"Labels: gender=female; style=warm."}"#,
+    )?;
+    fs::write(
+        root.join(voices::LOCAL_VOICE_META_FILE),
+        r#"{"mai":{"favorite":true,"age":"adult"}}"#,
+    )?;
+    refresh_list(&ui, root)?;
+    let rows = ui.get_profile_items();
+    assert_eq!(rows.row_count(), 2);
+    assert_eq!(rows.row_data(0).unwrap().id, "mai");
+    assert_eq!(rows.row_data(1).unwrap().name, "An");
+
+    ui.set_profile_preview_voice(1);
+    ui.set_profile_filter_lang(lang_index("en") + 1);
+    ui.set_profile_query("  ẤM  ".into());
+    refresh_list(&ui, root)?;
+    assert_eq!(ui.get_profile_total_count(), 2);
+    assert_eq!(ui.get_profile_preview_voice(), 0);
+    assert_eq!(ui.get_profile_items().row_count(), 1);
+    let item = ui.get_profile_items().row_data(0).unwrap();
+    assert_eq!(item.gender, "Nữ");
+    assert_eq!(item.age, "Trưởng thành");
+    assert_eq!(item.language, "Tiếng Việt +1");
+    assert_eq!(item.emotions, 2);
+    assert!(item.favorite && item.has_sad && !item.has_happy && !item.has_angry);
+    assert_eq!(
+        ui.get_profile_voice_labels().row_data(0).unwrap(),
+        "Mai   ·   Tiếng Việt +1"
+    );
+    fs::remove_file(grouped.join("sad.wav"))?;
+    refresh_list(&ui, root)?;
+    assert!(!ui.get_profile_items().row_data(0).unwrap().has_sad);
+    ui.set_profile_query("An".into());
+    refresh_list(&ui, root)?;
+    assert_eq!(ui.get_profile_items().row_count(), 0);
+    Ok(())
 }
