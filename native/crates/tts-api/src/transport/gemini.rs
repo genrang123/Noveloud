@@ -100,7 +100,6 @@ fn fetch_models(
         let value = read_json(
             resp,
             MAX_JSON_BYTES,
-            cancel,
             Failure::Unsupported,
             Failure::Uncertain,
         )?;
@@ -302,7 +301,7 @@ fn discover_voices_with_session(
             return Err(classify_http_error(status, retry, &snippet, default_404));
         }
 
-        let bytes = read_body(resp, MAX_DISCOVERY_JSON_BYTES, Failure::Uncertain, cancel)?;
+        let bytes = read_body(resp, MAX_DISCOVERY_JSON_BYTES, Failure::Uncertain)?;
         let value: Value = serde_json::from_slice(&bytes).map_err(|_| Failure::Uncertain)?;
         if !value.is_object() {
             return Err(Failure::Uncertain);
@@ -592,7 +591,6 @@ pub(super) fn synthesize(
     let value = read_json(
         resp,
         MAX_ENVELOPE_BYTES,
-        Some(cancel),
         Failure::MissingModel,
         Failure::InvalidAudio,
     )?;

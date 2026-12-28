@@ -4043,6 +4043,7 @@ version = "0.1.0-alpha.47"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "bytes",
  "csv",
  "reader-history",
  "reqwest",
@@ -4051,6 +4052,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "tokio",
  "tungstenite",
  "url",
  "zeroize",

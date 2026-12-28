@@ -8,7 +8,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone)]
@@ -82,12 +82,11 @@ impl Drop for MockServer {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
         let _ = TcpStream::connect(self.addr);
-        if let Some(handle) = self.handle.take() {
-            if let Err(panic) = handle.join()
-                && !thread::panicking()
-            {
-                std::panic::resume_unwind(panic);
-            }
+        if let Some(handle) = self.handle.take()
+            && let Err(panic) = handle.join()
+            && !thread::panicking()
+        {
+            std::panic::resume_unwind(panic);
         }
     }
 }
@@ -127,6 +126,32 @@ fn read_http_request(socket: &mut TcpStream) -> Option<RecordedRequest> {
         headers,
         body,
     })
+}
+
+/// Withhold the rest of the response until the cancelled client closes its socket.
+pub(crate) fn cancel_and_expect_disconnect(socket: &mut TcpStream, cancel: &AtomicBool) -> Instant {
+    // Let the client enter its wait for headers or the next body chunk.
+    thread::sleep(Duration::from_millis(50));
+    let start = Instant::now();
+    cancel.store(true, Ordering::Release);
+    expect_disconnect(socket);
+    assert!(start.elapsed() < Duration::from_millis(500));
+    start
+}
+
+pub(crate) fn expect_disconnect(socket: &mut TcpStream) {
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    match socket.read(&mut [0]) {
+        Ok(0) => {}
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ) => {}
+        other => panic!("expected disconnect, got {other:?}"),
+    }
 }
 
 pub(crate) fn http_reply(

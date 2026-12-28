@@ -1,22 +1,20 @@
-//! Shared endpoint validation, credential-safe blocking HTTP client,
-//! streaming byte reader, and error taxonomy helpers.
+//! Shared endpoint validation, credential-safe HTTP, streaming byte reader,
+//! and error taxonomy helpers.
+
+mod client;
+pub(crate) use client::{HttpClient, Response};
 
 use crate::{Access, Audio, Failure, Provider};
-use reqwest::{
-    blocking::{Client, Response},
-    header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue},
-};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde_json::Value;
 use std::{
     collections::HashSet,
     io::{ErrorKind, Read},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use url::{Host, Url};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const SYNTH_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -40,7 +38,7 @@ pub(crate) struct Session {
     base: Url,
     provider: Provider,
     model: String,
-    client: Client,
+    client: HttpClient,
     auth: Option<(&'static str, HeaderValue)>,
 }
 
@@ -52,19 +50,7 @@ impl Session {
     ) -> Result<Self, Failure> {
         let base = validate_base(access.provider, access.base)?;
         let auth = build_auth(access.key, auth_kind)?;
-        let mut builder = Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .no_proxy()
-            .connect_timeout(timeout.min(CONNECT_TIMEOUT))
-            .timeout(timeout);
-        if base.scheme() == "http" && base.host_str() == Some("localhost") {
-            builder = builder.resolve(
-                "localhost",
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            );
-        }
-        let client = builder.build().map_err(|_| Failure::Unsupported)?;
+        let client = HttpClient::new(&base, timeout)?;
         Ok(Self {
             base,
             client,
@@ -90,35 +76,33 @@ impl Session {
         Ok(url)
     }
 
-    pub(crate) fn get(
-        &self,
+    pub(crate) fn get<'a>(
+        &'a self,
         url: Url,
         accept: &str,
-        cancel: Option<&AtomicBool>,
-    ) -> Result<Response, Failure> {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err(Failure::Cancelled);
-        }
-        let mut req = self.client.get(url).header(ACCEPT, accept);
+        cancel: Option<&'a AtomicBool>,
+    ) -> Result<Response<'a>, Failure> {
+        let mut req = self.client.inner.get(url).header(ACCEPT, accept);
         if let Some((name, value)) = &self.auth {
             req = req.header(*name, value);
         }
-        req.send().map_err(|e| map_send_error(&e, cancel))
+        self.client.send(req, cancel)
     }
 
-    pub(crate) fn post_json(
-        &self,
+    pub(crate) fn post_json<'a>(
+        &'a self,
         url: Url,
         accept: &str,
         body: &Value,
-        cancel: Option<&AtomicBool>,
-    ) -> Result<Response, Failure> {
+        cancel: Option<&'a AtomicBool>,
+    ) -> Result<Response<'a>, Failure> {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             return Err(Failure::Cancelled);
         }
         let payload = serde_json::to_vec(body).map_err(|_| Failure::Unsupported)?;
         let mut req = self
             .client
+            .inner
             .post(url)
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, accept)
@@ -126,7 +110,7 @@ impl Session {
         if let Some((name, value)) = &self.auth {
             req = req.header(*name, value);
         }
-        let response = req.send().map_err(|e| map_send_error(&e, cancel))?;
+        let response = self.client.send(req, cancel)?;
         if cancel.is_some() && (response.status().is_success() || response.status().as_u16() == 429)
         {
             crate::limits::observe_response(
@@ -259,24 +243,12 @@ fn is_loopback(host: Option<Host<&str>>) -> bool {
     }
 }
 
-fn map_send_error(e: &reqwest::Error, cancel: Option<&AtomicBool>) -> Failure {
-    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-        return Failure::Cancelled;
-    }
-    if e.is_connect() {
-        Failure::Unsent
-    } else {
-        Failure::Uncertain
-    }
-}
-
 pub(crate) fn read_body(
-    mut resp: Response,
+    mut resp: Response<'_>,
     max_bytes: usize,
     oversize: Failure,
-    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, Failure> {
-    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+    if resp.cancelled() {
         return Err(Failure::Cancelled);
     }
     let declared = resp.content_length();
@@ -290,29 +262,18 @@ pub(crate) fn read_body(
     let mut out = Vec::with_capacity(cap);
     let mut buf = [0u8; 16 * 1024];
     loop {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        let read = resp.read(&mut buf);
+        if resp.cancelled() {
             return Err(Failure::Cancelled);
         }
-        match resp.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if out.len().saturating_add(n) > max_bytes {
-                    return Err(oversize);
-                }
-                out.extend_from_slice(&buf[..n]);
-                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                    return Err(Failure::Cancelled);
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => {
-                return Err(if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                    Failure::Cancelled
-                } else {
-                    Failure::Uncertain
-                });
-            }
+        let n = read.map_err(|_| Failure::Uncertain)?;
+        if n == 0 {
+            break;
         }
+        if out.len().saturating_add(n) > max_bytes {
+            return Err(oversize);
+        }
+        out.extend_from_slice(&buf[..n]);
     }
     if declared.is_some_and(|expected| (out.len() as u64) < expected) {
         return Err(Failure::Uncertain);
@@ -320,7 +281,9 @@ pub(crate) fn read_body(
     Ok(out)
 }
 
-pub(crate) fn read_error_snippet(mut resp: Response) -> Vec<u8> {
+// Stop reading on cancellation as on a disconnect. The received HTTP rejection
+// and available hints still determine retry eligibility and any cooldown.
+pub(crate) fn read_error_snippet(mut resp: Response<'_>) -> Vec<u8> {
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
     while out.len() < MAX_ERROR_BYTES {
@@ -336,9 +299,8 @@ pub(crate) fn read_error_snippet(mut resp: Response) -> Vec<u8> {
 }
 
 pub(crate) fn read_json(
-    resp: Response,
+    resp: Response<'_>,
     max_bytes: usize,
-    cancel: Option<&AtomicBool>,
     default_404: Failure,
     invalid_err: Failure,
 ) -> Result<Value, Failure> {
@@ -348,13 +310,12 @@ pub(crate) fn read_json(
         let snippet = read_error_snippet(resp);
         return Err(classify_http_error(status, retry, &snippet, default_404));
     }
-    let bytes = read_body(resp, max_bytes, invalid_err.clone(), cancel)?;
+    let bytes = read_body(resp, max_bytes, invalid_err.clone())?;
     serde_json::from_slice(&bytes).map_err(|_| invalid_err)
 }
 
 pub(crate) fn read_binary_audio(
-    resp: Response,
-    cancel: &AtomicBool,
+    resp: Response<'_>,
     default_404: Failure,
     default_pcm_hz: u32,
 ) -> Result<Audio, Failure> {
@@ -383,7 +344,7 @@ pub(crate) fn read_binary_audio(
         return Err(Failure::InvalidAudio);
     }
     let pcm_hz = parse_pcm_hz(&ct, default_pcm_hz)?;
-    let bytes = read_body(resp, MAX_AUDIO_BYTES, Failure::InvalidAudio, Some(cancel))?;
+    let bytes = read_body(resp, MAX_AUDIO_BYTES, Failure::InvalidAudio)?;
     validate_audio_bytes(&bytes, pcm_hz)?;
     Ok(Audio { bytes, pcm_hz })
 }

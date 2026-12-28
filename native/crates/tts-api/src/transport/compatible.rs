@@ -183,10 +183,10 @@ fn discover_voices_with_session(
     let is_csv = matches!(media.as_str(), "text/csv" | "application/csv")
         || (media == "text/plain" && path.as_str().to_ascii_lowercase().ends_with(".csv"));
     let voices = if is_csv {
-        let bytes = read_body(resp, MAX_DISCOVERY_CSV_BYTES, Failure::Uncertain, cancel)?;
+        let bytes = read_body(resp, MAX_DISCOVERY_CSV_BYTES, Failure::Uncertain)?;
         parse_compatible_csv(&bytes, max_voices)?
     } else {
-        let bytes = read_body(resp, MAX_DISCOVERY_JSON_BYTES, Failure::Uncertain, cancel)?;
+        let bytes = read_body(resp, MAX_DISCOVERY_JSON_BYTES, Failure::Uncertain)?;
         let value: Value = serde_json::from_slice(&bytes).map_err(|_| Failure::Uncertain)?;
         parse_discovery_voices_json(&value, max_voices)?
     };
@@ -224,7 +224,7 @@ pub(super) fn synthesize(
         "response_format": "wav",
     });
     let resp = session.post_json(url, "audio/wav, audio/*;q=0.9", &body, Some(cancel))?;
-    read_binary_audio(resp, cancel, Failure::MissingModel, 24_000)
+    read_binary_audio(resp, Failure::MissingModel, 24_000)
 }
 
 fn probe_optional_json(
@@ -249,7 +249,7 @@ fn probe_optional_json(
             Failure::Unsupported,
         ));
     }
-    let bytes = read_body(resp, MAX_JSON_BYTES, Failure::Uncertain, cancel)?;
+    let bytes = read_body(resp, MAX_JSON_BYTES, Failure::Uncertain)?;
     let value: Value = serde_json::from_slice(&bytes).map_err(|_| Failure::Uncertain)?;
     Ok(Some(value))
 }

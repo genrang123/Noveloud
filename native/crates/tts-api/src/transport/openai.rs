@@ -37,7 +37,6 @@ pub(super) fn probe(access: &Access<'_>) -> Result<Catalog, Failure> {
     let value = read_json(
         resp,
         MAX_JSON_BYTES,
-        None,
         Failure::Unsupported,
         Failure::Uncertain,
     )?;
@@ -95,7 +94,7 @@ pub(super) fn synthesize(
         ));
     }
     let resp = session.post_json(url, "audio/wav, audio/*;q=0.9", &body, Some(cancel))?;
-    read_binary_audio(resp, cancel, Failure::MissingModel, 24_000)
+    read_binary_audio(resp, Failure::MissingModel, 24_000)
 }
 
 fn is_speech_model(id: &str) -> bool {
