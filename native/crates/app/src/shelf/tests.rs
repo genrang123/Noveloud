@@ -232,6 +232,102 @@ fn original_verifies_project_audio_and_prefers_verified_local_audio() -> Result<
 }
 
 #[test]
+fn indexed_scan_uses_current_edits_and_verifies_local_and_project_recordings() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let book = imported(root)?;
+    let project = book.project_root()?;
+    let path = project.join("project.db");
+    let audio = project.join("audio/vi");
+    fs::create_dir_all(&audio)?;
+    let mp3 = include_bytes!("../../../../test-support/the-letter.mp3");
+    let file = audio.join("0003.mp3");
+    fs::write(&file, mp3)?;
+    let modified = file
+        .metadata()?
+        .modified()?
+        .duration_since(std::time::UNIX_EPOCH)?;
+    let db = Connection::open(&path)?;
+    db.execute_batch(
+        "INSERT INTO chapters(title,text,included) VALUES('Two','No recording',1),
+         ('Three','Project recording',1),('Four','Last',1);
+         INSERT INTO spans(id,chapter,start,end,role,segment_type,emotion)
+            SELECT id,id,0,length(text),'narrator','dialogue','happy' FROM chapters;
+         INSERT INTO translations(span,language,generated,edited,stale)
+            SELECT id,'vi','Bản dịch','Đã sửa',chapter=4 FROM spans;
+         INSERT INTO reading_pauses VALUES(1,'vi',1,2,'longer');
+         INSERT INTO audio VALUES(3,'vi','project',1)",
+    )?;
+    db.execute(
+        "INSERT INTO chapter_audio_index VALUES(3,'vi','project',?,?,8000,16000,x'00',1)",
+        params![mp3.len(), i64::try_from(modified.as_nanos())?],
+    )?;
+    drop(db);
+    let book = load_book(root)?;
+    let rows = book.read_parts(1, "vi")?.0;
+    let key = renders::key(&book.cache_id(1), "vi", &rows);
+    let folder = root.join("recordings");
+    fs::create_dir(&folder)?;
+    let sha = format!("{:x}", Sha256::digest(mp3));
+    fs::write(folder.join(format!("{sha}.mp3")), mp3)?;
+    let index = folder.join("index.sqlite3");
+    let db = Connection::open(&index)?;
+    db.execute_batch("CREATE TABLE tracks(id TEXT PRIMARY KEY,sha,rate,frames,peaks,cues)")?;
+    db.execute(
+        "INSERT INTO tracks VALUES(?,?,8000,8000,x'01','[]')",
+        [key, sha],
+    )?;
+    drop(db);
+    let cancel = AtomicBool::new(false);
+    let scan = || measure(&book, "vi", root, &cancel);
+    assert_eq!(scan()?, (3, 2, Duration::from_secs(3)));
+    let interrupted = book.read_batch(
+        0,
+        "vi",
+        || cancel.load(Ordering::Acquire),
+        |ch, _| {
+            assert_eq!(ch.id, 1);
+            cancel.store(true, Ordering::Release);
+        },
+    );
+    assert!(interrupted.is_err());
+    assert!(scan().is_err());
+    cancel.store(false, Ordering::Release);
+    #[cfg(windows)]
+    {
+        let _writer = fs::File::options().write(true).open(&path)?;
+        assert!(scan().is_err());
+    }
+    Connection::open(&path)?.execute_batch("UPDATE translations SET edited='Khác' WHERE span=1")?;
+    assert_eq!(scan()?, (3, 1, Duration::from_secs(2)));
+    Connection::open(&path)?.execute_batch("UPDATE translations SET stale=1 WHERE span=2")?;
+    assert_eq!(scan()?, (2, 1, Duration::from_secs(2)));
+    fs::write(file, b"tampered")?;
+    assert!(scan().is_err());
+    Ok(())
+}
+
+#[test]
+fn inaccessible_recording_index_is_not_a_cache_miss() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let book = imported(root)?;
+    Connection::open(book.project_root()?.join("project.db"))?.execute_batch(
+        "INSERT INTO chapters(title,text,included) VALUES('Last','Another chapter',1)",
+    )?;
+    let book = load_book(root)?;
+    let index = root.join("recordings/index.sqlite3");
+    fs::create_dir_all(&index)?;
+    let scan = || measure(&book, "original", root, &AtomicBool::new(false));
+    assert!(scan().is_err());
+    fs::remove_dir(&index)?;
+    Connection::open(index)?.execute_batch("CREATE TABLE tracks(id TEXT PRIMARY KEY)")?;
+    assert!(scan().is_err());
+    Ok(())
+}
+
+#[test]
 #[ignore = "Release measurement for plain original imports"]
 fn measure_large_original_imports() -> Result<()> {
     for count in [500, 5000] {

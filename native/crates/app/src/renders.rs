@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{Read, Seek},
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -91,17 +91,57 @@ pub fn save(
 }
 
 pub fn load(root: &Path, id: &str, cancel: &AtomicBool) -> Result<Option<Track>> {
-    let folder = root.join("recordings");
-    let path = folder.join("index.sqlite3");
-    if !path.try_exists()? {
+    let Some(index) = RecordingIndex::open(root)? else {
         return Ok(None);
+    };
+    index.load(id, cancel)
+}
+
+pub struct RecordingIndex {
+    folder: PathBuf,
+    db: Connection,
+}
+
+impl RecordingIndex {
+    pub fn open(root: &Path) -> Result<Option<Self>> {
+        let folder = root.join("recordings");
+        let path = folder.join("index.sqlite3");
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(Some(Self { folder, db }))
     }
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let Some((sha, rate, frames, peaks, cues)) = db
-        .query_row(
-            "SELECT sha,rate,frames,peaks,cues FROM tracks WHERE id=?",
-            [id],
-            |r| {
+
+    const LOOKUP: &str = "SELECT sha,rate,frames,peaks,cues FROM tracks WHERE id=?";
+
+    // Check a batch of keys in one short read transaction. Re-read hits when
+    // verifying them so we never queue a book's worth of peaks and cues.
+    pub fn retain_matches<'a>(
+        &mut self,
+        keys: impl Iterator<Item = &'a mut Option<String>>,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        let tx = self.db.transaction()?;
+        let mut query = tx.prepare_cached(Self::LOOKUP)?;
+        for key in keys {
+            ensure!(!cancel.load(Ordering::Acquire), "Cancelled");
+            if let Some(id) = key
+                && !query.exists([id.as_str()])?
+            {
+                *key = None;
+            }
+        }
+        drop(query);
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load(&self, id: &str, cancel: &AtomicBool) -> Result<Option<Track>> {
+        let Some((sha, rate, frames, peaks, cues)) = self
+            .db
+            .prepare_cached(Self::LOOKUP)?
+            .query_row([id], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get(1)?,
@@ -109,46 +149,46 @@ pub fn load(root: &Path, id: &str, cancel: &AtomicBool) -> Result<Option<Track>>
                     r.get(3)?,
                     r.get::<_, String>(4)?,
                 ))
-            },
-        )
-        .optional()?
-    else {
-        return Ok(None);
-    };
-    ensure!(
-        sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Invalid receipt"
-    );
-    let mut options = File::options();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.share_mode(1);
-    }
-    let mut file = options.open(folder.join(format!("{sha}.mp3")))?;
-    let mut hash = Sha256::new();
-    let mut buffer = vec![0; 262144];
-    loop {
-        ensure!(!cancel.load(Ordering::Acquire), "Cancelled");
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
+            })
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        ensure!(
+            sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid receipt"
+        );
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(1);
         }
-        hash.update(&buffer[..n]);
+        let mut file = options.open(self.folder.join(format!("{sha}.mp3")))?;
+        let mut hash = Sha256::new();
+        let mut buffer = vec![0; 262144];
+        loop {
+            ensure!(!cancel.load(Ordering::Acquire), "Cancelled");
+            let n = file.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buffer[..n]);
+        }
+        ensure!(sha == format!("{:x}", hash.finalize()), "Invalid recording");
+        file.rewind()?;
+        let cues = serde_json::from_str::<Vec<(i64, u64, u64)>>(&cues)?
+            .into_iter()
+            .map(|(span, start, end)| Cue { span, start, end })
+            .collect();
+        let timeline =
+            Timeline::new(rate, frames.try_into()?, cues).context("Invalid recording timeline")?;
+        Ok(Some(Track {
+            identity: sha,
+            file,
+            timeline,
+            peaks,
+        }))
     }
-    ensure!(sha == format!("{:x}", hash.finalize()), "Invalid recording");
-    file.rewind()?;
-    let cues = serde_json::from_str::<Vec<(i64, u64, u64)>>(&cues)?
-        .into_iter()
-        .map(|(span, start, end)| Cue { span, start, end })
-        .collect();
-    let timeline =
-        Timeline::new(rate, frames.try_into()?, cues).context("Invalid recording timeline")?;
-    Ok(Some(Track {
-        identity: sha,
-        file,
-        timeline,
-        peaks,
-    }))
 }

@@ -634,107 +634,184 @@ impl Book {
 
     /// Return text immediately, leaving the expensive MP3 hash outside the SQLite read guard.
     pub fn read_parts(&self, chapter: i64, language: &str) -> Result<(Vec<Row>, PendingAudio)> {
+        self.with_reader(language, |reader| {
+            let original = language == "original"
+                || self.chapters.iter().any(|c| {
+                    c.id == chapter && c.source_language.split('-').next() == Some(language)
+                });
+            reader.read(chapter, original)
+        })
+    }
+
+    /// Summarize a bounded batch starting at a chapter index. Advance by the
+    /// returned length. Only one chapter's rows live at a time. Keep the callback
+    /// short and verify returned audio outside the guarded project snapshot.
+    pub fn read_batch<T>(
+        &self,
+        start: usize,
+        language: &str,
+        cancelled: impl Fn() -> bool,
+        mut summarize: impl FnMut(&Chapter, &[Row]) -> T,
+    ) -> Result<Vec<(T, PendingAudio)>> {
+        let chapters = self
+            .chapters
+            .get(start..)
+            .context("Invalid chapter index")?;
+        self.with_reader(language, |reader| {
+            let mut batch = Vec::new();
+            // Avoid keeping a writer out for a whole book of very long chapters.
+            let mut bytes = 0;
+            for chapter in chapters.iter().take(128) {
+                ensure!(!cancelled(), "Cancelled");
+                let original = language == "original"
+                    || chapter.source_language.split('-').next() == Some(language);
+                let (rows, pending) = reader.read(chapter.id, original)?;
+                bytes += rows.iter().map(|row| row.source.len()).sum::<usize>();
+                // Never queue multiple open project MP3s or defer a read error.
+                let has_audio = !matches!(pending.0, Ok(None));
+                batch.push((summarize(chapter, &rows), pending));
+                if has_audio || bytes >= 1024 * 1024 {
+                    break;
+                }
+            }
+            Ok(batch)
+        })
+    }
+
+    fn with_reader<T>(
+        &self,
+        language: &str,
+        read: impl FnOnce(&mut ChapterReader<'_>) -> Result<T>,
+    ) -> Result<T> {
         ensure!(
             self.languages.iter().any(|s| s == language),
             "Unknown edition"
         );
         check_path(&self.output)?;
         read_db(&self.output.join("project.db"), |db| {
-            let text: String = db.query_row(
-                "SELECT text FROM active_chapters WHERE id=? AND included=1",
-                [chapter],
-                |r| r.get(0),
-            )?;
-            let source = Source::new(&text);
             let editable = (language == "vi"
                 && setting(db, "native_demo")?.as_deref() == Some(editing::DEMO))
                 || editing::native_edition(db, language)?;
-            let original_edition = language == "original"
-                || self.chapters.iter().any(|c| {
-                    c.id == chapter && c.source_language.split('-').next() == Some(language)
-                });
-            let mut hints = std::collections::BTreeMap::<i64, Vec<(usize, String)>>::new();
-            let mut absolute = std::collections::BTreeMap::new();
-            if db.table_exists(None, "reading_pauses")? {
-                let mut stmt=db.prepare("SELECT unit,offset,level FROM reading_pauses WHERE chapter=? AND version=? ORDER BY unit,offset")?;
-                let mut found = stmt.query(params![
-                    chapter,
-                    if original_edition {
-                        "original"
-                    } else {
-                        language
-                    }
-                ])?;
-                while let Some(h) = found.next()? {
-                    let unit = h.get::<_, i64>(0)?;
-                    let offset = usize::try_from(h.get::<_, i64>(1)?)?;
-                    let level = h.get::<_, String>(2)?;
-                    if original_edition {
-                        let position = usize::try_from(unit)?
-                            .checked_add(offset)
-                            .context("Invalid pause offset")?;
-                        absolute.insert(position, level);
-                    } else {
-                        hints.entry(unit).or_default().push((offset, level));
-                    }
-                }
-            }
-            let mut stmt = self.prepare_spans(db)?;
-            let mut spans = stmt.query(params![language, chapter])?;
-            let mut rows = Vec::new();
-            let mut cursor = 0;
-            while let Some(s) = spans.next()? {
-                let start = usize::try_from(s.get::<_, i64>(1)?)?;
-                let end = usize::try_from(s.get::<_, i64>(2)?)?;
-                if start < cursor || end <= start || end > source.characters() {
-                    bail!("Invalid span range");
-                }
-                append_plain(&mut rows, &source, cursor, start);
-                let original = source.range(start, end).context("Invalid source offset")?;
-                let edit = if editable && !original_edition && !original.trim().is_empty() {
-                    Some(editing::Sentence {
-                        output: self.output.clone(),
-                        run: self.run,
-                        language: language.into(),
-                        chapter,
-                        span: s.get(0)?,
-                        start,
-                        end,
-                        source: original.into(),
-                        generated: s.get(7)?,
-                        edited: s.get(8)?,
-                        stale: s.get(5)?,
-                    })
-                } else {
-                    None
-                };
-                rows.push(Row {
-                    edit,
-                    id: Some(s.get(0)?),
-                    source: original.into(),
-                    translation: s.get(3)?,
-                    edited: s.get(4)?,
-                    stale: s.get(5)?,
-                    speaker: s.get(6)?,
-                    original_role: s.get(10)?,
-                    segment_type: s.get(9)?,
-                    role: s.get(12)?,
-                    emotion: s.get(11)?,
-                    pauses: if original_edition {
-                        absolute
-                            .range(start + 1..=end)
-                            .map(|(pos, level)| (*pos - start, level.clone()))
-                            .collect()
-                    } else {
-                        hints.remove(&s.get::<_, i64>(0)?).unwrap_or_default()
-                    },
-                });
-                cursor = end;
-            }
-            append_plain(&mut rows, &source, cursor, source.characters());
-            let audio = PendingAudio(audio::load(db, &self.output, chapter, language, &rows));
-            Ok((rows, audio))
+            let pauses = if db.table_exists(None, "reading_pauses")? {
+                Some(db.prepare(
+                    "SELECT unit,offset,level FROM reading_pauses WHERE chapter=? AND version=? ORDER BY unit,offset",
+                )?)
+            } else {
+                None
+            };
+            read(&mut ChapterReader {
+                db,
+                book: self,
+                language,
+                editable,
+                text: db.prepare("SELECT text FROM active_chapters WHERE id=? AND included=1")?,
+                pauses,
+                spans: self.prepare_spans(db)?,
+            })
         })
+    }
+}
+
+struct ChapterReader<'a> {
+    db: &'a Connection,
+    book: &'a Book,
+    language: &'a str,
+    editable: bool,
+    text: rusqlite::Statement<'a>,
+    pauses: Option<rusqlite::Statement<'a>>,
+    spans: rusqlite::Statement<'a>,
+}
+
+impl ChapterReader<'_> {
+    fn read(&mut self, chapter: i64, original_edition: bool) -> Result<(Vec<Row>, PendingAudio)> {
+        let language = self.language;
+        let text: String = self.text.query_row([chapter], |r| r.get(0))?;
+        let source = Source::new(&text);
+        let mut hints = std::collections::BTreeMap::<i64, Vec<(usize, String)>>::new();
+        let mut absolute = std::collections::BTreeMap::new();
+        if let Some(stmt) = &mut self.pauses {
+            let mut found = stmt.query(params![
+                chapter,
+                if original_edition {
+                    "original"
+                } else {
+                    language
+                }
+            ])?;
+            while let Some(h) = found.next()? {
+                let unit = h.get::<_, i64>(0)?;
+                let offset = usize::try_from(h.get::<_, i64>(1)?)?;
+                let level = h.get::<_, String>(2)?;
+                if original_edition {
+                    let position = usize::try_from(unit)?
+                        .checked_add(offset)
+                        .context("Invalid pause offset")?;
+                    absolute.insert(position, level);
+                } else {
+                    hints.entry(unit).or_default().push((offset, level));
+                }
+            }
+        }
+        let mut spans = self.spans.query(params![language, chapter])?;
+        let mut rows = Vec::new();
+        let mut cursor = 0;
+        while let Some(s) = spans.next()? {
+            let start = usize::try_from(s.get::<_, i64>(1)?)?;
+            let end = usize::try_from(s.get::<_, i64>(2)?)?;
+            if start < cursor || end <= start || end > source.characters() {
+                bail!("Invalid span range");
+            }
+            append_plain(&mut rows, &source, cursor, start);
+            let original = source.range(start, end).context("Invalid source offset")?;
+            let edit = if self.editable && !original_edition && !original.trim().is_empty() {
+                Some(editing::Sentence {
+                    output: self.book.output.clone(),
+                    run: self.book.run,
+                    language: language.into(),
+                    chapter,
+                    span: s.get(0)?,
+                    start,
+                    end,
+                    source: original.into(),
+                    generated: s.get(7)?,
+                    edited: s.get(8)?,
+                    stale: s.get(5)?,
+                })
+            } else {
+                None
+            };
+            rows.push(Row {
+                edit,
+                id: Some(s.get(0)?),
+                source: original.into(),
+                translation: s.get(3)?,
+                edited: s.get(4)?,
+                stale: s.get(5)?,
+                speaker: s.get(6)?,
+                original_role: s.get(10)?,
+                segment_type: s.get(9)?,
+                role: s.get(12)?,
+                emotion: s.get(11)?,
+                pauses: if original_edition {
+                    absolute
+                        .range(start + 1..=end)
+                        .map(|(pos, level)| (*pos - start, level.clone()))
+                        .collect()
+                } else {
+                    hints.remove(&s.get::<_, i64>(0)?).unwrap_or_default()
+                },
+            });
+            cursor = end;
+        }
+        append_plain(&mut rows, &source, cursor, source.characters());
+        let audio = PendingAudio(audio::load(
+            self.db,
+            &self.book.output,
+            chapter,
+            language,
+            &rows,
+        ));
+        Ok((rows, audio))
     }
 }
 

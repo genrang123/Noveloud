@@ -435,48 +435,55 @@ fn measure(
     let mut translated = 0;
     let mut recorded = 0;
     let mut duration = Duration::ZERO;
-    let local = root.join("recordings/index.sqlite3").is_file();
-    if !local
+    let cancelled = || cancel.load(Ordering::Acquire);
+    anyhow::ensure!(!cancelled(), "Cancelled");
+    let mut local = renders::RecordingIndex::open(root)?;
+    if local.is_none()
         && lang == "original"
-        && book
-            .plain_unrecorded_original(|| cancel.load(Ordering::Acquire))
-            .unwrap_or(false)
+        && book.plain_unrecorded_original(cancelled).unwrap_or(false)
     {
         return Ok((0, 0, Duration::ZERO));
     }
-    for ch in &book.chapters {
-        anyhow::ensure!(!cancel.load(Ordering::Acquire), "Cancelled");
-        let (rows, pending) = book.read_parts(ch.id, lang)?;
-        if lang != "original"
-            && ch.source_language.split('-').next() != Some(lang)
-            && !rows.is_empty()
-            && rows.iter().all(|r| {
-                !r.stale
-                    && r.translation
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty())
-            })
+    let mut start = 0;
+    while start < book.chapters.len() {
+        anyhow::ensure!(!cancelled(), "Cancelled");
+        let mut batch = book.read_batch(start, lang, cancelled, |ch, rows| {
+            if lang != "original"
+                && ch.source_language.split('-').next() != Some(lang)
+                && !rows.is_empty()
+                && rows.iter().all(|r| {
+                    !r.stale
+                        && r.translation
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                })
+            {
+                translated += 1;
+            }
+            local
+                .as_ref()
+                .map(|_| renders::key(&book.cache_id(ch.id), lang, rows))
+        })?;
+        start += batch.len();
+        if let Some(index) = &mut local
+            && batch.len() > 1
         {
-            translated += 1;
+            index.retain_matches(batch.iter_mut().map(|(key, _)| key), cancel)?;
         }
-        let cached = if local {
-            renders::load(
-                root,
-                &renders::key(&book.cache_id(ch.id), lang, &rows),
-                cancel,
-            )?
-        } else {
-            None
-        };
-        let track = match cached {
-            Some(t) => Some(t),
-            None => pending
-                .verify(|| cancel.load(Ordering::Acquire))
-                .context("Unverified recording")?,
-        };
-        if let Some(track) = track {
-            recorded += 1;
-            duration = duration.saturating_add(track.timeline.duration());
+        for (key, pending) in batch {
+            anyhow::ensure!(!cancelled(), "Cancelled");
+            let cached = match local.as_ref().zip(key) {
+                Some((index, key)) => index.load(&key, cancel)?,
+                None => None,
+            };
+            let track = match cached {
+                Some(t) => Some(t),
+                None => pending.verify(cancelled).context("Unverified recording")?,
+            };
+            if let Some(track) = track {
+                recorded += 1;
+                duration = duration.saturating_add(track.timeline.duration());
+            }
         }
     }
     Ok((translated, recorded, duration))
