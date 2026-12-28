@@ -113,6 +113,56 @@ fn sync_is_atomic_and_preserves_edits_on_anonymous_servers() -> Result<()> {
     Ok(())
 }
 #[test]
+fn saved_profiles_keep_source_order_and_edits_after_disconnect() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let vault = MockVault::default();
+    let mut db = Store::open(d.path())?;
+    let s = db.connect(&vault, source()?, "", catalog(&["z", "hidden", "a", "b"]))?;
+    let mut other = source()?;
+    other.name = "Other".into();
+    let other = db.connect(&vault, other, "", catalog(&["b"]))?;
+    db.save(other.id, &["b".into()], true)?;
+    assert!(db.saved_profiles(s.id)?.is_empty());
+
+    db.save(s.id, &["a".into(), "b".into(), "z".into()], true)?;
+    db.edit(s.id, "hidden", "Unsaved favorite", "", true, true)?;
+    db.edit(s.id, "b", "Edited", "en,cmn", true, false)?;
+    assert_eq!(db.profiles(s.id)?.len(), 4);
+    db.disconnect(&vault, &s)?;
+    let saved = db.saved_profiles(s.id)?;
+    assert_eq!(
+        saved
+            .iter()
+            .map(|p| p.voice.id.as_str())
+            .collect::<Vec<_>>(),
+        ["b", "z", "a"]
+    );
+    assert!(saved.iter().all(|p| p.saved));
+    assert!(saved[0].favorite && !saved[0].ai);
+    assert_eq!(saved[0].voice.name, "Edited");
+    assert_eq!(saved[0].voice.languages, ["en", "cmn"]);
+    assert_eq!(db.saved_profiles(other.id)?[0].voice.name, "Voice b");
+    Ok(())
+}
+#[test]
+fn saved_profiles_decode_only_saved_rows_and_propagate_errors() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let mut db = Store::open(d.path())?;
+    let s = db.connect(&MockVault::default(), source()?, "", catalog(&["a", "b"]))?;
+    db.save(s.id, &["a".into()], true)?;
+    let c = rusqlite::Connection::open(d.path().join("tts.sqlite3"))?;
+    c.execute("UPDATE voices SET saved=NULL WHERE voice='b'", [])?;
+    assert!(db.saved_profiles(s.id).is_err());
+    c.execute("UPDATE voices SET saved=0,data='{' WHERE voice='b'", [])?;
+    assert!(db.profiles(s.id).is_err());
+    let saved = db.saved_profiles(s.id)?;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].voice.id, "a");
+    db.save(s.id, &["b".into()], true)?;
+    assert!(db.saved_profiles(s.id).is_err());
+    Ok(())
+}
+#[test]
 fn model_permissions_and_manual_import_are_scoped_to_a_key() -> Result<()> {
     let d = tempfile::tempdir()?;
     let vault = MockVault::default();
