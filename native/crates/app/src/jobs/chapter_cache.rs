@@ -4,7 +4,7 @@
 use anyhow::{Result, ensure};
 use reader_core::{Cue, Timeline};
 use reader_export::{AudioIndex, SAMPLE_RATE};
-use reader_speech::{PresetStore, UserPreset};
+use reader_speech::{CANONICAL_SUPPORTED_LANGUAGES, PresetStore, UserPreset};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::{
@@ -234,6 +234,7 @@ pub(super) struct VoiceCatalog {
     presets: Vec<UserPreset>,
     scanned: AtomicU64,
     by_id: OnceLock<HashMap<String, usize>>,
+    by_language: [OnceLock<(String, Option<usize>)>; CANONICAL_SUPPORTED_LANGUAGES.len()],
 }
 
 impl VoiceCatalog {
@@ -249,6 +250,24 @@ impl VoiceCatalog {
             presets,
             ..Self::default()
         }
+    }
+
+    fn automatic_index(&self, language: &str) -> Option<usize> {
+        let resolve = || {
+            self.presets
+                .iter()
+                .position(|p| p.to_base_voice().supports_language(language))
+        };
+        // Cache hits and misses for this render only. Keep exact tags since
+        // e.g. en and en-GB can select different presets in folder order.
+        for slot in &self.by_language {
+            let (tag, index) = slot.get_or_init(|| (language.to_owned(), resolve()));
+            if tag == language {
+                return *index;
+            }
+        }
+        // A book can use more distinct tags than the supported language count.
+        resolve()
     }
 
     fn explicit_preset(&self, spec: &str) -> Option<&UserPreset> {
@@ -292,9 +311,7 @@ impl VoiceCatalog {
         };
         let spec = voice_spec.trim();
         let preset = if spec.is_empty() {
-            self.presets
-                .iter()
-                .find(|p| p.to_base_voice().supports_language(language))
+            self.automatic_index(language).map(|i| &self.presets[i])
         } else if first.id == spec {
             Some(first)
         } else {
@@ -1174,6 +1191,11 @@ mod tests {
             );
             assert_eq!(fp("collision", "ja", true, None), "earlier:r1");
             assert_eq!(fp("  ", "vi", false, None), "earlier:r1");
+            assert_eq!(fp("", "vi", true, None), "earlier:r1|joy:happy:r1");
+            assert_eq!(
+                fp("", "vi", false, Some("sad")),
+                "earlier:r1|calm:neutral:r1"
+            );
             assert_eq!(fp("", "ja", false, None), "");
             assert_eq!(fp("unknown", "vi", false, None), "");
         };
@@ -1187,6 +1209,41 @@ mod tests {
     }
 
     #[test]
+    fn voice_catalog_caches_automatic_choices_by_exact_language() {
+        let mut multi = catalog_preset("multi", "vi");
+        multi.supported_languages = vec!["en-GB".into(), "zh".into()];
+        let catalog = VoiceCatalog {
+            presets: vec![
+                catalog_preset("us", "en-US"),
+                multi,
+                catalog_preset("fallback", "en"),
+                catalog_preset("viet", "vi"),
+            ],
+            ..VoiceCatalog::default()
+        };
+        let fp = |lang: &str| catalog.fingerprint("", lang, false, "", None);
+        let check = || {
+            assert_eq!(fp("ja"), "");
+            assert_eq!(fp("en"), "us:r1");
+            assert_eq!(fp(" EN_gb "), "multi:r1");
+            assert_eq!(fp("en-AU"), "fallback:r1");
+            assert_eq!(fp("cmn-Hans"), "multi:r1");
+            assert_eq!(fp("vi-VN"), "viet:r1");
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(check);
+            check();
+        });
+        assert_eq!(catalog.by_language[0].get(), Some(&("ja".into(), None)));
+        assert_eq!(catalog.by_language[1].get(), Some(&("en".into(), Some(0))));
+        for i in 0..catalog.by_language.len() {
+            assert_eq!(fp(&format!("en-{i}")), "fallback:r1");
+        }
+        assert_eq!(fp("zh-cmn"), "multi:r1");
+        assert_eq!(fp("en"), "us:r1");
+    }
+
+    #[test]
     fn voice_catalog_skips_index_for_empty_short_and_first_voice_jobs() {
         let mut catalog = VoiceCatalog::default();
         assert_eq!(catalog.fingerprint("a", "vi", false, "", None), "");
@@ -1196,6 +1253,7 @@ mod tests {
         }
         assert_eq!(catalog.fingerprint("missing", "vi", false, "", None), "");
         assert!(catalog.by_id.get().is_none());
+        assert!(catalog.by_language[0].get().is_none());
     }
 
     #[test]
