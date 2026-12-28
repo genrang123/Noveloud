@@ -1,9 +1,9 @@
 window.landingMessages.th = {
-  title: "StoryAudiobook — เปลี่ยนหนังสือ EPUB และ PDF เป็นหนังสือเสียง",
+  title: "Noveloud — เปลี่ยนหนังสือ EPUB และ PDF เป็นหนังสือเสียง",
   description:
     "สร้างหนังสือเสียงหลายเสียงจาก EPUB และ PDF ที่มีเลเยอร์ข้อความ บน Windows เลือกฉบับ ตรวจทีละประโยค และส่งออก MP3 บนเครื่องของคุณ",
   skip: "ข้ามไปยังเนื้อหา",
-  home: "StoryAudiobook หน้าแรก",
+  home: "Noveloud หน้าแรก",
   nav: "การนำทางหลัก",
   language: "ภาษาของหน้า",
   explore: "สำรวจ Studio",
@@ -46,7 +46,7 @@ window.landingMessages.th = {
   guide: "คู่มือติดตั้งบน Windows",
   prepare: "เตรียม Studio",
   prepareBody:
-    "ทำตามคู่มือเพื่อติดตั้ง Python, FFmpeg และเอนจินสังเคราะห์เสียงในเครื่อง",
+    "เปิดการตั้งค่าเสียงใน Noveloud แล้วเลือกเสียงอ่าน",
   importBook: "นำเข้าหนังสือและเลือกฉบับ",
   importBody:
     "เลือก EPUB หรือ PDF ที่มีเลเยอร์ข้อความ เชื่อมต่อเซิร์ฟเวอร์ AI เพื่อระบุผู้พูดและแปลเมื่อจำเป็น",

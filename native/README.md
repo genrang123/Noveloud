@@ -336,14 +336,14 @@ Bản thử trên máy phát triển được build bằng `rustc 1.100.1` cho `
 
 ### Môi trường kiểm thử tương thích
 
-Các bài đối chiếu hai chiều dùng mã Python đọc và ghi dữ liệu thử. Giữ bộ tham chiếu riêng, ngoài gói Studio. Nếu còn thư mục `src/` và `.venv/` của dự án gốc, các bài thử mặc định vẫn dùng chúng.
+Các bài đối chiếu hai chiều dùng bộ tham chiếu Python riêng để đọc và ghi dữ liệu thử. Chuẩn bị bộ tham chiếu trong cùng phiên chạy Cargo. Bộ này nằm ngoài gói Studio.
 
 Trên Windows, mở PowerShell trong `native/` với Git, Python 3.12, FFmpeg và Rust trong PATH. [Use-TestReference.ps1](tools/Use-TestReference.ps1) xuất 56 tệp Python từ commit lưu trữ đã ghim vào thư mục mới bên dưới `target/`. Lệnh này tạo môi trường riêng, sinh thư viện mẫu và đặt các biến kiểm thử trong phiên PowerShell hiện tại. Nếu thiếu commit lưu trữ, [khôi phục nhánh từ bundle](WEBAPP-CUTOVER.md#quay-lại-webapp-mà-không-thay-đổi-cây-đang-mở) trước.
 
 ```powershell
 .\tools\Use-TestReference.ps1
 & $env:READER_REFERENCE_PYTHON -I -S -B .\worker\test_standalone.py -v
-cargo test --workspace --release --locked
+.\tools\Invoke-HeavyCheck.ps1 { cargo test --workspace --locked }
 ```
 
 Để chuẩn bị thủ công trong Git Bash, chạy từ gốc repo có nhánh lưu trữ. Dùng thư mục đích mới.

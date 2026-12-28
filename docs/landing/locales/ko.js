@@ -1,9 +1,9 @@
 window.landingMessages.ko = {
-  title: "StoryAudiobook — EPUB과 PDF 책을 오디오북으로",
+  title: "Noveloud — EPUB과 PDF 책을 오디오북으로",
   description:
     "Windows에서 EPUB과 텍스트 레이어가 있는 PDF로 다역 오디오북을 만듭니다. 언어판을 고르고 문장마다 검토한 뒤 내 PC에서 MP3 파일로 내보내세요.",
   skip: "본문 바로가기",
-  home: "StoryAudiobook 홈",
+  home: "Noveloud 홈",
   nav: "주요 메뉴",
   language: "페이지 언어",
   explore: "Studio 둘러보기",
@@ -47,7 +47,7 @@ window.landingMessages.ko = {
   setupEnd: "만들어 보세요.",
   guide: "Windows 설치 안내",
   prepare: "Studio 준비하기",
-  prepareBody: "안내에 따라 Python, FFmpeg, 로컬 음성 엔진을 설치합니다.",
+  prepareBody: "Noveloud의 오디오 설정에서 목소리를 선택하세요.",
   importBook: "책을 불러오고 언어판 고르기",
   importBody:
     "EPUB 또는 텍스트 레이어가 있는 PDF를 고릅니다. AI 서버를 연결하면 화자를 구분하고 필요할 때 번역합니다.",

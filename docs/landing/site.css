@@ -98,30 +98,9 @@ footer {
   gap: 10px;
 }
 .mark {
-  display: inline-flex;
-  gap: 3px;
-  align-items: center;
-  justify-content: center;
-  width: 36px;
-  height: 36px;
-  border-radius: 9px;
-  background: var(--ink);
-  transform: rotate(-4deg);
-}
-.mark i {
-  width: 3px;
-  height: 11px;
-  background: #e8dcfc;
-  border-radius: 3px;
-}
-.mark i:nth-child(2) {
-  height: 19px;
-}
-.mark i:nth-child(3) {
-  height: 25px;
-}
-.mark i:nth-child(4) {
-  height: 15px;
+  width: 40px;
+  height: 40px;
+  object-fit: contain;
 }
 nav {
   gap: 32px;

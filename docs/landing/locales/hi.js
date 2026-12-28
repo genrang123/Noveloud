@@ -1,9 +1,9 @@
 window.landingMessages.hi = {
-  title: "StoryAudiobook — EPUB और PDF किताबों को ऑडियोबुक में बदलें",
+  title: "Noveloud — EPUB और PDF किताबों को ऑडियोबुक में बदलें",
   description:
     "Windows पर EPUB और टेक्स्ट वाली PDF से बहु-स्वर ऑडियोबुक बनाएँ। संस्करण चुनें, हर वाक्य जाँचें और अपने पीसी पर MP3 एक्सपोर्ट करें।",
   skip: "सीधे सामग्री पर जाएँ",
-  home: "StoryAudiobook होम पेज",
+  home: "Noveloud होम पेज",
   nav: "मुख्य नेविगेशन",
   language: "पेज की भाषा",
   explore: "Studio जानें",
@@ -50,7 +50,7 @@ window.landingMessages.hi = {
   guide: "Windows इंस्टॉलेशन गाइड",
   prepare: "Studio सेट करें",
   prepareBody:
-    "Python, FFmpeg और लोकल स्पीच इंजन इंस्टॉल करने के लिए गाइड का पालन करें।",
+    "Noveloud की ऑडियो सेटिंग खोलें और एक आवाज़ चुनें।",
   importBook: "किताब आयात करें और संस्करण चुनें",
   importBody:
     "EPUB या टेक्स्ट लेयर वाली PDF चुनें। वक्ताओं को पहचानने और ज़रूरत पड़ने पर अनुवाद के लिए अपना AI सर्वर जोड़ें।",

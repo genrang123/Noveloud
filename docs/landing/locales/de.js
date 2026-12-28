@@ -1,9 +1,9 @@
 window.landingMessages.de = {
-  title: "StoryAudiobook — EPUB- und PDF-Bücher in Hörbücher verwandeln",
+  title: "Noveloud — EPUB- und PDF-Bücher in Hörbücher verwandeln",
   description:
     "Erstelle mehrstimmige Hörbücher aus EPUB- und textbasierten PDF-Dateien unter Windows. Wähle eine Edition, prüfe jeden Satz und exportiere MP3-Dateien auf deinem PC.",
   skip: "Zum Inhalt springen",
-  home: "StoryAudiobook, Startseite",
+  home: "Noveloud, Startseite",
   nav: "Hauptnavigation",
   language: "Sprache der Seite",
   explore: "Studio entdecken",
@@ -52,7 +52,7 @@ window.landingMessages.de = {
   guide: "Installationsanleitung für Windows",
   prepare: "Studio einrichten",
   prepareBody:
-    "Installiere Python, FFmpeg und eine lokale Sprach-Engine nach Anleitung.",
+    "Öffne die Audioeinstellungen in Noveloud und wähle eine Stimme aus.",
   importBook: "Buch importieren und Edition wählen",
   importBody:
     "Wähle ein EPUB oder ein PDF mit Textebene. Verbinde deinen KI-Server, um Sprecher zu erkennen und bei Bedarf zu übersetzen.",

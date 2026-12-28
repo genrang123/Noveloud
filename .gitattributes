@@ -1,7 +1,0 @@
-vendor/sakuga-vfx/slider.js -text
-vendor/sakuga-vfx/radio.js -text
-src/story_audiobook/web/static/button.js -text
-src/story_audiobook/web/static/toast.js -text
-src/story_audiobook/web/static/tabs.js -text
-src/story_audiobook/web/static/progress.js -text
-src/story_audiobook/web/static/fonts/*.woff2 binary

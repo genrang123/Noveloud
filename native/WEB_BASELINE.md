@@ -2,7 +2,7 @@
 
 Số liệu trên trang này thuộc lượt đo M0. [Nghiệm thu bản nội bộ 05](ACCEPTANCE.md) ghi riêng năm lần mở portable, 200 thao tác chuyển chương và bộ nhớ khi chạy hai worker CUDA. Các phép đo đó không thay thế dữ liệu gốc dưới đây.
 
-Đo ngày **2026-12-13**, theo đồng hồ Windows tại máy thử. Phạm vi **Focused QA** theo skill [`story-audiobook-qa`](../.agents/skills/story-audiobook-qa/SKILL.md), đối chiếu [kế hoạch Native](../docs/KE_HOACH_CHUYEN_DOI_NATIVE.md). Đây là số đo phát triển trên máy dùng chung, chưa phải nghiệm thu hiệu năng hay dữ liệu phát hành.
+Đo ngày **2026-12-13**, theo đồng hồ Windows tại máy thử. Phạm vi **Focused QA** theo skill `story-audiobook-qa` tại thời điểm đo, đối chiếu [kế hoạch Native](../docs/KE_HOACH_CHUYEN_DOI_NATIVE.md). Đây là số đo phát triển trên máy dùng chung, chưa phải nghiệm thu hiệu năng hay dữ liệu phát hành.
 
 ## Môi trường và dữ liệu
 

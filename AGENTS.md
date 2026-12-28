@@ -1,20 +1,29 @@
-# Hướng dẫn cho agent StoryAudiobook
+# Hướng dẫn cho agent Noveloud
 
-## Phân công trong Pi
+## Phạm vi Rust Native
 
-Chỉ dùng Pi harness cho cả phiên chính và tác vụ con. Khi giao việc qua T3, chọn `target.providerInstanceId = "pi"` và đặt `target.model` bằng ID đầy đủ trong bảng. Các tiền tố như `codex/` và `agy-cli/` là một phần của ID model trong Pi.
+- Chỉ làm việc trên `native/` của repo hiện tại khi phân tích, dọn mã, phát triển, build, kiểm thử và đóng gói Noveloud. Chạy Cargo từ `native/` với [workspace Rust](native/Cargo.toml) tại đây. Không đồng bộ mã sang bản sao khác.
+- Mã Rust nằm trong `native/crates/`, giao diện Slint trong `native/ui/`. WebApp cũ và bộ kiểm thử của nó nằm ngoài phạm vi, trừ khi người dùng yêu cầu rõ.
+- `D:\Noveloud` là bản đã cài. Giữ nguyên ứng dụng, model, giọng và dữ liệu thật. Dùng thư mục tạm và dữ liệu mẫu riêng để kiểm thử.
 
-| Model trong Pi | ID đầy đủ | Dùng khi |
-|---|---|---|
-| Muse Ember 1.1 Free | `magpie/opencode-go/muse-ember-1.1-free` | Khảo sát codebase, tìm điểm vào, nơi gọi và các bài kiểm thử liên quan. |
-| DeepSeek V4.1 Flash 1017 | `magpie/opencode-go/deepseek-v4.1-flash` | Xử lý thay đổi nhỏ có mẫu sẵn, như cập nhật bản dịch giao diện hoặc đồng bộ fixture. |
-| GPT-6.2-Astra | `magpie/codex/gpt-6.2-astra` | Phân tích yêu cầu, lập kế hoạch và quyết định thiết kế cho thay đổi xuyên nhiều lớp. |
-| Gemini 4 Hydrogen | `magpie/agy-cli/gemini-4-hydrogen` | Triển khai tính năng theo phạm vi đã chốt, từ giao diện đến API và pipeline. Khi cần suy luận sâu, dùng mức `high` của Pi nếu model hỗ trợ. |
-| GPT-6.2-Sol | `magpie/codex/gpt-6.2-sol` | Chẩn đoán lỗi khó hoặc rà soát độc lập các thay đổi ảnh hưởng đến dữ liệu, tương thích và hành vi khi chạy. |
-| GPT-6.1-Sol | `magpie/codex/gpt-6.1-sol` | Viết và chạy kiểm thử hồi quy tập trung, tái hiện lỗi và sửa lỗi có phạm vi rõ. |
-| Orchestrator (Neon) | `magpie/agy-cli/gemini-pro-orchestrator-neon` | Điều phối các nhánh song song khi đã có kế hoạch, theo dõi phụ thuộc và tổng hợp kết quả. Dùng cấu hình mặc định của model. |
+## Phân công qua T3
 
-Với thay đổi nhỏ, một model phù hợp có thể làm trọn việc trong phiên Pi hiện tại. Khi chia việc, giao cho mỗi tác vụ một phạm vi tệp và kết quả cần kiểm chứng. Nếu model ưu tiên không khả dụng, chọn model Pi khác trong bảng phù hợp với tác vụ và báo rõ lựa chọn.
+Dùng GPT-6.3-Astra cho phiên chính. Khi giao việc cho Gemini Helium, đặt `target.options.thought_level` theo bảng.
+
+| Model | `target.providerInstanceId` | `target.model` | `thought_level` | Nhiệm vụ |
+|---|---|---|---|---|
+| GPT-6.3-Astra | `pi` | `magpie/codex/gpt-6.3-astra` | — | Phân tích yêu cầu, quyết định kiến trúc, chia việc, chẩn đoán lỗi khó và rà soát trước khi tích hợp. |
+| Gemini Helium | `helium` | `gemini-helium` | `xhigh` | Triển khai tính năng chính, khảo sát mã nguồn, chẩn đoán lỗi, viết kiểm thử, cập nhật tài liệu và đóng gói theo phạm vi được giao. |
+
+Khi chia việc, chỉ rõ phạm vi tệp và kết quả cần kiểm chứng cho từng tác vụ. Nếu lỗi cục bộ đòi hỏi thay đổi kiến trúc, dữ liệu lưu trữ hoặc cơ chế gửi lại yêu cầu, chuyển kết quả tái hiện cho Astra quyết định hướng sửa và giao Gemini Helium triển khai. Nếu T3 thiếu model, provider hoặc mức suy luận đã chỉ định, báo rõ cho người dùng trước khi thay đổi.
+
+## Rà soát bắt buộc sau khi giao việc
+
+GPT-6.3-Astra phải trực tiếp đọc và rà soát toàn bộ thay đổi mã nguồn của mọi subagent trước khi tích hợp hoặc báo hoàn tất, kể cả phần việc đang dở của tác vụ bị dừng. Nếu phiên chính dùng model khác, giao lượt rà soát cho GPT-6.3-Astra qua Pi.
+
+- Đối chiếu mã thực tế với yêu cầu, kiểm tra rủi ro hồi quy, tính tương thích và độ bao phủ kiểm thử.
+- Sau khi xử lý phát hiện, Astra rà soát lại phần đã sửa và xác nhận kết quả kiểm thử liên quan.
+- Báo cáo của subagent, kiểm thử đã đạt và lượt rà soát của model khác không thay thế bước rà soát của Astra.
 
 ## Chia sẻ tài nguyên
 
@@ -24,5 +33,7 @@ Với thay đổi nhỏ, một model phù hợp có thể làm trọn việc tro
 
 ## Kiểm chứng
 
-- Khi sửa giao diện web, dùng [skill `story-audiobook-qa`](.agents/skills/story-audiobook-qa/SKILL.md), chạy `.\scripts\test-web-e2e.ps1` từ gốc repo và báo cáo kết quả, gồm cả kiểm tra bị bỏ qua hoặc chưa chạy.
-- Với mỗi tệp Python đã sửa, chạy `pyright <file>` hoặc `ruff check <file>` và xử lý hết lỗi mới trước khi kết thúc.
+- Xem [hướng dẫn build Native](native/README.md#build-từ-mã-nguồn) để cấu hình công cụ và [hướng dẫn đóng gói](native/packaging/README.md) khi tạo bản phát hành.
+- Khi sửa Rust, chạy `cargo fmt --all --check` và `cargo test --locked -p <tên-crate>` cho từng crate bị ảnh hưởng. Khi sửa giao diện hoặc kết nối Slint với Rust, dùng skill `slint` tại `.agents/skills/slint/SKILL.md` và chạy các bài kiểm thử Studio liên quan trong `story-audiobook-native`. Nếu máy chưa có skill, xem nguồn và phiên bản trong [skills-lock.json](skills-lock.json).
+- Studio nhúng các worker TTS trong `native/worker/` theo từng byte. Giữ nguyên cả dấu xuống dòng khi không cần sửa worker. Nếu sửa, chạy `python -I -S -B worker/test_standalone.py` từ `native/` và `ruff check <file>` hoặc `pyright <file>` cho từng tệp Python đã sửa.
+- Khi cần kiểm thử tương thích với dữ liệu cũ, dùng bộ tham chiếu tách biệt do [Use-TestReference.ps1](native/tools/Use-TestReference.ps1) tạo. Báo rõ các kiểm thử đã chạy, kết quả và phần bỏ qua.

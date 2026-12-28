@@ -1,9 +1,9 @@
 window.landingMessages.zh = {
-  title: "StoryAudiobook — 把 EPUB 与 PDF 书籍做成有声书",
+  title: "Noveloud — 把 EPUB 与 PDF 书籍做成有声书",
   description:
     "在 Windows 上用 EPUB 与带文字层的 PDF 制作多角色有声书。选择语种版本，逐句校对，再在自己的电脑上导出 MP3 文件。",
   skip: "跳到正文",
-  home: "StoryAudiobook 首页",
+  home: "Noveloud 首页",
   nav: "主导航",
   language: "页面语言",
   explore: "探索 Studio",
@@ -43,7 +43,7 @@ window.landingMessages.zh = {
   setupEnd: "有声书。",
   guide: "Windows 安装指南",
   prepare: "准备好 Studio",
-  prepareBody: "按指南安装 Python、FFmpeg 和本地语音引擎。",
+  prepareBody: "打开 Noveloud 的音频设置，选择朗读声音。",
   importBook: "导入书籍并选择语种版本",
   importBody:
     "选 EPUB，或带文字层的 PDF。接入你的 AI 服务器，即可识别说话人，需要时进行翻译。",

@@ -17,7 +17,7 @@ Mốc WebApp là commit `55aa0d307c3bf592dbbb3df3cd47d69acf43315a` trên nhánh 
 
 ## Cây mã chỉ dùng ứng dụng Native
 
-Nhánh cục bộ `migration/native-only` bỏ mã ứng dụng Python, frontend và bộ kiểm thử WebApp. Landing page, video giới thiệu và tài liệu lịch sử vẫn ở đó. Để xem riêng mã Native mà không chuyển nhánh đang làm việc, có thể dùng `git archive migration/native-only --format=zip -o native/target/native-source.zip -- native docs/KE_HOACH_CHUYEN_DOI_NATIVE.md README.md` với tên tệp mới. Để đối chiếu SQLite trong bản xuất này, chuẩn bị thư mục tham chiếu riêng theo [hướng dẫn](README.md#kiểm-thử-khi-đã-tách-webapp).
+Ứng dụng, bộ cài và bộ kiểm thử hiện nằm trong `native/`. Xem [hướng dẫn build](README.md#build-từ-mã-nguồn) và [cách tạo bộ tham chiếu cho kiểm thử tương thích](README.md#môi-trường-kiểm-thử-tương-thích). Trang giới thiệu, video và tài liệu lịch sử được giữ riêng. Mã WebApp cũ nằm ở mốc lưu trữ nêu trên.
 
 ## Quay lại WebApp mà không thay đổi cây đang mở
 

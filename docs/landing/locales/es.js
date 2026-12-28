@@ -1,9 +1,9 @@
 window.landingMessages.es = {
-  title: "StoryAudiobook — Convierte libros EPUB y PDF en audiolibros",
+  title: "Noveloud — Convierte libros EPUB y PDF en audiolibros",
   description:
     "Crea audiolibros con varias voces a partir de archivos EPUB y PDF con capa de texto en Windows. Elige una edición, revisa cada frase y exporta archivos MP3 en tu PC.",
   skip: "Ir al contenido",
-  home: "Inicio de StoryAudiobook",
+  home: "Inicio de Noveloud",
   nav: "Navegación principal",
   language: "Idioma de la página",
   explore: "Explorar Studio",
@@ -51,7 +51,7 @@ window.landingMessages.es = {
   guide: "Guía de instalación en Windows",
   prepare: "Preparar Studio",
   prepareBody:
-    "Instala Python, FFmpeg y un motor de voz local siguiendo la guía.",
+    "Abre los ajustes de audio de Noveloud y elige una voz.",
   importBook: "Importar un libro y elegir una edición",
   importBody:
     "Elige un EPUB o un PDF con capa de texto. Conecta tu servidor de IA para identificar a los hablantes y traducir cuando haga falta.",

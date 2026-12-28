@@ -1,9 +1,9 @@
 window.landingMessages.ja = {
-  title: "StoryAudiobook — EPUB と PDF の本をオーディオブックに",
+  title: "Noveloud — EPUB と PDF の本をオーディオブックに",
   description:
     "Windows で EPUB とテキストレイヤー付き PDF から、登場人物ごとに声を読み分けたオーディオブックを作成。言語版を選び、一文ずつ確認して、お使いの PC で MP3 に書き出せます。",
   skip: "本文へスキップ",
-  home: "StoryAudiobook ホーム",
+  home: "Noveloud ホーム",
   nav: "メインナビゲーション",
   language: "ページの言語",
   explore: "Studio を詳しく見る",
@@ -47,7 +47,7 @@ window.landingMessages.ja = {
   guide: "Windows インストールガイド",
   prepare: "Studio を準備する",
   prepareBody:
-    "ガイドに沿って Python、FFmpeg、ローカル音声エンジンをインストールします。",
+    "Noveloud のオーディオ設定を開き、読み上げる声を選びます。",
   importBook: "本を読み込み、言語版を選ぶ",
   importBody:
     "EPUB、またはテキストレイヤー付きの PDF を選びます。お使いの AI サーバーに接続すれば、話者を判別し、必要なときに翻訳できます。",

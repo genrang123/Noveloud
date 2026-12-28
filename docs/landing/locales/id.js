@@ -1,9 +1,9 @@
 window.landingMessages.id = {
-  title: "StoryAudiobook — Ubah buku EPUB dan PDF menjadi buku audio",
+  title: "Noveloud — Ubah buku EPUB dan PDF menjadi buku audio",
   description:
     "Buat buku audio multi-suara dari EPUB dan PDF berteks di Windows. Pilih edisi, tinjau tiap kalimat, dan ekspor MP3 di PC Anda.",
   skip: "Lompat ke konten",
-  home: "Beranda StoryAudiobook",
+  home: "Beranda Noveloud",
   nav: "Navigasi utama",
   language: "Bahasa halaman",
   explore: "Jelajahi Studio",
@@ -51,7 +51,7 @@ window.landingMessages.id = {
   guide: "Panduan instalasi Windows",
   prepare: "Siapkan Studio",
   prepareBody:
-    "Ikuti panduan untuk memasang Python, FFmpeg, dan mesin suara lokal.",
+    "Buka pengaturan audio di Noveloud dan pilih suara.",
   importBook: "Impor buku dan pilih edisi",
   importBody:
     "Pilih EPUB atau PDF berlapis teks. Hubungkan server AI Anda untuk mengenali pembicara dan menerjemahkan bila perlu.",
