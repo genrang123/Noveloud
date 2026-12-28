@@ -2,13 +2,61 @@ use crate::{SAMPLE_RATE, process::checkpoint};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::File,
-    io::{BufReader, Read, Seek, SeekFrom, Write},
+    io::{BufReader, Cursor, Read, Seek, SeekFrom, Write},
     path::Path,
     sync::atomic::AtomicBool,
 };
 
 const CHUNK: usize = 65_536;
 const QUIET_STEP: u64 = SAMPLE_RATE as u64 / 100;
+// Only the current segment is held in memory. Longer clips still stream to disk.
+const MAX_BUFFERED_BYTES: u32 = 1024 * 1024;
+
+#[derive(Debug)]
+pub(crate) enum Segment<'a> {
+    Buffered(Vec<u8>),
+    File(&'a Path),
+}
+
+impl Segment<'_> {
+    pub(crate) fn scan(&self, cancel: &AtomicBool) -> Result<Stats> {
+        match self {
+            Self::Buffered(bytes) => {
+                scan_reader(bytes.as_slice(), bytes.len() as u64 / 2, 0, cancel)
+            }
+            Self::File(path) => scan(path, 0, cancel),
+        }
+    }
+
+    pub(crate) fn quiet_edge(&self, limit: u64, tail: bool, cancel: &AtomicBool) -> Result<u64> {
+        match self {
+            Self::Buffered(bytes) => quiet_edge(
+                Cursor::new(bytes),
+                bytes.len() as u64 / 2,
+                limit,
+                tail,
+                cancel,
+            ),
+            Self::File(path) => {
+                let frames = frame_count(path)?;
+                quiet_edge(File::open(path)?, frames, limit, tail, cancel)
+            }
+        }
+    }
+
+    pub(crate) fn copy_to(&self, output: &mut impl Write, cancel: &AtomicBool) -> Result<()> {
+        match self {
+            Self::Buffered(bytes) => {
+                for chunk in bytes.chunks(CHUNK) {
+                    checkpoint(cancel)?;
+                    output.write_all(chunk)?;
+                }
+                checkpoint(cancel)
+            }
+            Self::File(path) => copy_stream(path, &mut File::open(path)?, output, cancel),
+        }
+    }
+}
 
 pub(crate) struct Stats {
     pub frames: u64,
@@ -28,8 +76,16 @@ pub(crate) fn frame_count(path: &Path) -> Result<u64> {
 
 pub(crate) fn scan(path: &Path, max_bins: usize, cancel: &AtomicBool) -> Result<Stats> {
     let frames = frame_count(path)?;
+    scan_reader(BufReader::new(File::open(path)?), frames, max_bins, cancel)
+}
+
+fn scan_reader(
+    mut reader: impl Read,
+    frames: u64,
+    max_bins: usize,
+    cancel: &AtomicBool,
+) -> Result<Stats> {
     let bins = frames.min(max_bins as u64).max(1);
-    let mut reader = BufReader::new(File::open(path)?);
     let mut buffer = vec![0; CHUNK];
     let mut peaks = Vec::with_capacity(bins as usize);
     let mut peak_all = 0u32;
@@ -61,9 +117,13 @@ pub(crate) fn scan(path: &Path, max_bins: usize, cancel: &AtomicBool) -> Result<
 }
 
 /// Count naturally quiet edge blocks, matching Python's 10 ms RMS test.
-pub(crate) fn quiet_edge(path: &Path, limit: u64, tail: bool, cancel: &AtomicBool) -> Result<u64> {
-    let frames = frame_count(path)?;
-    let mut source = File::open(path)?;
+fn quiet_edge(
+    mut source: impl Read + Seek,
+    frames: u64,
+    limit: u64,
+    tail: bool,
+    cancel: &AtomicBool,
+) -> Result<u64> {
     let mut buffer = vec![0; QUIET_STEP as usize * 2];
     let quiet_power = (32768.0 * 10.0_f64.powf(-46.0 / 20.0)).powi(2);
     let mut quiet = 0;
@@ -138,22 +198,29 @@ fn pcm_wav(path: &Path) -> Option<(File, u32, u64)> {
     Some((input, data_size, metadata.len()))
 }
 
-pub(crate) fn try_copy_pcm_wav(path: &Path, output: &Path, cancel: &AtomicBool) -> Result<bool> {
+pub(crate) fn try_read_pcm_wav<'a>(
+    path: &Path,
+    scratch: &'a Path,
+    cancel: &AtomicBool,
+) -> Result<Option<Segment<'a>>> {
     checkpoint(cancel)?;
     let Some((input, data_size, file_size)) = pcm_wav(path) else {
-        return Ok(false);
+        return Ok(None);
     };
     let mut payload = input.take(u64::from(data_size));
-    copy_stream(path, &mut payload, &mut File::create(output)?, cancel)?;
+    let segment = if data_size <= MAX_BUFFERED_BYTES {
+        let mut bytes = Vec::with_capacity(data_size as usize);
+        copy_stream(path, &mut payload, &mut bytes, cancel)?;
+        Segment::Buffered(bytes)
+    } else {
+        copy_stream(path, &mut payload, &mut File::create(scratch)?, cancel)?;
+        Segment::File(scratch)
+    };
     ensure!(
         payload.limit() == 0 && payload.get_ref().metadata()?.len() == file_size,
         "WAV size changed during copy"
     );
-    Ok(true)
-}
-
-pub(crate) fn copy_pcm(path: &Path, output: &mut impl Write, cancel: &AtomicBool) -> Result<()> {
-    copy_stream(path, &mut File::open(path)?, output, cancel)
+    Ok(Some(segment))
 }
 
 fn copy_stream(

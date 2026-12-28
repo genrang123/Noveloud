@@ -560,7 +560,8 @@ pub fn export_audio_with_options(
         .tempdir_in(&parent)?;
     let folder = temporary.path();
     let combined = folder.join("combined.pcm");
-    let segment = folder.join("segment.pcm");
+    let scratch = folder.join("segment.pcm");
+    let mut used_scratch = false;
     let mut output = BufWriter::new(File::create(&combined)?);
     let mut cursor = 0u64;
     let mut cues = Vec::new();
@@ -570,16 +571,17 @@ pub fn export_audio_with_options(
         let mut tail = 0;
         for (si, (path, format)) in paths.iter().enumerate() {
             checkpoint(cancel)?;
-            decode(
+            let segment = decode(
                 &options.tools,
                 path,
                 Some(format),
-                &segment,
+                &scratch,
                 tempo.as_deref(),
                 cancel,
             )
             .with_context(|| format!("decode chapter {ci}, segment {si}: {}", path.display()))?;
-            let stats = pcm::scan(&segment, 0, cancel)?;
+            used_scratch |= matches!(segment, pcm::Segment::File(_));
+            let stats = segment.scan(cancel)?;
             ensure!(
                 stats.audible,
                 "chapter {ci}, segment {si} is silent or below the audible threshold"
@@ -591,7 +593,7 @@ pub fn export_audio_with_options(
                 u64::from(pauses.map_or(0, |p| p[si - 1])) * u64::from(SAMPLE_RATE) / 1000
             };
             let remaining = needed.saturating_sub(tail);
-            let head = pcm::quiet_edge(&segment, remaining, false, cancel)?;
+            let head = segment.quiet_edge(remaining, false, cancel)?;
             let inserted = remaining.saturating_sub(head);
             pcm::silence(inserted, &mut output, cancel)?;
             let start = cursor
@@ -600,11 +602,11 @@ pub fn export_audio_with_options(
             cursor = start
                 .checked_add(stats.frames)
                 .context("PCM timeline overflow")?;
-            pcm::copy_pcm(&segment, &mut output, cancel)?;
+            segment.copy_to(&mut output, cancel)?;
             let next = u64::from(pauses.and_then(|p| p.get(si)).copied().unwrap_or(0))
                 * u64::from(SAMPLE_RATE)
                 / 1000;
-            tail = pcm::quiet_edge(&segment, next, true, cancel)?;
+            tail = segment.quiet_edge(next, true, cancel)?;
             cues.push(SegmentCue {
                 chapter_index: ci,
                 segment_index: si,
@@ -628,7 +630,9 @@ pub fn export_audio_with_options(
     }
     output.flush()?;
     drop(output);
-    fs::remove_file(&segment)?;
+    if used_scratch {
+        fs::remove_file(&scratch)?;
+    }
     let stats = pcm::scan(&combined, options.max_waveform_peaks, cancel)?;
     ensure!(
         stats.frames == cursor,
@@ -727,20 +731,20 @@ fn atempo_filter(speed: f32) -> Result<Option<String>> {
     Ok(Some(stages.join(",")))
 }
 
-fn decode(
+fn decode<'a>(
     tools: &AudioTools,
     source: &Path,
     format: Option<&str>,
-    output: &Path,
+    output: &'a Path,
     audio_filter: Option<&str>,
     cancel: &AtomicBool,
-) -> Result<()> {
+) -> Result<pcm::Segment<'a>> {
     // Only input segments specify a format. Verification always decodes through FFmpeg.
     if format == Some("wav")
         && audio_filter.is_none()
-        && pcm::try_copy_pcm_wav(source, output, cancel)?
+        && let Some(segment) = pcm::try_read_pcm_wav(source, output, cancel)?
     {
-        return Ok(());
+        return Ok(segment);
     }
     let mut command = ffmpeg(tools);
     command.args(["-err_detect", "explode"]);
@@ -770,7 +774,7 @@ fn decode(
         .arg(output);
     run(&mut command, tools.command_timeout, cancel)?;
     pcm::frame_count(output)?;
-    Ok(())
+    Ok(pcm::Segment::File(output))
 }
 
 fn escape_metadata(value: &str) -> String {
