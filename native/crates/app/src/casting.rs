@@ -460,6 +460,8 @@ fn reuse_matches_full_role_scoring() {
     let mut cast = Cast {
         project: PathBuf::new(),
         recipe: Recipe {
+            series: None,
+            chapters: None,
             folder: PathBuf::new(),
             language: String::new(),
             voice: String::new(),

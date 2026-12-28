@@ -155,6 +155,7 @@ fn api_epub_queue_requires_consent_after_lost_audio_and_reuses_chapters() -> Res
         selected: 0,
         chapter: 0,
         filtered: vec![],
+        chapter_search: Default::default(),
         edition: 0,
         timeline: None,
         spans: vec![],
