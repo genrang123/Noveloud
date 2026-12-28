@@ -261,7 +261,10 @@ fn indexed_scan_uses_current_edits_and_verifies_local_and_project_recordings() -
     )?;
     db.execute(
         "INSERT INTO chapter_audio_index VALUES(3,'vi','project',?,?,8000,16000,x'00',1)",
-        params![mp3.len(), i64::try_from(modified.as_nanos())?],
+        params![
+            i64::try_from(mp3.len())?,
+            i64::try_from(modified.as_nanos())?
+        ],
     )?;
     drop(db);
     let book = load_book(root)?;
