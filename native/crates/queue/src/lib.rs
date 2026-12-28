@@ -725,34 +725,9 @@ impl Queue {
                     return Ok(None);
                 }
             }
-            let candidate: Option<(i64, i64)> = tx
+            let candidate: Option<(i64, i64)> = prepare_claim_candidate(tx)?
                 .query_row(
-                    "SELECT j.id, j.generation
-                     FROM queue_jobs j
-                     WHERE j.state = 'queued'
-                       AND (?1 IS NULL OR j.lane = ?1)
-                       AND (NOT ?2 OR coalesce(json_extract(j.payload_json,'$.recipe.series.id'),json_extract(j.payload_json,'$.series.id')) IS NOT NULL)
-                       AND (j.lane!='ai' OR NOT EXISTS (
-                           SELECT 1 FROM queue_jobs prior WHERE prior.lane='ai'
-                           AND prior.state NOT IN ('completed','cancelled') AND prior.id!=j.id
-                           AND coalesce(json_extract(prior.payload_json,'$.recipe.series.id'),json_extract(prior.payload_json,'$.series.id'))
-                             = coalesce(json_extract(j.payload_json,'$.recipe.series.id'),json_extract(j.payload_json,'$.series.id'))
-                           AND (coalesce(json_extract(prior.payload_json,'$.recipe.series.number'),json_extract(prior.payload_json,'$.series.number')),prior.id)
-                             < (coalesce(json_extract(j.payload_json,'$.recipe.series.number'),json_extract(j.payload_json,'$.series.number')),j.id)
-                       ))
-                       AND (j.project_id = '' OR NOT EXISTS (
-                           SELECT 1 FROM queue_jobs r
-                           WHERE r.state = 'running' AND r.project_id = j.project_id
-                       ))
-                       AND NOT EXISTS (
-                           SELECT 1 FROM queue_checkpoints c
-                           WHERE c.job_id = j.id
-                             AND c.kind = 'ai'
-                             AND c.state IN ('in_flight', 'uncertain')
-                       )
-                     ORDER BY j.position ASC, j.id ASC
-                     LIMIT 1",
-                    params![policy.lane.map(JobLane::as_str),series_only],
+                    params![policy.lane.map(JobLane::as_str), series_only],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
@@ -1798,6 +1773,51 @@ CREATE UNIQUE INDEX idx_queue_checkpoints_one_done
     WHERE state = 'done';
 ";
 
+fn prepare_claim_candidate(db: &Connection) -> rusqlite::Result<rusqlite::Statement<'_>> {
+    // Check the normally empty invalid-payload index inside the claim transaction.
+    // If a legacy row is malformed, keep the original scan and its short-circuiting
+    // so json_extract still fails only when the claim actually examines that row.
+    let malformed = db
+        .prepare(
+            "SELECT 1 FROM queue_jobs WHERE lane='ai' AND state NOT IN ('completed','cancelled')
+             AND NOT json_valid(payload_json)",
+        )?
+        .exists([])?;
+    let valid_json_filter = if malformed {
+        ""
+    } else {
+        "AND json_valid(prior.payload_json)"
+    };
+    db.prepare(&format!(
+        "SELECT j.id, j.generation
+         FROM queue_jobs j
+         WHERE j.state = 'queued'
+           AND (?1 IS NULL OR j.lane = ?1)
+           AND (NOT ?2 OR coalesce(json_extract(j.payload_json,'$.recipe.series.id'),json_extract(j.payload_json,'$.series.id')) IS NOT NULL)
+           AND (j.lane!='ai' OR NOT EXISTS (
+               SELECT 1 FROM queue_jobs prior WHERE prior.lane='ai'
+               AND prior.state NOT IN ('completed','cancelled') AND prior.id!=j.id
+               {valid_json_filter}
+               AND coalesce(json_extract(prior.payload_json,'$.recipe.series.id'),json_extract(prior.payload_json,'$.series.id'))
+                 = coalesce(json_extract(j.payload_json,'$.recipe.series.id'),json_extract(j.payload_json,'$.series.id'))
+               AND (coalesce(json_extract(prior.payload_json,'$.recipe.series.number'),json_extract(prior.payload_json,'$.series.number')),prior.id)
+                 < (coalesce(json_extract(j.payload_json,'$.recipe.series.number'),json_extract(j.payload_json,'$.series.number')),j.id)
+           ))
+           AND (j.project_id = '' OR NOT EXISTS (
+               SELECT 1 FROM queue_jobs r
+               WHERE r.state = 'running' AND r.project_id = j.project_id
+           ))
+           AND NOT EXISTS (
+               SELECT 1 FROM queue_checkpoints c
+               WHERE c.job_id = j.id
+                 AND c.kind = 'ai'
+                 AND c.state IN ('in_flight', 'uncertain')
+           )
+         ORDER BY j.position ASC, j.id ASC
+         LIMIT 1"
+    ))
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1895,6 +1915,17 @@ fn init_db(path: &Path) -> Result<()> {
         tx.prepare("SELECT id, state, generation FROM queue_jobs LIMIT 0")?;
         tx.prepare("SELECT id, job_id, state FROM queue_checkpoints LIMIT 0")?;
     }
+    // Install on new and existing v1 queues. Match the claim expressions exactly:
+    // SQLite orders each series by volume and then by rowid (job id). Failed AI
+    // jobs still block their successors. Exclude malformed JSON before extraction.
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_queue_jobs_ai_series ON queue_jobs(
+             coalesce(json_extract(payload_json,'$.recipe.series.id'),json_extract(payload_json,'$.series.id')),
+             coalesce(json_extract(payload_json,'$.recipe.series.number'),json_extract(payload_json,'$.series.number'))
+         ) WHERE lane='ai' AND state NOT IN ('completed','cancelled') AND json_valid(payload_json);
+         CREATE INDEX IF NOT EXISTS idx_queue_jobs_invalid_ai ON queue_jobs(id)
+         WHERE lane='ai' AND state NOT IN ('completed','cancelled') AND NOT json_valid(payload_json);",
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -2369,6 +2400,50 @@ fn map_checkpoint_row(row: &Row<'_>) -> rusqlite::Result<Result<CheckpointRecord
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claim_skips_unrelated_jobs_on_new_and_reopened_v1_queues() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let queue = Queue::open(dir.path())?;
+        let db = open_conn(queue.db_path())?;
+        db.execute_batch(
+            r#"WITH RECURSIVE jobs(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM jobs WHERE n<100)
+               INSERT INTO queue_jobs(kind,lane,title,payload_json,position,state,created_at_ms,updated_at_ms)
+               SELECT 'book','ai','Other','{"series":{"id":1,"number":1}}',n,
+                      CASE WHEN n<=50 THEN 'completed' ELSE 'paused' END,1,1 FROM jobs"#,
+        )?;
+        let first = queue.enqueue(NewJob::new(
+            "book",
+            JobLane::Ai,
+            "First",
+            r#"{"series":{"id":2,"number":1}}"#,
+        ))?;
+        assert!(queue.pause(first.id)?);
+        let check = |queue: &Queue| -> Result<()> {
+            let next = queue.enqueue(NewJob::new(
+                "book",
+                JobLane::Ai,
+                "Next",
+                r#"{"recipe":{"series":{"id":2,"number":2}}}"#,
+            ))?;
+            let mut stmt = prepare_claim_candidate(&db)?;
+            assert!(!stmt.exists(params![None::<String>, false])?);
+            assert_eq!(stmt.get_status(rusqlite::StatementStatus::FullscanStep), 0);
+            assert!(queue.cancel(next.id)?);
+            Ok(())
+        };
+        check(&queue)?;
+        drop(queue);
+        db.execute_batch(
+            "DROP INDEX IF EXISTS idx_queue_jobs_ai_series;
+             DROP INDEX IF EXISTS idx_queue_jobs_invalid_ai;",
+        )?;
+        let queue = Queue::open(dir.path())?;
+        check(&queue)?;
+        let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(version, 1);
+        Ok(())
+    }
 
     #[test]
     fn checkpoints_for_key_matches_filtered_job_history_in_id_order() -> Result<()> {
