@@ -5,25 +5,17 @@
 use crate::{
     Access, Audio, Failure, Provider, Speech,
     transport::http::{
-        AuthKind, MAX_AUDIO_BYTES, MAX_JSON_BYTES, PROBE_TIMEOUT, SYNTH_TIMEOUT, Session,
-        classify_http_error, contains_any, media_type, parse_pcm_hz, read_body, read_error_snippet,
-        retry_after_secs, valid_id, validate_audio_bytes, validate_base,
+        AuthKind, HttpClient, MAX_AUDIO_BYTES, MAX_JSON_BYTES, PROBE_TIMEOUT, SYNTH_TIMEOUT,
+        Session, classify_http_error, contains_any, media_type, parse_pcm_hz, read_body,
+        read_error_snippet, retry_after_secs, valid_id, validate_audio_bytes, validate_base,
     },
     transport::minimax::{language_boost, map_emotion},
 };
-use reqwest::{
-    blocking::Client,
-    header::{ACCEPT, CONTENT_TYPE},
-};
+use reqwest::header::CONTENT_TYPE;
 use serde_json::{Value, json};
-use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 use url::{Host, Url};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_DOWNLOAD_URL_BYTES: usize = 8192;
 /// Allow small overhead for POSIX `.tar` headers and sidecar subtitle/metadata JSON
 /// returned by MiniMax async tasks while keeping final extracted audio <= `MAX_AUDIO_BYTES`.
@@ -156,7 +148,7 @@ pub(super) fn create_task(
         return Err(classify_non_2xx_create(status, retry, &snippet));
     }
 
-    let raw = read_body(resp, MAX_JSON_BYTES, Failure::Uncertain, Some(cancel))?;
+    let raw = read_body(resp, MAX_JSON_BYTES, Failure::Uncertain)?;
     let envelope: Value = serde_json::from_slice(&raw).map_err(|_| Failure::Uncertain)?;
     if let Err(err) = check_base_resp(&envelope, retry, OpKind::Create) {
         return Err(match err {
@@ -205,8 +197,7 @@ pub(super) fn query_task(
         ));
     }
 
-    let raw = read_body(resp, MAX_JSON_BYTES, Failure::Uncertain, Some(cancel))
-        .map_err(QueryError::Resumable)?;
+    let raw = read_body(resp, MAX_JSON_BYTES, Failure::Uncertain).map_err(QueryError::Resumable)?;
     let envelope: Value =
         serde_json::from_slice(&raw).map_err(|_| QueryError::Resumable(Failure::Uncertain))?;
     if let Err(err) = check_base_resp(&envelope, retry, OpKind::Query) {
@@ -268,8 +259,8 @@ pub(super) fn retrieve_download_url(
         ));
     }
 
-    let raw = read_body(resp, MAX_JSON_BYTES, Failure::Uncertain, Some(cancel))
-        .map_err(RetrieveError::Resumable)?;
+    let raw =
+        read_body(resp, MAX_JSON_BYTES, Failure::Uncertain).map_err(RetrieveError::Resumable)?;
     let envelope: Value =
         serde_json::from_slice(&raw).map_err(|_| RetrieveError::Resumable(Failure::Uncertain))?;
     if let Err(err) = check_base_resp(&envelope, retry, OpKind::Retrieve) {
@@ -347,27 +338,10 @@ pub(super) fn download_audio(url: &Url, cancel: &AtomicBool) -> Result<Audio, Do
     }
 
     // Credential-free client: never forwards `Authorization` or follows redirects.
-    let mut builder = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .no_proxy()
-        .connect_timeout(SYNTH_TIMEOUT.min(CONNECT_TIMEOUT))
-        .timeout(SYNTH_TIMEOUT);
-    if url.scheme() == "http" && url.host_str() == Some("localhost") {
-        builder = builder.resolve(
-            "localhost",
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        );
-    }
-    let client = builder
-        .build()
-        .map_err(|_| DownloadError::Resumable(Failure::Unsupported))?;
-
+    let client = HttpClient::new(url, SYNTH_TIMEOUT).map_err(DownloadError::Resumable)?;
     let resp = client
-        .get(url.clone())
-        .header(ACCEPT, "*/*")
-        .send()
-        .map_err(|e| DownloadError::Resumable(map_send_error(&e, cancel)))?;
+        .download(url, cancel)
+        .map_err(DownloadError::Resumable)?;
 
     let retry = retry_after_secs(resp.headers());
     if !resp.status().is_success() {
@@ -398,7 +372,7 @@ pub(super) fn download_audio(url: &Url, cancel: &AtomicBool) -> Result<Audio, Do
         media.as_str(),
         "application/json" | "application/problem+json"
     ) {
-        let raw = read_body(resp, MAX_JSON_BYTES, Failure::InvalidAudio, Some(cancel))
+        let raw = read_body(resp, MAX_JSON_BYTES, Failure::InvalidAudio)
             .map_err(map_download_read_error)?;
         if let Ok(v) = serde_json::from_slice::<Value>(&raw)
             && let Err(BaseRespError::Failure(f)) = check_base_resp(&v, retry, OpKind::Download)
@@ -420,13 +394,8 @@ pub(super) fn download_audio(url: &Url, cancel: &AtomicBool) -> Result<Audio, Do
 
     let declared_tar = matches!(media.as_str(), "application/x-tar" | "application/tar");
     let pcm_hz = parse_pcm_hz(&ct, 32_000).map_err(|_| DownloadError::InvalidAudio)?;
-    let raw = read_body(
-        resp,
-        MAX_DOWNLOAD_BYTES,
-        Failure::InvalidAudio,
-        Some(cancel),
-    )
-    .map_err(map_download_read_error)?;
+    let raw = read_body(resp, MAX_DOWNLOAD_BYTES, Failure::InvalidAudio)
+        .map_err(map_download_read_error)?;
 
     if declared_tar || is_ustar_archive(&raw) {
         let bytes = extract_tar_audio(&raw).map_err(|_| DownloadError::InvalidAudio)?;
@@ -445,17 +414,6 @@ pub(super) fn download_audio(url: &Url, cancel: &AtomicBool) -> Result<Audio, Do
     }
     validate_audio_bytes(&raw, pcm_hz).map_err(|_| DownloadError::InvalidAudio)?;
     Ok(Audio { bytes: raw, pcm_hz })
-}
-
-fn map_send_error(e: &reqwest::Error, cancel: &AtomicBool) -> Failure {
-    if cancel.load(Ordering::Acquire) {
-        return Failure::Cancelled;
-    }
-    if e.is_connect() {
-        Failure::Unsent
-    } else {
-        Failure::Uncertain
-    }
 }
 
 fn map_download_read_error(err: Failure) -> DownloadError {

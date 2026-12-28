@@ -1,13 +1,13 @@
 //! MiniMax HTTP T2A transport (`POST /v1/get_voice`, `POST /v1/t2a_v2`).
 
 use super::http::{
-    AuthKind, MAX_AUDIO_BYTES, MAX_ENVELOPE_BYTES, MAX_JSON_BYTES, PROBE_TIMEOUT, SYNTH_TIMEOUT,
-    Session, classify_http_error, clean_emotion, contains_any, decode_hex, media_type,
-    primary_lang, push_unique_lang, read_body, read_error_snippet, retry_after_secs,
+    AuthKind, MAX_AUDIO_BYTES, MAX_ENVELOPE_BYTES, MAX_JSON_BYTES, PROBE_TIMEOUT, Response,
+    SYNTH_TIMEOUT, Session, classify_http_error, clean_emotion, contains_any, decode_hex,
+    media_type, primary_lang, push_unique_lang, read_body, read_error_snippet, retry_after_secs,
     sanitize_preview_url, valid_id, validate_audio_bytes,
 };
 use crate::{Access, Audio, Catalog, Failure, Speech, Voice};
-use reqwest::{blocking::Response, header::CONTENT_TYPE};
+use reqwest::header::CONTENT_TYPE;
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -39,7 +39,7 @@ pub(super) fn probe(access: &Access<'_>) -> Result<Catalog, Failure> {
             Failure::Unsupported,
         ));
     }
-    let bytes = read_body(resp, MAX_JSON_BYTES, Failure::Uncertain, None)?;
+    let bytes = read_body(resp, MAX_JSON_BYTES, Failure::Uncertain)?;
     let body: Value = serde_json::from_slice(&bytes).map_err(|_| Failure::Uncertain)?;
     check_base_resp(&body, retry)?;
 
@@ -142,12 +142,7 @@ pub(super) fn synthesize(
         return read_sse_audio(resp, retry, cancel);
     }
 
-    let raw = read_body(
-        resp,
-        MAX_ENVELOPE_BYTES,
-        Failure::InvalidAudio,
-        Some(cancel),
-    )?;
+    let raw = read_body(resp, MAX_ENVELOPE_BYTES, Failure::InvalidAudio)?;
     let envelope: Value = serde_json::from_slice(&raw).map_err(|_| Failure::InvalidAudio)?;
     check_base_resp(&envelope, retry)?;
     if let Some(status) = envelope.pointer("/data/status").and_then(Value::as_i64)
@@ -168,7 +163,7 @@ pub(super) fn synthesize(
     Ok(Audio { bytes, pcm_hz })
 }
 
-fn read_sse_audio(resp: Response, retry: u64, cancel: &AtomicBool) -> Result<Audio, Failure> {
+fn read_sse_audio(resp: Response<'_>, retry: u64, cancel: &AtomicBool) -> Result<Audio, Failure> {
     let mut reader = BufReader::new(resp);
     let mut line = Vec::new();
     let mut total_read = 0usize;

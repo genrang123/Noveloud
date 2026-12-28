@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_http::{MockServer, http_reply, json_ok, sample_wav};
+use crate::test_http::{MockServer, cancel_and_expect_disconnect, http_reply, json_ok, sample_wav};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
@@ -12,7 +12,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -733,10 +733,12 @@ fn error_taxonomy_disconnect_http200_json_and_cancel() {
 
     let cancelled = AtomicBool::new(true);
     let before = server.count();
+    let start = Instant::now();
     assert_eq!(
         synthesize(&access, &unit, &cancelled).unwrap_err(),
         Failure::Cancelled
     );
+    assert!(start.elapsed() < Duration::from_millis(500));
     assert_eq!(server.count(), before);
 
     // Closed loopback port proves definite pre-send failure -> Failure::Unsent.
@@ -755,35 +757,145 @@ fn error_taxonomy_disconnect_http200_json_and_cancel() {
 }
 
 #[test]
-fn mid_stream_cancellation_aborts_audio_read() {
-    let (sent_tx, sent_rx) = mpsc::channel();
-    let (go_tx, go_rx) = mpsc::channel();
-    let server = MockServer::start(move |_, sock| {
-        let _ = sock.write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nID3\x04\r\n",
+fn cancellation_disconnects_stalled_post_before_headers_and_during_body() {
+    for (provider, prefix, expected) in [
+        (Provider::Compatible, "", Failure::Cancelled),
+        (
+            Provider::Compatible,
+            "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nID3\x04\r\n",
+            Failure::Cancelled,
+        ),
+        (
+            Provider::Compatible,
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 17\r\nContent-Length: 100\r\n\r\nbusy",
+            Failure::RateLimited(17),
+        ),
+        (
+            Provider::MiniMax,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100\r\n\r\ndata: {",
+            Failure::Cancelled,
+        ),
+    ] {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        let server = MockServer::start(move |req, sock| {
+            assert_eq!(req.method, "POST");
+            sock.write_all(prefix.as_bytes()).unwrap();
+            tx.send(cancel_and_expect_disconnect(sock, &flag)).unwrap();
+        });
+        let access = Access {
+            provider,
+            base: &server.base(""),
+            key: "test-key",
+            model: "synth",
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = crate::ledger::Ledger::open(dir.path()).unwrap();
+        let id = ledger.begin("job", "part").unwrap();
+        let err = synthesize(&access, &speech("v1", "Hello", "en", ""), &cancel).unwrap_err();
+        let returned = Instant::now();
+        let started = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(returned.duration_since(started) < Duration::from_millis(500));
+        assert_eq!(err, expected);
+        assert_eq!(server.count(), 1);
+
+        ledger.failed(id, &err).unwrap();
+        drop(ledger);
+        let mut reopened = crate::ledger::Ledger::open(dir.path()).unwrap();
+        if err == Failure::Cancelled {
+            assert_eq!(reopened.uncertain("job").unwrap(), Some(id));
+            assert!(reopened.begin("job", "part").is_err());
+        } else {
+            // A definitive 429 rejection remains eligible for retry after cooldown.
+            assert_eq!(reopened.uncertain("job").unwrap(), None);
+        }
+    }
+}
+
+#[test]
+fn cancellation_checks_do_not_extend_header_or_body_timeouts() {
+    for prefix in ["", "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n1234"] {
+        let server = MockServer::start(move |_, sock| {
+            sock.write_all(prefix.as_bytes()).unwrap();
+            crate::test_http::expect_disconnect(sock);
+        });
+        let access = Access {
+            provider: Provider::Compatible,
+            base: &server.base(""),
+            key: "",
+            model: "synth",
+        };
+        let session = http::Session::new(
+            &access,
+            http::AuthKind::BearerOptional,
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        let url = session.url(&["audio", "speech"], &[]).unwrap();
+        let cancel = AtomicBool::new(false);
+        let start = Instant::now();
+        let result = session
+            .post_json(url, "audio/pcm", &json!({}), Some(&cancel))
+            .and_then(|resp| http::read_body(resp, 8, Failure::InvalidAudio));
+        drop(session);
+        assert_eq!(result.unwrap_err(), Failure::Uncertain);
+        assert!((Duration::from_millis(180)..Duration::from_secs(1)).contains(&start.elapsed()));
+        assert_eq!(server.count(), 1);
+    }
+}
+
+#[test]
+fn declared_and_streamed_body_limits_are_enforced() {
+    for response in [
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n",
+    ] {
+        let server = MockServer::start(move |_, sock| sock.write_all(response.as_bytes()).unwrap());
+        let url = url::Url::parse(&server.base("/example")).unwrap();
+        let client = http::HttpClient::new(&url, Duration::from_secs(1)).unwrap();
+        let cancel = AtomicBool::new(false);
+        let resp = client.download(&url, &cancel).unwrap();
+        assert_eq!(
+            http::read_body(resp, 4, Failure::InvalidAudio),
+            Err(Failure::InvalidAudio)
         );
-        let _ = sock.flush();
-        let _ = sent_tx.send(());
-        let _ = go_rx.recv_timeout(Duration::from_secs(3));
-        let _ = sock.write_all(b"4\r\n\x00\x00\x00\x00\r\n0\r\n\r\n");
-    });
+    }
+}
 
-    let cancel = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&cancel);
-    let flipper = thread::spawn(move || {
-        sent_rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        flag.store(true, Ordering::Release);
-        let _ = go_tx.send(());
-    });
-
-    let base = server.base("");
-    let access = Access {
-        provider: Provider::Compatible,
-        base: &base,
-        key: "",
-        model: "kokoro",
-    };
-    let result = synthesize(&access, &speech("v1", "Hello", "en", ""), &cancel);
-    flipper.join().unwrap();
-    assert_eq!(result.unwrap_err(), Failure::Cancelled);
+#[test]
+fn slow_transfer_finishes_once_and_truncated_audio_stays_uncertain() {
+    for truncate in [false, true] {
+        let server = MockServer::start(move |_, sock| {
+            thread::sleep(Duration::from_millis(100));
+            let reply = http_reply("200 OK", "audio/pcm", "", &[1, 2, 3, 4]);
+            let (first, last) = reply.split_at(reply.len() - 2);
+            sock.write_all(first).unwrap();
+            thread::sleep(Duration::from_millis(100));
+            if !truncate {
+                sock.write_all(last).unwrap();
+            }
+        });
+        let access = Access {
+            provider: Provider::Compatible,
+            base: &server.base(""),
+            key: "",
+            model: "synth",
+        };
+        let start = Instant::now();
+        let result = synthesize(
+            &access,
+            &speech("v1", "Hello", "en", ""),
+            &AtomicBool::new(false),
+        );
+        assert!(start.elapsed() >= Duration::from_millis(190));
+        assert_eq!(server.count(), 1);
+        if truncate {
+            assert_eq!(result.unwrap_err(), Failure::Uncertain);
+        } else {
+            let audio = result.unwrap();
+            assert_eq!(audio.bytes, [1, 2, 3, 4]);
+            assert_eq!(audio.pcm_hz, Some(24_000));
+        }
+    }
 }

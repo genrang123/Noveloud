@@ -67,7 +67,7 @@ pub(super) fn synthesize(
         body["language_code"] = Value::String(lang);
     }
     let resp = session.post_json(url, "audio/mpeg, audio/*;q=0.9", &body, Some(cancel))?;
-    read_binary_audio(resp, cancel, Failure::MissingVoice, 24_000)
+    read_binary_audio(resp, Failure::MissingVoice, 24_000)
 }
 
 fn supports_language_code(model: &str) -> bool {
@@ -81,7 +81,6 @@ fn fetch_models(session: &Session) -> Result<Vec<String>, Failure> {
     let value = read_json(
         resp,
         MAX_JSON_BYTES,
-        None,
         Failure::Unsupported,
         Failure::Uncertain,
     )?;
@@ -129,7 +128,6 @@ fn fetch_voices(session: &Session) -> Result<Vec<Voice>, Failure> {
         let value = read_json(
             resp,
             MAX_JSON_BYTES,
-            None,
             Failure::Unsupported,
             Failure::Uncertain,
         )?;
@@ -352,7 +350,6 @@ pub(super) fn discover_public_voices(
         let value = read_json(
             resp,
             MAX_DISCOVERY_JSON_BYTES,
-            cancel,
             Failure::Unsupported,
             Failure::Uncertain,
         )?;

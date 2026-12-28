@@ -370,22 +370,28 @@ fn t13_network_drop_during_query_recovers_without_recreating_task() {
 }
 
 #[test]
-fn t13_network_drop_during_download_and_uncommitted_restart_skip_create_and_query() {
+fn t13_download_drop_cancellation_and_uncommitted_restart_skip_create_and_query() {
     let dir = tempdir().unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let trigger = Arc::clone(&cancel);
     let wav = sample_wav(32_000);
     let cdn_wav = wav.clone();
     let dl_calls = Arc::new(AtomicUsize::new(0));
     let dc = Arc::clone(&dl_calls);
-    let cdn = MockServer::start(move |_, sock| {
+    let cdn = MockServer::start(move |req, sock| {
+        assert!(!req.headers.contains_key("authorization"));
         let n = dc.fetch_add(1, Ordering::SeqCst);
-        if n == 0 {
-            // Send truncated body (Content-Length larger than transmitted bytes) then drop.
+        if n < 2 {
+            // Drop the first download and stall the next with a partial response.
             let truncated = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 cdn_wav.len()
             );
             let _ = sock.write_all(truncated.as_bytes());
             let _ = sock.write_all(&cdn_wav[..8]);
+            if n == 1 {
+                crate::test_http::cancel_and_expect_disconnect(sock, &trigger);
+            }
             return;
         }
         let _ = sock.write_all(&http_reply("200 OK", "audio/wav", "", &cdn_wav));
@@ -420,7 +426,6 @@ fn t13_network_drop_during_download_and_uncommitted_restart_skip_create_and_quer
         key: "mm-key",
         model: "speech-2.8-hd",
     };
-    let cancel = AtomicBool::new(false);
     let unit = speech("Vietnamese_gentle", "Đoạn một", "vi", "");
 
     // Call 1 drops mid-download: file_id is already durably persisted.
@@ -437,17 +442,30 @@ fn t13_network_drop_during_download_and_uncommitted_restart_skip_create_and_quer
     );
     assert_eq!(pending(dir.path(), "job-d", "p1").unwrap(), Some((2, 5)));
 
-    // Call 2 skips create and query, retrieves fresh URL and succeeds.
+    // Cancellation during the signed GET must preserve the same remote file.
+    assert_eq!(
+        synthesize_resumable(&access, &unit, &cancel, dir.path(), "job-d", "p1", 2, 5).unwrap_err(),
+        AsyncError::Resumable {
+            failure: Failure::Cancelled,
+            slot: 2,
+            attempt: 5,
+            stage: Stage::Download,
+        }
+    );
+    assert_eq!(pending(dir.path(), "job-d", "p1").unwrap(), Some((2, 5)));
+    cancel.store(false, Ordering::Release);
+
+    // Resume skips create and query, retrieves fresh URL and succeeds.
     let audio1 = synthesize(&access, &unit, &cancel, dir.path(), "job-d", "p1", 2, 5).unwrap();
     assert_eq!(audio1.bytes, wav);
 
-    // Call 3 simulates crash before finish(): still skips create and query!
+    // Simulate a crash before finish(): still skips create and query!
     let audio2 = synthesize(&access, &unit, &cancel, dir.path(), "job-d", "p1", 2, 5).unwrap();
     assert_eq!(audio2.bytes, wav);
 
     assert_eq!(api.count_matching("POST", "/v1/t2a_async_v2"), 1);
     assert_eq!(api.count_matching("GET", "/v1/query/t2a_async_query_v2"), 1);
-    assert_eq!(api.count_matching("GET", "/v1/files/retrieve"), 3);
+    assert_eq!(api.count_matching("GET", "/v1/files/retrieve"), 4);
 
     finish(dir.path(), "job-d", "p1", 5).unwrap();
     assert_eq!(pending(dir.path(), "job-d", "p1").unwrap(), None);
@@ -1014,12 +1032,8 @@ fn security_validation_blocks_redirects_unsafe_urls_precreate_errors_and_handles
             })),
             ("GET", "/v1/query/t2a_async_query_v2?task_id=task-cancel-1") => {
                 if qt.fetch_add(1, Ordering::SeqCst) == 0 {
-                    cancel_trigger.store(true, Ordering::Release);
-                    json_ok(json!({
-                        "task_id": "task-cancel-1",
-                        "status": "Processing",
-                        "base_resp": {"status_code": 0}
-                    }))
+                    crate::test_http::cancel_and_expect_disconnect(sock, &cancel_trigger);
+                    return;
                 } else {
                     json_ok(json!({
                         "task_id": "task-cancel-1",
