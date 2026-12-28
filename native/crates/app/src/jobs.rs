@@ -19,6 +19,7 @@ use std::{
 
 pub(super) mod api;
 mod chapter_cache;
+mod text_export;
 
 pub(super) fn cache_usage(root: &Path) -> Result<(u64, u64)> {
     chapter_cache::usage(root)
@@ -1289,7 +1290,10 @@ impl Render {
         let stage = tempfile::tempdir_in(parent)?;
         let path = stage.path().join(format!("output.{ext}"));
         let mut text = if !audio {
-            Some(File::create(&path)?)
+            Some((
+                File::create(&path)?,
+                text_export::Chapters::new(self, &chapters, edition),
+            ))
         } else {
             None
         };
@@ -1364,6 +1368,10 @@ impl Render {
                     chapter.title
                 ),
             );
+            if let Some((file, text)) = &mut text {
+                text.write_next(index, file, ctx)?;
+                continue;
+            }
             let code = chapter
                 .source_language
                 .split(['-', '_'])
@@ -1372,28 +1380,6 @@ impl Render {
             let original = edition == "original" || code == edition;
             let language = if original { code } else { edition };
             let (rows, pending) = self.book.read_parts(chapter.id, edition)?;
-            if let Some(file) = &mut text {
-                ensure!(
-                    self.format != 3 || !original,
-                    "{}",
-                    ctx.local(
-                        "Chọn một bản dịch trước khi xuất song ngữ.",
-                        "Choose a translated edition for bilingual export."
-                    )
-                );
-                writeln!(file, "{}\n", chapter.title)?;
-                for row in rows {
-                    ctx.control.checkpoint()?;
-                    let value = text_for(&row, original, ctx)?;
-                    if self.format == 3 && !row.source.trim().is_empty() {
-                        writeln!(file, "{}\n{}\n", row.source.trim(), value.trim())?;
-                    } else {
-                        write!(file, "{value}")?;
-                    }
-                }
-                writeln!(file, "\n")?;
-                continue;
-            }
             let mut clips = Vec::new();
             if let Some(cache) = &cache {
                 drop(pending);
@@ -1631,7 +1617,7 @@ impl Render {
             audio_chapters.push((chapter.title.clone(), clips));
         }
         ctx.control.checkpoint()?;
-        let index = if let Some(file) = text {
+        let index = if let Some((file, _)) = text {
             file.sync_all()?;
             None
         } else {
