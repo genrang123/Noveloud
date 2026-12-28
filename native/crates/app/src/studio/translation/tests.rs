@@ -96,6 +96,110 @@ fn configure_local_connection(
 }
 
 #[test]
+fn translation_picker_uses_worker_chapters_but_start_rechecks_the_source() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let epub = root.join("picker.epub");
+    write_sample_epub(
+        &epub,
+        "Picker Book",
+        "en",
+        &[
+            ("Preface", "<p>A note from the author.</p>"),
+            ("Blank", "<div></div>"),
+            ("Chapter 1", "<p>A quiet harbor.</p>"),
+        ],
+        false,
+        false,
+    )?;
+    let (ui, mut reader, rx) = make_test_reader(root)?;
+    reader.prepare_translation(&ui, epub.clone());
+    let outcome = loop {
+        match rx.recv_timeout(Duration::from_secs(15))? {
+            Event::Finished(result) => break (*result)?,
+            other => reader.handle(&ui, other),
+        }
+    };
+    let Outcome::TranslationInput(input, ..) = &outcome else {
+        panic!("Expected a prepared translation");
+    };
+    // Replace the staged copy between worker validation and handling its result.
+    let staged = input.direct_source()?;
+    assert_ne!(staged, epub);
+    write_sample_epub(
+        staged,
+        "Replacement",
+        "en",
+        &[("New chapter", "<p>Other text.</p>")],
+        false,
+        false,
+    )?;
+    reader.finish_work(&ui, Ok(outcome));
+    assert_eq!(ui.get_translation_title().as_str(), "Picker Book");
+    assert_eq!(ui.get_source_index(), 1);
+    let names = ui.get_translation_chapter_names();
+    assert_eq!(names.row_count(), 2);
+    assert_eq!(names.row_data(0).unwrap().as_str(), "Preface");
+    assert_eq!(names.row_data(1).unwrap().as_str(), "Chapter 1");
+    let checked = ui.get_translation_chapter_selected();
+    assert_eq!(checked.iter().collect::<Vec<_>>(), [false, true]);
+    assert_eq!(reader.studio.translation.chapter_indices, [0, 2]);
+    assert_eq!(reader.studio.translation.chapter_selection, [2]);
+    reader.translation_action(&ui, "translation-chapter-toggle:0")?;
+    assert_eq!(reader.studio.translation.chapter_selection, [0, 2]);
+
+    let spec = TranslationSpec {
+        input: reader.studio.translation.input.clone().unwrap(),
+        options: test_options("http://127.0.0.1:1/v1".into(), "en", "vi"),
+        connection_name: None,
+        style: preset(0, ""),
+        glossary: vec![],
+        export_epub: false,
+        output_dir: None,
+        auto_audio: false,
+        multi_voice: false,
+        retry: None,
+    };
+    let error = TranslationPlan::prepare(&spec, &test_ctx(root)).unwrap_err();
+    assert_eq!(error.to_string(), "Source mismatch");
+    Ok(())
+}
+
+#[test]
+fn translation_picker_falls_back_to_all_readable_chapters() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let epub = root.join("notes.epub");
+    write_sample_epub(
+        &epub,
+        "Notes",
+        "en",
+        &[
+            ("Blank", "<div></div>"),
+            ("Preface", "<p>Opening words.</p>"),
+            ("Afterword", "<p>Closing words.</p>"),
+        ],
+        false,
+        false,
+    )?;
+    let (ui, mut reader, rx) = make_test_reader(root)?;
+    reader.prepare_translation(&ui, epub.clone());
+    drain_until_idle(&ui, &mut reader, &rx);
+    assert!(!ui.get_failed(), "{}", ui.get_progress_text());
+    assert_eq!(reader.studio.translation.chapter_indices, [1, 2]);
+    assert_eq!(reader.studio.translation.chapter_selection, [1, 2]);
+    let checked = ui.get_translation_chapter_selected();
+    assert_eq!(checked.iter().collect::<Vec<_>>(), [true, true]);
+
+    fs::write(&epub, b"not an EPUB")?;
+    reader.prepare_translation(&ui, epub);
+    drain_until_idle(&ui, &mut reader, &rx);
+    assert!(ui.get_failed());
+    assert_eq!(reader.studio.translation.chapter_selection, [1, 2]);
+    Ok(())
+}
+
+#[test]
 fn start_translation_job_validates_claim_and_completes_queued_epub_job() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let workspace = tmp.path().join("workspace");
@@ -251,10 +355,18 @@ fn routing_missing_api_and_uncertain_no_replay_through_translation_action() -> R
     ui.set_export_epub(true);
 
     let prep = Arc::new(analysis::Prepared::open(&epub, &workspace)?);
-    reader
-        .studio
-        .translation
-        .loaded(&ui, prep.clone(), "Routing Book".into(), Some(1), None);
+    let chapters = translation_chapters(&validate_source_epub(prep.direct_source()?)?);
+    let load = |reader: &mut Reader, edition| {
+        reader.studio.translation.loaded(
+            &ui,
+            prep.clone(),
+            "Routing Book".into(),
+            Some(1),
+            edition,
+            chapters.clone(),
+        );
+    };
+    load(&mut reader, None);
 
     // 1. Missing scope 1 API connection -> sets need-api flag and enqueues nothing.
     assert!(reader.translation_action(&ui, "direct-start")?);
@@ -306,10 +418,7 @@ fn routing_missing_api_and_uncertain_no_replay_through_translation_action() -> R
     // Reloading the book recovers pending RetryNeeded, custom style, and locked glossary directly from queue.sqlite3!
     ui.set_glossary("Stale = Cũ".into());
     reader.studio.translation.root = Some(workspace.clone());
-    reader
-        .studio
-        .translation
-        .loaded(&ui, prep.clone(), "Routing Book".into(), Some(1), None);
+    load(&mut reader, None);
     assert!(ui.get_translation_retry());
     assert_eq!(reader.studio.translation.job_id, Some(job.id));
     assert_eq!(ui.get_style_index(), 2);
@@ -344,13 +453,7 @@ fn routing_missing_api_and_uncertain_no_replay_through_translation_action() -> R
         rebuild: false,
         rebuild_approved: false,
     };
-    reader.studio.translation.loaded(
-        &ui,
-        prep.clone(),
-        "Routing Book".into(),
-        Some(1),
-        Some(Box::new(older)),
-    );
+    load(&mut reader, Some(Box::new(older)));
     assert!(ui.get_translation_retry());
     assert_eq!(reader.studio.translation.job_id, Some(job.id));
     assert_eq!(ui.get_glossary().as_str(), "Fog = Sương mù");

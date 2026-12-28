@@ -805,7 +805,7 @@ impl Reader {
         }
         ui.set_audio_cancelled(terminal == "cancelled" && ui.get_panel() == 1);
         let msg = match result {
-            Ok(Outcome::TranslationInput(src, title, lang, edition)) => {
+            Ok(Outcome::TranslationInput(src, title, lang, edition, chapters)) => {
                 let reopening = self
                     .studio
                     .work
@@ -828,7 +828,7 @@ impl Reader {
                 }
                 self.studio
                     .translation
-                    .loaded(ui, src, title, lang, edition);
+                    .loaded(ui, src, title, lang, edition, chapters);
                 ui.global::<SeriesLibrary>()
                     .set_translation_note(Default::default());
                 self.series_badge(ui, "translation");
