@@ -1258,7 +1258,13 @@ impl PresetStore {
 
             fs::rename(old_folder, &backup_swap)?;
             if let Err(err) = fs::rename(&staged, &target_folder) {
-                let _ = fs::rename(&backup_swap, old_folder);
+                if let Err(restore_err) = restore_preset_swap(&backup_swap, old_folder) {
+                    // Preserve the unpublished stage and journal for the next writer.
+                    staged_guard.disarm();
+                    return Err(restore_err).context(format!(
+                        "Failed to publish updated preset {target_folder_name:?}: {err}"
+                    ));
+                }
                 clear_journal(&self.root);
                 return Err(err).with_context(|| {
                     format!("Failed to publish updated preset {:?}", target_folder_name)
@@ -2497,6 +2503,16 @@ fn cleanup_stale_staging_dirs(root: &Path) {
     }
 }
 
+fn restore_preset_swap(swap: &Path, original: &Path) -> Result<()> {
+    ensure!(
+        !path_exists_or_link(original),
+        "Cannot restore preset because {} is occupied",
+        original.display()
+    );
+    fs::rename(swap, original)
+        .with_context(|| format!("Failed to restore preset at {}", original.display()))
+}
+
 fn recover_interrupted_journal(root: &Path) -> Result<()> {
     let journal_path = root.join(JOURNAL_FILE_NAME);
     if !path_exists_or_link(&journal_path) {
@@ -2505,10 +2521,8 @@ fn recover_interrupted_journal(root: &Path) -> Result<()> {
     if is_reparse_or_symlink(&journal_path) {
         return Ok(());
     }
-    let Ok(text) = fs::read_to_string(&journal_path) else {
-        clear_journal(root);
-        return Ok(());
-    };
+    // A transient read failure must not discard the only record of a pending swap.
+    let text = fs::read_to_string(&journal_path).context("Cannot read preset recovery journal")?;
     let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&text) else {
         clear_journal(root);
         return Ok(());
@@ -2520,17 +2534,40 @@ fn recover_interrupted_journal(root: &Path) -> Result<()> {
                 obj.get("old_folder").and_then(Value::as_str),
                 obj.get("final_target").and_then(Value::as_str),
                 obj.get("backup_swap").and_then(Value::as_str),
-            ) && let (Some(old_p), Some(final_p), Some(swap_p)) = (
-                safe_journal_child(root, old_name),
-                safe_journal_child(root, final_name),
-                safe_journal_child(root, swap_name),
-            ) {
-                if path_exists_or_link(&swap_p) && !path_exists_or_link(&final_p) {
-                    if !path_exists_or_link(&old_p) {
-                        let _ = fs::rename(&swap_p, &old_p);
+            ) && is_safe_single_filename(old_name)
+                && is_safe_single_filename(final_name)
+                && swap_name
+                    .strip_prefix(".swap-")
+                    .is_some_and(is_safe_single_filename)
+            {
+                let swap = root.join(swap_name);
+                if swap.try_exists()? {
+                    ensure!(
+                        !is_reparse_or_symlink(&swap) && swap.is_dir(),
+                        "Invalid preset swap"
+                    );
+                    let target = root.join(final_name);
+                    // Publication renames the stage. A surviving stage means the
+                    // destination belongs to something else, even if it exists.
+                    let unpublished = match obj.get("staged").and_then(Value::as_str) {
+                        Some(name)
+                            if name
+                                .strip_prefix(".editing-")
+                                .is_some_and(is_safe_single_filename) =>
+                        {
+                            root.join(name).try_exists()?
+                        }
+                        _ => false,
+                    };
+                    if unpublished
+                        || !target.try_exists()?
+                        || is_reparse_or_symlink(&target)
+                        || !target.join("voice.json").is_file()
+                    {
+                        restore_preset_swap(&swap, &root.join(old_name))?;
+                    } else {
+                        fs::remove_dir_all(&swap)?;
                     }
-                } else if path_exists_or_link(&final_p) && path_exists_or_link(&swap_p) {
-                    let _ = fs::remove_dir_all(&swap_p);
                 }
             }
         }
