@@ -21,7 +21,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -704,7 +704,7 @@ impl PresetStore {
             .find(|p| p.base.id == clean_id)
             .ok_or_else(|| anyhow::anyhow!("User preset {clean_id:?} not found"))?;
 
-        let current_rev = compute_preset_revision(&preset)?;
+        let (current_rev, old_hashes) = preset_revision_with(&preset, sha256_file_hex)?;
         if let Some(expected) = clean_expected_rev {
             ensure!(
                 current_rev == expected,
@@ -796,62 +796,87 @@ impl PresetStore {
             preset.base.preview.as_deref().ok_or_else(|| {
                 anyhow::anyhow!("Preset {clean_id:?} is missing base preview WAV")
             })?;
-        let old_base_bytes = fs::read(base_preview)?;
-        let old_base_hash = sha256_hex(&old_base_bytes);
+        let old_base_hash = &old_hashes[base_preview];
         let old_neutral_variant = preset.variants.get(&VoiceEmotion::Neutral);
         let has_distinct_base = old_neutral_variant.is_some_and(|nv| {
             base_preview.canonicalize().ok()
                 != nv.preview.as_deref().and_then(|p| p.canonicalize().ok())
         });
 
-        let old_primary_hash = if let Some(first) = preset.neutral_clips.first() {
-            sha256_file_hex(&first.path)?
+        let old_primary_hash = preset
+            .neutral_clips
+            .first()
+            .map_or(old_base_hash, |clip| &old_hashes[&clip.path]);
+
+        let staged = self.root.join(format!(".editing-{}", random_hex_32()));
+        fs::create_dir(&staged)?;
+        let mut staged_guard = TempDirCleanup::new(staged.clone());
+        let mut managed_skip_lower = HashSet::new();
+        let replacements: HashSet<&Path> = replacement_samples
+            .values()
+            .flatten()
+            .map(PathBuf::as_path)
+            .collect();
+        let mut stage = |name: &str, source: &Path| -> Result<String> {
+            let target = staged.join(name);
+            let expected = old_hashes.get(source);
+            // Several voices can share one grouped file. Never overwrite staged audio.
+            if !managed_skip_lower.insert(name.to_ascii_lowercase()) && target.try_exists()? {
+                let hash = sha256_file_hex(&target)?;
+                ensure!(
+                    Some(&hash) == expected,
+                    "Conflicting preset samples for {name}"
+                );
+                return Ok(hash);
+            }
+            let hash = copy_and_hash_sample(source, &target)?;
+            if let Some(old) = expected {
+                ensure!(
+                    &hash == old,
+                    "Preset sample changed during update: {}",
+                    source.display()
+                );
+            }
+            if replacements.contains(source) {
+                // The external path may have changed while we waited for the lock.
+                validate_wav_source(&target)?;
+            }
+            Ok(hash)
+        };
+
+        let mut new_neutral_items =
+            if let Some(paths) = replacement_samples.get(&VoiceEmotion::Neutral) {
+                paths
+                    .iter()
+                    .map(|path| NeutralClip {
+                        path: path.clone(),
+                        sample_text: String::new(),
+                    })
+                    .collect()
+            } else {
+                preset.neutral_clips.clone()
+            };
+        if let Some(primary) = req.primary_neutral
+            && primary > 1
+        {
+            new_neutral_items[..primary].rotate_right(1);
+        }
+        let primary_hash = if let Some(first) = new_neutral_items.first_mut() {
+            let hash = stage("neutral.wav", &first.path)?;
+            if req.neutral_wavs.is_some()
+                && &hash == old_primary_hash
+                && let Some(old) = preset.neutral_clips.first()
+            {
+                first.sample_text.clone_from(&old.sample_text);
+            }
+            hash
         } else {
             old_base_hash.clone()
         };
-        let old_primary_text = preset
-            .neutral_clips
-            .first()
-            .map_or_else(String::new, |c| c.sample_text.clone());
+        let primary_neutral_changed = primary_changed
+            || (req.neutral_wavs.is_some()
+                && (old_neutral_variant.is_none() || &primary_hash != old_primary_hash));
 
-        let mut new_neutral_items: Vec<(Vec<u8>, String, String)> = Vec::new();
-        if let Some(new_neutrals) = replacement_samples.get(&VoiceEmotion::Neutral) {
-            for (idx, src) in new_neutrals.iter().enumerate() {
-                let bytes = fs::read(src)?;
-                let digest = sha256_hex(&bytes);
-                let clip_text = if idx == 0 && digest == old_primary_hash {
-                    old_primary_text.clone()
-                } else {
-                    String::new()
-                };
-                new_neutral_items.push((bytes, digest, clip_text));
-            }
-        } else if !preset.neutral_clips.is_empty() {
-            let mut existing_items = Vec::with_capacity(preset.neutral_clips.len());
-            for clip in &preset.neutral_clips {
-                let bytes = fs::read(&clip.path)?;
-                let digest = sha256_hex(&bytes);
-                existing_items.push((bytes, digest, clip.sample_text.clone()));
-            }
-            if let Some(primary) = req.primary_neutral
-                && primary > 1
-            {
-                let chosen = primary - 1;
-                let picked = existing_items.remove(chosen);
-                new_neutral_items.push(picked);
-                new_neutral_items.extend(existing_items);
-            } else {
-                new_neutral_items = existing_items;
-            }
-        }
-
-        let primary_neutral_changed = !new_neutral_items.is_empty()
-            && (primary_changed
-                || (replacement_samples.contains_key(&VoiceEmotion::Neutral)
-                    && (old_neutral_variant.is_none()
-                        || new_neutral_items[0].1 != old_primary_hash)));
-
-        let mut files_to_write: HashMap<String, Vec<u8>> = HashMap::new();
         let mut new_base_text = preset.base.sample_text.clone();
         let base_audio_name: String;
         let new_base_hash: String;
@@ -863,8 +888,7 @@ impl PresetStore {
                 } else {
                     "base.wav".to_string()
                 };
-            files_to_write.insert(base_audio_name.clone(), old_base_bytes.clone());
-            new_base_hash = old_base_hash.clone();
+            new_base_hash = stage(&base_audio_name, base_preview)?;
         } else if has_distinct_base && old_neutral_variant.is_some() && !primary_neutral_changed {
             base_audio_name = if preset.kind == PresetKind::Grouped
                 && !preset.base_audio_name.eq_ignore_ascii_case("neutral.wav")
@@ -873,17 +897,14 @@ impl PresetStore {
             } else {
                 "base.wav".to_string()
             };
-            files_to_write.insert(base_audio_name.clone(), old_base_bytes.clone());
-            new_base_hash = old_base_hash.clone();
+            new_base_hash = stage(&base_audio_name, base_preview)?;
         } else {
             base_audio_name = "neutral.wav".to_string();
-            let primary_hash = new_neutral_items[0].1.clone();
-            let primary_text = new_neutral_items[0].2.clone();
             new_base_hash = primary_hash.clone();
-            if primary_hash != old_base_hash || primary_changed {
-                new_base_text = primary_text;
+            if &primary_hash != old_base_hash || primary_changed {
+                new_base_text.clone_from(&new_neutral_items[0].sample_text);
             }
-            if primary_hash != old_base_hash && has_distinct_base {
+            if &primary_hash != old_base_hash && has_distinct_base {
                 let archival_name = if preset.kind == PresetKind::Grouped
                     && !preset.base_audio_name.eq_ignore_ascii_case("neutral.wav")
                 {
@@ -896,12 +917,12 @@ impl PresetStore {
                     "neutral.wav" | "happy.wav" | "sad.wav" | "angry.wav"
                 ) && !is_extra_neutral_name(&archival_name)
                 {
-                    files_to_write.insert(archival_name, old_base_bytes.clone());
+                    stage(&archival_name, base_preview)?;
                 }
             }
         }
 
-        let new_base_audio_rev = if new_base_hash != old_base_hash
+        let new_base_audio_rev = if &new_base_hash != old_base_hash
             || new_base_text.trim() != preset.base.sample_text.trim()
         {
             conditioning_revision(&new_base_hash, &new_base_text)
@@ -912,19 +933,18 @@ impl PresetStore {
         let mut used_ids: HashSet<String> = HashSet::from([preset.base.id.clone()]);
         let mut samples_manifest = Map::new();
 
-        if !new_neutral_items.is_empty() {
-            files_to_write.insert("neutral.wav".into(), new_neutral_items[0].0.clone());
+        if let Some(primary) = new_neutral_items.first() {
             let mut extra_names = Vec::new();
             let mut extra_texts = Vec::new();
             let mut has_non_empty_extra_text = false;
-            for (idx, (bytes, _, clip_text)) in new_neutral_items.iter().enumerate().skip(1) {
+            for (idx, clip) in new_neutral_items.iter().enumerate().skip(1) {
                 let fname = format!("neutral-{}.wav", idx + 1);
-                files_to_write.insert(fname.clone(), bytes.clone());
+                stage(&fname, &clip.path)?;
                 extra_names.push(fname);
-                if !clip_text.is_empty() {
+                if !clip.sample_text.is_empty() {
                     has_non_empty_extra_text = true;
                 }
-                extra_texts.push(clip_text.clone());
+                extra_texts.push(clip.sample_text.clone());
             }
 
             let neutral_vid = old_neutral_variant
@@ -934,10 +954,10 @@ impl PresetStore {
                 })
                 .unwrap_or_else(|| unique_variant_id(&preset.base.id, "neutral", &mut used_ids));
 
-            let primary_digest = &new_neutral_items[0].1;
-            let primary_text = &new_neutral_items[0].2;
+            let primary_digest = &primary_hash;
+            let primary_text = &primary.sample_text;
             let neutral_audio_rev = if let Some(nv) = old_neutral_variant {
-                if primary_digest != &old_primary_hash
+                if primary_digest != old_primary_hash
                     || primary_text.trim() != nv.sample_text.trim()
                 {
                     conditioning_revision(primary_digest, primary_text)
@@ -984,23 +1004,21 @@ impl PresetStore {
             }
             let existing_var = preset.variants.get(&emo);
             if let Some(paths) = replacement_samples.get(&emo) {
-                let new_bytes = fs::read(&paths[0])?;
-                let new_hash = sha256_hex(&new_bytes);
                 let target_fname = format!("{emo}.wav");
-                files_to_write.insert(target_fname.clone(), new_bytes);
+                let new_hash = stage(&target_fname, &paths[0])?;
 
                 let (vid, v_text, v_audio_rev) = if let Some(ev) = existing_var {
                     used_ids.insert(ev.id.clone());
                     let ev_preview = ev.preview.as_deref().ok_or_else(|| {
                         anyhow::anyhow!("Variant {:?} is missing preview WAV", ev.id)
                     })?;
-                    let old_hash = sha256_file_hex(ev_preview)?;
-                    let v_text = if new_hash == old_hash {
+                    let old_hash = &old_hashes[ev_preview];
+                    let v_text = if &new_hash == old_hash {
                         ev.sample_text.clone()
                     } else {
                         String::new()
                     };
-                    let rev = if new_hash != old_hash || v_text.trim() != ev.sample_text.trim() {
+                    let rev = if &new_hash != old_hash || v_text.trim() != ev.sample_text.trim() {
                         conditioning_revision(&new_hash, &v_text)
                     } else {
                         ev.audio_revision.clone()
@@ -1051,7 +1069,7 @@ impl PresetStore {
                 } else {
                     format!("{emo}.wav")
                 };
-                files_to_write.insert(target_fname.clone(), fs::read(ev_preview)?);
+                stage(&target_fname, ev_preview)?;
 
                 let mut entry = Map::new();
                 entry.insert("file".into(), Value::String(target_fname));
@@ -1106,10 +1124,10 @@ impl PresetStore {
             new_manifest.remove("audio_revision");
         }
 
-        let mut managed_skip_lower: HashSet<String> = HashSet::from(["voice.json".to_string()]);
-        for k in files_to_write.keys() {
-            managed_skip_lower.insert(k.to_ascii_lowercase());
-        }
+        ensure!(
+            managed_skip_lower.insert("voice.json".to_owned()),
+            "Preset sample conflicts with voice.json"
+        );
         if preset.kind == PresetKind::Legacy {
             managed_skip_lower.insert("reference.wav".to_string());
         }
@@ -1120,13 +1138,7 @@ impl PresetStore {
             managed_skip_lower.insert(extra.to_ascii_lowercase());
         }
 
-        let staged = self.root.join(format!(".editing-{}", random_hex_32()));
-        let mut staged_guard = TempDirCleanup::new(staged.clone());
-        fs::create_dir(&staged)?;
         copy_unrelated_entries(&preset.primary_folder, &staged, &managed_skip_lower)?;
-        for (fname, bytes) in &files_to_write {
-            fs::write(staged.join(fname), bytes)?;
-        }
         write_grouped_manifest(&staged, &new_manifest)?;
 
         if preset.kind == PresetKind::Legacy {
@@ -2175,13 +2187,13 @@ fn is_extra_neutral_name(name: &str) -> bool {
 }
 
 fn compute_preset_revision(preset: &ResolvedPreset) -> Result<String> {
-    preset_revision_with(preset, sha256_file_hex)
+    Ok(preset_revision_with(preset, sha256_file_hex)?.0)
 }
 
 fn preset_revision_with(
     preset: &ResolvedPreset,
     mut hash_file: impl FnMut(&Path) -> Result<String>,
-) -> Result<String> {
+) -> Result<(String, HashMap<PathBuf, String>)> {
     // The base, first neutral clip and neutral variant can share a file.
     // Keep each role in the revision, but read its bytes only once per scan.
     let mut hashes = HashMap::new();
@@ -2255,7 +2267,7 @@ fn preset_revision_with(
             hasher.update(format!("var:{emo}:none\0").as_bytes());
         }
     }
-    Ok(format!("{:x}", hasher.finalize())[..32].to_string())
+    Ok((format!("{:x}", hasher.finalize())[..32].to_string(), hashes))
 }
 
 fn collect_related_ids(preset: &ResolvedPreset) -> Vec<String> {
@@ -2308,6 +2320,29 @@ fn existing_name_keys(
     keys
 }
 
+/// Hash the same chunks we write so a later source edit cannot invalidate a revision.
+fn copy_and_hash_sample(source: &Path, target: &Path) -> Result<String> {
+    ensure!(
+        !is_reparse_or_symlink(source) && source.is_file(),
+        "Invalid preset sample: {}",
+        source.display()
+    );
+    let mut input = fs::File::open(source)?;
+    let mut output = fs::File::create_new(target)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = match input.read(&mut buf) {
+            Ok(0) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        output.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
 fn copy_unrelated_entries(
     src_folder: &Path,
     dst_folder: &Path,
@@ -2330,7 +2365,12 @@ fn copy_unrelated_entries(
             continue;
         }
         if child.is_file() {
-            fs::copy(&child, dst_folder.join(name))?;
+            let target = dst_folder.join(name);
+            ensure!(
+                !target.try_exists()?,
+                "Custom file conflicts with staged sample: {name}"
+            );
+            fs::copy(&child, target)?;
         } else if child.is_dir() {
             copy_regular_tree(&child, &dst_folder.join(name), &resolved_src)?;
         }
@@ -2790,7 +2830,7 @@ mod tests {
         fs::write(&sample, vec![0; 1024 * 1024])?;
         let preset = resolve_all_presets(root.path())?.pop().unwrap();
         let mut reads = 0;
-        let revision = preset_revision_with(&preset, |path| {
+        let (revision, _) = preset_revision_with(&preset, |path| {
             reads += 1;
             sha256_file_hex(path)
         })?;
