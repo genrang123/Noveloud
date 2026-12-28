@@ -371,6 +371,7 @@ pub(crate) struct RecordedUsage {
     pub attempts: usize,
     pub done_attempts: usize,
     pub uncertain_attempts: usize,
+    pub pending_uncertain: bool,
     pub failed_attempts: usize,
     pub missing_usage_attempts: usize,
     pub input_tokens: u64,
@@ -646,9 +647,13 @@ pub(crate) fn inspect_journal_readonly(
     }) else {
         return Ok(None);
     };
-    let mut stmt = db.prepare(
-        "SELECT state, usage FROM ai_attempts WHERE book=? AND language=? AND run=? ORDER BY id",
-    )?;
+    // Older journals have no unit identity. In that case keep the warning rather
+    // than assuming that a later success for a different prompt resolved it.
+    let unit = super::diagnostic_column(&db, "unit")?;
+    let mut pending = std::collections::HashSet::new();
+    let mut stmt = db.prepare(&format!(
+        "SELECT state, usage, {unit} FROM ai_attempts WHERE book=? AND language=? AND run=? ORDER BY id"
+    ))?;
     let mut rows = stmt.query(params![book_key, target_language, &run_id])?;
     let mut summary = RecordedUsage {
         run_id,
@@ -657,7 +662,20 @@ pub(crate) fn inspect_journal_readonly(
     };
     while let Some(row) = rows.next()? {
         summary.attempts += 1;
-        match row.get::<_, String>(0)?.as_str() {
+        let state: String = row.get(0)?;
+        if state == "uncertain" || !pending.is_empty() {
+            let key: Option<String> = row.get(2)?;
+            if let Some(key) = key.filter(|k| !k.is_empty()) {
+                if state == "uncertain" {
+                    pending.insert(key);
+                } else {
+                    pending.remove(&key);
+                }
+            } else if state == "uncertain" {
+                summary.pending_uncertain = true;
+            }
+        }
+        match state.as_str() {
             "done" => summary.done_attempts += 1,
             "uncertain" => summary.uncertain_attempts += 1,
             _ => summary.failed_attempts += 1,
@@ -676,6 +694,7 @@ pub(crate) fn inspect_journal_readonly(
             summary.output_known += 1;
         }
     }
+    summary.pending_uncertain |= !pending.is_empty();
     if summary.attempts == 0 && !summary.published {
         return Ok(None);
     }
@@ -1334,7 +1353,7 @@ fn build_review_slots(
                     "Chưa xác định được phần còn lại — biên nhận đã lưu chưa đủ bằng chứng khớp nhà cung cấp, mô hình và cấu hình nên không trừ số đã dùng.",
                 )
                 .to_owned();
-                if recorded.as_ref().is_some_and(|r| r.uncertain_attempts > 0) {
+                if recorded.as_ref().is_some_and(|r| r.pending_uncertain) {
                     msg.push(' ');
                     msg.push_str(i18n::text(
                         code,
@@ -1889,6 +1908,7 @@ mod tests {
         assert_eq!(usage.attempts, 3);
         assert_eq!(usage.done_attempts, 1);
         assert_eq!(usage.uncertain_attempts, 1);
+        assert!(usage.pending_uncertain);
         assert_eq!(usage.failed_attempts, 1);
         assert_eq!(usage.missing_usage_attempts, 1);
         assert_eq!(usage.input_tokens, 1_700);
@@ -1921,6 +1941,37 @@ mod tests {
         assert_eq!(slots[SLOT_HAS_PRIOR], "1");
         assert!(slots[SLOT_ACTUAL_USAGE].contains("1\u{202f}700+"));
         assert!(slots[SLOT_REMAINING].contains("Remaining work cannot be determined"));
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_then_completed_keeps_billing_history_but_clears_only_the_matching_warning()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let trial = dir.path().join("ai-trial");
+        fs::create_dir(&trial)?;
+        let db = Connection::open(trial.join("checkpoint.sqlite3"))?;
+        db.execute_batch(
+            "CREATE TABLE ai_attempts(id INTEGER PRIMARY KEY, book TEXT, language TEXT, run TEXT, unit TEXT, state TEXT, usage TEXT);
+             INSERT INTO ai_attempts VALUES
+               (1, 'book', 'vi', 'r', 'a', 'uncertain', '{}'),
+               (2, 'book', 'vi', 'r', 'b', 'done', '{}');",
+        )?;
+        let read = || inspect_journal_readonly(dir.path(), "book", "vi");
+        assert!(read()?.unwrap().pending_uncertain);
+        db.execute(
+            "INSERT INTO ai_attempts VALUES(3,'book','vi','r','a','done','{}')",
+            [],
+        )?;
+        let summary = read()?.unwrap();
+        assert!(!summary.pending_uncertain);
+        assert_eq!(summary.uncertain_attempts, 1);
+        assert_eq!(summary.missing_usage_attempts, 3);
+        db.execute(
+            "INSERT INTO ai_attempts VALUES(4,'book','vi','r','a','uncertain','{}')",
+            [],
+        )?;
+        assert!(read()?.unwrap().pending_uncertain);
         Ok(())
     }
 

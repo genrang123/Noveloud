@@ -229,6 +229,7 @@ pub(crate) enum FakeReply {
     RawText(String, Option<(u64, u64)>),
     HttpError(u16, String),
     DropConnection,
+    InterruptedStream,
 }
 
 pub(crate) struct FakeServer {
@@ -284,6 +285,11 @@ impl FakeServer {
                     requests_bg.lock().unwrap().push(parsed);
                 }
                 match reply {
+                    FakeReply::InterruptedStream => {
+                        let _ = socket.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: 1024\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"{\"}}]}\n\n",
+                        );
+                    }
                     FakeReply::DropConnection => {
                         drop(socket);
                     }
@@ -1214,6 +1220,8 @@ fn uncertain_request_never_auto_resends_and_recovers_via_retry_needed() -> Resul
     assert!(recovered.uncertain);
     assert_eq!(recovered.glossary.len(), 1);
 
+    let mut ctx = ctx;
+    ctx.control = Arc::new(Control::for_job(true));
     // Even if a fresh unapproved job tries to run the same plan without RetryNeeded approval,
     // it MUST make ZERO HTTP calls and return the exact same RetryNeeded!
     let calls_before = server.call_count();
@@ -1239,6 +1247,30 @@ fn uncertain_request_never_auto_resends_and_recovers_via_retry_needed() -> Resul
     assert_eq!(approved.state, JobState::Queued);
     let claimed2 = restarted.claim_next()?.unwrap();
     assert_eq!(claimed2.id, job.id);
+    let updated_plan: TranslationPlan = serde_json::from_str(&claimed2.payload_json)?;
+    // Another worker has since attempted the same part and lost its reply.
+    // The earlier confirmation may not pay for an additional request.
+    let db = Connection::open(workspace.join("ai-trial/checkpoint.sqlite3"))?;
+    db.execute(
+        "INSERT INTO ai_attempts(unit,fingerprint,book,language,run,chapter,name,state)
+         SELECT unit,fingerprint,book,language,run,chapter,name,'uncertain' FROM ai_attempts WHERE id=?",
+        [retry.1.attempt],
+    )?;
+    let newer = RetryNeeded(
+        retry.0,
+        RetryPart {
+            attempt: db.last_insert_rowid(),
+            ..retry.1
+        },
+    );
+    drop(db);
+    let stale = updated_plan
+        .run_queued(&ctx, &restarted, claimed2.id, claimed2.generation)
+        .unwrap_err();
+    assert_eq!(stale.downcast_ref::<RetryNeeded>(), Some(&newer));
+    assert_eq!(server.call_count(), calls_before);
+    approve_retry_job(&restarted, job.id, newer, Some(&plan.run_id))?;
+    let claimed2 = restarted.claim_next()?.unwrap();
     let updated_plan: TranslationPlan = serde_json::from_str(&claimed2.payload_json)?;
     let edition = updated_plan.run_queued(&ctx, &restarted, claimed2.id, claimed2.generation)?;
     assert!(restarted.done(claimed2.id, claimed2.generation, None)?);

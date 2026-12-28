@@ -53,6 +53,41 @@ fn answer(mut socket: std::net::TcpStream, response: Option<Value>) -> Result<()
 }
 
 #[test]
+fn ai_resends_share_one_job_budget_and_obey_pause_and_cancel() {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    assert!(!jobs::Control::default().reserve_ai_resend());
+    assert!(!jobs::Control::for_job(false).reserve_ai_resend());
+    let control = Arc::new(jobs::Control::for_job(true));
+    let clients: Vec<_> = (0..12)
+        .map(|_| {
+            let control = control.clone();
+            thread::spawn(move || control.reserve_ai_resend())
+        })
+        .collect();
+    let approved = clients
+        .into_iter()
+        .map(|t| t.join().unwrap())
+        .filter(|&v| v)
+        .count();
+    assert_eq!(approved, 3);
+    assert!(!control.can_resend_ai());
+
+    let next = Arc::new(jobs::Control::for_job(true));
+    assert!(next.reserve_ai_resend());
+    next.pause.store(true, Release);
+    let worker = next.clone();
+    let waiting = thread::spawn(move || worker.wait_for_ai_retry());
+    let start = std::time::Instant::now();
+    while !next.waiting.load(Acquire) {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(5));
+    }
+    next.cancel.store(true, Release);
+    assert!(!waiting.join().unwrap());
+    assert!(!next.reserve_ai_resend());
+}
+
+#[test]
 fn interrupted_new_book_requires_exact_confirmation_and_preserves_source() -> Result<()> {
     use reader_pipeline::{Phase, PipelineError, Retry};
     let listener = TcpListener::bind("127.0.0.1:0")?;

@@ -6994,19 +6994,19 @@
     "th": "ขอบเขตท่อนเปลี่ยนไปในบท",
     "id": "Batas bagian berubah di bab"
   },
-  "Script saved · {sent} new requests. Clear Analysis only and continue to finish the book.": {
-    "zh": "剧本已保存 · {sent} 个新请求。取消勾选“仅分析”并继续以完成整本书。",
-    "ja": "台本を保存しました · 新規リクエスト {sent} 件。本を完了するには「解析のみ」を解除して続行してください。",
-    "ko": "대본 저장됨 · 새 요청 {sent}건. 책을 완료하려면 ‘분석만 실행’을 해제하고 계속하세요.",
-    "fr": "Script enregistré · {sent} nouvelles requêtes. Désactivez Analyse seule et continuez pour terminer le livre.",
-    "de": "Skript gespeichert · {sent} neue Anfragen. Deaktivieren Sie „Nur Analyse“ und fahren Sie fort, um das Buch fertigzustellen.",
-    "es": "Guion guardado · {sent} solicitudes nuevas. Desactiva Solo análisis y continúa para terminar el libro.",
-    "it": "Copione salvato · {sent} nuove richieste. Deseleziona Solo analisi e continua per completare il libro.",
-    "pt": "Roteiro salvo · {sent} novas solicitações. Desmarque Somente análise e continue para concluir o livro.",
-    "ru": "Сценарий сохранён · новых запросов: {sent}. Отключите «Только анализ» и продолжите, чтобы завершить книгу.",
-    "hi": "स्क्रिप्ट सहेजी गई · {sent} नए अनुरोध। किताब पूरी करने के लिए 'केवल विश्लेषण' का चयन हटाएँ और जारी रखें।",
-    "th": "บันทึกสคริปต์แล้ว · คำขอใหม่ {sent} รายการ ยกเลิกการเลือก 'วิเคราะห์เท่านั้น' แล้วดำเนินการต่อเพื่อจบหนังสือเล่มนี้",
-    "id": "Naskah disimpan · {sent} permintaan baru. Hapus centang Analisis saja lalu lanjutkan untuk menyelesaikan buku."
+  "Script saved · {sent} new replies. Clear Analysis only and continue to finish the book.": {
+    "zh": "剧本已保存 · {sent} 条新回复。取消勾选“仅分析”并继续以完成整本书。",
+    "ja": "台本を保存しました · 新しい応答 {sent} 件。本を完了するには「解析のみ」を解除して続行してください。",
+    "ko": "대본 저장됨 · 새 응답 {sent}건. 책을 완료하려면 ‘분석만 실행’을 해제하고 계속하세요.",
+    "fr": "Script enregistré · {sent} nouvelles réponses. Désactivez Analyse seule et continuez pour terminer le livre.",
+    "de": "Skript gespeichert · {sent} neue Antworten. Deaktivieren Sie „Nur Analyse“ und fahren Sie fort, um das Buch fertigzustellen.",
+    "es": "Guion guardado · {sent} respuestas nuevas. Desactiva Solo análisis y continúa para terminar el libro.",
+    "it": "Copione salvato · {sent} nuove risposte. Deseleziona Solo analisi e continua per completare il libro.",
+    "pt": "Roteiro salvo · {sent} novas respostas. Desmarque Somente análise e continue para concluir o livro.",
+    "ru": "Сценарий сохранён · новых ответов — {sent}. Отключите «Только анализ» и продолжите, чтобы завершить книгу.",
+    "hi": "स्क्रिप्ट सहेजी गई · {sent} नए जवाब। किताब पूरी करने के लिए 'केवल विश्लेषण' का चयन हटाएँ और जारी रखें।",
+    "th": "บันทึกสคริปต์แล้ว · คำตอบใหม่ {sent} รายการ ยกเลิกการเลือก 'วิเคราะห์เท่านั้น' แล้วดำเนินการต่อเพื่อจบหนังสือเล่มนี้",
+    "id": "Naskah disimpan · {sent} balasan baru. Hapus centang Analisis saja lalu lanjutkan untuk menyelesaikan buku."
   },
   "Provider settings saved": {
     "zh": "提供方设置已保存",
@@ -7134,19 +7134,19 @@
     "th": "ขาดหาย",
     "id": "Hilang"
   },
-  "AI · {incoming} in / {outgoing} out · cache {cached} · reasoning {reasoning} · {missing} missing · {reused} reused": {
-    "zh": "AI · 输入 {incoming} / 输出 {outgoing} · 缓存 {cached} · 推理 {reasoning} · 缺失 {missing} · 复用 {reused}",
-    "ja": "AI · 入力 {incoming} / 出力 {outgoing} · キャッシュ {cached} · 推論 {reasoning} · 欠落 {missing} · 再利用 {reused}",
-    "ko": "AI · 입력 {incoming} / 출력 {outgoing} · 캐시 {cached} · 추론 {reasoning} · 누락 {missing} · 재사용 {reused}",
-    "fr": "IA · {incoming} entrée / {outgoing} sortie · cache {cached} · raisonnement {reasoning} · {missing} manquants · {reused} réutilisés",
-    "de": "KI · {incoming} Eingabe / {outgoing} Ausgabe · Cache {cached} · Reasoning {reasoning} · {missing} fehlend · {reused} wiederverwendet",
-    "es": "IA · {incoming} entrada / {outgoing} salida · caché {cached} · razonamiento {reasoning} · {missing} faltantes · {reused} reutilizados",
-    "it": "AI · {incoming} input / {outgoing} output · cache {cached} · ragionamento {reasoning} · {missing} mancanti · {reused} riutilizzati",
-    "pt": "IA · {incoming} entrada / {outgoing} saída · cache {cached} · raciocínio {reasoning} · {missing} ausentes · {reused} reutilizados",
-    "ru": "ИИ · вход {incoming} / выход {outgoing} · кэш {cached} · рассуждения {reasoning} · нет данных {missing} · повторно {reused}",
-    "hi": "AI · {incoming} इन / {outgoing} आउट · कैश {cached} · रीज़निंग {reasoning} · {missing} गायब · {reused} पुनः उपयोग",
-    "th": "AI · เข้า {incoming} / ออก {outgoing} · แคช {cached} · เหตุผล {reasoning} · ขาดหาย {missing} · ใช้ซ้ำ {reused}",
-    "id": "AI · {incoming} masuk / {outgoing} keluar · cache {cached} · penalaran {reasoning} · {missing} hilang · {reused} dipakai ulang"
+  "Accepted replies · {incoming} in / {outgoing} out · cache {cached} · reasoning {reasoning} · {missing} missing · {reused} reused": {
+    "zh": "有效回复 · 输入 {incoming} / 输出 {outgoing} · 缓存 {cached} · 推理 {reasoning} · 缺失 {missing} · 复用 {reused}",
+    "ja": "有効な応答 · 入力 {incoming} / 出力 {outgoing} · キャッシュ {cached} · 推論 {reasoning} · 欠落 {missing} · 再利用 {reused}",
+    "ko": "유효한 응답 · 입력 {incoming} / 출력 {outgoing} · 캐시 {cached} · 추론 {reasoning} · 누락 {missing} · 재사용 {reused}",
+    "fr": "Réponses validées · {incoming} entrée / {outgoing} sortie · cache {cached} · raisonnement {reasoning} · {missing} manquants · {reused} réutilisés",
+    "de": "Gültige Antworten · {incoming} Eingabe / {outgoing} Ausgabe · Cache {cached} · Reasoning {reasoning} · {missing} fehlend · {reused} wiederverwendet",
+    "es": "Respuestas válidas · {incoming} entrada / {outgoing} salida · caché {cached} · razonamiento {reasoning} · {missing} faltantes · {reused} reutilizados",
+    "it": "Risposte valide · {incoming} input / {outgoing} output · cache {cached} · ragionamento {reasoning} · {missing} mancanti · {reused} riutilizzati",
+    "pt": "Respostas válidas · {incoming} entrada / {outgoing} saída · cache {cached} · raciocínio {reasoning} · {missing} ausentes · {reused} reutilizados",
+    "ru": "Принятые ответы · вход {incoming} / выход {outgoing} · кэш {cached} · рассуждения {reasoning} · нет данных {missing} · повторно {reused}",
+    "hi": "मान्य जवाब · {incoming} इन / {outgoing} आउट · कैश {cached} · रीज़निंग {reasoning} · {missing} गायब · {reused} पुनः उपयोग",
+    "th": "คำตอบที่ผ่านการตรวจสอบ · เข้า {incoming} / ออก {outgoing} · แคช {cached} · เหตุผล {reasoning} · ขาดหาย {missing} · ใช้ซ้ำ {reused}",
+    "id": "Respons valid · {incoming} masuk / {outgoing} keluar · cache {cached} · penalaran {reasoning} · {missing} hilang · {reused} dipakai ulang"
   },
   "Copied {copied} manual translations": {
     "zh": "已复制 {copied} 条手动译文",
@@ -8995,6 +8995,62 @@
     "hi": "स्ट्रीमिंग प्रतिक्रियाएँ",
     "th": "การตอบกลับแบบสตรีมมิง",
     "id": "Respons streaming"
+  },
+  "Accepted replies": {
+    "zh": "有效回复",
+    "ja": "有効な応答",
+    "ko": "유효한 응답",
+    "fr": "Réponses validées",
+    "de": "Gültige Antworten",
+    "es": "Respuestas válidas",
+    "it": "Risposte valide",
+    "pt": "Respostas válidas",
+    "ru": "Принятые ответы",
+    "hi": "मान्य जवाब",
+    "th": "คำตอบที่ผ่านการตรวจสอบ",
+    "id": "Respons valid"
+  },
+  "Retry each interrupted AI request once": {
+    "zh": "每个中断的 AI 请求自动重试一次",
+    "ja": "中断した AI リクエストを自動で 1 回再送する",
+    "ko": "중단된 AI 요청마다 한 번 자동 재시도",
+    "fr": "Réessayer une fois chaque requête IA interrompue",
+    "de": "Jede unterbrochene KI-Anfrage einmal wiederholen",
+    "es": "Reintentar una vez cada solicitud de IA interrumpida",
+    "it": "Riprova una volta ogni richiesta IA interrotta",
+    "pt": "Repetir uma vez cada pedido de IA interrompido",
+    "ru": "Повторять каждый прерванный запрос к ИИ один раз",
+    "hi": "बीच में रुका हर AI अनुरोध एक बार फिर भेजें",
+    "th": "ลองส่งคำขอ AI ที่ขัดข้องซ้ำหนึ่งครั้งต่อคำขอ",
+    "id": "Coba lagi satu kali untuk setiap permintaan AI yang terputus"
+  },
+  "Applies to all language models until you close Noveloud. Up to 3 retries per task. You may be charged twice.": {
+    "zh": "关闭 Noveloud 前对所有语言模型生效。每个任务最多重试 3 次。可能会重复收费。",
+    "ja": "Noveloud を閉じるまで全言語モデルに適用されます。再送はタスクごとに合計 3 回までです。二重に課金される場合があります。",
+    "ko": "Noveloud를 닫을 때까지 모든 언어 모델에 적용됩니다. 작업당 총 3회까지 재시도합니다. 요금이 이중으로 부과될 수 있습니다.",
+    "fr": "Concerne tous les modèles de langue jusqu’à la fermeture de Noveloud. Maximum de 3 relances par tâche. Vous risquez une double facturation.",
+    "de": "Gilt bis zum Schließen von Noveloud für alle Sprachmodelle. Maximal 3 Wiederholungen pro Aufgabe. Es können doppelte Kosten entstehen.",
+    "es": "Se aplica a todos los modelos de lenguaje hasta que cierres Noveloud. Máximo de 3 reintentos por tarea. Podrían cobrarte dos veces.",
+    "it": "Vale per tutti i modelli linguistici fino alla chiusura di Noveloud. Massimo 3 tentativi aggiuntivi per attività. Potresti ricevere un doppio addebito.",
+    "pt": "Aplica-se a todos os modelos de linguagem até fechar o Noveloud. No máximo 3 novas tentativas por tarefa. Pode haver uma cobrança dupla.",
+    "ru": "Действует для всех языковых моделей до закрытия Noveloud. До 3 повторов на задачу. Плата может списаться дважды.",
+    "hi": "Noveloud बंद करने तक सभी भाषा मॉडलों पर लागू। हर काम में कुल 3 बार तक अनुरोध फिर भेजे जा सकते हैं। शुल्क दो बार लग सकता है।",
+    "th": "ใช้กับโมเดลภาษาทั้งหมดจนกว่าจะปิด Noveloud ลองใหม่ได้รวมไม่เกิน 3 ครั้งต่องาน คุณอาจถูกเรียกเก็บเงินสองครั้ง",
+    "id": "Berlaku untuk semua model bahasa hingga Noveloud ditutup. Maksimal 3 percobaan ulang per tugas. Anda mungkin ditagih dua kali."
+  },
+  "AI connection interrupted. Retrying once…": {
+    "zh": "AI 连接已中断，正在重试一次…",
+    "ja": "AI 接続が切れました。1 回再試行しています…",
+    "ko": "AI 연결이 끊겼습니다. 한 번 재시도 중…",
+    "fr": "Connexion à l’IA interrompue. Nouvelle tentative…",
+    "de": "KI-Verbindung unterbrochen. Einmaliger Neuversuch…",
+    "es": "Se interrumpió la conexión con la IA. Reintentando una vez…",
+    "it": "Connessione IA interrotta. Nuovo tentativo in corso…",
+    "pt": "Ligação à IA interrompida. A tentar de novo…",
+    "ru": "Соединение с ИИ прервано. Повторная попытка…",
+    "hi": "AI कनेक्शन टूट गया। एक बार फिर कोशिश हो रही है…",
+    "th": "การเชื่อมต่อ AI ขาดหาย กำลังลองอีกหนึ่งครั้ง…",
+    "id": "Koneksi AI terputus. Mencoba lagi satu kali…"
   },
   "Connection tests do not send book text.": {
     "zh": "连接测试不会发送书籍文本。",

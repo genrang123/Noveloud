@@ -213,7 +213,13 @@ impl Draft {
         ui.set_translation_next(i + 1 < e.chapters.len() || j + 1 < chapter.lines.len());
         ui.set_translation_tokens(
             e.tokens
-                .map(|t| format!("{t} token").into())
+                .map(|t| {
+                    format!(
+                        "{} · {t} token",
+                        tr(ui, "Phản hồi hợp lệ", "Accepted replies")
+                    )
+                    .into()
+                })
                 .unwrap_or_default(),
         );
     }

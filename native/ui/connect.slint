@@ -13,6 +13,7 @@ export component Connections inherits FocusScope {
     in-out property <string> secret;
     in-out property <bool> stored;
     in-out property <bool> streaming;
+    in-out property <bool> resend-interrupted;
     in-out property <bool> schema;
     in property <bool> busy;
     in property <string> status;
@@ -46,6 +47,14 @@ export component Connections inherits FocusScope {
                 HorizontalLayout {alignment:start;spacing:12px;height:44px;
                     Action {enabled:!root.busy && root.url!="" && root.model-name!="" && root.secret=="";label:Locale.t("Test connection","Kiểm tra kết nối"); clicked=>{root.operation("probe-ai");}}
                     Action {danger:true;link:true;enabled:!root.busy && root.url!="";label:root.deleting?Locale.t("Confirm deletion","Xác nhận xóa"):Locale.t("Delete key","Xóa khóa");clicked=>{if root.deleting {root.operation("delete-key");}root.deleting=!root.deleting;}}
+                }
+                CheckBox {
+                    enabled: !root.busy;
+                    checked <=> root.resend-interrupted;
+                    text: Locale.t("Retry each interrupted AI request once", "Tự gửi lại một lần khi yêu cầu AI bị ngắt");
+                }
+                Label {
+                    text: Locale.t("Applies to all language models until you close Noveloud. Up to 3 retries per task. You may be charged twice.", "Áp dụng cho mọi mô hình ngôn ngữ đến khi đóng Noveloud. Mỗi tác vụ được gửi lại tối đa 3 lần. Bạn có thể bị tính phí hai lần.");
                 }
                 Action {label:Locale.t("Token history","Lịch sử token");enabled:!root.busy;clicked=>{root.operation("native-history");}}
                 for entry in root.history: Label { text:entry; }

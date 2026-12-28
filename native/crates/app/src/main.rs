@@ -103,6 +103,7 @@ enum Event {
     ShowShelf,
     Shelf(Arc<AtomicBool>, usize, shelf::Detail),
     Progress(f32, String),
+    AiResending,
     AudioActivity(i64, jobs::AudioPhase),
     OtherProgress(i64, f32, String),
     OtherFinished(i64, Box<Result<jobs::Outcome>>),
@@ -575,6 +576,16 @@ impl Reader {
                 }
             }
             Event::AudioActivity(id, phase) => self.studio.work.note(ui, id, phase),
+            Event::AiResending => self.studio.update_progress(
+                ui,
+                ui.get_progress(),
+                tr(
+                    ui,
+                    "Kết nối AI bị ngắt. Đang thử lại một lần…",
+                    "AI connection interrupted. Retrying once…",
+                )
+                .to_string(),
+            ),
             Event::Progress(value, text) => {
                 self.studio.work.record(ui, value, &text);
                 self.studio.update_progress(ui, value, text)

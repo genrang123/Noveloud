@@ -726,7 +726,7 @@ impl Reader {
             let _ = reply.send(Err(anyhow::anyhow!("Studio started another job")));
         }
         ui.set_mcp_request(Default::default());
-        let control = Arc::new(Control::default());
+        let control = Arc::new(Control::for_job(ui.get_ai_resend_interrupted()));
         self.studio.control = control.clone();
         self.studio.job_started = Some(std::time::Instant::now());
         self.studio.job_seq = self.studio.job_seq.wrapping_add(1);
