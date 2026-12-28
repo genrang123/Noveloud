@@ -2405,6 +2405,8 @@ fn verify_xml_depth(doc: &XmlDoc<'_>, label: &str) -> Result<()> {
 }
 
 fn normalize_html_named_entities(input: &str) -> String {
+    const MAX_NAME_BYTES: usize = 24;
+
     if !input.contains('&') {
         return input.to_owned();
     }
@@ -2436,9 +2438,12 @@ fn normalize_html_named_entities(input: &str) -> String {
         }
         if bytes[i] == b'&' {
             let after = &input[i + 1..];
-            if let Some(semi) = after.find(';')
+            // A raw '&' must not rescan the whole suffix. Only slice UTF-8 at the ASCII ';'.
+            if let Some(semi) = after
+                .bytes()
+                .take(MAX_NAME_BYTES + 1)
+                .position(|b| b == b';')
                 && semi > 0
-                && semi <= 24
             {
                 let name = &after[..semi];
                 if let Some(codepoint) = html_named_entity_codepoint(name) {
@@ -2464,6 +2469,27 @@ fn normalize_html_named_entities(input: &str) -> String {
         }
     }
     out
+}
+
+#[test]
+fn named_entities_resume_after_raw_ampersands_and_invalid_names() {
+    // The 25-byte search window ends inside the four-byte character.
+    let raw = format!("?a=1&b=2&{}🌊;&;&bogus;&amp;&#160;&#xA0;", "x".repeat(24));
+    assert_eq!(
+        normalize_html_named_entities(&format!("{raw}&&nbsp;đ&copy;&")),
+        format!("{raw}&&#160;đ&#169;&")
+    );
+}
+
+#[test]
+fn named_entities_skip_comments_and_cdata() {
+    assert_eq!(
+        normalize_html_named_entities("<!--&copy;-->&nbsp;<![CDATA[&nbsp;]]>&copy;"),
+        "<!--&copy;-->&#160;<![CDATA[&nbsp;]]>&#169;"
+    );
+    for unclosed in ["<!--&nbsp;", "<![CDATA[&copy;"] {
+        assert_eq!(normalize_html_named_entities(unclosed), unclosed);
+    }
 }
 
 fn html_named_entity_codepoint(name: &str) -> Option<u32> {
