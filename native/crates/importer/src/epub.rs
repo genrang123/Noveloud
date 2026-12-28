@@ -1073,7 +1073,7 @@ fn tokenize_html(input: &str) -> Vec<HtmlToken> {
     tokens
 }
 
-fn raw_text_end(input: &str, name: &str) -> Option<usize> {
+pub(super) fn raw_text_end(input: &str, name: &str) -> Option<usize> {
     // Compare only candidate prefixes instead of lowercasing the rest of the book per block.
     let len = 2 + name.len();
     let start = input.as_bytes().windows(len).position(|window| {
