@@ -6,7 +6,7 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::{fs, io::BufReader, path::Path};
 pub(super) use transfer::SavedCasts;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -301,7 +301,7 @@ pub(super) fn optional_cast(
     }
     let file = fs::File::open(path)?;
     ensure!(file.metadata()?.len() < 1024 * 1024, "Invalid cast size");
-    let value: Casting = serde_json::from_reader(file)?;
+    let value: Casting = serde_json::from_reader(BufReader::new(file))?;
     jobs::roles(&value.speakers)?;
     Ok(Some(value))
 }
