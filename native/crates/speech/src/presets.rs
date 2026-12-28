@@ -411,6 +411,19 @@ impl PresetStore {
         Ok(resolved.iter().map(UserPreset::from).collect())
     }
 
+    /// Lists base voices and sample availability in catalog order for display only.
+    /// Use [`Self::get_user_preset`] to hash the samples and obtain a revision before editing.
+    pub fn list_user_preset_summaries(&self) -> Result<Vec<(Voice, PresetSamplesSummary)>> {
+        Ok(self
+            .resolved_user_presets()?
+            .into_iter()
+            .map(|preset| {
+                let samples = preset.samples();
+                (preset.base, samples)
+            })
+            .collect())
+    }
+
     /// Returns display-only (ID, label) pairs in catalog order for the requested language.
     /// Skips hashing samples for edit revisions. Use [`Self::list_user_presets`] for full presets.
     pub fn list_base_voice_choices(&self, language: &str) -> Result<Vec<(String, String)>> {
@@ -1470,6 +1483,17 @@ struct ResolvedPreset {
     sort_mtime_ns: u128,
 }
 
+impl ResolvedPreset {
+    fn samples(&self) -> PresetSamplesSummary {
+        PresetSamplesSummary {
+            neutral: self.neutral_clips.len().max(1),
+            happy: self.variants.contains_key(&VoiceEmotion::Happy),
+            sad: self.variants.contains_key(&VoiceEmotion::Sad),
+            angry: self.variants.contains_key(&VoiceEmotion::Angry),
+        }
+    }
+}
+
 impl From<&ResolvedPreset> for UserPreset {
     fn from(p: &ResolvedPreset) -> Self {
         let mut variants = Vec::new();
@@ -1492,12 +1516,7 @@ impl From<&ResolvedPreset> for UserPreset {
             audio_revision: p.base.audio_revision.clone(),
             description: p.base.description.clone(),
             sample_text: p.base.sample_text.clone(),
-            samples: PresetSamplesSummary {
-                neutral: p.neutral_clips.len().max(1),
-                happy: p.variants.contains_key(&VoiceEmotion::Happy),
-                sad: p.variants.contains_key(&VoiceEmotion::Sad),
-                angry: p.variants.contains_key(&VoiceEmotion::Angry),
-            },
+            samples: p.samples(),
             variants,
         }
     }
@@ -2774,11 +2793,12 @@ mod tests {
         let root = temp.path().join("voices");
         let store = PresetStore::new(&root)?;
         assert!(store.list_base_voice_choices("vi")?.is_empty());
+        assert!(store.list_user_preset_summaries()?.is_empty());
         assert!(!root.exists());
 
         let manual = root.join("B");
         fs::create_dir_all(&manual)?;
-        for name in ["neutral.wav", "happy.wav"] {
+        for name in ["neutral.wav", "neutral-2.wav", "happy.wav"] {
             fs::write(manual.join(name), b"sample")?;
         }
         let legacy_id = "1234567890abcdef1234567890abcdef";
@@ -2809,6 +2829,14 @@ mod tests {
         assert_eq!(presets.len(), 2);
         assert_eq!(presets[0].label, "Grouped");
         assert!(presets[1].samples.happy);
+        assert_eq!(presets[1].samples.neutral, 2);
+        assert_eq!(
+            store.list_user_preset_summaries()?,
+            presets
+                .iter()
+                .map(|p| (p.to_base_voice(), p.samples))
+                .collect::<Vec<_>>()
+        );
         for lang in ["vi", "en-US", "ja", ""] {
             let expected = presets
                 .iter()
