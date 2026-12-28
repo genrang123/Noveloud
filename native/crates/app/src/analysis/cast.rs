@@ -81,6 +81,7 @@ impl CastRequest {
             .context("Missing assignments")?;
         ensure!(assignments.len() == self.roles.len(), "Incomplete cast");
         let mut seen = BTreeSet::new();
+        let mut names = BTreeSet::new();
         let mut draft = self.draft.clone();
         for row in assignments {
             let index = |value: &Value| {
@@ -95,7 +96,12 @@ impl CastRequest {
             ensure!(seen.insert(role), "Duplicate role");
             let name = self.roles.get(role).context("Unknown role")?;
             let id = self.voices.get(voice).context("Unavailable voice")?;
-            draft = local::assign_role(&draft, name, Some(id))?;
+            // capture validates both fields and excludes speakers already in the draft.
+            if names.insert(name) {
+                local::append_role(&mut draft, name, id)?;
+            } else {
+                draft = local::assign_role(&draft, name, Some(id))?;
+            }
         }
         Ok(draft)
     }
@@ -185,6 +191,19 @@ mod tests {
                     .is_err()
             );
         }
+        let mut duplicate = request();
+        duplicate.roles[1] = duplicate.roles[0].clone();
+        let reversed = json!({"assignments":[{"role":2,"voice":2},{"role":1,"voice":1}]});
+        assert_eq!(
+            duplicate.apply(&reversed)?,
+            "  PRIVATE_EDIT = one  \nBình = one"
+        );
+        let mut original = request();
+        original.draft = "  Other = id=3  \r\n\r\nLast = four".into();
+        assert_eq!(
+            original.apply(&reversed)?,
+            "  Other = id=3  \r\n\r\nLast = four\nMai = two\nBình = one"
+        );
         let temp = tempfile::tempdir()?;
         let ctx = ContextJob {
             workspace: temp.path().into(),
