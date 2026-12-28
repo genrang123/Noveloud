@@ -77,6 +77,7 @@ pub enum Outcome {
         String,
         Option<usize>,
         Option<Box<super::analysis::direct::Edition>>,
+        Vec<(usize, String, bool)>, // Document index, title, default selection.
     ),
     Translated(Box<super::analysis::direct::Edition>, bool),
     NarrateEdition(PathBuf, String),

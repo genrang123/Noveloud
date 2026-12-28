@@ -127,6 +127,22 @@ pub(super) fn default_translation_chapter(title: &str, included: bool) -> bool {
     .any(|marker| title.contains(marker))
 }
 
+fn translation_chapters(
+    doc: &reader_importer::translated_epub::Document,
+) -> Vec<(usize, String, bool)> {
+    doc.chapters()
+        .iter()
+        .filter(|c| !c.units.is_empty())
+        .map(|c| {
+            (
+                c.index,
+                c.title.clone(),
+                default_translation_chapter(&c.title, c.included),
+            )
+        })
+        .collect()
+}
+
 fn translated_options(ui: &Studio, root: &Path, reset: bool) -> Result<()> {
     let target = ui.get_target_index();
     let lang = preferences::language_code(target);
@@ -209,6 +225,7 @@ impl Draft {
         title: String,
         source: Option<usize>,
         edition: Option<Box<Edition>>,
+        chapters: Vec<(usize, String, bool)>,
     ) {
         self.position = (0, 0);
         self.edition = edition;
@@ -217,32 +234,22 @@ impl Draft {
         self.auto_multi = None;
         self.chapter_selection.clear();
         self.chapter_indices.clear();
-        if let Ok(source) = input.direct_source()
-            && let Ok(doc) = validate_source_epub(source)
-        {
-            let readable: Vec<_> = doc
-                .chapters()
-                .iter()
-                .filter(|c| !c.units.is_empty())
-                .collect();
-            let names: Vec<_> = readable.iter().map(|c| c.title.clone().into()).collect();
-            self.chapter_indices = readable.iter().map(|c| c.index).collect();
-            self.chapter_selection = readable
-                .iter()
-                .filter(|c| default_translation_chapter(&c.title, c.included))
-                .map(|c| c.index)
-                .collect();
-            if self.chapter_selection.is_empty() {
-                self.chapter_selection = self.chapter_indices.clone();
+        let mut names = Vec::with_capacity(chapters.len());
+        let mut selected = Vec::with_capacity(chapters.len());
+        for (index, title, checked) in chapters {
+            names.push(title.into());
+            selected.push(checked);
+            self.chapter_indices.push(index);
+            if checked {
+                self.chapter_selection.push(index);
             }
-            ui.set_translation_chapter_names(model(names));
-            ui.set_translation_chapter_selected(model(
-                self.chapter_indices
-                    .iter()
-                    .map(|index| self.chapter_selection.contains(index))
-                    .collect(),
-            ));
         }
+        if self.chapter_selection.is_empty() {
+            self.chapter_selection.clone_from(&self.chapter_indices);
+            selected.fill(true);
+        }
+        ui.set_translation_chapter_names(model(names));
+        ui.set_translation_chapter_selected(model(selected));
         ui.set_translation_retry(false);
         ui.set_translation_title(title.into());
         if let Some(i) = source {
@@ -335,6 +342,7 @@ impl Reader {
                 title,
                 source,
                 saved.map(Box::new),
+                translation_chapters(&doc),
             ))
         });
     }
