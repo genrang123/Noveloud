@@ -738,7 +738,7 @@ fn decode(
     // Only input segments specify a format. Verification always decodes through FFmpeg.
     if format == Some("wav")
         && audio_filter.is_none()
-        && pcm::try_copy_worker_wav(source, output, cancel)?
+        && pcm::try_copy_pcm_wav(source, output, cancel)?
     {
         return Ok(());
     }

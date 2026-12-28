@@ -218,33 +218,83 @@ fn worker_wav_matches_ffmpeg_and_only_bypasses_unfiltered_segment_decode() {
     assert_eq!(fs::read(&pcm).unwrap(), samples);
 }
 
+fn api_wav(mut worker: Vec<u8>) -> Vec<u8> {
+    // LIST/INFO from the bundled FFmpeg used by jobs/api.rs::decode.
+    worker.splice(36..36, *b"LIST\x1a\0\0\0INFOISFT\x0e\0\0\0Lavf63.16.100\0");
+    let size = worker.len() as u32 - 8;
+    worker[4..8].copy_from_slice(&size.to_le_bytes());
+    worker
+}
+
 #[test]
-fn worker_wav_requires_exact_header_and_complete_nonempty_frames() {
+fn api_wav_copies_all_samples_only_for_unfiltered_segments() {
+    let tmp = sandbox();
+    let wav = tmp.path().join("api.wav");
+    let pcm = tmp.path().join("segment.pcm");
+    let missing = AudioTools {
+        ffmpeg: tmp.path().join("missing-ffmpeg"),
+        ..Default::default()
+    };
+    write_tone_wav(&wav, 48_001);
+    let mut bytes = api_wav(fs::read(&wav).unwrap());
+    fs::write(&wav, &bytes).unwrap();
+    let cancel = AtomicBool::new(true);
+    let err = decode(&missing, &wav, Some("wav"), &pcm, None, &cancel).unwrap_err();
+    assert!(err.to_string().contains("cancelled"));
+    assert!(!pcm.exists());
+    cancel.store(false, Ordering::Release);
+    decode(&missing, &wav, Some("wav"), &pcm, None, &cancel).unwrap();
+    let samples = fs::read(&pcm).unwrap();
+    assert_eq!(samples, &bytes[78..]);
+    assert!(decode(&missing, &wav, None, &pcm, None, &cancel).is_err());
+    assert!(decode(&missing, &wav, Some("wav"), &pcm, Some("anull"), &cancel).is_err());
+    let tools = AudioTools::default();
+    decode(&tools, &wav, None, &pcm, None, &cancel).unwrap();
+    assert_eq!(fs::read(&pcm).unwrap(), samples);
+
+    // A different but valid software tag must still be decoded by FFmpeg.
+    bytes[56..60].copy_from_slice(b"Test");
+    fs::write(&wav, bytes).unwrap();
+    assert!(decode(&missing, &wav, Some("wav"), &pcm, None, &cancel).is_err());
+    decode(&tools, &wav, Some("wav"), &pcm, None, &cancel).unwrap();
+    assert_eq!(fs::read(&pcm).unwrap(), samples);
+}
+
+#[test]
+fn direct_wav_requires_exact_header_and_complete_nonempty_frames() {
     let tmp = sandbox();
     let wav = tmp.path().join("segment.wav");
     let output = tmp.path().join("segment.pcm");
     let cancel = AtomicBool::new(false);
     write_tone_wav(&wav, 2);
-    let valid = fs::read(&wav).unwrap();
+    let worker = fs::read(&wav).unwrap();
+    let api = api_wav(worker.clone());
     let check_fallback = |bytes: &[u8]| {
         fs::write(&wav, bytes).unwrap();
-        assert!(!pcm::try_copy_worker_wav(&wav, &output, &cancel).unwrap());
+        assert!(!pcm::try_copy_pcm_wav(&wav, &output, &cancel).unwrap());
         assert!(!output.exists());
     };
-    for offset in 0..44 {
-        let mut changed = valid.clone();
-        changed[offset] ^= 1;
-        check_fallback(&changed);
-    }
-    check_fallback(&valid[..20]);
-    check_fallback(&valid[..46]);
-    check_fallback(&[&valid[..], &[0, 0]].concat());
-    for bytes in [0u32, 3, u32::MAX - 1] {
-        let mut changed = valid.clone();
-        changed[4..8].copy_from_slice(&bytes.wrapping_add(36).to_le_bytes());
-        changed[40..44].copy_from_slice(&bytes.to_le_bytes());
-        changed.truncate(44 + bytes.min(4) as usize);
-        check_fallback(&changed);
+    for (valid, header) in [(worker, 44), (api, 78)] {
+        for offset in 0..header {
+            let mut changed = valid.clone();
+            changed[offset] ^= 1;
+            check_fallback(&changed);
+        }
+        let mut truncated = valid[..header - 2].to_vec();
+        let riff = truncated.len() as u32 - 8;
+        truncated[4..8].copy_from_slice(&riff.to_le_bytes());
+        check_fallback(&truncated);
+        check_fallback(&valid[..20]);
+        check_fallback(&valid[..header + 2]);
+        check_fallback(&[&valid[..], &[0, 0]].concat());
+        for bytes in [0u32, 3, u32::MAX - 1] {
+            let mut changed = valid.clone();
+            let riff = bytes.wrapping_add(header as u32 - 8);
+            changed[4..8].copy_from_slice(&riff.to_le_bytes());
+            changed[header - 4..header].copy_from_slice(&bytes.to_le_bytes());
+            changed.truncate(header + bytes.min(4) as usize);
+            check_fallback(&changed);
+        }
     }
 }
 
@@ -680,6 +730,18 @@ fn pinned_lgpl_binaries_verify_and_export_required_formats_when_present() {
     let cancel = AtomicBool::new(false);
     let wav = book_dir.join("input.wav");
     write_tone_wav(&wav, SAMPLE_RATE / 2);
+
+    // Catch changes to the WAV header when upgrading the bundled FFmpeg.
+    let api = book_dir.join("api.wav");
+    let mut command = ffmpeg(&tools);
+    command
+        .arg("-i")
+        .arg(&wav)
+        .args(["-c:a", "pcm_s16le", "-f", "wav"])
+        .arg(&api);
+    run(&mut command, tools.command_timeout, &cancel).unwrap();
+    assert!(pcm::try_copy_pcm_wav(&api, &book_dir.join("api.pcm"), &cancel).unwrap());
+
     let chapters = vec![("Chapter 1".into(), vec![wav])];
     for ext in ["mp3", "m4b", "flac", "ogg", "webm", "wav"] {
         let dest = book_dir.join(format!("pinned.{ext}"));

@@ -90,18 +90,20 @@ pub(crate) fn quiet_edge(path: &Path, limit: u64, tail: bool, cancel: &AtomicBoo
     Ok(quiet)
 }
 
-// Python wave.writeframes emits exactly one fmt chunk followed by one data chunk.
+// Python workers put data directly after fmt. The bundled FFmpeg used by
+// jobs/api.rs adds exactly this LIST chunk. Leave other layouts to FFmpeg.
+const LAVF_LIST: &[u8] = b"LIST\x1a\0\0\0INFOISFT\x0e\0\0\0Lavf63.16.100\0";
+
 // Derive both 32-bit lengths from the open file, never trusting a declared size.
-fn worker_wav(path: &Path) -> Option<(File, u32)> {
+fn pcm_wav(path: &Path) -> Option<(File, u32, u64)> {
     let mut input = File::open(path).ok()?;
     let metadata = input.metadata().ok()?;
     let riff_size = u32::try_from(metadata.len().checked_sub(8)?).ok()?;
-    let data_size = riff_size.checked_sub(36)?;
-    if !metadata.is_file() || data_size == 0 || !data_size.is_multiple_of(2) {
+    if !metadata.is_file() {
         return None;
     }
-    let mut header = [0; 44];
-    input.read_exact(&mut header).ok()?;
+    let mut header = [0; 44 + LAVF_LIST.len()];
+    input.read_exact(&mut header[..44]).ok()?;
     if &header[..4] != b"RIFF"
         || header[4..8] != riff_size.to_le_bytes()
         || &header[8..16] != b"WAVEfmt "
@@ -112,23 +114,39 @@ fn worker_wav(path: &Path) -> Option<(File, u32)> {
         || header[28..32] != (SAMPLE_RATE * 2).to_le_bytes()
         || header[32..34] != 2u16.to_le_bytes()
         || header[34..36] != 16u16.to_le_bytes()
-        || &header[36..40] != b"data"
-        || header[40..] != data_size.to_le_bytes()
     {
         return None;
     }
-    Some((input, data_size))
+    let data_offset = if &header[36..40] == b"LIST" {
+        input.read_exact(&mut header[44..]).ok()?;
+        if !header[36..].starts_with(LAVF_LIST) {
+            return None;
+        }
+        36 + LAVF_LIST.len()
+    } else {
+        36
+    };
+    let data_size = riff_size.checked_sub(data_offset as u32)?;
+    let data = &header[data_offset..data_offset + 8];
+    if data_size == 0
+        || !data_size.is_multiple_of(2)
+        || &data[..4] != b"data"
+        || data[4..] != data_size.to_le_bytes()
+    {
+        return None;
+    }
+    Some((input, data_size, metadata.len()))
 }
 
-pub(crate) fn try_copy_worker_wav(path: &Path, output: &Path, cancel: &AtomicBool) -> Result<bool> {
+pub(crate) fn try_copy_pcm_wav(path: &Path, output: &Path, cancel: &AtomicBool) -> Result<bool> {
     checkpoint(cancel)?;
-    let Some((input, data_size)) = worker_wav(path) else {
+    let Some((input, data_size, file_size)) = pcm_wav(path) else {
         return Ok(false);
     };
     let mut payload = input.take(u64::from(data_size));
     copy_stream(path, &mut payload, &mut File::create(output)?, cancel)?;
     ensure!(
-        payload.limit() == 0 && payload.get_ref().metadata()?.len() == u64::from(data_size) + 44,
+        payload.limit() == 0 && payload.get_ref().metadata()?.len() == file_size,
         "WAV size changed during copy"
     );
     Ok(true)
