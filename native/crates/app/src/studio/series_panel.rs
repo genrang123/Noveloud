@@ -95,16 +95,45 @@ fn catalog(root: &Path, engine: &str, language: &str) -> Result<Vec<(String, Str
             .collect());
     }
     if jobs::canonical_engine(engine) == OMNI_LOCAL && root.join("voices").is_dir() {
-        return Ok(reader_speech::PresetStore::new(root.join("voices"))?
-            .list_user_presets()?
-            .into_iter()
-            .map(|p| p.to_base_voice())
-            .filter(|v| v.supports_language(language))
-            .map(|v| (v.id, v.label))
-            .collect());
+        return reader_speech::PresetStore::new(root.join("voices"))?
+            .list_base_voice_choices(language);
     }
     Ok(vec![])
 }
+
+#[test]
+fn omnivoice_catalog_keeps_matching_base_voices_in_folder_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    for (folder, id, label, languages) in [
+        ("A", "zoe", "Zoë", &["en", "vi"][..]),
+        ("B", "an", "An", &["vi"][..]),
+    ] {
+        let path = root.join("voices").join(folder);
+        fs::create_dir_all(&path)?;
+        fs::write(path.join("neutral.wav"), b"sample")?;
+        fs::write(path.join("happy.wav"), b"sample")?;
+        fs::write(
+            path.join("voice.json"),
+            json!({
+                "format": "grouped", "version": 1, "id": id, "label": label,
+                "language": languages[0], "supported_languages": languages,
+            })
+            .to_string(),
+        )?;
+    }
+    assert_eq!(
+        catalog(root, OMNI_LOCAL, "vi-VN")?,
+        [("zoe".into(), "Zoë".into()), ("an".into(), "An".into())]
+    );
+    assert_eq!(
+        catalog(root, LEGACY_OMNI, "en-US")?,
+        [("zoe".into(), "Zoë".into())]
+    );
+    assert!(catalog(root, OMNI_LOCAL, "ja")?.is_empty());
+    Ok(())
+}
+
 impl Panel {
     fn selected(&self, ui: &Studio) -> Result<&Series> {
         self.rows
