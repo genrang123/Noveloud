@@ -1072,12 +1072,44 @@ trait PartSynth {
     ) -> Result<PathBuf>;
 }
 
+#[derive(Default)]
+struct PartVoiceCache {
+    automatic: Option<(String, String, String)>,
+}
+
+impl PartVoiceCache {
+    fn resolve(
+        &mut self,
+        language: &str,
+        voice: &str,
+        dialogue: bool,
+        tag_emotion: Option<&str>,
+        lookup: impl FnOnce() -> Result<(String, String)>,
+    ) -> Result<(String, String)> {
+        let plain = voice.is_empty() && !dialogue && tag_emotion.is_none();
+        if plain
+            && let Some((tag, id, revision)) = &self.automatic
+            && tag == language
+        {
+            return Ok((id.clone(), revision.clone()));
+        }
+
+        // Even a failed lookup can refresh the worker's catalog.
+        self.automatic = None;
+        let (id, revision) = lookup()?;
+        if plain {
+            self.automatic = Some((language.to_owned(), id.clone(), revision.clone()));
+        }
+        Ok((id, revision))
+    }
+}
+
 struct LazyWorkerSynth<'a> {
     engine: &'a str,
     cuda: bool,
     workspace: &'a Path,
     _lease: Option<File>,
-    worker: Option<reader_speech::TtsWorker>,
+    worker: Option<(reader_speech::TtsWorker, PartVoiceCache)>,
 }
 impl<'a> LazyWorkerSynth<'a> {
     fn new(engine: &'a str, cuda: bool, workspace: &'a Path) -> Self {
@@ -1089,12 +1121,16 @@ impl<'a> LazyWorkerSynth<'a> {
             worker: None,
         }
     }
-    fn ensure_worker(&mut self, cancel: &AtomicBool) -> Result<&mut reader_speech::TtsWorker> {
+    fn ensure_worker(
+        &mut self,
+        cancel: &AtomicBool,
+    ) -> Result<&mut (reader_speech::TtsWorker, PartVoiceCache)> {
         if self.worker.is_none() {
             if canonical_engine(self.engine) == OMNI_LOCAL && self._lease.is_none() {
                 self._lease = Some(super::voices::lease(self.workspace, false)?);
             }
-            self.worker = Some(worker(self.engine, self.cuda, cancel, self.workspace)?);
+            let worker = worker(self.engine, self.cuda, cancel, self.workspace)?;
+            self.worker = Some((worker, PartVoiceCache::default()));
         }
         Ok(self.worker.as_mut().unwrap())
     }
@@ -1117,27 +1153,32 @@ impl PartSynth for LazyWorkerSynth<'_> {
         cancel: &AtomicBool,
     ) -> Result<PathBuf> {
         let engine = cache_engine(self.engine);
-        let worker = self.ensure_worker(cancel)?;
-        let selected = resolve_voice_for_part(
-            worker,
-            voice,
-            language,
-            dialogue,
-            row_emotion,
-            tag_emotion,
-            cancel,
-        )?;
+        let (worker, voices) = self.ensure_worker(cancel)?;
+        let (id, revision) = voices.resolve(language, voice, dialogue, tag_emotion, || {
+            let selected = resolve_voice_for_part(
+                worker,
+                voice,
+                language,
+                dialogue,
+                row_emotion,
+                tag_emotion,
+                cancel,
+            )?;
+            Ok((selected.id, selected.audio_revision))
+        })?;
         let spec = [
             "v1",
             worker.device().as_str(),
             engine,
             language,
-            &selected.id,
-            &selected.audio_revision,
+            &id,
+            &revision,
             text,
         ];
         let make = |path: &Path| {
-            worker.synthesize(language, &selected.id, text, path, cancel)?;
+            // Catalog IDs are trimmed and nonempty. This exact ID is still present,
+            // so synthesize's explicit lookup cannot take the refresh-on-miss path.
+            worker.synthesize(language, &id, text, path, cancel)?;
             Ok(())
         };
         match run_id {
@@ -1725,5 +1766,60 @@ mod runtime_tests {
                 worker.display()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod part_voice_tests {
+    use super::*;
+
+    #[test]
+    fn automatic_voice_reuses_only_the_last_exact_language() -> Result<()> {
+        let mut cache = PartVoiceCache::default();
+        for (language, revision) in [("en", "1"), ("en-GB", "2"), ("en-gb", "3"), ("en", "4")] {
+            let expected = (format!("voice-{language}"), revision.to_owned());
+            let selected = cache.resolve(language, "", false, None, || Ok(expected.clone()))?;
+            assert_eq!(selected, expected);
+            let hit = cache.resolve(language, "", false, None, || panic!("repeated lookup"))?;
+            assert_eq!(hit, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn other_selections_bypass_and_invalidate_the_automatic_voice() -> Result<()> {
+        for (voice, dialogue, tag) in [
+            ("explicit", false, None),
+            (" ", false, None),
+            ("", true, None),
+            ("", false, Some("happy")),
+        ] {
+            let mut cache = PartVoiceCache::default();
+            cache.resolve("vi", "", false, None, || Ok(("base".into(), "1".into())))?;
+            let selected = cache.resolve("vi", voice, dialogue, tag, || {
+                Ok(("other".into(), "2".into()))
+            })?;
+            assert_eq!(selected.0, "other");
+            let next = cache.resolve("vi", "", false, None, || Ok(("base".into(), "3".into())))?;
+            assert_eq!(next.1, "3");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_lookup_can_refresh_the_catalog_and_is_retried() -> Result<()> {
+        for (language, voice) in [("vi", "missing"), ("fr", "")] {
+            let mut cache = PartVoiceCache::default();
+            cache.resolve("vi", "", false, None, || Ok(("base".into(), "1".into())))?;
+            for message in ["missing", "still missing"] {
+                let err = cache
+                    .resolve(language, voice, false, None, || anyhow::bail!(message))
+                    .unwrap_err();
+                assert_eq!(err.to_string(), message);
+            }
+            let next = cache.resolve("vi", "", false, None, || Ok(("base".into(), "2".into())))?;
+            assert_eq!(next.1, "2");
+        }
+        Ok(())
     }
 }
