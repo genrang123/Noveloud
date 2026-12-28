@@ -336,6 +336,35 @@ fn continues_across_phases_and_batches_preserving_edits_and_unicode_offsets() {
 }
 
 #[test]
+fn analysis_aliases_keep_the_first_spelling_in_response_order() {
+    let input = chapter("Mai còn gọi là Hō, Hou và Bích.".into(), "original");
+    let server = Server::start(|phase, payload| match phase {
+        Phase::Prescan => Some(scan(json!([{
+            "id":"char_mai", "canonical_name":"Mai", "aliases":[], "gender":"female",
+            "traits":"", "evidence":[{"chapter":7,"quote":"Mai"}]
+        }]))),
+        Phase::Analysis => {
+            let mut reply = analysis(payload, json!([]));
+            reply["aliases"] = json!(["Hō", "Hou", "Bích"].map(|label| json!({
+                "sentence":1, "quote":label, "alias":label, "canonical_id":"c1"
+            })));
+            Some(reply)
+        }
+        _ => panic!("unexpected phase {phase:?}"),
+    });
+    let (client, consent) = server.client(&input.key);
+    let dir = scratch();
+    let pipeline = Pipeline::open(dir.path().join("checkpoint.sqlite3")).unwrap();
+    let RunState::Complete(result) = pipeline
+        .run(&input, &client, &consent, None, |_| false)
+        .unwrap()
+    else {
+        panic!("expected complete chapter");
+    };
+    assert_eq!(result.registry[0].aliases, ["Hō", "Bích"]);
+}
+
+#[test]
 fn uncertain_analysis_requires_exact_retry_and_original_skips_translation() {
     let input = chapter("Tôi là Mai. 雪 rơi.".into(), "vi-VN");
     let mut failed = false;
