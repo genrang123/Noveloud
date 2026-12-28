@@ -660,18 +660,23 @@ impl Book {
             .context("Invalid chapter index")?;
         self.with_reader(language, |reader| {
             let mut batch = Vec::new();
-            // Avoid keeping a writer out for a whole book of very long chapters.
+            // Dense spans and long edits can keep writers out even with little
+            // source text. Yield between whole chapters on either limit.
             let mut bytes = 0;
+            let mut row_count = 0;
             for chapter in chapters.iter().take(128) {
                 ensure!(!cancelled(), "Cancelled");
                 let original = language == "original"
                     || chapter.source_language.split('-').next() == Some(language);
                 let (rows, pending) = reader.read(chapter.id, original)?;
-                bytes += rows.iter().map(|row| row.source.len()).sum::<usize>();
+                row_count += rows.len();
+                for row in &rows {
+                    bytes += row.source.len() + row.translation.as_ref().map_or(0, String::len);
+                }
                 // Never queue multiple open project MP3s or defer a read error.
                 let has_audio = !matches!(pending.0, Ok(None));
                 batch.push((summarize(chapter, &rows), pending));
-                if has_audio || bytes >= 1024 * 1024 {
+                if has_audio || bytes >= 1024 * 1024 || row_count >= 4096 {
                     break;
                 }
             }
