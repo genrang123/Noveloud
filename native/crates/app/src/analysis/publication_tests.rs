@@ -17,7 +17,7 @@ fn project() -> Result<Connection> {
          INSERT INTO characters(id,name,public_id) VALUES (42,'Old','a');
          INSERT INTO aliases VALUES ('AN','an',42);",
     )?;
-    for id in 1..=8 {
+    for id in 1..=10 {
         db.execute(
             "INSERT INTO chapters(id,title,text,included) VALUES (?,'Chapter','Đ',1)",
             [id],
@@ -93,7 +93,7 @@ fn recurring_characters_match_fresh_upserts_with_fewer_writes() -> Result<()> {
     let reference = fresh.transaction()?;
     let mut published = BTreeMap::new();
     let mut output = chapter();
-    for id in 1..=8 {
+    for id in 1..=10 {
         match id {
             3 => output.registry[0].aliases.push("Alias".into()),
             4 => output.registry[0].canonical_name = "Anna".into(),
@@ -105,10 +105,18 @@ fn recurring_characters_match_fresh_upserts_with_fewer_writes() -> Result<()> {
                 output.passages[0].addressee_kind = ListenerKind::Unknown;
                 output.passages[0].addressee_id = None;
             }
-            8 => output = chapter(),
+            8 | 10 => output = chapter(),
+            9 => {
+                output.registry[1].id = "c".into();
+                output.passages[0].addressee_id = Some("c".into());
+            }
             _ => (),
         }
-        store_chapter(&tx, &mut published, id, "Đ", "vi", "en", &output)?;
+        store_chapter(&tx, &mut published, id, "Đ", "vi", "en", output.clone())?;
+        assert_eq!(published.len(), output.registry.len());
+        for character in &output.registry {
+            assert_eq!(&published[&character.id].profile, character);
+        }
         store_chapter(
             &reference,
             &mut BTreeMap::new(),
@@ -116,7 +124,7 @@ fn recurring_characters_match_fresh_upserts_with_fewer_writes() -> Result<()> {
             "Đ",
             "vi",
             "en",
-            &output,
+            output.clone(),
         )?;
         assert_same_rows(&tx, &reference)?;
     }
@@ -133,11 +141,17 @@ fn absent_roles_cannot_resolve_from_earlier_chapters_and_failure_rolls_back() ->
         let mut output = chapter();
         let tx = db.transaction()?;
         let mut published = BTreeMap::new();
-        store_chapter(&tx, &mut published, 1, "Đ", "vi", "en", &output)?;
+        store_chapter(&tx, &mut published, 1, "Đ", "vi", "en", output.clone())?;
         output.registry.retain(|c| c.id != missing);
-        assert!(store_chapter(&tx, &mut published, 2, "Đ", "vi", "en", &output).is_err());
+        assert!(store_chapter(&tx, &mut published, 2, "Đ", "vi", "en", output).is_err());
+        assert!(published.is_empty());
         drop(tx);
         assert_same_rows(&db, &project()?)?;
+
+        let retry = db.transaction()?;
+        store_chapter(&retry, &mut published, 1, "Đ", "vi", "en", chapter())?;
+        retry.commit()?;
+        assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
     }
     Ok(())
 }
