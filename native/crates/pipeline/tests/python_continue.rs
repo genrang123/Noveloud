@@ -1184,8 +1184,6 @@ fn detects_hash_mismatches_run_mismatch_and_orphan_uncertain_receipts() {
         ));
     }
 
-    let run2_db = copy.join(".project-runs/run-000002/project.db");
-
     // 3. Tampering glossary invalidates Phase-1 Analysis hash.
     {
         let mut copy_gl = tmp.path().join("book_glossary");
@@ -1390,7 +1388,6 @@ fn detects_hash_mismatches_run_mismatch_and_orphan_uncertain_receipts() {
         };
         assert!(matches!(err, PythonCheckpointError::InvalidCatalog(_)));
     }
-    let _ = run2_db;
 }
 
 #[test]
@@ -1478,11 +1475,6 @@ fn covers_provider_normalization_failed_running_repair_draft_cross_edition_and_o
         copy_dir_all(&base, &dir);
         {
             let db = Connection::open(dir.join(".project-runs/run-000002/project.db")).unwrap();
-            db.execute(
-                "UPDATE work SET state=?1 WHERE chapter=?2 AND kind='script_translation' AND unit=0",
-                rusqlite::params![state, ch5_id],
-            )
-            .unwrap();
             db.execute(
                 "INSERT OR REPLACE INTO work VALUES (?1,'script_translation','vi',0,'fp',?2)",
                 rusqlite::params![ch5_id, state],

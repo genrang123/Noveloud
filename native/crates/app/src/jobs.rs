@@ -17,6 +17,7 @@ use std::{
     time::Duration,
 };
 
+pub(super) mod api;
 mod chapter_cache;
 
 pub(super) fn cache_usage(root: &Path) -> Result<(u64, u64)> {
@@ -33,6 +34,9 @@ pub struct Control {
     pub pause: AtomicBool,
     pub waiting: AtomicBool,
     pub parallel_id: i64,
+    pub tts_job: std::sync::OnceLock<String>,
+    pub preserved_voices: std::sync::OnceLock<BTreeMap<usize, String>>,
+    pub chapter_number: std::sync::atomic::AtomicUsize,
 }
 impl Control {
     fn cancelled(&self) -> bool {
@@ -61,6 +65,11 @@ pub fn extension(format: i32) -> Result<&'static str> {
 }
 
 pub enum Outcome {
+    TtsReady(i64, i32),
+    PublicVoices(
+        i64,
+        Box<reader_tts_api::transport::discovery::PublicVoicePage>,
+    ),
     CacheUsage(u64, u64, Option<u64>),
     AutoCast(Box<crate::casting::Cast>),
     TranslationInput(
@@ -112,17 +121,37 @@ pub enum Outcome {
 pub fn runtime() -> Result<PathBuf> {
     reader_speech::discover_workspace_root().context("Local speech runtime missing")
 }
-pub const OMNI_LOCAL: &str = "OmniVoice · Native";
+pub const OMNI_LOCAL: &str = "omnivoice";
+// Older preferences, queue entries and cast files can still use this key.
+pub const LEGACY_OMNI: &str = "OmniVoice · Native";
+
+pub fn canonical_engine(engine: &str) -> &str {
+    if engine == LEGACY_OMNI {
+        OMNI_LOCAL
+    } else {
+        engine
+    }
+}
+
+// Keep the cache namespace of the personal voice library. The old runtime-only
+// catalog could contain different recordings under the same voice IDs.
+fn cache_engine(engine: &str) -> &str {
+    if canonical_engine(engine) == OMNI_LOCAL {
+        LEGACY_OMNI
+    } else {
+        engine
+    }
+}
+
 pub(super) fn worker(
     engine: &str,
     cuda: bool,
     cancel: &AtomicBool,
     workspace: &Path,
 ) -> Result<reader_speech::TtsWorker> {
-    let isolated = engine == OMNI_LOCAL;
-    let engine = if isolated { "omnivoice" } else { engine };
+    let engine = canonical_engine(engine);
     let mut config = super::model_install::config(engine, cuda)?;
-    if isolated {
+    if engine == OMNI_LOCAL {
         let folder = workspace.join("voices");
         fs::create_dir_all(&folder)?;
         config.voice_dir = Some(reader_speech::PresetStore::new(&folder)?.root().to_owned());
@@ -137,7 +166,7 @@ pub(super) fn worker(
     reader_speech::TtsWorker::spawn(config, cancel)
 }
 pub fn list_voices(engine: &str, language: &str, cuda: bool, ctx: &ContextJob) -> Result<Outcome> {
-    let _lease = (engine == OMNI_LOCAL)
+    let _lease = (canonical_engine(engine) == OMNI_LOCAL)
         .then(|| super::voices::lease(&ctx.workspace, false))
         .transpose()?;
     let worker = worker(engine, cuda, &ctx.control.cancel, &ctx.workspace)?;
@@ -148,6 +177,24 @@ pub fn list_voices(engine: &str, language: &str, cuda: bool, ctx: &ContextJob) -
         .collect();
     Ok(Outcome::Voices(voices))
 }
+#[derive(Clone, Copy)]
+pub(crate) enum AudioPhase {
+    Preparing,
+    Analyzing,
+    Casting,
+    Rendering { api: bool, cuda: bool },
+    Chapter(usize, usize),
+    Passage(usize, usize, usize, usize),
+    Saved(usize, usize, bool),
+    Encoding,
+    Pause(bool),
+    Stopping,
+    Cancelled,
+    Missing,
+    Attention,
+    Done,
+}
+
 pub struct ContextJob {
     pub control: Arc<Control>,
     pub tx: Option<Dispatcher>,
@@ -155,6 +202,11 @@ pub struct ContextJob {
     pub workspace: PathBuf,
 }
 impl ContextJob {
+    pub(crate) fn activity(&self, phase: AudioPhase) {
+        if let Some(tx) = &self.tx {
+            tx.send(Event::AudioActivity(self.control.parallel_id, phase));
+        }
+    }
     pub(super) fn progress(&self, fraction: f32, text: String) {
         if let Some(tx) = &self.tx {
             tx.send(if self.control.parallel_id > 0 {
@@ -597,7 +649,7 @@ fn listen_sequence(items: &[(PathBuf, u32)], control: &Control, stage: &Path) ->
     Ok(())
 }
 
-fn listen(path: &Path, ctx: &ContextJob) -> Result<()> {
+pub(super) fn listen(path: &Path, ctx: &ContextJob) -> Result<()> {
     use rodio::Source;
     let control = &ctx.control;
     let mut stream = rodio::OutputStreamBuilder::open_default_stream()?;
@@ -918,7 +970,7 @@ impl DraftPreview {
         fs::create_dir_all(&ctx.workspace)?;
         let stage = tempfile::tempdir_in(&ctx.workspace)?;
         let cache = Clips::open(&ctx.workspace)?;
-        let _lease = (self.engine == OMNI_LOCAL)
+        let _lease = (canonical_engine(&self.engine) == OMNI_LOCAL)
             .then(|| super::voices::lease(&ctx.workspace, false))
             .transpose()?;
         let mut synth = worker(&self.engine, self.cuda, &ctx.control.cancel, &ctx.workspace)?;
@@ -943,7 +995,7 @@ impl DraftPreview {
                 &[
                     "v1",
                     synth.device().as_str(),
-                    &self.engine,
+                    cache_engine(&self.engine),
                     language,
                     &selected.id,
                     &selected.audio_revision,
@@ -1037,7 +1089,7 @@ impl<'a> LazyWorkerSynth<'a> {
     }
     fn ensure_worker(&mut self, cancel: &AtomicBool) -> Result<&mut reader_speech::TtsWorker> {
         if self.worker.is_none() {
-            if self.engine == OMNI_LOCAL && self._lease.is_none() {
+            if canonical_engine(self.engine) == OMNI_LOCAL && self._lease.is_none() {
                 self._lease = Some(super::voices::lease(self.workspace, false)?);
             }
             self.worker = Some(worker(self.engine, self.cuda, cancel, self.workspace)?);
@@ -1062,7 +1114,7 @@ impl PartSynth for LazyWorkerSynth<'_> {
         force: bool,
         cancel: &AtomicBool,
     ) -> Result<PathBuf> {
-        let engine = self.engine;
+        let engine = cache_engine(self.engine);
         let worker = self.ensure_worker(cancel)?;
         let selected = resolve_voice_for_part(
             worker,
@@ -1141,6 +1193,10 @@ impl Render {
         batch: Option<(usize, usize)>,
         config: RenderConfig,
     ) -> Result<Outcome> {
+        if self.engine.starts_with("tts:") {
+            let mut synth = api::Remote::new(self, ctx)?;
+            return self.render_with_synth(ctx, batch, config, &mut synth);
+        }
         let mut synth = LazyWorkerSynth::new(&self.engine, self.cuda, &ctx.workspace);
         self.render_with_synth(ctx, batch, config, &mut synth)
     }
@@ -1151,11 +1207,18 @@ impl Render {
         config: RenderConfig,
         synth: &mut impl PartSynth,
     ) -> Result<Outcome> {
+        let queued = ctx.control.tts_job.get().is_some() && !self.preview;
         let report = |fraction: f32, message: String| {
             if let Some((i, total)) = batch {
                 ctx.progress(
                     (i as f32 + 0.2 + 0.8 * fraction) / total as f32,
                     format!("{} / {total} · {} · {message}", i + 1, self.book.title),
+                );
+            } else if queued && self.scope == 0 {
+                // A numbered MP3 export invokes this renderer once per chapter.
+                ctx.progress(
+                    (self.chapter as f32 + fraction) / self.book.chapters.len().max(1) as f32,
+                    message,
                 );
             } else {
                 ctx.progress(fraction, message);
@@ -1260,7 +1323,7 @@ impl Render {
             None
         };
         let voice_catalog = use_chapter_cache
-            .then(|| chapter_cache::VoiceCatalog::load(&ctx.workspace, &self.engine, self.cuda));
+            .then(|| chapter_cache::VoiceCatalog::load(&ctx.workspace, &self.engine));
         let model_stamp = if use_chapter_cache {
             chapter_cache::model_stamp(&self.engine, self.cuda)
         } else {
@@ -1273,14 +1336,31 @@ impl Render {
         let mut single_chapter_cues: Option<ChapterCues> = None;
         for (index, chapter) in chapters.iter().enumerate() {
             ctx.control.checkpoint()?;
+            let chapter_no = if self.scope == 0 { self.chapter } else { index };
+            ctx.control
+                .chapter_number
+                .store(chapter_no, Ordering::Release);
+            let preserved = ctx
+                .control
+                .preserved_voices
+                .get()
+                .and_then(|v| v.get(&chapter_no));
+            let (number, total) = if queued {
+                (chapter_no + 1, self.book.chapters.len())
+            } else {
+                (index + 1, chapters.len())
+            };
+            if queued {
+                ctx.activity(AudioPhase::Chapter(number, total));
+            }
             let progress = |part: f32| (index as f32 + part) / chapters.len() as f32 * 0.9;
             report(
                 progress(0.),
                 format!(
                     "{} {}/{}  ·  {}",
                     ctx.local("Chương", "Chapter"),
-                    index + 1,
-                    chapters.len(),
+                    number,
+                    total,
                     chapter.title
                 ),
             );
@@ -1386,7 +1466,7 @@ impl Render {
                         let voice = phrase.voice.unwrap_or_else(|| {
                             self.roles
                                 .get(row.voice_role().trim())
-                                .unwrap_or(&self.voice)
+                                .unwrap_or_else(|| preserved.unwrap_or(&self.voice))
                         });
                         let dialogue = row.segment_type == "dialogue";
                         let fp = catalog.fingerprint(
@@ -1431,26 +1511,53 @@ impl Render {
                 } else {
                     None
                 };
+                let reused = cached.is_some();
                 let cached = match cached {
                     Some(hit) => hit,
                     None => {
+                        ensure!(
+                            preserved.is_none(),
+                            "{} {} · {}",
+                            ctx.local("Chương", "Chapter"),
+                            chapter_no + 1,
+                            ctx.local(
+                                "Thiếu âm thanh đã lưu. Hãy chọn tạo lại toàn bộ.",
+                                "Saved audio is missing. Choose to rebuild the whole book."
+                            )
+                        );
                         let mut row_ids = Vec::with_capacity(part_plans.len());
                         let mut part_clips = Vec::with_capacity(part_plans.len());
                         let mut gaps = Vec::with_capacity(part_plans.len());
                         let mut explicit = Vec::with_capacity(part_plans.len());
-                        for (phrase, row, voice, dialogue, _, _) in &part_plans {
+                        let mut last_log = None::<std::time::Instant>;
+                        for (part, (phrase, row, voice, dialogue, _, _)) in
+                            part_plans.iter().enumerate()
+                        {
                             let i = phrase.row;
                             ctx.control.checkpoint()?;
+                            if queued
+                                && (part == last_part
+                                    || last_log
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(3)))
+                            {
+                                ctx.activity(AudioPhase::Passage(
+                                    number,
+                                    total,
+                                    part + 1,
+                                    part_plans.len(),
+                                ));
+                                last_log = Some(std::time::Instant::now());
+                            }
                             report(
-                                progress(i as f32 / rows.len() as f32),
+                                progress(part as f32 / part_plans.len() as f32),
                                 format!(
                                     "{} {}/{}   ·   {} {}/{}",
                                     ctx.local("Chương", "Chapter"),
-                                    index + 1,
-                                    chapters.len(),
+                                    number,
+                                    total,
                                     ctx.local("Đoạn", "Passage"),
-                                    i + 1,
-                                    rows.len()
+                                    part + 1,
+                                    part_plans.len()
                                 ),
                             );
                             let clip = synth.synthesize_part(
@@ -1499,6 +1606,9 @@ impl Render {
                 if recording.is_some() {
                     single_chapter_cues = Some((cached.frame_count, cached.cues));
                 }
+                if queued {
+                    ctx.activity(AudioPhase::Saved(number, total, reused));
+                }
                 clips.push(cached.path);
             } else {
                 let id = super::renders::key(&self.book.cache_id(chapter.id), edition, &rows);
@@ -1525,6 +1635,9 @@ impl Render {
             file.sync_all()?;
             None
         } else {
+            if queued {
+                ctx.activity(AudioPhase::Encoding);
+            }
             report(
                 0.92,
                 ctx.local(

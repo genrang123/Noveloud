@@ -1,16 +1,8 @@
 //! Inno remains responsible for installation, rollback and the registered uninstaller.
-use super::setup_channel::{CONTROL, EVENTS, Event, OWNER, SESSION};
+use super::setup_channel::SESSION;
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
-use std::{
-    ffi::OsString,
-    fs::File,
-    io::{Read, Write},
-    path::Path,
-    process::Command,
-    sync::mpsc::{Receiver, TryRecvError},
-    time::Duration,
-};
+use std::{ffi::OsString, fs::File, io::Write, path::Path, process::Command};
 
 include!(concat!(env!("OUT_DIR"), "/payload.rs"));
 #[cfg(windows)]
@@ -515,7 +507,7 @@ pub fn launch(folder: &str, models: bool) -> Result<()> {
     let _guard = verified_file(&exe, STUDIO_HASH)?;
     let mut cmd = Command::new(exe);
     if models {
-        cmd.arg("--tts-models");
+        cmd.arg("--tts-models").arg("--after-setup");
     }
     cmd.current_dir(folder).spawn()?;
     Ok(())
@@ -584,42 +576,7 @@ pub fn uninstall_keep_data(app: &str) -> Result<i32> {
     status.code().context("Uninstall stopped")
 }
 
-// Read only complete, bounded JSON lines. The worker appends while we read.
-#[derive(Default)]
-struct Updates {
-    input: Option<File>,
-    line: Vec<u8>,
-}
-
-impl Updates {
-    fn poll(&mut self, dir: &Path, notify: &mut impl FnMut(Event)) -> Result<()> {
-        if self.input.is_none() {
-            match File::open(dir.join(EVENTS)) {
-                Ok(file) => self.input = Some(file),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(e.into()),
-            }
-        }
-        let mut data = [0; 4096];
-        let size = self.input.as_mut().unwrap().read(&mut data)?;
-        for &b in &data[..size] {
-            if b == b'\n' {
-                notify(serde_json::from_slice(&self.line)?);
-                self.line.clear();
-            } else {
-                ensure!(self.line.len() < 160, "Invalid Setup event");
-                self.line.push(b);
-            }
-        }
-        Ok(())
-    }
-}
-
-pub fn run(
-    args: &[OsString],
-    commands: Option<Receiver<u8>>,
-    mut notify: impl FnMut(Event),
-) -> Result<i32> {
+pub fn run(args: &[OsString]) -> Result<i32> {
     ensure!(
         ENGINE.starts_with(b"MZ"),
         "Build the installer with Build-Packages.ps1"
@@ -631,54 +588,11 @@ pub fn run(
     out.sync_all()?;
     drop(out);
     let _guard = verified_file(&exe, &format!("{:x}", Sha256::digest(ENGINE)))?;
-    let mut command = Command::new(&exe);
-    command
+    Command::new(&exe)
         .args(args)
         .current_dir(temp.path())
-        .env_remove(SESSION);
-    let Some(commands) = commands else {
-        return command.status()?.code().context("Setup stopped");
-    };
-    let owner = File::create_new(temp.path().join(OWNER))?;
-    owner.lock()?;
-    let mut controls = File::create_new(temp.path().join(CONTROL))?;
-    let mut updates = Updates::default();
-    let mut child = command.env(SESSION, temp.path()).spawn()?;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return status.code().context("Setup stopped");
-        }
-        let sent = match commands.try_recv() {
-            Ok(cmd) => controls.write_all(&[cmd]).is_ok(),
-            Err(TryRecvError::Empty) => true,
-            Err(TryRecvError::Disconnected) => false,
-        };
-        if !sent || updates.poll(temp.path(), &mut notify).is_err() {
-            // Loss of the lock makes the worker cancel and release Inno, even
-            // if it was waiting for a retry. Never race Inno's cleanup.
-            drop(owner);
-            return child.wait()?.code().context("Setup stopped");
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-#[test]
-fn progress_handles_split_frames_and_rejects_untyped_output() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let mut updates = Updates::default();
-    let mut data = File::create_new(dir.path().join(EVENTS))?;
-    let mut list = Vec::new();
-    let event = Event::Model(2, super::setup_channel::Step::Download(1, 2));
-    let bytes = serde_json::to_vec(&event)?;
-    data.write_all(&bytes[..6])?;
-    updates.poll(dir.path(), &mut |e| list.push(e))?;
-    assert!(list.is_empty());
-    data.write_all(&bytes[6..])?;
-    data.write_all(b"\n")?;
-    updates.poll(dir.path(), &mut |e| list.push(e))?;
-    assert_eq!(list, [event]);
-    data.write_all(b"private URL\n")?;
-    assert!(updates.poll(dir.path(), &mut |_| panic!()).is_err());
-    Ok(())
+        .env_remove(SESSION)
+        .status()?
+        .code()
+        .context("Setup stopped")
 }

@@ -1,13 +1,16 @@
 import { Locale } from "locale.slint";
 import { Action } from "action.slint";
-import { ProgressIndicator, CheckBox } from "controls.slint";
+import { ProgressIndicator, CheckBox, ComboBox } from "controls.slint";
 import { ListView } from "std-widgets.slint";
+import { AudioLog, AudioLogEntry } from "audio-log.slint";
 
-export struct TaskRow { key: string, title: string, detail: string, status: string, state: string, progress: float, current: bool, held:bool, }
+export struct TaskRow { replace:bool, service:string, tts-attempt:string, key: string, title: string, detail: string, status: string, state: string, progress: float, current: bool, held:bool, }
 component Copy inherits Text { color: #514a69; font-size: 15px; min-width: 0px; overflow: elide; vertical-alignment: center; }
 export component Tasks inherits FocusScope {
     in property <[TaskRow]> rows;
+    in property <[AudioLogEntry]> audio-log;
     in property <bool> busy;
+    in property <bool> can-append-epub;
     in property <bool> paused;
     in property <bool> interruptible;
     in property <float> progress;
@@ -15,38 +18,46 @@ export component Tasks inherits FocusScope {
     in property <int> count;
     in property <bool> failed;
     callback operation(string);
+    in property <string> replace-key;
+    in property <string> replace-title;
+    in property <[string]> replace-voices;
+    in-out property <int> replace-index;
+    in-out property <bool> replace-all;
+    changed replace-key=>{if root.replace-key!="" {root.focus();}}
+    private property <string> retry-key;
+    private property <string> retry-title;
     private property <string> cancel-key;
     private property <string> cancel-title;
     private property <bool> narrow: root.width < 820px;
     private property <length> gutter: clamp((root.width - 1000px) / 2, 22px, 140px);
     capture-key-pressed(e) => {
+        if root.replace-key!="" && e.text==Key.Escape {root.operation("close-voice");return accept;}
+        if root.retry-key != "" && e.text==Key.Escape {root.retry-key="";return accept;}
         if root.cancel-key != "" && e.text==Key.Escape {root.cancel-key="";return accept;}
         return reject;
     }
     Rectangle { background: #faf9fd; }
-    FocusScope { enabled: root.cancel-key=="";
+    FocusScope { enabled: root.cancel-key=="" && root.retry-key=="" && root.replace-key=="";
     VerticalLayout { x:0px; y:0px; width:root.width; height:root.height;
-        HorizontalLayout { padding-left: root.gutter; padding-right: root.gutter; spacing: 18px; height: root.height<480px?76px:108px;
+        HorizontalLayout { padding-left: root.gutter; padding-right: root.gutter; spacing: 18px; height: root.height<480px ? 60px : 108px;
             Copy { text: Locale.t("Tasks","Tác vụ"); font-size: 33px; font-weight: 800; color: #111827; horizontal-stretch: 0; }
             Copy { horizontal-stretch: 1; text: root.count>0?root.count+" · "+Locale.t("Active and queued","Đang chạy và đang chờ"):""; }
-            Action { enabled: !root.busy; label: Locale.t("Add books","Thêm sách"); clicked => {root.operation("new");} }
+            VerticalLayout { alignment: center; Action { height: 44px; enabled: !root.busy || root.can-append-epub; label: root.can-append-epub ? Locale.t("Add EPUB","Thêm EPUB") : Locale.t("Add books","Thêm sách"); clicked => {root.operation("new");} } }
         }
         if root.rows.length==0: Rectangle {
             background: white; vertical-stretch: 1;
             Copy { text: root.busy ? root.message : Locale.t("No tasks yet. Add a book to get started.","Chưa có tác vụ. Thêm sách để bắt đầu."); horizontal-alignment: center; }
         }
-        if root.rows.length>0: HorizontalLayout { padding-left:root.gutter; padding-right:root.gutter; padding-bottom:18px; vertical-stretch:1;
+        if root.rows.length>0: HorizontalLayout { padding-left:root.gutter; padding-right:root.gutter; padding-bottom:root.audio-log.length > 0 ? 6px : 18px; vertical-stretch:1; min-height:0px;
             ListView { for row in root.rows: Rectangle { height: root.narrow ? 132px : 100px; background:white;
                 property <bool> active-job: row.current && root.busy;
-                property <bool> stopped: row.state=="paused" || (self.active-job && root.paused);
                 property <bool> needs: row.state=="needs_attention" || row.state=="failed";
-                property <bool> queued: row.state=="queued";
-                property <bool> terminal: row.state=="completed" || row.state=="cancelled" || row.state=="failed";
+                property <bool> terminal: row.state=="completed" || row.state=="cancelled" || row.state=="failed" || row.state=="cast_done";
                 property <length> actions-width: 334px;
                 Rectangle {x: 16px; width: parent.width - 32px; height: 1px; background: #dedbe9; y: parent.height - 1px;}
                 VerticalLayout { x: 18px; y: 14px; height: 62px; spacing: 4px; width: parent.width - (root.narrow ? 204px : parent.actions-width + 202px);
                     Copy { text: row.title; font-weight: 700; color:#111827; font-size:17px; }
-                    Copy { text: row.current && root.busy ? root.message : row.detail; }
+                    Copy { text: row.service!="" ? row.service + (row.state=="needs_attention"?" · "+row.detail:"") : row.current && root.busy ? root.message : row.detail; }
                     ProgressIndicator { height: 6px; progress: row.current && root.busy ? root.progress : row.progress; }
                 }
                 Rectangle { x: parent.width - (root.narrow?170px:parent.actions-width + 163px); y:root.narrow?23px:32px; width:150px; height:34px; border-radius:8px;
@@ -57,19 +68,53 @@ export component Tasks inherits FocusScope {
                     if row.state=="resend": Action {label:Locale.t("Resend","Gửi lại");clicked=>{root.operation("resend:"+row.key);}}
                     if row.state=="queued": Action { label:Locale.t("Move up","Đưa lên"); clicked=>{root.operation("up:"+row.key);} }
                     if row.state=="running" && root.busy && (!row.current || root.interruptible): Action { label:(row.current ? root.paused : row.held)?Locale.t("Resume","Tiếp tục"):Locale.t("Pause","Tạm dừng"); clicked=>{root.operation("pause:"+row.key);} }
-                    if !row.current && (row.state=="paused" || row.state=="needs_attention"): Action { label: Locale.t("Resume","Tiếp tục"); clicked=>{root.operation("resume:"+row.key);} }
+                    if row.replace: Action {label:Locale.t("Voice","Giọng đọc");clicked=>{root.operation("choose-voice:"+row.key);}}
+                    if row.tts-attempt!="": Action {label:Locale.t("Check request","Xem yêu cầu");clicked=>{root.retry-title=row.title+" · "+row.service;root.retry-key=row.key+":"+row.tts-attempt;root.focus();}}
+                    if !row.current && !row.replace && row.tts-attempt=="" && (row.state=="paused" || row.state=="needs_attention"): Action { label: Locale.t("Resume","Tiếp tục"); clicked=>{root.operation("resume:"+row.key);} }
                     if row.state=="completed": Action { label: Locale.t("Open folder","Mở thư mục"); clicked=>{root.operation("open:"+row.key);} }
-                    if row.state!="cancelled" && row.state!="completed" && row.state!="failed": Action { danger:true; link:true; label:Locale.t("Cancel task","Hủy tác vụ"); enabled:!row.current || root.interruptible; clicked=>{root.cancel-title=row.title;root.cancel-key=row.key;root.focus();} }
+                    if !parent.terminal: Action { danger:true; link:true; label:Locale.t("Cancel task","Hủy tác vụ"); enabled:!row.current || root.interruptible; clicked=>{root.cancel-title=row.title;root.cancel-key=row.key;root.focus();} }
                 }
             } }
         }
-        Rectangle { height: 72px; background:white;
+        if root.audio-log.length > 0: AudioLog {
+            entries: root.audio-log; compact: root.height < 570px; inset: root.gutter;
+        }
+        Rectangle { height: root.height < 480px ? 56px : 72px; background:white;
             HorizontalLayout { padding-left:root.gutter; padding-right:root.gutter; spacing:12px;
                 Copy {text:root.failed || root.busy?root.message:Locale.t("Progress is saved locally.","Tiến độ được lưu trên máy."); color:root.failed?#a6223b:#514a69; horizontal-stretch:1;}
-                Action {enabled: !root.busy; label:Locale.t("Task settings","Cài đặt tác vụ"); clicked=>{root.operation("settings");}}
+                VerticalLayout { alignment: center; Action {height: 44px; enabled: !root.busy; label:Locale.t("Task settings","Cài đặt tác vụ"); clicked=>{root.operation("settings");}} }
             }
         }
     }
+    }
+    if root.replace-key!="": Rectangle {background:#15112c75;TouchArea {}
+        Rectangle {width:min(558px,root.width - 32px);height:min(320px,root.height - 18px);background:white;border-radius:12px;
+            VerticalLayout {padding:22px;spacing:10px;
+                Copy {text:Locale.t("Missing voices","Giọng còn thiếu");font-size:21px;font-weight:800;}
+                Copy {text:root.replace-title;}
+                if root.replace-voices.length>0: ComboBox {model:root.replace-voices;label:Locale.t("Voice","Giọng đọc");current-index <=> root.replace-index;}
+                if root.replace-voices.length==0: Copy {wrap:word-wrap;text:Locale.t("No saved voices match this filter. Open Discover voices, add a Voice ID, or import a CSV/JSON list.","Không có giọng phù hợp. Hãy mở Khám phá giọng, thêm Voice ID hoặc nhập CSV/JSON.");}
+                CheckBox {checked <=> root.replace-all;text:Locale.t("Whole book","Cả cuốn");}
+                HorizontalLayout {height:44px;alignment:end;spacing:12px;
+                    Action {label:Locale.t("Later","Để sau");clicked=>{root.operation("close-voice");}}
+                    Action {primary:true;enabled:root.replace-index>=0 && root.replace-index<root.replace-voices.length;label:Locale.t("Resume","Tiếp tục");clicked=>{root.operation("replace-voice:"+root.replace-key);}}
+                }
+            }
+        }
+    }
+    if root.retry-key!="": Rectangle { background:#15112c75;TouchArea {}
+        Rectangle {width:min(558px,root.width - 32px);height:min(288px,root.height - 18px);background:white;border-radius:12px;
+            VerticalLayout {padding:24px;spacing:12px;
+                Copy {text:Locale.t("Audio not received","Chưa nhận được âm thanh");font-size:21px;font-weight:800;color:#111827;}
+                Copy {text:root.retry-title; font-weight:700;}
+                Copy {text:Locale.t("The service may have processed this request. Sending again may use more quota. Saved audio will be kept.","Dịch vụ có thể đã xử lý yêu cầu. Gửi lại có thể tốn thêm hạn mức. Các phần đã lưu sẽ được giữ.");wrap:word-wrap;}
+                HorizontalLayout {height:44px;spacing:12px;alignment:end;
+                    Action {link:true;label:Locale.t("Copy","Sao chép");clicked=>{root.operation("copy-tts:"+root.retry-key);}}
+                    Action {label:Locale.t("Later","Để sau");clicked=>{root.retry-key="";}}
+                    Action {primary:true;label:Locale.t("Send again","Gửi lại");clicked=>{root.operation("tts-resend:"+root.retry-key);root.retry-key="";}}
+                }
+            }
+        }
     }
     if root.cancel-key!="": Rectangle { background: #15112c75; TouchArea {}
         Rectangle {width:min(540px,root.width - 32px);height:min(254px,root.height - 22px);background:white;border-radius:12px;

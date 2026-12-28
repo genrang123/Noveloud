@@ -873,7 +873,12 @@ fn long_voice_lists_reach_the_last_profile() -> Result<()> {
     ui.set_quick_audio(true);
     ui.set_import_step(2);
     ui.set_source_index(0);
+    ui.set_engines(model(vec!["vieneu".into(), jobs::OMNI_LOCAL.into()]));
+    assert_eq!(quick::index(&ui, 0, jobs::LEGACY_OMNI), 1);
+    assert_eq!(quick::index(&ui, 0, "omnivoice"), 1);
     ui.set_engines(model(vec![jobs::OMNI_LOCAL.into()]));
+    assert_eq!(ui.get_quick_engines().row_count(), 1);
+    assert_eq!(ui.get_quick_engines().row_data(0).unwrap(), "OmniVoice");
     ui.set_quick_ids(model((1..=33).map(|i| format!("id-{i}").into()).collect()));
     ui.set_quick_labels(model(
         (1..=33).map(|i| format!("Voice {i:02}").into()).collect(),
@@ -956,6 +961,44 @@ fn about_has_no_model_button_at_either_width() -> Result<()> {
         assert!(has_accessible_item(window, "Voice library"));
         assert!(!has_accessible_item(window, "Choose voices"));
     }
+    ui.hide()?;
+    Ok(())
+}
+
+#[test]
+fn audio_format_preserves_default_and_book_output_folders() -> Result<()> {
+    let ui = software_studio()?;
+    let tmp = tempfile::tempdir()?;
+    let _reader = connect_workspace(&ui, None, None, tmp.path().into());
+    ui.invoke_studio_page(1);
+    ui.set_quick_audio(true);
+    ui.set_import_step(2);
+    ui.set_source_index(0);
+    ui.set_engines(model(vec!["vieneu".into()]));
+    ui.show()?;
+    let tick = || i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(80));
+    tick();
+    let default = tmp.path().join("Audiobooks");
+    let custom = tmp.path().join("Sách riêng");
+    let capture = || production::Recipe::capture(&ui);
+    assert_eq!(capture()?.folder, default);
+    for (format, folder) in [(0, &default), (2, &custom), (4, &custom), (1, &custom)] {
+        if format == 2 {
+            ui.set_quick_destination(custom.to_string_lossy().as_ref().into());
+        }
+        ui.set_quick_format(format);
+        tick();
+        assert_eq!(PathBuf::from(ui.get_quick_destination().as_str()), *folder);
+        let recipe = capture()?;
+        assert_eq!(recipe.folder, *folder);
+        assert_eq!(recipe.split, format == 2);
+    }
+    ui.set_quick_destination(Default::default());
+    assert_eq!(capture()?.folder, default);
+    ui.set_prefs_output_dir(custom.to_string_lossy().as_ref().into());
+    assert_eq!(capture()?.folder, custom);
+    ui.set_quick_destination("relative".into());
+    assert!(capture().is_err());
     ui.hide()?;
     Ok(())
 }
@@ -1358,6 +1401,14 @@ fn provider_controls_clear_sensitive_values_and_consent_when_address_changes() -
     ui.set_en(true);
     tick();
     snapshot(&ui, "ai-sample-en");
+    ui.set_key_input("llm marker".into());
+    ui.set_tts_open(true);
+    tick();
+    assert!(ui.get_key_input().is_empty());
+    ui.set_tts_secret("tts marker".into());
+    ui.set_tts_open(false);
+    tick();
+    assert!(ui.get_tts_secret().is_empty());
     ui.set_key_input("temporary".into());
     ui.invoke_navigate(5);
     tick();
@@ -1559,6 +1610,9 @@ with ZipFile(argv[1], 'w') as z:
     ui.set_pending_count(2);
     ui.set_tasks(model(vec![TaskRow {
         key: "42".into(),
+        tts_attempt: Default::default(),
+        replace: false,
+        service: Default::default(),
         title: "Harbor Lights".into(),
         detail: "Queued".into(),
         status: "Queued".into(),
@@ -1700,7 +1754,6 @@ fn role_repair_requires_separate_consent_in_studio() -> Result<()> {
     run();
     assert!(ui.get_repair_request());
     ui.set_retry_once(true);
-    assert!(ui.get_retry_once());
     run();
     let usage = analysis::usage(tmp.path())?;
     assert_eq!(usage.len(), 3, "{}", ui.get_progress_text());

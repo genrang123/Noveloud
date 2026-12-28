@@ -4,7 +4,7 @@ use reader_script::analysis::{Analysis, AnalysisContext, AnalysisMode, Pov, Temp
 use reader_script::identities::{Character, IdentityMap, name_key};
 use reader_script::prompt::{
     METADATA_INSTRUCTION, RECONCILE_SEMANTIC_INSTRUCTION, SCRIPT_SEMANTIC_INSTRUCTION, Schema,
-    batch_instruction, request_digest, target_locale, translation_instruction,
+    batch_instruction, request_digest, target_locale,
 };
 use reader_script::reconcile::{Action, ReconcileContext, Reconciliation, remap_segment};
 use reader_script::segmentation::{self, Chunk};
@@ -2586,41 +2586,6 @@ pub(crate) fn inspect_chapter_continue(
             Some(reusable_phase1),
             Vec::new(),
         ));
-    }
-    // Check if there is a stale/orphan done receipt at another unit or mismatched single-batch state.
-    let trans_instruction = translation_instruction(&target_version)?;
-    let _single_in_flight_fp = request_digest(&[
-        json!(trans_fps.combined_fp),
-        chunk_metadata,
-        json!(trans_instruction),
-    ])?;
-    if let Some((_, stored_fp, state, raw_result)) = &chunk_receipt {
-        if state == "done" {
-            return Ok(blocked(
-                CheckpointStage::ChapterTranslation,
-                BlockReason::HashMismatch {
-                    stage: CheckpointStage::ChapterTranslation,
-                    unit: chunk_unit,
-                    expected_hash: trans_fps.combined_fp,
-                    stored_hash: Some(stored_fp.clone()),
-                },
-                reusable_prescan,
-                Some(reusable_phase1),
-                Vec::new(),
-            ));
-        } else if has_repair_candidate(raw_result) {
-            return Ok(blocked(
-                CheckpointStage::ChapterTranslation,
-                BlockReason::Unsupported {
-                    operation: UnsupportedOperation::RepairCandidate,
-                    detail: "single-batch translation has an unaccepted _repair_candidate draft"
-                        .into(),
-                },
-                reusable_prescan,
-                Some(reusable_phase1),
-                Vec::new(),
-            ));
-        }
     }
 
     pending_stages.push(CheckpointStage::Translation { batch: 1 });

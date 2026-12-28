@@ -300,6 +300,154 @@ fn role_request_omits_private_context_and_preserves_unaffected_fields() {
 }
 
 #[test]
+fn listener_separator_typo_replays_the_original_capture_after_schema_rejection() {
+    let expected = draft();
+    let mut typo = expected.clone();
+    let segment = typo["segments"][0].as_object_mut().unwrap();
+    let kind = segment.remove("addressee_kind").unwrap();
+    segment.insert("addressee_kind:".into(), kind);
+    let sent = typo.clone();
+    let fake = Fake::start(move |_| completion(sent.clone()));
+    let (client, auth) = client(&fake, false);
+    let dir = scratch();
+    let path = dir.path().join("test.db");
+    let prompt = analysis();
+    let journal = Journal::open(&path).unwrap();
+    let first = client
+        .complete(&journal, unit(), &auth, &prompt, None)
+        .unwrap();
+    assert_eq!(first.value, expected);
+    let raw = journal.response_text(first.attempt).unwrap().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&raw).unwrap(), typo);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    // Recreate an older journal, with the original parsed response stored as invalid.
+    db.execute(
+        "UPDATE ai_attempts SET state='invalid',failure_code='schema',result=response_text",
+        [],
+    )
+    .unwrap();
+    let recheck = |accept| {
+        client.complete_with_policy(
+            &journal,
+            unit(),
+            &auth,
+            &prompt,
+            RequestPolicy::RecheckAnalysis {
+                attempt: first.attempt,
+            },
+            |value| {
+                assert_eq!(value, &expected);
+                if accept {
+                    Ok(())
+                } else {
+                    Err(AiError::Invalid("invalid listener"))
+                }
+            },
+        )
+    };
+    assert!(matches!(recheck(false), Err(AiError::NeedsConfirmation(_))));
+    db.execute("UPDATE ai_attempts SET result='{}'", [])
+        .unwrap();
+    assert!(recheck(true).is_err());
+    db.execute("UPDATE ai_attempts SET result=response_text", [])
+        .unwrap();
+    let checked = recheck(true).unwrap();
+    assert!(checked.reused);
+    assert_eq!(checked.attempt, first.attempt);
+    assert_eq!(checked.usage, first.usage);
+    assert_eq!(journal.response_text(first.attempt).unwrap().unwrap(), raw);
+    let reopened = Journal::open(&path).unwrap();
+    assert_eq!(
+        client
+            .complete(&reopened, unit(), &auth, &prompt, None)
+            .unwrap()
+            .value,
+        expected
+    );
+    assert_eq!(fake.received.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn listener_separator_typo_does_not_override_an_existing_field_or_hide_other_keys() {
+    for field in ["addressee_kind:", "unrelated:"] {
+        let mut value = draft();
+        value["segments"][0][field] = json!("group");
+        let fake = Fake::start(move |_| completion(value.clone()));
+        let (client, auth) = client(&fake, false);
+        let dir = scratch();
+        let journal = Journal::open(dir.path().join("test.db")).unwrap();
+        assert!(
+            client
+                .complete(&journal, unit(), &auth, &analysis(), None)
+                .is_err()
+        );
+        assert!(
+            client
+                .complete_with_policy(
+                    &journal,
+                    unit(),
+                    &auth,
+                    &analysis(),
+                    RequestPolicy::RecheckAnalysis { attempt: 1 },
+                    |_| Ok(())
+                )
+                .is_err()
+        );
+        assert_eq!(fake.received.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn recheck_pending_listener_repair_validates_the_bound_capture_without_sending() {
+    let mut reply = draft();
+    reply["segments"][0]["speaker_id"] = json!("c1");
+    reply["segments"][0]["addressee_id"] = json!("f");
+    let original = reply.clone();
+    let fake = Fake::start(move |_| completion(reply.clone()));
+    let (client, auth) = client(&fake, false);
+    let dir = scratch();
+    let path = dir.path().join("test.db");
+    let prompt = analysis();
+    let journal = Journal::open(&path).unwrap();
+    let recheck = |attempt, valid| {
+        client.complete_with_policy(
+            &journal,
+            unit(),
+            &auth,
+            &prompt,
+            RequestPolicy::RecheckAnalysis { attempt },
+            |value| {
+                assert_eq!(value, &original);
+                if valid {
+                    Ok(())
+                } else {
+                    Err(AiError::Invalid("still invalid"))
+                }
+            },
+        )
+    };
+    assert!(recheck(1, true).is_err());
+    assert!(fake.received.lock().unwrap().is_empty());
+    let old = client.complete_validated(&journal, unit(), &auth, &prompt, None, |_| {
+        Err(AiError::Invalid("old listener rule"))
+    });
+    assert!(matches!(old, Err(AiError::NeedsRepair(1))));
+    let saved = journal.response_text(1).unwrap();
+    assert!(matches!(recheck(2, true), Err(AiError::Changed)));
+    assert!(matches!(recheck(1, false), Err(AiError::NeedsRepair(1))));
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("UPDATE ai_attempts SET response_text='{}'", [])
+        .unwrap();
+    assert!(recheck(1, true).is_err());
+    db.execute("UPDATE ai_attempts SET response_text=?", [&saved])
+        .unwrap();
+    assert!(recheck(1, true).unwrap().reused);
+    assert_eq!(journal.history(unit()).unwrap()[0].state, "done");
+    assert_eq!(journal.response_text(1).unwrap(), saved);
+    assert_eq!(fake.received.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn repair_draft_is_bound_to_the_attempt_and_original_input() {
     let fake = Fake::start(|_| completion(draft()));
     let (client, auth) = client(&fake, false);

@@ -55,6 +55,10 @@ impl Cast {
         self.roles.iter().all(|r| r.voice.is_some())
     }
     pub fn reuse(&mut self) -> Result<()> {
+        ensure!(
+            !self.roles.iter().any(|r| r.locked && r.voice.is_none()),
+            "Giọng đã khóa không khả dụng"
+        );
         let main: BTreeSet<_> = self
             .roles
             .iter()
@@ -111,11 +115,30 @@ impl Cast {
             if r.name.is_empty() {
                 recipe.voice = id.clone();
             } else {
-                text = local::assign_role(&text, &r.name, Some(id))?;
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&r.name);
+                text.push_str(" = ");
+                text.push_str(id);
             }
         }
         recipe.roles = jobs::roles(&text)?;
         let old = local::optional_cast(root, &book, idx, &recipe.engine)?;
+        if recipe.chapters.is_some()
+            && let Some(saved) = &old
+        {
+            // Roles outside this selection still belong to the saved book.
+            for (name, id) in jobs::roles(&saved.speakers)? {
+                recipe.roles.entry(name).or_insert(id);
+            }
+            text = recipe
+                .roles
+                .iter()
+                .map(|(name, id)| format!("{name} = {id}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
         if let Some(saved) = &old
             && saved.locked
         {
@@ -123,6 +146,7 @@ impl Cast {
                 saved.voice == recipe.voice && jobs::roles(&saved.speakers)? == recipe.roles,
                 "Cast locked"
             );
+            crate::series::publish_cast(root, self, &recipe)?;
             return Plan::build(recipe, &book, &self.edition, None, &[]);
         }
         let new = local::Casting {
@@ -130,6 +154,7 @@ impl Cast {
             speakers: text,
             locked: false,
         };
+        crate::series::publish_cast(root, self, &recipe)?;
         local::save_cast(root, &book, idx, &recipe.engine, &new, old.as_ref(), false)?;
         Plan::build(recipe, &book, &self.edition, None, &[])
     }
@@ -187,11 +212,37 @@ pub fn analyze(
     };
     Ok(project)
 }
+pub(super) fn cast_input(
+    ctx: &ContextJob,
+    book: &reader_storage::Book,
+    recipe: &Recipe,
+    edition: &str,
+) -> Result<(reader_storage::editing::Directory, BTreeMap<String, usize>)> {
+    let directory = book.directory(&ctx.workspace)?;
+    // Directory and revision checks must always see the complete active book.
+    let mut parts = BTreeMap::new();
+    let mut selected = book.clone();
+    if recipe.chapters.is_some() {
+        recipe.filter_book(&mut selected)?;
+    }
+    for ch in &selected.chapters {
+        ctx.control.checkpoint()?;
+        for row in book.read_parts(ch.id, edition)?.0 {
+            if !row.source.trim().is_empty() {
+                *parts
+                    .entry(row.voice_role().trim().to_owned())
+                    .or_insert(0usize) += 1
+            }
+        }
+    }
+    Ok((directory, parts))
+}
+
 pub fn select(
     ctx: &ContextJob,
     project: PathBuf,
     recipe: Recipe,
-    options: Options,
+    providers: (&Options, &Options),
     policy: i32,
     previous: Option<&Cast>,
     retry: Option<i64>,
@@ -203,58 +254,78 @@ pub fn select(
         .find(|s| s.as_str() == "original" || s.as_str() == recipe.language)
         .context("No original edition")?
         .clone();
-    let directory = book.directory(&ctx.workspace)?;
-    let mut parts = BTreeMap::new();
-    for ch in &book.chapters {
-        ctx.control.checkpoint()?;
-        for row in book.read_parts(ch.id, &edition)?.0 {
-            if !row.source.trim().is_empty() {
-                *parts
-                    .entry(row.voice_role().trim().to_owned())
-                    .or_insert(0usize) += 1
-            }
-        }
-    }
-    let _guard = (recipe.engine == jobs::OMNI_LOCAL)
+    let (directory, parts) = cast_input(ctx, &book, &recipe, &edition)?;
+    let (analysis_provider, options) = providers;
+    let inherited =
+        crate::series::prepare(ctx, analysis_provider, &book, &recipe, directory.people())?;
+    let _guard = (jobs::canonical_engine(&recipe.engine) == jobs::OMNI_LOCAL)
         .then(|| super::voices::lease(&ctx.workspace, false))
         .transpose()?;
-    let worker = jobs::worker(
-        &recipe.engine,
-        recipe.cuda,
-        &ctx.control.cancel,
-        &ctx.workspace,
-    )?;
-    let traits = catalog(&ctx.workspace)?;
     let mut ids = Vec::new();
     let mut labels = Vec::new();
     let mut candidates = Vec::new();
-    for voice in worker
-        .voices_for_language(&recipe.language)
-        .into_iter()
-        .filter(|v| v.is_base_voice())
-    {
-        let mut info = traits
-            .get(&voice.id)
-            .cloned()
-            .unwrap_or_else(|| crate::voices::infer_traits_from_description(&voice.description));
-        // Do not expose local paths, file names or labels via free-form voice notes.
-        if info.tone.contains(['/', '\\', '@'])
-            || info.tone.to_lowercase().contains(".wav")
-            || [&voice.id, &voice.label]
-                .iter()
-                .any(|n| !n.is_empty() && info.tone.contains(n.as_str()))
-        {
-            info.tone.clear();
+    if recipe.engine.starts_with("tts:") {
+        let db = reader_tts_api::store::Store::open(&ctx.workspace)?;
+        let source = db.resolve(&recipe.engine)?;
+        for voice in db.compatible(&source, &recipe.language, true)? {
+            let clean = |s: &str| {
+                if s.len() > 100
+                    || s.contains(['/', '\\', '@'])
+                    || s.contains(&voice.name)
+                    || s.contains(&voice.id)
+                {
+                    String::new()
+                } else {
+                    s.to_owned()
+                }
+            };
+            candidates.push(json!({"id":ids.len()+1,"language":recipe.language,"gender":clean(&voice.gender),"tone":clean(&voice.tone),"age":clean(&voice.age)}));
+            ids.push(voice.id);
+            labels.push(voice.name);
         }
-        ids.push(voice.id.clone());
-        labels.push(voice.label.clone());
-        let moods = worker
-            .voices()
-            .iter()
-            .filter(|v| v.base_voice_id == voice.id)
-            .map(|v| v.emotion.as_str())
-            .collect::<Vec<_>>();
-        candidates.push(json!({"id":ids.len(),"language":recipe.language,"gender":info.gender,"tone":info.tone,"emotions":moods}));
+    } else {
+        let meta = if jobs::canonical_engine(&recipe.engine) == jobs::OMNI_LOCAL {
+            crate::voices::local_meta_catalog(&ctx.workspace)?
+        } else {
+            Default::default()
+        };
+        let worker = jobs::worker(
+            &recipe.engine,
+            recipe.cuda,
+            &ctx.control.cancel,
+            &ctx.workspace,
+        )?;
+        let traits = catalog(&ctx.workspace)?;
+        for voice in worker
+            .voices_for_language(&recipe.language)
+            .into_iter()
+            .filter(|v| v.is_base_voice())
+        {
+            if !crate::voices::ai_enabled_in(&meta, &voice.id) {
+                continue;
+            }
+            let mut info = traits.get(&voice.id).cloned().unwrap_or_else(|| {
+                crate::voices::infer_traits_from_description(&voice.description)
+            });
+            // Do not expose local paths, file names or labels via free-form voice notes.
+            if info.tone.contains(['/', '\\', '@'])
+                || info.tone.to_lowercase().contains(".wav")
+                || [&voice.id, &voice.label]
+                    .iter()
+                    .any(|n| !n.is_empty() && info.tone.contains(n.as_str()))
+            {
+                info.tone.clear();
+            }
+            ids.push(voice.id.clone());
+            labels.push(voice.label.clone());
+            let moods = worker
+                .voices()
+                .iter()
+                .filter(|v| v.base_voice_id == voice.id)
+                .map(|v| v.emotion.as_str())
+                .collect::<Vec<_>>();
+            candidates.push(json!({"id":ids.len(),"language":recipe.language,"gender":info.gender,"age":crate::voices::resolved_age(&meta,&voice.id,&info,&voice.description),"tone":info.tone,"emotions":moods}));
+        }
     }
     ensure!(!ids.is_empty(), "No compatible voices");
     let mut parts: Vec<_> = parts.into_iter().collect();
@@ -273,7 +344,11 @@ pub fn select(
         .unwrap_or_default();
     let mut roles = Vec::new();
     let mut pending = Vec::new();
-    let mut used = BTreeSet::new();
+    let mut used = ids
+        .iter()
+        .enumerate()
+        .filter_map(|(i, id)| inherited.reserved.contains(id).then_some(i + 1))
+        .collect::<BTreeSet<_>>();
     let mut lead = false;
     for (name, n) in parts {
         let p = directory.people().iter().find(|v| v.voice_role == name);
@@ -288,16 +363,27 @@ pub fn select(
                 .find(|r| r.name == name)
                 .and_then(|v| Some((prev.ids.get(v.voice?)?, v.locked, v.near)))
         });
-        let saved_id = if name.is_empty() {
+        let saved_id = if name.is_empty()
+            && !recipe.voice.is_empty()
+            && !saved.as_ref().is_some_and(|s| s.locked)
+        {
+            Some(&recipe.voice)
+        } else if name.is_empty() {
             saved.as_ref().map(|c| &c.voice)
         } else {
             assigned.get(&name)
         };
-        let old = old.or_else(|| {
-            saved_id
-                .filter(|s| !s.is_empty())
-                .map(|id| (id, true, false))
-        });
+        let prior = inherited.roles.get(&name);
+        let old = prior
+            .filter(|v| v.locked)
+            .map(|r| (&r.voice, true, false))
+            .or(old)
+            .or_else(|| prior.map(|r| (&r.voice, false, false)))
+            .or_else(|| {
+                saved_id
+                    .filter(|s| !s.is_empty())
+                    .map(|id| (id, true, false))
+            });
         let keep = old.and_then(|(s, _, _)| ids.iter().position(|id| id == s));
         if let Some(v) = keep {
             used.insert(v + 1);
@@ -353,7 +439,7 @@ pub fn select(
         labels,
         edition,
     };
-    if !cast.ready() && policy == 1 {
+    if !cast.ready() && policy == 1 && !cast.roles.iter().any(|r| r.locked && r.voice.is_none()) {
         let _ = cast.reuse();
     }
     Ok(Outcome::AutoCast(Box::new(cast)))

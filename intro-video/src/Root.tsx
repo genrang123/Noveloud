@@ -4,7 +4,7 @@ import { Film } from "./Composition";
 export const RemotionRoot = () => (
   <>
     <Composition
-      id="StoryAudiobook"
+      id="Noveloud"
       component={Film}
       defaultProps={{ english: false }}
       durationInFrames={1125}
@@ -13,7 +13,7 @@ export const RemotionRoot = () => (
       height={1080}
     />
     <Composition
-      id="StoryAudiobookEN"
+      id="NoveloudEN"
       component={Film}
       defaultProps={{ english: true }}
       durationInFrames={1125}

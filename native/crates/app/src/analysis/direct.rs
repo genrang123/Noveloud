@@ -359,6 +359,8 @@ impl From<PendingRetry> for RetryNeeded {
 /// Durable, secret-free job payload persisted in `queue_jobs.payload_json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct TranslationPlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series: Option<crate::series::Link>,
     pub version: u32,
     pub run_id: String,
     pub project: PathBuf,
@@ -380,6 +382,14 @@ pub(crate) struct TranslationPlan {
     pub auto_audio: bool,
     #[serde(default)]
     pub multi_voice: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_choice: Option<(String, String, i32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_settings: Option<serde_json::Value>,
+    /// Source chapter indexes selected in the translation window. Missing keeps
+    /// legacy jobs compatible and means all readable chapters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_chapters: Option<Vec<usize>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<PendingRetry>,
 }
@@ -481,17 +491,39 @@ impl TranslationPlan {
         Ok(format!("direct-{}", &digest[..16]))
     }
 
+    fn selection_key(&self) -> String {
+        let selected = self.selected_chapters.as_deref().unwrap_or_default();
+        if let Some(l) = &self.series {
+            return format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&(l, selected)).unwrap())
+            )[..16]
+                .to_owned();
+        }
+        format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(selected).unwrap_or_default())
+        )[..16]
+            .to_owned()
+    }
+
     pub fn dedupe_key(&self) -> String {
         format!(
-            "translation:{}:{}:{}",
-            self.source_hash, self.target_language, self.run_id
+            "translation:{}:{}:{}:{}",
+            self.source_hash,
+            self.target_language,
+            self.run_id,
+            self.selection_key()
         )
     }
 
     pub fn checkpoint_key(&self) -> String {
         format!(
-            "{}-{}-{}",
-            self.source_hash, self.target_language, self.run_id
+            "{}-{}-{}-{}",
+            self.source_hash,
+            self.target_language,
+            self.run_id,
+            self.selection_key()
         )
     }
 
@@ -574,6 +606,7 @@ impl TranslationPlan {
 
         let plan = Self {
             version: PLAN_VERSION,
+            series: crate::series::linked(&ctx.workspace, &hash, Some(&project))?,
             run_id,
             project,
             source_hash: hash,
@@ -592,6 +625,9 @@ impl TranslationPlan {
             },
             auto_audio: spec.auto_audio,
             multi_voice: spec.multi_voice,
+            audio_choice: None,
+            audio_settings: None,
+            selected_chapters: None,
             retry: spec.retry,
         };
         plan.validate(&ctx.workspace)?;
@@ -666,6 +702,20 @@ impl TranslationPlan {
             doc.source_sha256() == self.source_hash,
             "Saved EPUB does not match source"
         );
+        if let Some(selected) = &self.selected_chapters {
+            let available: BTreeSet<_> = doc
+                .chapters()
+                .iter()
+                .filter(|c| !c.units.is_empty())
+                .map(|c| c.index)
+                .collect();
+            ensure!(
+                !selected.is_empty()
+                    && selected.iter().all(|index| available.contains(index))
+                    && selected.iter().collect::<BTreeSet<_>>().len() == selected.len(),
+                "Invalid selected chapters"
+            );
+        }
         Ok(doc)
     }
 
@@ -695,8 +745,17 @@ impl TranslationPlan {
             .iter()
             .filter(|c| !c.units.is_empty())
             .collect();
-        let total = translatable.len();
-        ensure!(total > 0, "No translatable text");
+        let selected: BTreeSet<usize> = self
+            .selected_chapters
+            .clone()
+            .unwrap_or_else(|| translatable.iter().map(|c| c.index).collect())
+            .into_iter()
+            .collect();
+        let total = translatable
+            .iter()
+            .filter(|c| selected.contains(&c.index))
+            .count();
+        ensure!(total > 0, "Select at least one chapter");
 
         let preserved_edits = Edition::load(root, &self.source_hash, target_lang)?
             .map(|existing| storage::collect_manual_edits(&existing))
@@ -708,16 +767,34 @@ impl TranslationPlan {
 
         let mut client_slot: Option<(ChatClient, Endpoint, Consent)> = None;
         let run_key = self.checkpoint_key();
-        let mut context = TranslationContext {
-            glossary: self.glossary.clone(),
-            ..Default::default()
+        let mut context = if let Some(l) = &self.series {
+            let mut seed = crate::series::translation_seed(root, l, job_id, target_lang)?;
+            seed.glossary.retain(|old| {
+                !self
+                    .glossary
+                    .iter()
+                    .any(|new| normalize_term_key(&new.source) == normalize_term_key(&old.source))
+            });
+            seed.glossary.extend(self.glossary.clone());
+            validate_glossary(&seed.glossary)?;
+            seed
+        } else {
+            TranslationContext {
+                glossary: self.glossary.clone(),
+                ..Default::default()
+            }
         };
         let mut chapters = Vec::with_capacity(total);
         let mut tokens = Some(0u64);
         let mut consumed_plan_retry = false;
 
-        for (pos, c) in translatable.iter().enumerate() {
+        let mut pos = 0usize;
+        for c in translatable.iter() {
             ctx.control.checkpoint()?;
+            if !selected.contains(&c.index) {
+                chapters.push(source_chapter_row(c));
+                continue;
+            }
             storage::ensure_locked_glossary(&mut context, &self.glossary);
 
             let chapter_num = i64::try_from(c.index + 1).context("Chapter index overflow")?;
@@ -829,7 +906,8 @@ impl TranslationPlan {
                     context = next_ctx;
                     storage::ensure_locked_glossary(&mut context, &self.glossary);
                     chapters.push(ch_row);
-                    report_chapter_done(queue, job_id, generation, pos + 1, total, &c.title, ctx);
+                    pos += 1;
+                    report_chapter_done(queue, job_id, generation, pos, total, &c.title, ctx);
                     continue;
                 }
                 AiStepDecision::AlreadyResolvedSkip(_) => {
@@ -870,7 +948,8 @@ impl TranslationPlan {
                     context = next_ctx;
                     storage::ensure_locked_glossary(&mut context, &self.glossary);
                     chapters.push(ch_row);
-                    report_chapter_done(queue, job_id, generation, pos + 1, total, &c.title, ctx);
+                    pos += 1;
+                    report_chapter_done(queue, job_id, generation, pos, total, &c.title, ctx);
                     continue;
                 }
                 AiStepDecision::BlockedUncertain(ckpt) => {
@@ -920,15 +999,8 @@ impl TranslationPlan {
                         context = ckpt.next_context;
                         storage::ensure_locked_glossary(&mut context, &self.glossary);
                         chapters.push(ch_row);
-                        report_chapter_done(
-                            queue,
-                            job_id,
-                            generation,
-                            pos + 1,
-                            total,
-                            &c.title,
-                            ctx,
-                        );
+                        pos += 1;
+                        report_chapter_done(queue, job_id, generation, pos, total, &c.title, ctx);
                         continue;
                     }
 
@@ -1070,14 +1142,9 @@ impl TranslationPlan {
                             tokens = combine_tokens(tokens, ch_tokens);
                             context = next_ctx;
                             chapters.push(ch_row);
+                            pos += 1;
                             report_chapter_done(
-                                queue,
-                                job_id,
-                                generation,
-                                pos + 1,
-                                total,
-                                &c.title,
-                                ctx,
+                                queue, job_id, generation, pos, total, &c.title, ctx,
                             );
                         }
                         Ok(DirectChapterOutcome::Paused {
@@ -1186,6 +1253,9 @@ impl TranslationPlan {
         }
 
         let _ = storage::clear_chapter_checkpoints(root, &run_key);
+        if let Some(l) = &self.series {
+            crate::series::translated(root, l, &self.project, &edition)?;
+        }
         Ok(edition)
     }
 }
@@ -1397,9 +1467,7 @@ pub(crate) fn approve_retry_job(
     queue.get(updated.id)?.context("Missing translation task")
 }
 
-// ---------------------------------------------------------------------------
 // Input validation & glossary parsing
-// ---------------------------------------------------------------------------
 
 pub(crate) fn resolve_language(code: &str) -> Result<&'static str> {
     let trimmed = code.trim();
@@ -1427,7 +1495,6 @@ pub(crate) fn validate_style(style: &StyleOptions) -> Result<()> {
 pub(crate) fn validate_passage_text(value: &str) -> Result<()> {
     ensure!(
         !value.trim().is_empty()
-            && !value.contains('\0')
             && value.len() <= MAX_PASSAGE_BYTES
             && !has_forbidden_control(value),
         "Invalid translation"
@@ -1680,9 +1747,7 @@ fn split_csv_pair(line: &str) -> Result<(String, String)> {
     Ok((first, second))
 }
 
-// ---------------------------------------------------------------------------
 // Internal execution, journal inspection, and error classification helpers
-// ---------------------------------------------------------------------------
 
 enum JournalChapterStatus {
     AllDone,
@@ -1713,6 +1778,22 @@ fn build_source_units(c: &reader_importer::translated_epub::Chapter) -> Vec<Sour
             entry
         })
         .collect()
+}
+
+fn source_chapter_row(c: &reader_importer::translated_epub::Chapter) -> Chapter {
+    build_chapter_row(
+        c,
+        c.units
+            .iter()
+            .map(|u| TranslatedItem {
+                id: u.id.clone(),
+                source_ids: vec![u.id.clone()],
+                action: UnitAction::Translate,
+                text: u.text.clone(),
+                reason: None,
+            })
+            .collect(),
+    )
 }
 
 fn build_chapter_row(

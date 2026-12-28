@@ -101,7 +101,7 @@ export component Production inherits FocusScope {
         : (root.edition != "" && root.chapter != "" ? root.edition + " · " + root.chapter
             : root.chapter != "" ? root.chapter : root.edition);
     private property <bool> production-advanced;
-    private property <bool> cuda-engine: root.engine-index >= 0 && root.engine-index < root.engines.length && (root.engines[root.engine-index] == "vieneu" || root.engines[root.engine-index] == "omnivoice" || root.local-omni);
+    private property <bool> cuda-engine: root.engine-index >= 0 && root.engine-index < root.engines.length && (root.engines[root.engine-index] == "vieneu" || root.local-omni);
     private property <string> production-advanced-summary:
         (!root.reuse && root.cuda && root.cuda-engine ? "CUDA  " : "")
         + (!root.reuse && root.pause-index > 0 ? (root.pause-index * 250) + " ms  " : "")
@@ -333,7 +333,7 @@ export component Production inherits FocusScope {
     in-out property <string> voice-prompt;
     in-out property <string> voice-reference;
     in-out property <int> emotion-index;
-    private property <bool> local-omni: root.engine-index >= 0 && root.engine-index < root.engines.length && root.engines[root.engine-index] == "OmniVoice · Native";
+    private property <bool> local-omni: root.engine-index >= 0 && root.engine-index < root.engines.length && root.engines[root.engine-index] == "omnivoice";
     private property <bool> designing;
     in-out property <string> casting;
     in-out property <int> scope-index;
@@ -394,7 +394,6 @@ export component Production inherits FocusScope {
     in property <bool> audio-cancelled;
     in property <bool> source-saved;
     in-out property <bool> save-source;
-    in-out property <string> quick-destination;
     private property <bool> picking-voice;
     private property <bool> previewing;
     private property <bool> creating;
@@ -409,9 +408,7 @@ export component Production inherits FocusScope {
     private property <bool> compact-import: root.width < 860px;
     private property <length> gap: root.width < 720px ? 24px : root.page == 2 || root.page == 3 ? 40px : 48px;
     changed import-step => {body.content-y=0px; root.picking-voice=false; root.previewing=false; root.creating=false;}
-    changed quick-format => {root.quick-destination="";}
-    public function open-library-tools() {root.more-settings = true;}
-    public function source-step() {root.import-step=0;root.pasting=false;root.review-ai=false;root.quick-audio=false;root.quick-destination="";root.save-source=false;}
+    public function source-step() {root.import-step=0;root.pasting=false;root.review-ai=false;root.quick-audio=false;root.save-source=false;}
     function go-back() {
         if root.page==1 && root.import-step>0 {
             if root.import-step==2 {root.import-step=1;} else {root.source-step();}

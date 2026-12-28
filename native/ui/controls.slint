@@ -129,63 +129,6 @@ export component ProgressIndicator inherits Rectangle {
     }
 }
 
-// The waveform is the slider track. Preview locally while dragging and seek once on release.
-export component WaveSlider inherits FocusScope {
-    in property <[int]> peaks;
-    in property <float> position;
-    callback seek(float);
-    private property <float> preview: touch.pressed ? clamp(touch.mouse-x / max(1px, root.width), 0, 1) : root.position;
-    accessible-role: slider;
-    accessible-value: round(root.preview * 100);
-    accessible-value-minimum: 0;
-    accessible-value-maximum: 100;
-    accessible-value-step: 1;
-    accessible-action-increment => { root.seek(min(root.position + 0.01, 1)); }
-    accessible-action-decrement => { root.seek(max(root.position - 0.01, 0)); }
-    accessible-action-set-value(v) => { if v.is-float() { root.seek(clamp(v.to-float() / 100, 0, 1)); } }
-    key-pressed(e) => {
-        if e.modifiers.alt || e.modifiers.control { return reject; }
-        if e.text == Key.LeftArrow { root.seek(max(0, root.position - 0.01)); return accept; }
-        if e.text == Key.RightArrow { root.seek(min(1, root.position + 0.01)); return accept; }
-        if e.text == Key.Home { root.seek(0); return accept; }
-        if e.text == Key.End { root.seek(1); return accept; }
-        return reject;
-    }
-    for peak[k] in root.peaks: Rectangle {
-        x: k * root.width / max(1, root.peaks.length);
-        width: max(1px, root.width / max(1, root.peaks.length) - 1.5px);
-        height: max(3px, peak * root.height / 255); y: root.height - self.height;
-        border-radius: 1.5px; background: self.x <= root.width * root.preview ? #7964df : #cdc9e7;
-    }
-    handle := Spring { target: touch.pressed ? 1.32 : 1; }
-    if touch.has-hover || root.has-focus || touch.pressed: Rectangle {
-        x: clamp(root.preview * root.width, 1px, root.width - 1px); width: 2px; background: Sk.line;
-        Rectangle {
-            width: 12px * handle.value; height: 12px / handle.value;
-            y: -2px; border-width: 2px; border-radius: self.height / 2; border-color: Sk.line;
-            background: touch.pressed ? Sk.accent : white;
-        }
-        if touch.pressed: Rectangle {
-            y: -36px; x: clamp(-23px, -parent.x, root.width - parent.x - 46px);
-            width: 46px; height: 25px; border-radius: 7px; background: Sk.line;
-            Text { color: white; font-family: "IBM Plex Mono"; font-size: 12px; text: round(root.preview * 100) + "%"; horizontal-alignment: center; vertical-alignment: center; }
-        }
-    }
-    touch := TouchArea {
-        mouse-cursor: pointer;
-        pointer-event(event) => {
-            if event.button == PointerEventButton.left && event.kind == PointerEventKind.down { root.focus(); }
-            if event.button == PointerEventButton.left && event.kind == PointerEventKind.up {
-                let value = clamp(self.mouse-x / max(1px,root.width), 0, 1);
-                if Math.abs(self.mouse-x - self.pressed-x) > 60px {
-                    Sk.hit("slash", root.absolute-position.x + value * root.width, root.absolute-position.y + 8px, 4px);
-                }
-                root.seek(value);
-            }
-        }
-    }
-}
-
 export component Status inherits Rectangle {
     in property <string> text;
     in property <bool> failed;

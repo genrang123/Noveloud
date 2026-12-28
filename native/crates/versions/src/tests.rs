@@ -841,6 +841,11 @@ fn native_append_book_enforces_unanimous_source_language_and_safeguards() -> Res
     let versions = fixture.versions()?;
     let inputs = fixture.directory.path().join("inputs");
     fs::create_dir(&inputs)?;
+    let valid_chapters = [DraftChapter {
+        title: "Ch".into(),
+        text: "Text".into(),
+        included: true,
+    }];
 
     // Demo fixture refuses append_book while retaining append_volume for TXT.
     let demo_fixture = Fixture::new();
@@ -848,17 +853,8 @@ fn native_append_book_enforces_unanimous_source_language_and_safeguards() -> Res
     let demo_epub = inputs.join("Demo.epub");
     fs::write(&demo_epub, b"PK\x03\x04demo")?;
     assert!(
-        demo.append_book(
-            2,
-            &demo_epub,
-            &[DraftChapter {
-                title: "Ch".into(),
-                text: "Text".into(),
-                included: true,
-            }],
-            Some("en"),
-        )
-        .is_err()
+        demo.append_book(2, &demo_epub, &valid_chapters, Some("en"))
+            .is_err()
     );
 
     // Unanimous language update ("en-GB" normalizes to "en").
@@ -896,16 +892,7 @@ fn native_append_book_enforces_unanimous_source_language_and_safeguards() -> Res
     fs::write(&dup_pdf, epub2_bytes)?;
     assert!(
         versions
-            .append_book(
-                1,
-                &dup_pdf,
-                &[DraftChapter {
-                    title: "Ch".into(),
-                    text: "Text".into(),
-                    included: true,
-                }],
-                Some("en"),
-            )
+            .append_book(1, &dup_pdf, &valid_chapters, Some("en"))
             .is_err()
     );
     assert_eq!(fs::read_dir(&backups_dir)?.count(), backup_count_before);
@@ -917,16 +904,7 @@ fn native_append_book_enforces_unanimous_source_language_and_safeguards() -> Res
     fs::write(&vol3_pdf, b"%PDF-1.4\nvol3")?;
     assert!(
         versions
-            .append_book(
-                1,
-                &vol3_pdf,
-                &[DraftChapter {
-                    title: "Ch".into(),
-                    text: "Text".into(),
-                    included: true,
-                }],
-                Some("en"),
-            )
+            .append_book(1, &vol3_pdf, &valid_chapters, Some("en"))
             .is_err()
     );
     assert_eq!(fs::read(&occupied)?, b"user-owned-pdf");
@@ -940,16 +918,7 @@ fn native_append_book_enforces_unanimous_source_language_and_safeguards() -> Res
         fs::write(&p, b"payload")?;
         assert!(
             versions
-                .append_book(
-                    1,
-                    &p,
-                    &[DraftChapter {
-                        title: "Ch".into(),
-                        text: "Text".into(),
-                        included: true,
-                    }],
-                    Some("en"),
-                )
+                .append_book(1, &p, &valid_chapters, Some("en"))
                 .is_err(),
             "{bad_name}"
         );
@@ -959,16 +928,7 @@ fn native_append_book_enforces_unanimous_source_language_and_safeguards() -> Res
     fs::write(&empty_pdf, b"")?;
     assert!(
         versions
-            .append_book(
-                1,
-                &empty_pdf,
-                &[DraftChapter {
-                    title: "Ch".into(),
-                    text: "Text".into(),
-                    included: true,
-                }],
-                Some("en"),
-            )
+            .append_book(1, &empty_pdf, &valid_chapters, Some("en"))
             .is_err()
     );
 
@@ -979,16 +939,7 @@ fn native_append_book_enforces_unanimous_source_language_and_safeguards() -> Res
     }
     assert!(
         versions
-            .append_book(
-                1,
-                &oversized_rtf,
-                &[DraftChapter {
-                    title: "Ch".into(),
-                    text: "Text".into(),
-                    included: true,
-                }],
-                Some("en"),
-            )
+            .append_book(1, &oversized_rtf, &valid_chapters, Some("en"))
             .is_err()
     );
 
@@ -1017,32 +968,14 @@ fn native_append_book_enforces_unanimous_source_language_and_safeguards() -> Res
     for bad_lang in ["original", "other", "und", "???", "en\nvi"] {
         assert!(
             versions
-                .append_book(
-                    1,
-                    &vol3_pdf,
-                    &[DraftChapter {
-                        title: "Ch".into(),
-                        text: "Text".into(),
-                        included: true,
-                    }],
-                    Some(bad_lang),
-                )
+                .append_book(1, &vol3_pdf, &valid_chapters, Some(bad_lang))
                 .is_err(),
             "{bad_lang}"
         );
     }
     assert!(
         versions
-            .append_book(
-                99,
-                &vol3_pdf,
-                &[DraftChapter {
-                    title: "Ch".into(),
-                    text: "Text".into(),
-                    included: true,
-                }],
-                Some("en"),
-            )
+            .append_book(99, &vol3_pdf, &valid_chapters, Some("en"))
             .is_err()
     );
 
@@ -1057,16 +990,7 @@ fn native_append_book_enforces_unanimous_source_language_and_safeguards() -> Res
         BufReader::new(child.stdout.take().unwrap()).read_line(&mut line)?;
         assert_eq!(line.trim(), "locked");
         let err = versions
-            .append_book(
-                1,
-                &vol3_pdf,
-                &[DraftChapter {
-                    title: "Ch".into(),
-                    text: "Text".into(),
-                    included: true,
-                }],
-                Some("en"),
-            )
+            .append_book(1, &vol3_pdf, &valid_chapters, Some("en"))
             .unwrap_err();
         assert!(err.to_string().contains("Project busy"));
         child.stdin.take().unwrap().write_all(b"done\n")?;
@@ -1085,16 +1009,7 @@ fn native_append_book_enforces_unanimous_source_language_and_safeguards() -> Res
     }
     assert!(
         versions
-            .append_book(
-                1,
-                &vol3_pdf,
-                &[DraftChapter {
-                    title: "Ch".into(),
-                    text: "Text".into(),
-                    included: true,
-                }],
-                Some("en"),
-            )
+            .append_book(1, &vol3_pdf, &valid_chapters, Some("en"))
             .is_err()
     );
 
@@ -1104,16 +1019,7 @@ fn native_append_book_enforces_unanimous_source_language_and_safeguards() -> Res
         std::os::unix::fs::symlink(&vol3_pdf, &link)?;
         assert!(
             versions
-                .append_book(
-                    1,
-                    &link,
-                    &[DraftChapter {
-                        title: "Ch".into(),
-                        text: "Text".into(),
-                        included: true,
-                    }],
-                    Some("en"),
-                )
+                .append_book(1, &link, &valid_chapters, Some("en"))
                 .is_err()
         );
     }

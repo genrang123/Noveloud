@@ -9,7 +9,9 @@ use reader_importer::translated_epub::Document;
 use serde_json::json;
 use std::time::{Duration, Instant};
 
-fn make_test_reader(root: &Path) -> Result<(Studio, Reader, mpsc::Receiver<Event>)> {
+pub(in crate::studio) fn make_test_reader(
+    root: &Path,
+) -> Result<(Studio, Reader, mpsc::Receiver<Event>)> {
     i_slint_backend_testing::init_no_event_loop();
     let ui = Studio::new()?;
     let (tx_chan, rx) = mpsc::channel();
@@ -106,12 +108,16 @@ fn start_translation_job_validates_claim_and_completes_queued_epub_job() -> Resu
         &epub,
         "Studio Job Book",
         "en",
-        &[("Chapter 1", r#"<h1>Chapter 1</h1><p>A quiet harbor.</p>"#)],
+        &[
+            ("Blank", "<div></div>"),
+            ("Preface", "<p>Keep this preface in English.</p>"),
+            ("Chapter 1", r#"<h1>Chapter 1</h1><p>A quiet harbor.</p>"#),
+        ],
         false,
         false,
     )?;
     let doc = Document::open(&epub)?;
-    let u0: Vec<String> = doc.chapters()[0]
+    let u0: Vec<String> = doc.chapters()[2]
         .units
         .iter()
         .map(|u| u.id.clone())
@@ -154,8 +160,9 @@ fn start_translation_job_validates_claim_and_completes_queued_epub_job() -> Resu
         multi_voice: false,
         retry: None,
     };
-    let (plan, total) = TranslationPlan::prepare(&spec, &ctx)?;
-    let queued = plan.enqueue(&queue, total)?;
+    let (mut plan, _) = TranslationPlan::prepare(&spec, &ctx)?;
+    plan.selected_chapters = Some(vec![2]);
+    let queued = plan.enqueue(&queue, 1)?;
 
     // Reject unclaimed (Queued) translation job.
     assert!(reader.start_translation_job(&ui, &queued).is_err());
@@ -182,7 +189,36 @@ fn start_translation_job_validates_claim_and_completes_queued_epub_job() -> Resu
     assert_eq!(done.state, JobState::Completed);
     let exported: PathBuf = serde_json::from_str(done.result_json.as_deref().unwrap())?;
     assert!(exported.is_file());
+    let published = Document::open(&exported)?;
+    assert!(
+        published.chapters()[1]
+            .text()
+            .contains("Keep this preface in English.")
+    );
+    assert!(
+        published.chapters()[2]
+            .text()
+            .contains("Một bến cảng yên tĩnh.")
+    );
     assert_eq!(server.call_count(), 1);
+    assert!(
+        !server.requests.lock().unwrap()[0]
+            .to_string()
+            .contains("Keep this preface")
+    );
+    let edition = reader.studio.translation.edition.as_ref().unwrap();
+    for multi in [false, true] {
+        let follow = AudioFollowup {
+            recipe: crate::studio::epub::tests::recipe(tmp.path()),
+            profiles: multi.then(|| ("a".repeat(64), "b".repeat(64))),
+            policy: 0,
+        };
+        let child = follow.job(&ctx, edition, plan.selected_chapters.as_deref())?;
+        let payload: serde_json::Value = serde_json::from_str(&child.payload_json)?;
+        // The audio parser skips Blank, so the selected third document is ID 2.
+        assert_eq!(payload["recipe"]["chapters"], json!([2]));
+        assert_eq!(child.total_units, 1);
+    }
 
     server.join();
     Ok(())
@@ -454,6 +490,47 @@ fn edition_edit_guards_autosave_before_export_and_private_audio_staging() -> Res
             .and_then(|e| e.output.as_ref()),
         Some(&public_path)
     );
+    let prepared = AudioFollowup {
+        recipe: production::Recipe {
+            folder: out_dir.clone(),
+            language: "vi".into(),
+            voice: "demo".into(),
+            engine: "tts:1:story".into(),
+            format: 1,
+            split: false,
+            stereo: false,
+            cuda: false,
+            cover: true,
+            markup: false,
+            speed: 1.0,
+            bitrate: 64,
+            pause_ms: 250,
+            intro: true,
+            preface: true,
+            notes: true,
+            roles: Default::default(),
+            chapters: None,
+            series: None,
+        },
+        policy: 0,
+        profiles: None,
+    };
+    let child = prepared.job(
+        &test_ctx(&workspace),
+        reader.studio.translation.edition.as_ref().unwrap(),
+        None,
+    )?;
+    let plan: production::Plan = serde_json::from_str(&child.payload_json)?;
+    assert_eq!(plan.recipe.engine, "tts:1:story");
+    assert_eq!(plan.recipe.voice, "demo");
+    let task = plan.task()?;
+    let rows = task
+        .book
+        .read_parts(task.book.chapters[0].id, "original")?
+        .0;
+    let spoken = rows.iter().map(|v| v.source.as_str()).collect::<String>();
+    assert!(spoken.contains("Dòng đã sửa chưa lưu."));
+    assert!(!spoken.contains("Original line."));
     let staged_for_audio = reader.studio.imports.first().expect("NarrateEdition path");
     assert_ne!(staged_for_audio, &public_path);
     assert!(

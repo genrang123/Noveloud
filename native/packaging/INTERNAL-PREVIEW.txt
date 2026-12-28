@@ -6,10 +6,19 @@ Do not publish this package or use it on a production library.
 
 Launch Noveloud.exe. The Create Audio page accepts an EPUB, several files
 or a folder. Review the language and voice, then choose Create Audio.
-Single-voice synthesis runs locally. Install a compatible model through
-Settings > Audio. Audio export requires FFmpeg and FFprobe. Use M4B for
+For local speech, install a compatible model through Settings > Audio.
+For remote speech, open Settings > API > TTS voices. Connect ElevenLabs,
+MiniMax, OpenAI, Google Gemini or a self-hosted OpenAI-compatible server.
+Save voices with matching languages. A remote single voice needs no local
+model, Python or GPU. The application includes FFmpeg and FFprobe. Use M4B for
 one book with chapters or MP3 for one file or numbered chapter files.
 Projects are saved locally. A new output version keeps earlier exports intact.
+
+Connecting and synchronizing read catalogs only. Create Audio, automatic
+narration of a translation and generating a sample can send text to your
+selected service and incur charges. If the response was lost, check the
+provider before choosing Send again. Resume alone cannot authorize a repeat.
+For a pending MiniMax task, resume retrieves the existing result.
 
 The portable ZIP must be extracted before use. It shares per-user Windows
 settings with an installed copy. Credentials, books and models remain local.
@@ -62,7 +71,10 @@ Update keeps the original app and data folders and skips model downloads.
 Setup installs the application only. Use Settings > Audio or the TTS Models
 shortcut to add or repair a model after setup. The model manager checks local
 files and shows download estimates. Network access is required for downloads.
-Managed models run on CPU. GPU use requires a compatible environment.
+On compatible NVIDIA systems select NVIDIA GPU (CUDA) under OmniVoice.
+The model manager can add it to an existing CPU installation. Allow up to
+3.67 GB of downloads and at least 13 GB of free space for this option.
+Automatic mode uses CUDA after a local synthesis check. CPU stays available.
 
 Silent application installation skips model downloads.
 
@@ -83,12 +95,14 @@ an older preview over a newer preview. Back up test data separately before chang
 versions. Replacing the application does not reverse database changes. A previous
 version can be tested in a different portable folder against a compatible copy.
 
-Studio embeds worker source and CPU dependency locks. Model setup fetches uv,
+Studio embeds worker source and pinned CPU and OmniVoice CUDA dependencies. Model setup fetches uv,
 Python, wheels and selected models under TTS/v1 in the selected data folder.
 Workspace backups omit this managed subtree. With no saved selection, an
 existing legacy runtime at LocalAppData/StoryAudiobookNativeTTS/v1 takes priority.
-It leaves system Python and PATH unchanged. Audio export requires separate
-FFmpeg and FFprobe. For OGG and WebM the FFmpeg build needs libvorbis.
+It leaves system Python and PATH unchanged. Pinned Windows x64 LGPL FFmpeg and
+FFprobe are bundled under ffmpeg/ in the application folder (with attribution
+and license texts under licenses/ffmpeg/) and include libmp3lame, AAC, FLAC and
+libvorbis for OGG and WebM.
 
 Hover over an information icon, click it, or use Tab and Enter or Space.
 Escape dismisses an open tip.

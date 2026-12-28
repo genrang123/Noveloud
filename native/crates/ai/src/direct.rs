@@ -1316,9 +1316,6 @@ pub fn plan_parts(
         ));
     }
     validate_source_units(units)?;
-    if units.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut parts = Vec::new();
     let mut start = 0;
     while start < units.len() {
@@ -1499,13 +1496,6 @@ fn validate_part_internal(
     let total_chars: usize = expected_units.iter().map(|u| u.text.chars().count()).sum();
 
     for row in wire.items {
-        if row.source_ids.is_empty() {
-            return Err(ValidationIssue::InvalidActionCardinality {
-                id: String::new(),
-                action: row.action,
-                count: 0,
-            });
-        }
         let start_cursor = cursor;
         for sid in &row.source_ids {
             let Some(&canonical_id) = known_ids.get(sid.as_str()) else {
@@ -2372,92 +2362,15 @@ fn head_unit_texts(units: &[SourceUnit], mut budget: usize) -> String {
 }
 
 #[cfg(test)]
+#[path = "../examples/support/mod.rs"]
+mod support;
+
+#[cfg(test)]
 mod tests {
+    use super::support::{Fake as LoopbackFake, scratch};
     use super::*;
     use crate::{ChatConfig, Endpoint, ResponseMode};
-    use std::{
-        collections::VecDeque,
-        io::{BufRead, BufReader, Read, Write},
-        net::{TcpListener, TcpStream},
-        sync::{
-            Arc, Mutex,
-            atomic::{AtomicBool, Ordering},
-        },
-        thread,
-        time::Duration,
-    };
-
-    struct LoopbackFake {
-        url: String,
-        received: Arc<Mutex<Vec<Value>>>,
-        stopped: Arc<AtomicBool>,
-        handle: Option<thread::JoinHandle<()>>,
-        addr: std::net::SocketAddr,
-    }
-
-    impl LoopbackFake {
-        fn start(handler: impl Fn(&Value) -> Vec<u8> + Send + 'static) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            let received = Arc::new(Mutex::new(Vec::new()));
-            let requests = Arc::clone(&received);
-            let stopped = Arc::new(AtomicBool::new(false));
-            let quit = Arc::clone(&stopped);
-            let handle = thread::spawn(move || {
-                for socket in listener.incoming() {
-                    let mut socket = socket.unwrap();
-                    if quit.load(Ordering::Acquire) {
-                        break;
-                    }
-                    socket
-                        .set_read_timeout(Some(Duration::from_secs(4)))
-                        .unwrap();
-                    let mut reader = BufReader::new(&mut socket);
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    let mut length = None;
-                    loop {
-                        line.clear();
-                        let n = reader.read_line(&mut line).unwrap();
-                        assert!(n > 0);
-                        if line == "\r\n" {
-                            break;
-                        }
-                        if let Some((name, val)) = line.split_once(':')
-                            && name.eq_ignore_ascii_case("content-length")
-                        {
-                            length = Some(val.trim().parse::<usize>().unwrap());
-                        }
-                    }
-                    let mut bytes = vec![0; length.unwrap()];
-                    reader.read_exact(&mut bytes).unwrap();
-                    let req: Value = serde_json::from_slice(&bytes).unwrap();
-                    requests.lock().unwrap().push(req.clone());
-                    let _ = socket.write_all(&handler(&req));
-                }
-            });
-            Self {
-                url: format!("http://{addr}/v1"),
-                received,
-                stopped,
-                handle: Some(handle),
-                addr,
-            }
-        }
-    }
-
-    impl Drop for LoopbackFake {
-        fn drop(&mut self) {
-            self.stopped.store(true, Ordering::Release);
-            let _ = TcpStream::connect(self.addr);
-            if let Some(handle) = self.handle.take() {
-                let res = handle.join();
-                if !thread::panicking() {
-                    res.unwrap();
-                }
-            }
-        }
-    }
+    use std::{collections::VecDeque, net::TcpListener, sync::Mutex, time::Duration};
 
     fn http_json_reply(content: &str, usage: Option<Value>) -> Vec<u8> {
         let mut env = json!({
@@ -2469,12 +2382,7 @@ mod tests {
         if let Some(u) = usage {
             env["usage"] = u;
         }
-        let body = env.to_string();
-        format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-        .into_bytes()
+        support::http("application/json", &env.to_string())
     }
 
     fn ok_usage(input: u64, output: u64) -> Value {
@@ -2505,11 +2413,6 @@ mod tests {
             chapter,
             name: DIRECT_OPERATION_DEFAULT,
         }
-    }
-
-    fn scratch_dir() -> tempfile::TempDir {
-        tempfile::tempdir_in(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"))
-            .unwrap()
     }
 
     fn ch128_units() -> Vec<SourceUnit> {
@@ -2605,7 +2508,7 @@ mod tests {
         });
 
         let (client, consent) = make_client(&fake, ResponseMode::JsonSchema);
-        let dir = scratch_dir();
+        let dir = scratch();
         let journal = Journal::open(dir.path().join("ch128.db")).unwrap();
 
         let style = StyleOptions::preset(TranslationStyle::XianxiaXuanhuan)
@@ -2882,7 +2785,7 @@ mod tests {
         ]));
         let fake = LoopbackFake::start(move |_| replies.lock().unwrap().pop_front().unwrap());
         let (client, consent) = make_client(&fake, ResponseMode::Prompt);
-        let dir = scratch_dir();
+        let dir = scratch();
         let db_path = dir.path().join("recovery.db");
 
         let style = StyleOptions::default();
@@ -3049,7 +2952,7 @@ mod tests {
         let fake =
             LoopbackFake::start(move |_| http_json_reply(repaired_raw, Some(ok_usage(50, 20))));
         let (client, consent) = make_client(&fake, ResponseMode::Prompt);
-        let dir = scratch_dir();
+        let dir = scratch();
         let journal = Journal::open(dir.path().join("repair.db")).unwrap();
         let DirectChapterOutcome::Complete(done_http) = chapter
             .run_with_client(
@@ -3382,22 +3285,17 @@ mod tests {
     fn invalid_journal_attempt_records_validation_failure_without_leaking_text_and_blocks_resend() {
         let secret_marker = "private-story-secret-marker";
         let fake = LoopbackFake::start(|_| {
-            // Return unknown unit ID so domain validation fails.
-            http_json_reply(
-                &json!({
-                    "items": [
-                        {"source_ids":["u_hallucinated"],"action":"translate","text":"Bịa đặt.","reason":null}
-                    ],
-                    "glossary_updates": [],
-                    "address_updates": [],
-                    "summary_update": null
-                })
-                .to_string(),
-                Some(ok_usage(40, 15)),
-            )
+            support::completion(json!({
+                "items": [
+                    {"source_ids":["u_hallucinated"],"action":"translate","text":"Bịa đặt.","reason":null}
+                ],
+                "glossary_updates": [],
+                "address_updates": [],
+                "summary_update": null
+            }))
         });
         let (client, consent) = make_client(&fake, ResponseMode::JsonSchema);
-        let dir = scratch_dir();
+        let dir = scratch();
         let journal = Journal::open(dir.path().join("invalid.db")).unwrap();
 
         let style = StyleOptions::default();
@@ -3465,7 +3363,7 @@ mod tests {
         let mut cfg = ChatConfig::new(ep, "fixture-direct-model");
         cfg.reconnect = Some(Box::new(|| true));
         let client = ChatClient::new(cfg, None).unwrap();
-        let dir = scratch_dir();
+        let dir = scratch();
         let journal = Journal::open(dir.path().join("reconnect.db")).unwrap();
 
         let style = StyleOptions::default();

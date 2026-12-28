@@ -55,6 +55,16 @@ with ZipFile(argv[1], 'w') as z:
 #[test]
 #[ignore = "Requires dev OmniVoice CPU and offline Vietnamese profiles"]
 fn ensemble_local_profiles_and_first_person_cast() -> Result<()> {
+    run_local_cast(false)
+}
+
+#[test]
+#[ignore = "Requires dev OmniVoice CPU and offline Vietnamese profiles"]
+fn ensemble_local_reserves_the_manually_selected_narrator() -> Result<()> {
+    run_local_cast(true)
+}
+
+fn run_local_cast(preselected: bool) -> Result<()> {
     use analysis::direct::tests::{FakeReply, FakeServer, test_options};
     use anyhow::Context;
     use serde_json::json;
@@ -88,7 +98,11 @@ fn ensemble_local_profiles_and_first_person_cast() -> Result<()> {
         FakeReply::Json(chapter.clone(), None),
         FakeReply::Json(chapter, None),
         FakeReply::Json(
-            json!({"assignments":[{"role":1,"voice":1,"fit":"match"},{"role":2,"voice":0,"fit":"missing"}]}),
+            if preselected {
+                json!({"assignments":[{"role":1,"voice":0,"fit":"missing"}]})
+            } else {
+                json!({"assignments":[{"role":1,"voice":1,"fit":"match"},{"role":2,"voice":0,"fit":"missing"}]})
+            },
             None,
         ),
         FakeReply::Json(
@@ -106,13 +120,16 @@ Mira thấy ánh đèn.
 Chapter 2
 Tôi quay về bến.",
     )?;
-    let (_, plan) = queued_book(root, &narrator.id)?;
+    let (_, mut plan) = queued_book(root, &narrator.id)?;
+    if !preselected {
+        plan.recipe.voice.clear();
+    }
     let project = casting::analyze(&ctx, analysis::Prepared::open(&path, root)?, opts(), None)?;
     let Outcome::AutoCast(mut cast) = casting::select(
         &ctx,
         project.clone(),
         plan.recipe.clone(),
-        opts(),
+        (&opts(), &opts()),
         0,
         None,
         None,
@@ -123,10 +140,32 @@ Tôi quay về bến.",
     assert_eq!(cast.roles.len(), 2);
     assert_eq!(cast.roles[1].name, "Mira");
     assert!(!cast.ready() && cast.reuse().is_err());
+    assert_eq!(cast.roles[0].locked, preselected);
+    assert_eq!(cast.roles[0].voice, Some(0));
+    let first: serde_json::Value = serde_json::from_str(
+        api.requests.lock().unwrap()[3]["messages"][1]["content"]
+            .as_str()
+            .unwrap(),
+    )?;
+    assert_eq!(
+        first["reserved"],
+        if preselected { json!([1]) } else { json!([]) }
+    );
+    assert_eq!(
+        first["roles"].as_array().unwrap().len(),
+        if preselected { 1 } else { 2 }
+    );
     cast.roles[0].locked = true;
     let character = add("ZZ_QA_Private")?;
-    let Outcome::AutoCast(revised) =
-        casting::select(&ctx, project, plan.recipe, opts(), 0, Some(&cast), None)?
+    let Outcome::AutoCast(revised) = casting::select(
+        &ctx,
+        project,
+        plan.recipe,
+        (&opts(), &opts()),
+        0,
+        Some(&cast),
+        None,
+    )?
     else {
         panic!()
     };
@@ -159,10 +198,75 @@ Tôi quay về bến.",
         );
     }
     api.join();
+    if preselected {
+        // Seed from an already published book. Only the second book's prescan
+        // and analysis may contact the local fixture, never voice matching.
+        let first = production::open_project(&plan.project)?;
+        let src = series::Source::project(&first)?;
+        let path = root.join("second.txt");
+        fs::write(&path, "Mira về nhà.")?;
+        let second = series::Source {
+            key: analysis::fingerprint(&path)?,
+            title: "Second".into(),
+            project: None,
+        };
+        let sid = series::attach(
+            root,
+            None,
+            "Series",
+            1,
+            &[src.clone(), second.clone()],
+            &Default::default(),
+        )?;
+        series::seed(
+            root,
+            &series::Link {
+                id: sid,
+                number: 1,
+                key: src.key,
+            },
+            &first,
+            plan.recipe.clone(),
+        )?;
+        let server = FakeServer::spawn(vec![
+            FakeReply::Json(
+                json!({"new_or_updated_characters":[{"id":"char_second","canonical_name":"Mira","aliases":[],"gender":"female","traits":"","evidence":[{"chapter":1,"quote":"Mira về nhà."}]}],"chapter_povs":[{"chapter":1,"pov_type":"first_person","pov_character_id":"char_second"}]}),
+                None,
+            ),
+            FakeReply::Json(
+                json!({"segments":[{"first":1,"last":1,"type":"narration","speaker_id":"n"}],"temp_entities":[]}),
+                None,
+            ),
+        ])?;
+        let opts = || test_options(server.endpoint.clone(), "vi", "vi");
+        let project = casting::analyze(&ctx, analysis::Prepared::open(&path, root)?, opts(), None)?;
+        let mut r = plan.recipe;
+        r.roles.clear();
+        r.voice.clear();
+        series::bind(root, &mut r, &second.key, None)?;
+        let Outcome::AutoCast(next) =
+            casting::select(&ctx, project, r, (&opts(), &opts()), 0, None, None)?
+        else {
+            panic!()
+        };
+        assert!(next.ready());
+        let final_plan = next.build(root)?;
+        assert_eq!(final_plan.recipe.voice, narrator.id);
+        assert_eq!(final_plan.recipe.roles.get("Mira"), Some(&character.id));
+        assert_eq!(server.call_count(), 2);
+        server.join();
+    }
     Ok(())
 }
 
 fn queued_book(root: &std::path::Path, voice: &str) -> Result<(queue::Queue, production::Plan)> {
+    queued_book_on(root, voice, false)
+}
+fn queued_book_on(
+    root: &std::path::Path,
+    voice: &str,
+    cuda: bool,
+) -> Result<(queue::Queue, production::Plan)> {
     let ctx = context(root);
     let source = root.join("Book.epub");
     vietnamese_epub(&source)?;
@@ -175,7 +279,7 @@ fn queued_book(root: &std::path::Path, voice: &str) -> Result<(queue::Queue, pro
         format: 1,
         split: false,
         stereo: false,
-        cuda: false,
+        cuda,
         cover: true,
         markup: false,
         speed: 1.,
@@ -185,9 +289,12 @@ fn queued_book(root: &std::path::Path, voice: &str) -> Result<(queue::Queue, pro
         preface: true,
         notes: false,
         roles: Default::default(),
+        chapters: None,
+        series: None,
     };
     let q = queue::Queue::open(root)?;
     let errors = production::Batch {
+        selections: Default::default(),
         recipe,
         project: None,
         sources: selected.files,
@@ -227,6 +334,51 @@ fn batch_epub_uses_its_language_without_the_previous_books_voice() -> Result<()>
 }
 
 #[test]
+fn legacy_omni_jobs_and_locked_cast_use_the_personal_library() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let (_, mut plan) = queued_book(root, "narrator")?;
+    plan.recipe.engine = LEGACY_OMNI.into();
+    let old: production::Plan = serde_json::from_str(&plan.job("Book")?.payload_json)?;
+    let task = old.task()?;
+    assert_eq!(task.engine, "omnivoice");
+    assert_eq!(task.voice, "narrator");
+    let cast = local::Casting {
+        voice: "narrator".into(),
+        speakers: String::new(),
+        locked: true,
+    };
+    local::save_cast(
+        root,
+        &task.book,
+        task.edition,
+        LEGACY_OMNI,
+        &cast,
+        None,
+        false,
+    )?;
+    assert_eq!(
+        local::load_cast(root, &task.book, task.edition, OMNI_LOCAL)?,
+        cast
+    );
+    let mut next = cast.clone();
+    next.voice = "another".into();
+    assert!(
+        local::save_cast(
+            root,
+            &task.book,
+            task.edition,
+            OMNI_LOCAL,
+            &next,
+            Some(&cast),
+            false
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn queue_epub_original_edition_survives_exit() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
@@ -245,6 +397,17 @@ fn queue_epub_original_edition_survives_exit() -> Result<()> {
 #[test]
 #[ignore = "Requires dev OmniVoice CPU, offline profiles and FFmpeg"]
 fn queue_epub_omni_m4b_and_numbered_mp3() -> Result<()> {
+    run_queued_omni(false)
+}
+#[test]
+#[ignore = "Requires verified managed CUDA environment, dev voices and FFmpeg"]
+fn queue_epub_managed_cuda_auto_m4b_and_mp3() -> Result<()> {
+    anyhow::ensure!(DEV_DATA.is_some(), "dev only");
+    let cuda = model_install::choose_cuda(OMNI_LOCAL, 0);
+    assert!(cuda && model_install::cuda::installed(&model_install::root()?));
+    run_queued_omni(cuda)
+}
+fn run_queued_omni(cuda: bool) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     let ctx = context(root);
@@ -261,7 +424,30 @@ fn queue_epub_omni_m4b_and_numbered_mp3() -> Result<()> {
         "vi",
         &[&preset.preview],
     ))?;
-    let (q, plan) = queued_book(root, &preset.id)?;
+    // Reopen a pre-45 job that had no explicit voice and failed on the empty runtime catalog.
+    let (q, _) = queued_book_on(root, "", cuda)?;
+    let j = &q.snapshot()?.jobs[0];
+    assert_eq!(j.subtitle, "omnivoice");
+    assert!(q.fail(
+        j.id,
+        j.generation,
+        queue::JobFailure::needs_attention(
+            queue::AttentionKind::Other,
+            "No omnivoice voice available for language vi"
+        )
+    )?);
+    drop(q);
+    let q = queue::Queue::open(root)?;
+    assert!(q.resume(j.id)?);
+    let resumed = q.claim_next()?.unwrap();
+    let plan: production::Plan = serde_json::from_str(&resumed.payload_json)?;
+    assert!(plan.recipe.voice.is_empty());
+    assert_eq!(plan.task()?.cuda, cuda);
+    let Outcome::QuickVoices(rows) = quick::voices(&ctx, LEGACY_OMNI, "vi")? else {
+        panic!()
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, preset.id);
     let path = plan.run(&ctx)?;
     let tools = reader_export::AudioTools::default();
     let media = tools.verify(&path, root, &ctx.control.cancel)?;
@@ -271,6 +457,8 @@ fn queue_epub_omni_m4b_and_numbered_mp3() -> Result<()> {
     let j = &q.snapshot()?.jobs[0];
     assert!(q.done(j.id, j.generation, Some(&serde_json::to_string(&path)?))?);
     let mut recipe = plan.recipe.clone();
+    recipe.engine = LEGACY_OMNI.into();
+    recipe.voice = preset.id;
     recipe.format = 0;
     recipe.split = true;
     let split = production::Plan::build(recipe, &plan.task()?.book, &plan.edition, None, &[])?;
@@ -342,6 +530,7 @@ fn first_book_vietnamese_preview_and_mp3_without_ai() -> Result<()> {
     let voice = &voices.first().unwrap().0;
     let destination = root.join("Ngọn đèn.mp3");
     let options = || incoming::Audio {
+        cuda: false,
         destination: destination.clone(),
         format: 0,
         stereo: false,
@@ -350,7 +539,15 @@ fn first_book_vietnamese_preview_and_mp3_without_ai() -> Result<()> {
         markup: false,
     };
     assert!(matches!(
-        incoming::preview(&ctx, pick.files.clone(), None, language, options(), false)?,
+        incoming::preview(
+            &ctx,
+            pick.files.clone(),
+            None,
+            language,
+            options(),
+            false,
+            None
+        )?,
         Outcome::Preview
     ));
     assert!(!destination.exists());
@@ -472,6 +669,7 @@ fn direct_audio_paste_and_multi_file_conversion() -> Result<()> {
     let root = tmp.path();
     let config = |destination| {
         Some(incoming::Audio {
+            cuda: false,
             destination,
             format: 5,
             engine: "espeak".into(),

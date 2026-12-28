@@ -23,6 +23,24 @@ Call `run` again with the same snapshot, journal and provider configuration to r
 
 Studio holds a Native production file lock, calls `begin_production` and keeps its returned run ID in every chapter key. `run_volume` scans included chapters together, checks literal evidence and one POV per chapter, then carries the registry forward in source order. New character IDs derive from the book and normalized name. Independent chapter execution remains sequential. The caller publishes only a complete validated result, then calls `mark_published`. `analyze_volume` stops with script receipts, so later translation can reuse them without publishing source text as a translation.
 
+### Source evidence and whitespace
+
+When an AI response quotes a TEMP sample or description, a fact, an alias, a pause or reconciliation evidence, Native checks the original text first. If whitespace differs, the validator can recover a unique source span, preserving its exact spelling, punctuation and Unicode positions. A TEMP description must occur inside its sample. Sentence evidence stays within a single sentence, with the cited sentence preferred. Ambiguous matches and changes to non-whitespace characters still fail. This applies to provider replies, including local rechecks of saved replies. The original assistant content and saved receipt format stay unchanged.
+
+### Dialogue listeners and saved analyses
+
+On the wire, `m`, `f`, `SYS_EXTRA_MALE` and `SYS_EXTRA_FEMALE` are generic speaker roles. When a character listener uses one of these codes, the validator records an unknown listener with a null ID and preserves the speaker. For `group`, `self` and `unknown`, an omitted ID defaults to null. A character listener still needs a valid individual ID.
+
+Before an approved analysis repair, or on ordinary continuation, Native can revalidate the latest rejected original reply locally. The request fingerprint, saved response, parsed result and any repair digest must agree. A successful recheck reuses the original attempt and meter. A failed recheck grants no new permission to send a request.
+
+### Resuming a rejected prescan
+
+When checking a name, the validator accepts a hesitation (`…` or `...`) between consecutive parts of the name in a single verified quote. The quote must still match its source chapter.
+
+Prescan resolves exact character IDs first. For a POV reference or character update, it can recover one omitted, extra or substituted lowercase hex digit after `char_native_` if exactly one 64-digit ID in the supplied registry matches. Short provisional labels and system roles require exact matches. Duplicate IDs, conflicting POVs, name changes and unsupported aliases still fail validation. The correction applies in memory and preserves the original assistant response, request fingerprint and usage.
+
+Continue checks the latest complete prescan response again locally when its original request fingerprint matches and the failure was a domain validation error. It checks the saved assistant content against the decoded result, schema, chapter evidence, registry and points of view. If accepted, the same attempt becomes `done` and keeps its original usage. Missing or inconsistent captures and rejected responses still require approval for a resend. New partitions may incur their usual API charges. Treat the journal as private book data.
+
 ### Oversized prescan context partitioning
 
 Inputs whose prescan prompt fits within the 96 KiB context budget (`MAX_PRESCAN_CONTEXT_BYTES`) keep the single `pipeline/prescan` unit and prompt format unchanged for full receipt compatibility. For a new volume or chapter that exceeds the budget, prescan runs sequentially under the first chapter's key in units named `pipeline/prescan/1`, `pipeline/prescan/2` and so on.

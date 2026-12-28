@@ -7,9 +7,12 @@ rust-version.workspace = true
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 anyhow.workspace = true
+arboard = { version = "3", default-features = false }
+zeroize = "1"
 reader-core.workspace = true
 reader-queue = { path = "../queue" }
 reader-storage.workspace = true
+reader-tts-api = { path = "../tts-api" }
 reader-ai = { path = "../ai" }
 reader-pipeline = { path = "../pipeline" }
 reader-script = { path = "../script" }
@@ -25,6 +28,7 @@ reader-speech = { path = "../speech" }
 rusqlite.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 sha2 = "0.10"
 tempfile = "3"
 dirs = "6"

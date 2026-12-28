@@ -1,4 +1,4 @@
-//! Read-only CPU inventory shared by the installer and Studio. No downloads or worker launches.
+//! Read-only runtime inventory shared by the installer and Studio. No downloads or worker launches.
 use anyhow::{Result, ensure};
 use reader_runtime::{
     DescribeQuery, DeviceKind, DownloadArtifact, EngineId, HfRepoManifest, InstallStatus,
@@ -108,17 +108,43 @@ pub(crate) struct EngineInspection {
 pub(super) fn environment(root: &Path, id: EngineId) -> PathBuf {
     root.join(format!("env-{id}"))
 }
-pub(super) fn env_python(root: &Path, id: EngineId) -> PathBuf {
-    environment(root, id).join("Scripts/python.exe")
-}
 pub(super) fn stamp(id: EngineId) -> String {
+    runtime_stamp(wheels(id))
+}
+pub(super) fn runtime_stamp(lock: &[u8]) -> String {
     let mut digest = Sha256::new();
     digest.update(PYTHON);
-    digest.update(wheels(id));
+    digest.update(lock);
+    format!("{:x}", digest.finalize())
+}
+
+// Older releases included worker bytes in the environment receipt. Reconstruct it
+// with the installed scripts so upgrading a worker never implies a package change.
+fn matches_legacy_stamp(env: &Path, lock: &[u8], saved: &str) -> bool {
+    let mut digest = Sha256::new();
+    digest.update(PYTHON);
+    digest.update(lock);
+    let mut bundled = digest.clone();
     for (_, data) in WORKER {
+        bundled.update(data);
+    }
+    if saved == format!("{:x}", bundled.finalize()) {
+        return true;
+    }
+    for (name, _) in WORKER {
+        let file = env.join(name);
+        let path = paths::extended_fs_path(&file);
+        if paths::check_no_reparse_point(&file).is_err()
+            || !fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 1024 * 1024)
+        {
+            return false;
+        }
+        let Ok(data) = fs::read(path) else {
+            return false;
+        };
         digest.update(data);
     }
-    format!("{:x}", digest.finalize())
+    saved == format!("{:x}", digest.finalize())
 }
 fn required_packages(bundle: &ManifestBundle, id: EngineId) -> Vec<String> {
     let mut pkgs = bundle
@@ -132,7 +158,7 @@ fn required_packages(bundle: &ManifestBundle, id: EngineId) -> Vec<String> {
     }
     pkgs
 }
-fn check_ready_marker(env: &Path, id: EngineId) -> bool {
+fn check_ready_marker(env: &Path, id: EngineId, device: &str) -> bool {
     let marker = env.join(paths::ready_marker_name());
     if paths::check_no_reparse_point(&marker).is_err() {
         return false;
@@ -150,11 +176,25 @@ fn check_ready_marker(env: &Path, id: EngineId) -> bool {
         return false;
     };
     serde_json::from_str::<ReadyMarker>(&raw).is_ok_and(|m| {
-        m.engine.as_deref() == Some(id.as_str()) && m.device.as_deref() == Some("cpu")
+        m.engine.as_deref() == Some(id.as_str()) && m.device.as_deref() == Some(device)
     })
 }
 pub(super) fn inspect_env(bundle: &ManifestBundle, root: &Path, id: EngineId) -> EnvInspection {
-    let env = environment(root, id);
+    inspect_environment(
+        bundle,
+        environment(root, id),
+        id,
+        DeviceKind::Cpu,
+        wheels(id),
+    )
+}
+pub(super) fn inspect_environment(
+    bundle: &ManifestBundle,
+    env: PathBuf,
+    id: EngineId,
+    device: DeviceKind,
+    lock: &[u8],
+) -> EnvInspection {
     if paths::ensure_safe_root_ancestors(&env).is_err() {
         return EnvInspection {
             exists: true,
@@ -176,13 +216,15 @@ pub(super) fn inspect_env(bundle: &ManifestBundle, root: &Path, id: EngineId) ->
 
     let incomplete_marker =
         paths::extended_fs_path(&env.join(paths::incomplete_marker_name())).exists();
-    let ready_marker_ok = check_ready_marker(&env, id);
+    let ready_marker_ok = check_ready_marker(&env, id, device.as_str());
     let proof = env.join(".native-ready");
     let fs_proof = paths::extended_fs_path(&proof);
     let native_stamp_ok = paths::check_no_reparse_point(&proof).is_ok()
         && fs_proof.is_file()
         && fs::metadata(&fs_proof).is_ok_and(|m| m.len() == 64)
-        && fs::read_to_string(&fs_proof).is_ok_and(|text| text == stamp(id));
+        && fs::read_to_string(&fs_proof).is_ok_and(|text| {
+            text == runtime_stamp(lock) || matches_legacy_stamp(&env, lock, &text)
+        });
     let worker_scripts_ok = WORKER.iter().all(|(name, bytes)| {
         let file = env.join(name);
         let fs_file = paths::extended_fs_path(&file);
@@ -191,13 +233,21 @@ pub(super) fn inspect_env(bundle: &ManifestBundle, root: &Path, id: EngineId) ->
             && fs::metadata(&fs_file).is_ok_and(|m| m.len() == bytes.len() as u64)
             && fs::read(&fs_file).is_ok_and(|raw| raw == *bytes)
     });
-    let py = env_python(root, id);
+    let py = env.join("Scripts/python.exe");
     let python_ok =
         paths::ensure_safe_root_ancestors(&py).is_ok() && paths::extended_fs_path(&py).is_file();
     let req_pkgs = required_packages(bundle, id);
     let (packages_ok, missing_packages) = if python_ok {
-        let (ok, missing, wrong_backend) = inspect_site_packages_fs(&py, &req_pkgs, false, false);
-        (ok && !wrong_backend, missing)
+        let cuda = device == DeviceKind::Cuda;
+        let (ok, missing, wrong_backend) = inspect_site_packages_fs(&py, &req_pkgs, cuda, false);
+        let dlls_ok = !cuda
+            || ["torch_cuda.dll", "c10_cuda.dll"].iter().all(|name| {
+                let dll = env.join("Lib/site-packages/torch/lib").join(name);
+                paths::ensure_safe_root_ancestors(&dll).is_ok()
+                    && fs::metadata(paths::extended_fs_path(&dll))
+                        .is_ok_and(|m| m.is_file() && m.len() > 0)
+            });
+        (ok && !wrong_backend && dlls_ok, missing)
     } else {
         (false, req_pkgs)
     };
@@ -290,6 +340,21 @@ fn fast_check_artifacts(
         *verified_files += 1;
     }
 }
+// The managed runtime lives in <data>/TTS/v1. Keep its models separate from
+// user profiles, including when an older standalone runtime is still in use.
+pub(super) fn voice_library(runtime: &Path) -> PathBuf {
+    if let Some(root) = runtime.parent().and_then(Path::parent) {
+        if runtime == crate::data_location::managed(root) {
+            return root.join("voices");
+        }
+        if runtime == root.join("StoryAudiobookNativeTTS/v1") {
+            return root.join(crate::data_location::NAME).join("voices");
+        }
+    }
+    // Standalone model installation fixtures own only their isolated root.
+    runtime.join("voices")
+}
+
 pub(super) fn inspect_model(
     bundle: &ManifestBundle,
     root: &Path,
@@ -310,7 +375,7 @@ pub(super) fn inspect_model(
     let profile = discover_profile_in_root(bundle, root, id, DeviceKind::Cpu);
     let active_dir = (!profile.model.is_empty()).then(|| PathBuf::from(&profile.model));
     let active_hf_cache = (!profile.hf_cache.is_empty()).then(|| PathBuf::from(&profile.hf_cache));
-    let voices = (id == EngineId::Omnivoice).then(|| root.join("voices"));
+    let voices = (id == EngineId::Omnivoice).then(|| voice_library(root));
 
     let unsafe_path = active_dir
         .as_deref()

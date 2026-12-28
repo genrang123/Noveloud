@@ -138,15 +138,6 @@ pub fn safe_extract_tar_reader<R: Read>(
     let label = archive_label.display().to_string();
     ensure_safe_dir(dest_dir)?;
 
-    // First pass in memory? Tar streams are single-pass, so validate top-level strip prefix dynamically
-    // OR normalize single-root archives cleanly. To avoid double-reading large .tar.bz2 archives,
-    // detect whether all entries share a single non-empty root directory during extraction?
-    // Wait: if we buffer headers/extract into dest_dir or check first entry, wait: in tar archives
-    // like kokoro-multi-lang-v1_0.tar.bz2, the first entry or all entries share one top-level dir.
-    // Checking entry-by-entry and stripping a consistent common root only if we inspect first:
-    // Actually, for <= 2000 members, we can extract safely into a temporary staging dir inside dest_dir's parent,
-    // or strip a single top-level directory afterwards! Stripping a single top-level directory after
-    // safe validation guarantees single-pass streaming with zero extra RAM and identical security!
     let stage_parent = dest_dir.parent().unwrap_or(dest_dir);
     let raw_stage = tempfile::Builder::new()
         .prefix(".tar-raw-")

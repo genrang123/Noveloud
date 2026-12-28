@@ -37,6 +37,83 @@ fn object(properties: Value) -> Value {
     json!({"type":"object", "additionalProperties":false, "required":required, "properties":properties})
 }
 
+/// Compare evidence after preserving content while ignoring presentation-only differences.
+/// The strict source match remains first. The fallback treats whitespace runs and quotation
+/// marks as formatting, while every other character must remain in the same order.
+fn normalize_evidence_text(text: &str) -> String {
+    let mut normalized = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if matches!(ch, '"' | '“' | '”' | '「' | '」' | '『' | '』') {
+            continue;
+        }
+        if ch.is_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        if pending_space && !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        normalized.push(ch);
+        pending_space = false;
+    }
+    normalized
+}
+
+fn evidence_matches_source(source: &str, quote: &str) -> bool {
+    if source.contains(quote) {
+        return true;
+    }
+    let normalized_quote = normalize_evidence_text(quote);
+    !normalized_quote.is_empty() && normalize_evidence_text(source).contains(&normalized_quote)
+}
+
+// A speaker may hesitate between name parts. Match one continuous span of a
+// verified quote, never a bag of words drawn from multiple passages.
+fn quote_proves_label(quote: &str, label: &str) -> bool {
+    if label.trim().is_empty() {
+        return false;
+    }
+    if quote.contains(label) {
+        return true;
+    }
+    let mut parts = label.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if parts.clone().next().is_none()
+        || !label
+            .chars()
+            .all(|c| c.is_alphabetic() || c.is_whitespace() || matches!(c, '-' | '\'' | '’'))
+    {
+        return false;
+    }
+    let within_word = |c: char| c.is_alphanumeric() || matches!(c, '-' | '\'' | '’' | '_');
+    let space = |c: char| c.is_whitespace() && !matches!(c, '\n' | '\r');
+    quote.match_indices(first).any(|(start, _)| {
+        if quote[..start].ends_with(within_word) {
+            return false;
+        }
+        let mut rest = &quote[start + first.len()..];
+        for part in parts.clone() {
+            let trimmed = rest.trim_start_matches(space);
+            let tail = trimmed
+                .strip_prefix('…')
+                .or_else(|| trimmed.strip_prefix("..."))
+                .unwrap_or(trimmed)
+                .trim_start_matches(space);
+            if tail.len() == rest.len() {
+                return false;
+            }
+            let Some(next) = tail.strip_prefix(part) else {
+                return false;
+            };
+            rest = next;
+        }
+        !rest.starts_with(within_word)
+    })
+}
+
 pub(crate) struct PartitionChapter<'a> {
     pub id: i64,
     pub title: &'a str,
@@ -428,6 +505,45 @@ pub(crate) fn merge_pov(prior: &Pov, next: &Pov) -> Result<Pov> {
     }
 }
 
+// The model sometimes drops, repeats or substitutes one hex digit when copying
+// an existing Native ID. Only consider IDs supplied in this request's registry.
+fn copied_native_id<'a>(registry: &'a Registry, id: &str) -> Result<Option<&'a str>> {
+    const PREFIX: &str = "char_native_";
+    let Some(suffix) = id.strip_prefix(PREFIX) else {
+        return Ok(None);
+    };
+    let canonical_hex = |s: &str| s.bytes().all(|b| matches!(b,b'0'..=b'9' | b'a'..=b'f'));
+    if !(63..=65).contains(&suffix.len()) || !canonical_hex(suffix) {
+        return Ok(None);
+    }
+    let mut matches = registry.keys().filter(|key| {
+        key.strip_prefix(PREFIX).is_some_and(|known| {
+            known.len() == 64
+                && canonical_hex(known)
+                && one_copy_error(known.as_bytes(), suffix.as_bytes())
+        })
+    });
+    let candidate = matches.next();
+    if matches.next().is_some() {
+        return Err(PipelineError::Input("ambiguous prescan character ID"));
+    }
+    Ok(candidate.map(String::as_str))
+}
+
+fn one_copy_error(known: &[u8], copied: &[u8]) -> bool {
+    if known.len().abs_diff(copied.len()) > 1 {
+        return false;
+    }
+    let common = known.iter().zip(copied).take_while(|(a, b)| a == b).count();
+    match known.len().cmp(&copied.len()) {
+        std::cmp::Ordering::Equal => {
+            common < known.len() && known[common + 1..] == copied[common + 1..]
+        }
+        std::cmp::Ordering::Greater => known[common + 1..] == copied[common..],
+        std::cmp::Ordering::Less => known[common..] == copied[common + 1..],
+    }
+}
+
 pub(crate) fn validate_partition(
     book: &str,
     chapters: &[PartitionChapter<'_>],
@@ -454,10 +570,17 @@ pub(crate) fn validate_partition(
     let mut ids = BTreeSet::new();
     let mut provisional = BTreeMap::new();
     for CharacterRow {
-        character,
+        mut character,
         evidence,
     } in scan.new_or_updated_characters
     {
+        // Resolve before checking duplicates. Existing-character validation below
+        // still requires the canonical name and evidence for every new alias.
+        if !registry.contains_key(&character.id)
+            && let Some(actual) = copied_native_id(registry, &character.id)?
+        {
+            character.id = actual.to_owned();
+        }
         if !character.id.starts_with("char_")
             || character.id.len() <= 5
             || !character.id[5..]
@@ -474,7 +597,7 @@ pub(crate) fn validate_partition(
                 item.quote.trim().is_empty()
                     || !sources
                         .get(&item.chapter)
-                        .is_some_and(|source| source.contains(&item.quote))
+                        .is_some_and(|source| evidence_matches_source(source, &item.quote))
             })
         {
             return Err(PipelineError::Input(
@@ -482,7 +605,9 @@ pub(crate) fn validate_partition(
             ));
         }
         let proves = |label: &str| {
-            !label.trim().is_empty() && evidence.iter().any(|item| item.quote.contains(label))
+            evidence
+                .iter()
+                .any(|item| quote_proves_label(&item.quote, label))
         };
         if let Some(existing) = registry.get(&character.id) {
             if name_key(&existing.canonical_name) != name_key(&character.canonical_name) {
@@ -534,9 +659,10 @@ pub(crate) fn validate_partition(
             if let Some(actual) = provisional.get(id) {
                 id.clone_from(actual);
             } else if !registry.contains_key(id) {
-                return Err(PipelineError::Input(
+                let actual = copied_native_id(registry, id)?.ok_or(PipelineError::Input(
                     "prescan POV references an unknown character",
-                ));
+                ))?;
+                *id = actual.to_owned();
             }
         }
         pov.validate()?;
@@ -901,6 +1027,147 @@ mod tests {
         chapter.title = "T".repeat(MAX_PRESCAN_CONTEXT_BYTES);
         assert!(next_partition(&[chapter], cursor, &registry).is_err());
     }
+    #[test]
+    fn prescan_name_interrupted_by_a_hesitation() {
+        let source = "Tên tớ là Linh… Mai.";
+        let scan = json!({
+            "chapter_povs":[{"chapter":4,"pov_type":"third_person","pov_character_id":null}],
+            "new_or_updated_characters":[{"id":"char_linh","canonical_name":"Linh Mai",
+                "aliases":["Linh"],"gender":"female","traits":"",
+                "evidence":[{"chapter":4,"quote":source}]}]
+        });
+        let (registry, _) =
+            validate_volume(&[chapter_input(4, source.into())], &Registry::new(), &scan).unwrap();
+        assert_eq!(registry.values().next().unwrap().canonical_name, "Linh Mai");
+    }
+
+    #[test]
+    fn label_proof_never_combines_different_people_or_unrelated_spans() {
+        for quote in ["Linh…Mai", "Linh ... Mai", "Linh\u{a0}Mai", "Linh  Mai"] {
+            assert!(quote_proves_label(quote, "Linh Mai"));
+        }
+        for quote in [
+            "LinhMai",
+            "Linh và Mai",
+            "Mai… Linh",
+            "Linh. Mai",
+            "Linh…\n\nMai",
+            "Linh… MaiAnh",
+            "AnLinh… Mai",
+            "Linh… Mài",
+        ] {
+            assert!(!quote_proves_label(quote, "Linh Mai"));
+        }
+        assert!(!quote_proves_label("Linh… Mai", "Linh Hoa"));
+        assert!(!quote_proves_label("Linh… Mai", ""));
+    }
+
+    #[test]
+    fn evidence_matching_accepts_presentation_quotes_and_whitespace_only() {
+        let source = "“I figured I could play with friends. Oh, you know that Miyamoto guy in our class? He’s really good at video games.” Miyamoto was the rather plump boy.";
+        let model_quote = "“Oh, you know that Miyamoto guy in our class? He’s really good at video games.” Miyamoto was the rather plump boy.";
+        assert!(evidence_matches_source(source, model_quote));
+        assert!(evidence_matches_source(
+            "Good\n morning, Yamauchi!",
+            "“Good morning, Yamauchi!”"
+        ));
+        assert!(!evidence_matches_source(
+            source,
+            "Miyamoto was the rather thin boy."
+        ));
+        assert!(!evidence_matches_source("He’s here.", "Hes here."));
+    }
+
+    fn scan_with_pov(registry: &Registry, id: &str) -> Result<String> {
+        let scan = json!({"new_or_updated_characters": [], "chapter_povs": [
+            {"chapter":4,"pov_type":"first_person","pov_character_id":id}
+        ]});
+        let (_, povs) =
+            validate_volume(&[chapter_input(4, "Mai arrived.".into())], registry, &scan)?;
+        Ok(povs[&4].pov_character_id.clone().unwrap())
+    }
+
+    fn roster(ids: &[&str]) -> Registry {
+        ids.iter()
+            .zip(["Mai", "Lan"])
+            .map(|(&id, name)| {
+                (
+                    id.into(),
+                    Character {
+                        id: id.into(),
+                        canonical_name: name.into(),
+                        gender: "female".into(),
+                        aliases: vec![],
+                        traits: String::new(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn native_prescan_ids_recover_only_unique_single_character_typos() {
+        let id = format!("char_native_{}", "0123456789abcdef".repeat(4));
+        let registry = roster(&[&id]);
+        for i in [12, 37, id.len() - 1] {
+            let mut missing = id.clone();
+            missing.remove(i);
+            let mut extra = id.clone();
+            extra.insert(i, 'a');
+            let mut changed = id.clone();
+            changed.replace_range(i..i + 1, "a");
+            for typo in [missing, extra, changed] {
+                assert_eq!(scan_with_pov(&registry, &typo).unwrap(), id);
+            }
+        }
+        let mut other = id.clone();
+        other.replace_range(37..38, "b");
+        let both = roster(&[&id, &other]);
+        assert_eq!(scan_with_pov(&both, &other).unwrap(), other);
+        let mut ambiguous = id.clone();
+        ambiguous.remove(37);
+        assert!(scan_with_pov(&both, &ambiguous).is_err());
+        for invalid in [
+            id.replace("native_", "nativ_"),
+            id.replacen('0', "g", 1),
+            id.replacen("01", "ff", 1),
+            id[..id.len() - 2].into(),
+            "char_mai".into(),
+        ] {
+            assert!(scan_with_pov(&registry, &invalid).is_err());
+        }
+        assert!(scan_with_pov(&roster(&["char_mai"]), "char_man").is_err());
+    }
+
+    #[test]
+    fn native_prescan_updates_still_require_matching_names_evidence_and_unique_ids() {
+        let id = format!("char_native_{}", "a".repeat(64));
+        let registry = roster(&[&id]);
+        let typo = &id[..id.len() - 1];
+        let ch = [chapter_input(4, "Mai arrived. Lan stayed.".into())];
+        let mut scan = json!({"chapter_povs":[{"chapter":4,"pov_type":"first_person","pov_character_id":typo}],
+            "new_or_updated_characters":[{"id":typo,"canonical_name":"Mai","gender":"female","aliases":[],"traits":"kind",
+            "evidence":[{"chapter":4,"quote":"Mai arrived. Lan stayed."}]}]});
+        let check = |value: &Value| validate_volume(&ch, &registry, value);
+        let (updated, povs) = check(&scan).unwrap();
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[&id].traits, "kind");
+        assert_eq!(povs[&4].pov_character_id.as_ref(), Some(&id));
+        let mut duplicate = scan["new_or_updated_characters"][0].clone();
+        duplicate["id"] = json!(id);
+        let mut repeated = scan.clone();
+        repeated["new_or_updated_characters"]
+            .as_array_mut()
+            .unwrap()
+            .push(duplicate);
+        assert!(check(&repeated).is_err());
+        scan["new_or_updated_characters"][0]["canonical_name"] = json!("Lan");
+        assert!(check(&scan).is_err());
+        scan["new_or_updated_characters"][0]["canonical_name"] = json!("Mai");
+        scan["new_or_updated_characters"][0]["evidence"][0]["chapter"] = json!(5);
+        assert!(check(&scan).is_err());
+    }
+
     #[test]
     fn merge_pov_resolves_and_rejects_conflicting_first_person_ids() {
         let third = Pov {

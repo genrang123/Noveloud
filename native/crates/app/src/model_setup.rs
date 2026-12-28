@@ -4,6 +4,7 @@ use super::{ModelSetup, TtsChoice, model, model_install};
 fn language(ui: &ModelSetup) -> &'static str {
     i18n::code(ui.global::<Locale>().get_current())
 }
+use super::setup_channel::Step;
 use anyhow::{Result, ensure};
 use model_install::{EngineInspection, InstallHealth};
 use reader_runtime::EngineId;
@@ -58,7 +59,10 @@ fn selected(ui: &ModelSetup) -> Vec<EngineId> {
     EngineId::ALL
         .into_iter()
         .zip(ui.get_choices().iter())
-        .filter_map(|(id, row)| (row.selected && !row.installed).then_some(id))
+        .filter_map(|(id, row)| {
+            ((row.selected && !row.installed) || (id == EngineId::Omnivoice && gpu_requested(ui)))
+                .then_some(id)
+        })
         .collect()
 }
 fn format_bytes(bytes: u64) -> String {
@@ -307,7 +311,23 @@ fn apply_inspections(ui: &ModelSetup, items: &[EngineInspection], wanted: &[Engi
     ));
     update(ui);
 }
+fn gpu_requested(ui: &ModelSetup) -> bool {
+    ui.get_gpu_selected() && ui.get_gpu_available() && !ui.get_gpu_installed()
+}
+fn refresh_gpu(ui: &ModelSetup, root: &Path) {
+    let available = model_install::cuda::supported();
+    ui.set_gpu_available(available);
+    ui.set_gpu_installed(available && model_install::cuda::installed(root));
+    ui.set_gpu_size(locale::size(3670, language(ui)).into());
+    if !available || ui.get_gpu_installed() {
+        ui.set_gpu_selected(false);
+    }
+}
 fn refresh(ui: &ModelSetup, root: &Path, wanted: &[EngineId]) {
+    refresh_gpu(ui, root);
+    ui.set_gpu_selected(
+        ui.get_gpu_available() && !ui.get_gpu_installed() && wanted.contains(&EngineId::Omnivoice),
+    );
     let lang = language(ui);
     let items: Vec<EngineInspection> = EngineId::ALL
         .into_iter()
@@ -330,10 +350,75 @@ fn refresh(ui: &ModelSetup, root: &Path, wanted: &[EngineId]) {
     }
     update(ui);
 }
+fn reset_download(ui: &ModelSetup) {
+    ui.set_download_percent(-1);
+    ui.set_download_amount(Default::default());
+}
+
+fn show_progress(ui: &ModelSetup, id: EngineId, position: usize, count: usize, step: Step) {
+    if !ui.get_busy() || ui.get_stopping() {
+        return;
+    }
+    let lang = language(ui);
+    let title = guide(id).title;
+    let name = if count > 1 {
+        format!("{position} / {count}   ·   {title}")
+    } else {
+        title.to_owned()
+    };
+    if let Some((done, total)) = step.transfer() {
+        // Only display 100% after the last byte, including for multi-GB downloads.
+        ui.set_download_percent(((u128::from(done) * 100) / u128::from(total)) as i32);
+        let unit = if total >= 1_000_000_000 {
+            ("GB", 1e9)
+        } else if total >= 1_000_000 {
+            ("MB", 1e6)
+        } else {
+            ("KB", 1e3)
+        };
+        let mut amount = format!(
+            "{:.2} / {:.2} {}",
+            done as f64 / unit.1,
+            total as f64 / unit.1,
+            unit.0
+        );
+        if matches!(lang, "vi" | "fr" | "de" | "es" | "pt" | "it" | "ru" | "id") {
+            amount = amount.replace('.', ",");
+        }
+        ui.set_download_amount(amount.into());
+        let suffix = match step {
+            Step::CudaDownload(..) => " · NVIDIA CUDA",
+            Step::BootstrapDownload(..) => " · uv",
+            _ => "",
+        };
+        let label = i18n::text(lang, "Downloading ", "Đang tải ");
+        ui.set_status(format!("{label}{name}{suffix}").into());
+    } else {
+        reset_download(ui);
+        let phase = match step {
+            Step::Inspect | Step::Verify => format!(
+                "{} · SHA-256",
+                i18n::text(lang, "Checking…", "Đang kiểm tra…")
+            ),
+            Step::Repair => locale::text(lang, "installing_tts").into(),
+            Step::Extract => i18n::text(lang, "Extracting files…", "Đang giải nén…").into(),
+            Step::CudaTest | Step::Worker => {
+                i18n::text(lang, "Testing speech…", "Đang kiểm tra giọng đọc…").into()
+            }
+            Step::Packages | Step::CudaPackages => {
+                format!("{} · {}", locale::text(lang, "installing_tts"), step)
+            }
+            _ => step.to_string(),
+        };
+        ui.set_status(format!("{name}   ·   {phase}").into());
+    }
+}
+
 fn cancel(ui: &ModelSetup, flag: &AtomicBool) {
     if ui.get_busy() {
         flag.store(true, Ordering::Release);
         ui.set_stopping(true);
+        reset_download(ui);
         ui.set_status(
             if ui.get_guided() {
                 locale::text(&ui.get_locale(), "stopping")
@@ -347,7 +432,39 @@ fn cancel(ui: &ModelSetup, flag: &AtomicBool) {
     }
 }
 
+// Setup opens the same picker as Settings. Preselect an upgrade, but always
+// wait for the download button before fetching the optional GPU environment.
+fn suggest_upgrade(ui: &ModelSetup) {
+    if ui.get_gpu_available()
+        && !ui.get_gpu_installed()
+        && ui
+            .get_choices()
+            .row_data(2)
+            .is_some_and(|row| row.installed)
+    {
+        ui.set_gpu_selected(true);
+        update(ui);
+    }
+}
 fn connect_choices(ui: &ModelSetup) {
+    let weak = ui.as_weak();
+    ui.on_toggle_gpu(move || {
+        let ui = weak.unwrap();
+        if ui.get_busy() || !ui.get_gpu_available() || ui.get_gpu_installed() {
+            return;
+        }
+        let enable = !ui.get_gpu_selected();
+        ui.set_gpu_selected(enable);
+        let rows = ui.get_choices();
+        if enable
+            && let Some(mut row) = rows.row_data(2)
+            && !row.installed
+        {
+            row.selected = true;
+            rows.set_row_data(2, row);
+        }
+        update(&ui);
+    });
     let weak = ui.as_weak();
     ui.on_toggle(move |index| {
         let ui = weak.unwrap();
@@ -359,6 +476,11 @@ fn connect_choices(ui: &ModelSetup) {
             && !row.installed
         {
             row.selected = !row.selected;
+            if EngineId::ALL.get(index as usize) == Some(&EngineId::Omnivoice) {
+                ui.set_gpu_selected(
+                    row.selected && ui.get_gpu_available() && !ui.get_gpu_installed(),
+                );
+            }
             model.set_row_data(index as usize, row);
             update(&ui);
         }
@@ -374,11 +496,24 @@ fn finish(
 ) {
     ui.set_busy(false);
     ui.set_stopping(false);
+    reset_download(ui);
     // Keep deep inspection results on failure, cancellation and untouched rows.
     // A fast rescan alone must never turn a failed repair into a success.
     let lang = language(ui);
     let choices = ui.get_choices();
+    if ids.contains(&EngineId::Omnivoice) {
+        refresh_gpu(ui, root);
+    }
     for (index, id) in EngineId::ALL.into_iter().enumerate() {
+        if id == EngineId::Omnivoice
+            && ids.contains(&id)
+            && gpu_requested(ui)
+            && model_install::ready(root, id).is_ok()
+        {
+            let item = model_install::inspect_fast(root, id);
+            choices.set_row_data(index, choice_from_inspection(&item, lang, ids));
+            continue;
+        }
         if ids.contains(&id)
             && report.as_ref().is_some_and(|results| {
                 results
@@ -410,7 +545,7 @@ fn finish(
                 .map(|e| e.to_string())
                 .unwrap_or_default();
             let phase = match step.as_str() {
-                "Python" | "PyPI" | "SHA-256" | "TTS" => step.as_str(),
+                "Python" | "PyPI" | "SHA-256" | "TTS" | "CUDA" => step.as_str(),
                 "Lock" => locale::text(&code, "busy"),
                 "Not enough free space" => locale::text(&code, "space"),
                 _ => "",
@@ -440,7 +575,7 @@ fn finish(
             .unwrap_or_default();
         // Keep provider responses, private paths and signed URLs out of the dialog.
         let phase = match step.as_str() {
-            "Python" | "PyPI" | "TTS" | "SHA-256" => step.as_str(),
+            "Python" | "PyPI" | "TTS" | "SHA-256" | "CUDA" => step.as_str(),
             "Lock" => i18n::text(
                 lang,
                 "Another setup is running",
@@ -533,6 +668,7 @@ fn start_inspect(ui: &ModelSetup, root: &Path, stop: &Arc<AtomicBool>, explicit:
     if ui.get_busy() {
         return;
     }
+    reset_download(ui);
     ui.set_busy(true);
     ui.set_problem(false);
     stop.store(false, Ordering::Release);
@@ -568,6 +704,7 @@ fn start_inspect(ui: &ModelSetup, root: &Path, stop: &Arc<AtomicBool>, explicit:
         .ok()
         .and_then(Result::ok);
         let _ = weak.upgrade_in_event_loop(move |ui| {
+            refresh_gpu(&ui, &root);
             finish_inspect(&ui, report, flag.load(Ordering::Acquire), explicit);
         });
     });
@@ -596,6 +733,10 @@ pub fn run(args: Vec<std::ffi::OsString>, from_setup: bool) -> Result<()> {
         }
     });
     if explicit.is_some() {
+        args.pop();
+    }
+    let after_setup = !from_setup && args.len() == 1 && args[0] == "--after-setup";
+    if after_setup {
         args.pop();
     }
     // A source-language hint only preselects an optional item in the interactive
@@ -640,6 +781,9 @@ pub fn run(args: Vec<std::ffi::OsString>, from_setup: bool) -> Result<()> {
     refresh(&ui, &root, &wanted);
     let stop = Arc::new(AtomicBool::new(false));
     connect_choices(&ui);
+    if after_setup {
+        suggest_upgrade(&ui);
+    }
     if let Some(index) = EngineId::ALL.iter().position(|id| Some(*id) == suggested) {
         ui.invoke_toggle(index as i32);
     }
@@ -667,41 +811,42 @@ pub fn run(args: Vec<std::ffi::OsString>, from_setup: bool) -> Result<()> {
     ui.on_start(move || {
         let ui = weak.unwrap();
         let ids = selected(&ui);
+        let add_cuda = gpu_requested(&ui);
         if ui.get_busy() || ids.is_empty() {
             return;
         }
         ui.set_busy(true);
         ui.set_problem(false);
-        ui.set_status("".into());
+        reset_download(&ui);
+        ui.set_status(i18n::text(language(&ui), "Checking…", "Đang kiểm tra…").into());
         stop.store(false, Ordering::Release);
         let flag = stop.clone();
         let root = dir.clone();
         let weak = ui.as_weak();
         thread::spawn(move || {
-            let progress = |id, step: super::setup_channel::Step| {
-                if matches!(
-                    step,
-                    super::setup_channel::Step::Ready | super::setup_channel::Step::Failed
-                ) {
+            let mut last = None::<std::time::Instant>;
+            let progress = |id, step: Step| {
+                if matches!(step, Step::Ready | Step::Failed) {
                     return;
                 }
-                let message = step.to_string();
-                let msg = message.as_str();
-                let n = ids.iter().position(|x| *x == id).unwrap() + 1;
-                let msg = match (guided, msg) {
-                    (Some(_), "TTS worker") => "TTS",
-                    (Some(code), "Repair") => locale::text(code, "installing_tts"),
-                    _ => msg,
-                };
-                let line = format!("{n} / {}   ·   {}   ·   {msg}", ids.len(), guide(id).title);
-                let _ = weak.upgrade_in_event_loop(move |ui| {
-                    if !ui.get_stopping() {
-                        ui.set_status(line.into());
+                if let Some((done, total)) = step.transfer() {
+                    if done > 0
+                        && done < total
+                        && last.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(100))
+                    {
+                        return;
                     }
-                });
+                    last = Some(std::time::Instant::now());
+                } else {
+                    last = None;
+                }
+                let n = ids.iter().position(|x| *x == id).unwrap() + 1;
+                let count = ids.len();
+                let _ =
+                    weak.upgrade_in_event_loop(move |ui| show_progress(&ui, id, n, count, step));
             };
             let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                model_install::install(&root, &ids, &flag, progress)
+                model_install::install_selected(&root, &ids, add_cuda, &flag, progress)
             }))
             .ok()
             .and_then(Result::ok);
@@ -723,7 +868,9 @@ pub fn run(args: Vec<std::ffi::OsString>, from_setup: bool) -> Result<()> {
                 .zip(ui.get_choices().iter())
                 .all(|(id, row)| {
                     !wanted.contains(&id)
-                        || (row.installed && model_install::ready(&root, id).is_ok())
+                        || (row.installed
+                            && model_install::ready(&root, id).is_ok()
+                            && (id != EngineId::Omnivoice || !gpu_requested(&ui)))
                 }),
         "Incomplete TTS installation"
     );
@@ -872,6 +1019,88 @@ fn model_picker_matches_the_setup_language() -> Result<()> {
             assert!(row.detail.starts_with(row.preview.as_str()));
         }
         assert_eq!(selected(&ui), [EngineId::Kokoro]);
+    }
+    Ok(())
+}
+
+#[test]
+fn gpu_checkbox_selects_omni_and_upgrades_cpu_without_reinstalling_it() -> Result<()> {
+    i_slint_backend_testing::init_no_event_loop();
+    let tmp = tempfile::tempdir()?;
+    let ui = ModelSetup::new()?;
+    connect_choices(&ui);
+    refresh(&ui, tmp.path(), &[]);
+    ui.set_gpu_available(false);
+    ui.invoke_toggle(2);
+    assert!(!gpu_requested(&ui));
+    ui.invoke_toggle(2);
+    ui.set_gpu_available(true);
+    ui.invoke_toggle(2);
+    assert!(gpu_requested(&ui));
+    ui.invoke_toggle_gpu();
+    assert!(!gpu_requested(&ui));
+    assert_eq!(selected(&ui), [EngineId::Omnivoice]);
+    ui.invoke_toggle(2);
+    ui.invoke_toggle_gpu();
+    assert!(ui.get_choices().row_data(2).unwrap().selected);
+    ui.invoke_toggle(2);
+    assert!(selected(&ui).is_empty());
+    let mut cpu = ui.get_choices().row_data(2).unwrap();
+    cpu.installed = true;
+    ui.get_choices().set_row_data(2, cpu);
+    suggest_upgrade(&ui);
+    assert_eq!(ui.get_selected_count(), 1);
+    ui.invoke_toggle_gpu();
+    assert!(selected(&ui).is_empty());
+    ui.invoke_toggle_gpu();
+    assert!(gpu_requested(&ui));
+    assert_eq!(selected(&ui), [EngineId::Omnivoice]);
+    assert!(ui.get_choices().row_data(2).unwrap().installed);
+    ui.set_gpu_installed(true);
+    assert!(selected(&ui).is_empty());
+    Ok(())
+}
+
+#[test]
+fn model_progress_tracks_bytes_across_phases_and_cancel() -> Result<()> {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = ModelSetup::new()?;
+    i18n::bind(ui.global::<Locale>(), "vi");
+    for guided in [false, true] {
+        ui.set_guided(guided);
+        ui.on_message(|key| locale::text("vi", &key).into());
+        ui.set_locale("vi".into());
+        ui.set_busy(true);
+        ui.set_stopping(false);
+        let send = |step| show_progress(&ui, EngineId::Omnivoice, 2, 3, step);
+        send(Step::Download(0, 3_000_000_000));
+        assert_eq!(ui.get_download_percent(), 0);
+        send(Step::Download(1_500_000_000, 3_000_000_000));
+        assert_eq!(ui.get_download_percent(), 50);
+        assert_eq!(ui.get_download_amount(), "1,50 / 3,00 GB");
+        assert!(ui.get_status().contains("OmniVoice"));
+        send(Step::CudaDownload(3_466_057_853, 3_466_057_854));
+        assert_eq!(ui.get_download_percent(), 99);
+        assert!(ui.get_status().contains("CUDA"));
+        send(Step::CudaDownload(u64::MAX, u64::MAX));
+        assert_eq!(ui.get_download_percent(), 100);
+        for step in [
+            Step::Verify,
+            Step::Extract,
+            Step::Worker,
+            Step::Download(0, 0),
+        ] {
+            send(step);
+            assert_eq!(ui.get_download_percent(), -1);
+            assert!(ui.get_download_amount().is_empty());
+        }
+        send(Step::BootstrapDownload(1, 4));
+        assert_eq!(ui.get_download_percent(), 25);
+        cancel(&ui, &AtomicBool::new(false));
+        let stopped = ui.get_status();
+        send(Step::Download(4, 4));
+        assert_eq!(ui.get_status(), stopped);
+        assert_eq!(ui.get_download_percent(), -1);
     }
     Ok(())
 }

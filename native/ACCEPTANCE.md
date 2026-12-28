@@ -1,4 +1,79 @@
-# Nghiệm thu Noveloud Native 0.1.0-alpha.42
+# Nghiệm thu Noveloud Native 0.1.0-alpha.47
+
+## Bản sửa 47 · Ngày 19/12/2026
+
+- **Nhật ký tạo Audio** tự hiện ở màn hình đang tạo và trong **Tác vụ**. Mỗi dòng có thời gian từ đầu nhật ký, tên sách nếu đã xác định và một mốc xử lý. Có thể thu gọn, cuộn xem lại 120 dòng mới nhất trong bộ nhớ. Ghi đoạn đầu, đoạn cuối và cập nhật cách nhau ít nhất ba giây trong cùng chương. Tiến độ MP3 từng chương tính trên cả cuốn.
+- Kiểm thử hàng đợi SQLite với hai sách và sự kiện xen kẽ, chuyển tác vụ thứ hai lên trước, giới hạn số dòng và bỏ sự kiện sau khi kết thúc. Dùng máy chủ TTS giả kiểm tra trường hợp mất phản hồi, tiếp tục có xác nhận, lưu và dùng lại audio, xuất MP3, trạng thái kết thúc. Kiểm tra nhật ký không ghi câu mẫu, URL hoặc mã kết nối. Không gọi dịch vụ trả phí. Đã xem ảnh Slint với dữ liệu mẫu ở 640×420 và 1120×790.
+- **Tải model** hiển thị phần trăm và dung lượng của đợt tải đang chạy, gồm model, uv hoặc hai gói PyTorch CUDA. Đặt thanh tiến độ ngoài vùng cuộn. Các bước kiểm tệp, cài thư viện, giải nén và kiểm tra giọng chuyển sang chỉ báo không có phần trăm. Đã kiểm cửa sổ thường và cửa sổ sau Setup, đổi bước, dừng, tải tiếp theo HTTP Range và ảnh mẫu ở 490×420, 650×555.
+- Đã tải thật hai gói CUDA trong thư mục tạm ở môi trường dev. Ghi nhận 13.213 sự kiện tiến độ ở lớp tải, đủ 3.466.057.854 byte, xác thực SHA-256 và thử tạo giọng, tổng hợp thành công. Kiểm tra cài lại dùng môi trường sẵn có. Chạy thử EPUB tiếng Việt trên RTX 5060 Ti ở chế độ Tự động, tạo M4B 5,28 giây có hai chương và hai MP3. Không tải lại toàn bộ model OmniVoice. Chưa kiểm trên máy sạch hoặc card khác.
+- Studio đạt 148 bài, 14 bài bỏ qua mặc định. Thư viện runtime đạt 20 bài, Setup đạt 13 bài. Lượt tải CUDA thật dùng bản kiểm thử trước khi thêm nhật ký. Trên bản có nhật ký, đã kiểm tra lại việc tái sử dụng CUDA, xuất Audio từ EPUB và hai trường hợp phân vai bằng hồ sơ tiếng Việt. Cả bốn bài chạy riêng đều đạt.
+- Rustfmt, Clippy nghiêm ngặt cho Studio, API TTS, runtime và Setup, Slint Viewer và 58 bài kiểm tra đóng gói cơ bản đều đạt. Bản Portable khởi động 5 lần, giữ nguyên 14 tệp mẫu. Đối chiếu 434 tệp đầu vào, phiên bản 0.1.0.47 trên 5 EXE, 756 mục ZIP, mã SHA-256 và công cụ FFmpeg. Gói nội bộ chưa ký số.
+- Lượt kiểm tra mở rộng dừng ở bước kiểm chữ ký do Noveloud đang chạy. Kiểm tra cập nhật thực tế từ chối trước khi đến bước này. Với giả lập không có tiến trình đang chạy, chính sách từ chối chữ ký của cả bộ cài thử và bộ cài bàn giao. Không đóng phiên người dùng hay chạy cài đặt, nâng cấp hoặc gỡ trên máy thật.
+- Setup SHA-256 `21927ba37fd459e9171d20c49f94149ff1d13738a0b88dd79b1b59ca917eba4b`
+- Portable SHA-256 `64328dd296c587dbb06b11c5f8783bccff684766e0f1c5ecd74dfa6c6843fe98`
+
+## Bản sửa 46 · Ngày 19/12/2026
+
+- Giữ quy trình cập nhật chỉ cài ứng dụng. Khi mở **Xem cài đặt Audio** từ Setup với OmniVoice CPU hợp lệ trên máy tương thích, trình quản lý chọn sẵn phần bổ sung CUDA và chờ bấm **Tải và cài đặt**. Chọn mới OmniVoice trên máy tương thích cũng chọn sẵn CUDA. Có thể bỏ chọn để cài CPU. Kiểm giao diện 650×555 và 490×420 với ảnh Slint của hai trạng thái nâng cấp và đã cài.
+- Bản Windows x64 dùng PyTorch và torchaudio 2.8.0 cu128 với URL, kích thước và SHA-256 cố định. Dùng lại các gói chung từ danh sách CPU. Trình cài kiểm tra card đầu tiên do NVIDIA báo, driver từ 570.65, khả năng tính toán từ 6.1 và ít nhất 4 GiB VRAM. Chỉ kích hoạt sau khi tạo giọng và tổng hợp WAV trong thư mục tạm. Không dùng giọng cá nhân để thử cài. Kiểm tệp, trạng thái cài dở và dấu xác nhận riêng của CUDA. Có thể chọn CPU mà vẫn giữ CUDA.
+- Máy thử RTX 5060 Ti 16 GB, driver 621.47. Nâng cấp từ môi trường CPU của bản 45 trong dev, giữ nguyên Python CPU và model, không tải lại model. Chạy lại lệnh cài không tạo môi trường hoặc tải thêm gói. Worker CPU vẫn nạp đủ 33 hồ sơ. Đã bỏ biến cấu hình môi trường CUDA ngoài và đối chiếu tiến trình worker với danh sách tính toán của nvidia-smi trong lúc đọc.
+- Studio đạt 145 bài, 0 lỗi, 13 bài bỏ qua mặc định. Chạy riêng 3 bài GPU đạt gồm kiểm tra cài lại, tạo giọng và tổng hợp 59.520 mẫu, khôi phục tác vụ EPUB tiếng Việt ở chế độ Tự động rồi tạo M4B dài 5,28 giây có 2 chương và 2 MP3 đánh số. Thư viện runtime đạt 20 bài, Setup đạt 13 bài. Chưa thử trên máy sạch, card NVIDIA khác hoặc máy có nhiều GPU. Không chạy tác vụ hay thay đổi cài đặt của người dùng.
+- Dung lượng tải theo danh sách ghim gồm 3.267.443.499 byte model, 440.083.926 byte môi trường CPU, 3.466.057.854 byte cho hai gói CUDA. Nếu không còn bộ nhớ đệm, cả môi trường CUDA cần tải 3.662.315.803 byte. Đo 13.339.727.025 byte sau cài trên máy thử, gồm cả uv, Python và cache, chỉ tính mỗi tệp có liên kết cứng một lần. Không tính sách và giọng.
+- Bản nội bộ chưa ký số. Kiểm tra 432 tệp đầu vào và phiên bản Windows 0.1.0.46 trên cả 5 EXE. Đạt Rustfmt, Clippy nghiêm ngặt, Slint Viewer và 87 kiểm tra đóng gói. Bản portable mở và đóng 5 lần, 14 tệp mẫu giữ nguyên. Chưa chạy GUI cài đặt, nâng cấp hoặc gỡ trên máy sạch.
+- Setup SHA-256 `99160bf218b10afc138e96b68adfcfab137c06e024349be084b61fedae2fadc2`
+- Portable SHA-256 `9e048f5d66ddc4150bc6af72a86f8051414599fcd8ebc820effd477ec58b0e8e`
+
+## Bản sửa 45 · Ngày 19/12/2026
+
+- Danh sách nguồn chỉ có một mục **OmniVoice**. Cả `omnivoice` và `OmniVoice · Native` trong dữ liệu cũ dùng thư viện `voices` của không gian làm việc. Giữ mã giọng đã chọn và bộ nhớ đệm của thư viện cá nhân. Nếu có hai tệp phân vai cùng sách và bản đọc, ưu tiên tệp `omnivoice`, đọc tệp tên cũ khi chưa có tệp này. Không di chuyển tệp trong thư mục model.
+- Studio đạt 141 bài, 0 lỗi, 11 bài bỏ qua theo cấu hình mặc định. Đã kiểm danh sách nguồn, chọn hồ sơ thứ 33, phân vai khóa, bộ nhớ đệm, tách dữ liệu dev và đường dẫn giọng của worker. Setup đạt 13 bài, gồm nhận lại model và hồ sơ ngoại tuyến.
+- Chạy riêng 3 bài ngoại tuyến với OmniVoice CPU trong môi trường dev. Cho một tác vụ EPUB tiếng Việt chưa chỉ định giọng vào trạng thái Cần xử lý, đóng và mở lại hàng đợi, chọn Tiếp tục rồi xác minh M4B dài 5,28 giây có 2 chương. Xuất lại 2 MP3 đánh số với mã giọng cụ thể. Hai bài phân vai đạt với người kể tự động và người kể chọn trước. Chưa chạy tác vụ thật của người dùng.
+- Kiểm tra bổ sung trên RTX 5060 Ti 16 GB, driver 621.47, PyTorch và torchaudio 2.8.0 cu128, OmniVoice 0.2.1. Bản thử riêng dùng đúng mã sản phẩm và worker của 45, chỉ điều chỉnh `render_tests.rs` trong bản sao để chọn CUDA và dữ liệu thử. Đặt `STORY_AUDIOBOOK_ROOT` và `STORY_AUDIOBOOK_OMNI_VOICES` riêng cho tiến trình thử. Chế độ tự động chọn GPU và `nvidia-smi` xác nhận tiến trình worker dùng GPU. Setup 45 vẫn chỉ cài PyTorch CPU. Chưa thử GPU qua giao diện bản cài.
+- Đạt 5/5 bài CUDA chọn lọc. Bộ đọc nhận 33 hồ sơ tiếng Việt với 165 mã giọng và biến thể. Hồ sơ thứ 33 tạo WAV mono 24 kHz dài 2,64 giây, không có mẫu chạm ngưỡng cắt. Đạt hai bài phân vai với phản hồi AI giả và một bài tạo giọng rồi tổng hợp. Tác vụ EPUB tiếng Việt tiếp tục với giọng tự chọn, xuất M4B 5,28 giây có 2 chương và 2 MP3 đánh số khi chỉ định giọng. Thời gian lần lượt 49,50 giây và 86,93 giây gồm khởi động worker và đóng gói. Chưa đo tốc độ đọc toàn cuốn.
+- Đối chiếu 430 tệp đầu vào. Kiểm phiên bản Windows 0.1.0.45 của 5 EXE, manifest, SHA-256, FFmpeg và FFprobe. Đạt 87 bài đóng gói, mở và đóng bản portable 5 lần, 14 tệp mẫu giữ nguyên. Chưa cài, nâng cấp hoặc gỡ trên Windows sạch. Bản nội bộ chưa ký số.
+- Setup SHA-256 `a3b5eb11bf8dd7b64cc207fe69d368371645cd660c9b46fcf034f02caf29f680`
+- Portable SHA-256 `152ef5b7cd4daf3bba90ab21c122811b03521046f8a53e1ffb4d283aa89ca221`
+
+## Bản sửa 44 · Ngày 18/12/2026
+
+- Khi đổi định dạng, thành phần Production cũ từng xóa đường dẫn dù không hiển thị. Đã bỏ liên kết thừa. Nếu ô xuất trống, Rust dùng thư mục trong Cài đặt và vẫn từ chối đường dẫn tương đối. Đối chiếu ảnh Slint với cùng đầu vào M4B và MP3 xác nhận ô thư mục giữ nguyên đường dẫn.
+- Studio đạt 140 bài, 0 lỗi, 11 bài bỏ qua theo cấu hình mặc định. Bài hồi quy kiểm tra thư mục mặc định và thư mục riêng qua M4B, MP3, MP3 theo chương và FLAC. Bài EPUB với TTS giả kiểm tra tệp thật dưới Audiobooks khi ô xuất trống. Chạy lại hai bài này ba lần liên tiếp đều đạt sau khi sửa chế độ đọc socket của máy chủ giả trên Windows. Rustfmt và Slint Viewer đạt.
+- Đã kiểm 430 tệp đầu vào, manifest, phiên bản Windows 0.1.0.44, công cụ âm thanh và SHA-256 của Setup, ZIP. Bản portable mở/đóng 5 lần với 14 tệp mẫu giữ nguyên. Đạt 58 bài đóng gói cơ bản. Lượt mở rộng biên dịch được Setup thử, sau đó dừng vì có phiên Noveloud đang mở nên trình cập nhật từ chối trước bước kiểm tra chữ ký. Thử riêng chính sách với giả định ứng dụng đã đóng và thông tin tệp thật xác nhận cả hai bộ cài chưa ký đều bị chặn cập nhật. Chưa cài, nâng cấp hoặc gỡ trên máy thật.
+- Setup SHA-256 `c9f84b08678d8f5196c4a6b90e66efae2fbeba2ed7325c98a070c8c93e0d0b4c`
+- Portable SHA-256 `288e6ffffea66ddf799a91ae1bbf1405014b51365f0b41ec07e2f2fc1d95e732`
+
+## Bản thử 43 · Ngày 18/12/2026
+
+Gói Windows x64 nội bộ chưa ký. [Kế hoạch T01–T22](../docs/noveloud-43/03-ke-hoach.md) vẫn là danh sách tiêu chí cần kiểm tra đầy đủ. Các số sau thuộc từng lượt chạy, có phần trùng nhau.
+
+| Phạm vi | Kết quả |
+|---|---|
+| Studio, Slint testing backend | 139 đạt, 11 bỏ qua theo cấu hình mặc định sau khi tách hai bài phân vai. Gồm chuyển mục API, xóa giá trị nhập tạm, lọc giọng, tạo tác vụ con từ bản dịch sửa tay và thay giọng cùng kết nối. |
+| Workspace trừ ứng dụng và Setup | 312 đạt, 21 bỏ qua. Trong đó 52 bài thư viện TTS và 4 bài tích hợp danh mục đạt. |
+| Hàng đợi và thiết lập ứng dụng | Biên dịch trực tiếp với rustc và thư viện Cargo của bản dev. 12 bài hàng đợi, 9 bài thư viện đều đạt. Có lỗi ghi giả lập khi tạo tác vụ con và đóng/mở lại trước khi chạy. |
+| Setup | 12 đạt, 1 bỏ qua. Chạy riêng 15 bài đạt, gồm bài nhận diện OmniVoice CPU đã có và 14 bài lưu trữ trên thư viện mẫu. |
+| Công cụ âm thanh | 9 bài tích hợp xuất âm thanh đạt. Chạy riêng bài kiểm tra cặp FFmpeg/FFprobe theo SHA-256 và codec trong bản ghim LGPL. |
+| Đóng gói và mở thử | 87 bài đóng gói, 72 bài cập nhật portable bằng dữ liệu giả đạt. 5 lượt mở/đóng Studio từ ZIP đã giải nén, không tiến trình con hoặc cổng TCP lắng nghe, 14 tệp thư viện mẫu khớp sau thử. Chỉ chạy phần demo và MCP của kịch bản portable. Bỏ qua cửa sổ quản lý model vì cửa sổ này đọc thư mục cài hiện hành. |
+| Kiểm tra mã và giao diện | Rustfmt, Clippy với -D warnings cho Studio và thư viện TTS, kiểm tra Slint, Ruff cho hai kịch bản Setup và 3 bài worker đạt. Xem 16 ảnh Slint tại 1120 × 790 và 640 × 420. Ở chiều cao thấp, cuộn vùng Cài đặt để xem hết các nút cuối biểu mẫu TTS. |
+
+### Bằng chứng và giới hạn
+
+- Chạy lại bài EPUB qua API bằng tệp thực thi kiểm thử của Studio với PATH trống, không đặt biến Python, CUDA hoặc công cụ âm thanh. Cặp FFmpeg và FFprobe nằm cạnh tệp kiểm thử trong thư mục ffmpeg lấy từ payload. Bài kiểm thử hoàn thành trong 53,14 giây.
+- Chạy thêm OmniVoice CPU ngoại tuyến. M4B dài 5,28 giây có hai chương, xuất thêm hai MP3. Dữ liệu giả phân vai cũ trả hai vai kể cả khi người kể đã được chọn trước. Sau khi tách thành hai kịch bản, cả chế độ AI tự chọn lẫn giữ giọng người kể đã chọn đều đạt. Kiểm tra ngôi thứ nhất dùng giọng nhân vật và không đưa định danh giọng riêng vào yêu cầu AI.
+- Dịch vụ giả nhận từng phần văn bản tổng hợp. Kết nối không tạo Audio. EPUB hai chương mất phản hồi ở lần gửi thứ hai, Tiếp tục không gửi lại. Xác nhận đúng lần gửi cho phép hoàn thành M4B. Xuất hai MP3 ở 1,1× từ cache không gọi thêm TTS. Mẫu nghe thử bị mất phản hồi cũng chờ xác nhận. Thử MiniMax mất mạng khi truy vấn và tải, URL tải hết hạn, phục hồi đúng ID sau khi mở lại. Không gọi dịch vụ trả phí.
+- Giới hạn được chia sẻ trong một tiến trình theo dịch vụ và địa chỉ máy chủ. Các dự án khác nhau trên cùng máy chủ có thể phải chờ nhau. Ngưỡng chia đoạn dùng số byte UTF-8 bảo thủ. Chưa kiểm hạn mức theo gói thật, độ chính xác đọc nguyên văn, mức âm lượng nghe cả cuốn, giọng riêng theo tài khoản hoặc khả năng tương thích từng model thương mại.
+- Chưa nghiệm thu đủ 30 hành trình giao diện, thao tác Narrator, IME, mọi DPI, kết nối thật, các biến thể thay giọng giữa cuốn nhiều vai, hoặc vòng cài mới, nâng cấp và gỡ trên máy Windows sạch. Nhóm bài bỏ qua mặc định còn có OCR, mẫu sách, Windows Credential Manager, môi trường Python và các model/thiết bị chuyên biệt. Không thay đổi bản cài đang dùng.
+- ZIP có 756 mục. Đã xác minh 430 tệp đầu vào, phiên bản 0.1.0.43 của 5 EXE, manifest, checksum và bản ghim công cụ âm thanh. Chưa cấp phép phát hành công khai. 50 trong số 426 mục danh mục phụ thuộc cần rà soát, cùng nghĩa vụ cung cấp mã nguồn, thông báo giấy phép và codec của FFmpeg.
+
+### Đối chiếu mã nguồn
+
+Gói 43 được tạo trước lần tách dữ liệu kiểm thử phân vai và hai thay đổi theo Clippy. So với danh sách đầu vào `source.sha256`, bản mã đã kiểm tra sau cùng khác đúng ba tệp. `render_tests.rs` bổ sung tình huống người kể chọn trước. `jobs/api.rs` kiểm tra số byte chẵn bằng `is_multiple_of(2)`. `studio.rs` gộp điều kiện xử lý lỗi lệnh TTS. Hai thay đổi sau giữ nguyên hành vi. Danh sách `verified-source.sha256` dùng đối chiếu mã sau rà soát. Không dùng mã SHA-256 của phiên bản sau rà soát để xác minh lại bản dựng ban đầu.
+
+### SHA-256 bộ cài nội bộ
+
+- Setup · `6e9d6d34ad93c8e57e26988b8f376065de6d3141a58d8f0d34ec056bb90183ee`
+- Portable · `15628a1649f8c90caf5ca284dab80ba48537718a6a628a717872c3158803f4e3`
+- Danh sách tệp đầu vào · `32d05815cd09c9d7c5292d061f6ae18436978b9e2c85cb4952aa57ffc2ecec67`
 
 ## Bản sửa 42 · Ngày 18/12/2026
 

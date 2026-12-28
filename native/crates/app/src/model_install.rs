@@ -1,4 +1,4 @@
-//! Optional, per-user CPU runtimes shared by Setup and Studio. Keep large downloads
+//! Optional, per-user CPU and CUDA runtimes shared by Setup and Studio. Keep large downloads
 //! outside Books, workspace backups, the application directory and the WebApp runtime.
 use super::setup_channel::Step;
 use anyhow::{Context, Result, bail, ensure};
@@ -8,6 +8,7 @@ use reader_runtime::{
     RuntimeManager, discover_profile_in_root, download_artifact_resumable, paths,
     sha256_file_cancellable,
 };
+pub(super) mod cuda;
 #[path = "model_inventory.rs"]
 mod inventory;
 pub(crate) use inventory::*;
@@ -52,7 +53,7 @@ fn write_file(path: &Path, data: &[u8]) -> Result<()> {
     tmp.persist(path)?;
     Ok(())
 }
-fn bootstrap(root: &Path, cancel: &AtomicBool) -> Result<PathBuf> {
+fn bootstrap(root: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(Step)) -> Result<PathBuf> {
     let uv = root.join("uv-0.13.15.exe");
     paths::check_no_reparse_point(&uv)?;
     if uv.is_file() && sha256_file_cancellable(&uv, cancel)? == UV_HASH {
@@ -82,9 +83,15 @@ fn bootstrap(root: &Path, cancel: &AtomicBool) -> Result<PathBuf> {
         &root.join(".dl-cache"),
         (0, artifact.size_bytes),
         &config,
-        None,
+        Some(&mut |ev| {
+            progress(Step::BootstrapDownload(
+                ev.downloaded_bytes,
+                artifact.size_bytes,
+            ))
+        }),
         cancel,
     )?;
+    progress(Step::Python);
     let mut zip =
         reader_importer::BudgetedZipReader::open(&archive, artifact.size_bytes, 40_000_000)?;
     let content = zip.read("uv-0.13.15.data/scripts/uv.exe", 40_000_000)?;
@@ -134,6 +141,7 @@ fn run_uv(root: &Path, uv: &Path, store: &Path, args: &[&str], cancel: &AtomicBo
         .current_dir(root)
         .env("UV_PYTHON_INSTALL_DIR", store)
         .env("UV_CACHE_DIR", root.join("cache"))
+        .env("UV_HTTP_TIMEOUT", "1800")
         .args(["--no-config", "--no-progress"])
         .args(args)
         .stdin(Stdio::null())
@@ -207,7 +215,7 @@ fn configure(root: &Path, id: EngineId) -> Result<WorkerConfig> {
     let env = environment(root, id);
     let mut cfg = WorkerConfig::new(
         id.as_str().parse()?,
-        env_python(root, id),
+        env.join("Scripts/python.exe"),
         env.join("tts_worker.py"),
         &profile.model,
     );
@@ -215,7 +223,7 @@ fn configure(root: &Path, id: EngineId) -> Result<WorkerConfig> {
         cfg.hf_cache = Some(profile.hf_cache.into());
     }
     if id == EngineId::Omnivoice {
-        cfg.voice_dir = Some(root.join("voices"));
+        cfg.voice_dir = Some(voice_library(root));
     }
     if id == EngineId::Espeak {
         cfg.kana_python = Some(cfg.python.clone());
@@ -252,19 +260,20 @@ pub(super) fn ready(root: &Path, id: EngineId) -> Result<WorkerConfig> {
 }
 
 pub(super) fn choose_cuda(engine: &str, mode: i32) -> bool {
-    let engine = if engine == super::jobs::OMNI_LOCAL {
-        "omnivoice"
-    } else {
-        engine
-    };
+    let engine = super::jobs::canonical_engine(engine);
     if !matches!(engine, "omnivoice" | "vieneu") || mode == 2 {
         return false;
     }
     if mode == 1 {
         return true;
     }
-    // The managed runtime is CPU-only. Only use CUDA if a separate supported
-    // installation exists and the device meets the engine's VRAM requirement.
+    if engine == super::jobs::OMNI_LOCAL
+        && let Ok(path) = root()
+        && cuda::directory(&path).exists()
+    {
+        return cuda::ready(&path).is_ok();
+    }
+    // Preserve support for explicitly configured standalone engines.
     if super::DEV_DATA.is_some() {
         return false;
     }
@@ -275,10 +284,8 @@ pub(super) fn choose_cuda(engine: &str, mode: i32) -> bool {
     let Ok(spec) = bundle.engine(id) else {
         return false;
     };
-    static CAPS: std::sync::LazyLock<reader_runtime::HardwareCapabilities> =
-        std::sync::LazyLock::new(reader_runtime::detect_system_hardware);
-    reader_runtime::recommend_device(spec, &CAPS).recommended == DeviceKind::Cuda
-        && config(engine, true).is_ok_and(|cfg| {
+    reader_runtime::recommend_device(spec, cuda::hardware()).recommended == DeviceKind::Cuda
+        && external_config(engine).is_ok_and(|cfg| {
             cfg.python.parent().is_some_and(|p| {
                 p.join("Lib/site-packages/torch/lib/torch_cuda.dll")
                     .is_file()
@@ -287,16 +294,26 @@ pub(super) fn choose_cuda(engine: &str, mode: i32) -> bool {
             })
         })
 }
-
-pub fn config(engine: &str, cuda: bool) -> Result<WorkerConfig> {
-    if !cuda && let Ok(cfg) = root().and_then(|p| ready(&p, engine.parse()?)) {
-        return Ok(cfg);
-    }
+fn external_config(engine: &str) -> Result<WorkerConfig> {
     ensure!(
         super::DEV_DATA.is_none(),
         "Engine unavailable in the development workspace"
     );
     reader_speech::discover_engine_config_in(&super::jobs::runtime()?, engine.parse()?)
+}
+pub fn config(engine: &str, cuda: bool) -> Result<WorkerConfig> {
+    let engine = super::jobs::canonical_engine(engine);
+    if cuda && engine == super::jobs::OMNI_LOCAL {
+        let root = root()?;
+        if cuda::directory(&root).try_exists()? {
+            return cuda::ready(&root);
+        }
+        return external_config(engine).context("OmniVoice GPU · Settings → Audio → NVIDIA CUDA");
+    }
+    if !cuda && let Ok(cfg) = root().and_then(|p| ready(&p, engine.parse()?)) {
+        return Ok(cfg);
+    }
+    external_config(engine)
 }
 pub fn engines() -> Vec<String> {
     let mut engines = if super::DEV_DATA.is_some() {
@@ -329,6 +346,133 @@ fn classify_runtime_error(err: RuntimeError) -> anyhow::Error {
         }
         _ => anyhow::anyhow!("Download or extraction"),
     }
+}
+
+enum Packages {
+    Cpu(EngineId),
+    OmniCuda,
+}
+
+fn stage_environment(
+    root: &Path,
+    packages: Packages,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(Step),
+) -> Result<tempfile::TempDir> {
+    progress(Step::Python);
+    let uv = bootstrap(root, cancel, progress).context("Python")?;
+    for name in ["cache", "python"] {
+        paths::ensure_safe_dir(&root.join(name))?;
+    }
+    let store = root.join("python");
+    let python = store
+        .join(format!("cpython-{PYTHON}-windows-x86_64-none"))
+        .join("python.exe");
+    paths::ensure_safe_root_ancestors(&python).context("Python")?;
+    if !python.is_file() {
+        run_uv(
+            root,
+            &uv,
+            &store,
+            &["python", "install", PYTHON, "--no-bin", "--no-registry"],
+            cancel,
+        )
+        .context("Python")?;
+    }
+    verify_private_python(&python, cancel).context("SHA-256")?;
+    let stage = tempfile::Builder::new().prefix(".env-").tempdir_in(root)?;
+    let dir = stage.path().join("env");
+    // Even with an absolute --python, uv writes the 3.12 junction into
+    // pyvenv.cfg if it recognizes a managed store. Keep discovery empty.
+    let empty_store = stage.path().join("empty-store");
+    fs::create_dir(&empty_store)?;
+    let as_text = |p: &Path| p.to_str().map(str::to_owned).context("Invalid Python path");
+    run_uv(
+        root,
+        &uv,
+        &empty_store,
+        &[
+            "venv",
+            "--no-managed-python",
+            "--no-python-downloads",
+            "--python",
+            &as_text(&python)?,
+            "--relocatable",
+            &as_text(&dir)?,
+        ],
+        cancel,
+    )
+    .context("Python")?;
+    let lock = stage.path().join("pylock.toml");
+    match packages {
+        Packages::Cpu(id) => {
+            progress(Step::Packages);
+            fs::write(&lock, wheels(id))?;
+        }
+        Packages::OmniCuda => {
+            let local = cuda::download_wheels(root, cancel, progress)?;
+            progress(Step::CudaPackages);
+            fs::write(&lock, local)?;
+        }
+    }
+    run_uv(
+        root,
+        &uv,
+        &empty_store,
+        &[
+            "pip",
+            "sync",
+            "--no-index",
+            "--no-python-downloads",
+            "--only-binary",
+            ":all:",
+            "--require-hashes",
+            "--python",
+            &as_text(&dir.join("Scripts/python.exe"))?,
+            &as_text(&lock)?,
+        ],
+        cancel,
+    )
+    .context("PyPI")?;
+    for (name, data) in WORKER {
+        fs::write(dir.join(name), data)?;
+    }
+    Ok(stage)
+}
+
+// The package stamp survives a cancelled worker update. Only publish the ready
+// marker after the replacement scripts pass the device-specific smoke test.
+fn sync_workers(env: &Path, package_stamp: &str, cancel: &AtomicBool) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Acquire), "Cancelled");
+    paths::ensure_safe_root_ancestors(env)?;
+    let marker = env.join(paths::ready_marker_name());
+    paths::check_no_reparse_point(&marker)?;
+    if paths::extended_fs_path(&marker).try_exists()? {
+        fs::remove_file(paths::extended_fs_path(&marker))?;
+    }
+    write_file(&env.join(".native-ready"), package_stamp.as_bytes())?;
+    for (name, data) in WORKER {
+        let file = env.join(name);
+        paths::check_no_reparse_point(&file)?;
+        let path = paths::extended_fs_path(&file);
+        if !fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == data.len() as u64)
+            || !fs::read(&path).is_ok_and(|raw| raw == data)
+        {
+            write_file(&file, data)?;
+        }
+    }
+    Ok(())
+}
+
+fn publish_ready(env: &Path, id: EngineId, device: DeviceKind, cancel: &AtomicBool) -> Result<()> {
+    ensure!(!cancel.load(Ordering::Acquire), "Cancelled");
+    let incomplete = env.join(paths::incomplete_marker_name());
+    paths::check_no_reparse_point(&incomplete)?;
+    if paths::extended_fs_path(&incomplete).is_file() {
+        fs::remove_file(paths::extended_fs_path(&incomplete))?;
+    }
+    let marker = serde_json::to_vec(&serde_json::json!({"engine":id,"device":device.as_str()}))?;
+    write_file(&env.join(paths::ready_marker_name()), &marker)
 }
 
 fn install_one(
@@ -369,7 +513,7 @@ fn install_one_with(
     options.model_only = true;
     options.download_config.timeout = Duration::from_secs(1800);
     if id == EngineId::Omnivoice {
-        let voices = root.join("voices");
+        let voices = voice_library(root);
         paths::ensure_safe_dir(&voices)?;
         options.voice_dir = Some(voices);
     }
@@ -384,76 +528,12 @@ fn install_one_with(
 
     let need_env_rebuild = inspection.env.needs_rebuild();
     let staged_env = if need_env_rebuild {
-        progress(Step::Python);
-        let uv = bootstrap(root, cancel).context("Python")?;
-        for name in ["cache", "python"] {
-            paths::ensure_safe_dir(&root.join(name))?;
-        }
-        let store = root.join("python");
-        let python = store
-            .join(format!("cpython-{PYTHON}-windows-x86_64-none"))
-            .join("python.exe");
-        paths::ensure_safe_root_ancestors(&python).context("Python")?;
-        if !python.is_file() {
-            run_uv(
-                root,
-                &uv,
-                &store,
-                &["python", "install", PYTHON, "--no-bin", "--no-registry"],
-                cancel,
-            )
-            .context("Python")?;
-        }
-        verify_private_python(&python, cancel).context("SHA-256")?;
-        progress(Step::Packages);
-        let stage = tempfile::Builder::new().prefix(".env-").tempdir_in(root)?;
-        let dir = stage.path().join("env");
-        // Even with an absolute --python, uv writes the 3.12 junction into
-        // pyvenv.cfg if it recognizes a managed store. Keep discovery empty.
-        let empty_store = stage.path().join("empty-store");
-        fs::create_dir(&empty_store)?;
-        let as_text = |p: &Path| p.to_str().map(str::to_owned).context("Invalid Python path");
-        run_uv(
+        Some(stage_environment(
             root,
-            &uv,
-            &empty_store,
-            &[
-                "venv",
-                "--no-managed-python",
-                "--no-python-downloads",
-                "--python",
-                &as_text(&python)?,
-                "--relocatable",
-                &as_text(&dir)?,
-            ],
+            Packages::Cpu(id),
             cancel,
-        )
-        .context("Python")?;
-        let lock = stage.path().join("pylock.toml");
-        fs::write(&lock, wheels(id))?;
-        run_uv(
-            root,
-            &uv,
-            &empty_store,
-            &[
-                "pip",
-                "sync",
-                "--no-index",
-                "--no-python-downloads",
-                "--only-binary",
-                ":all:",
-                "--require-hashes",
-                "--python",
-                &as_text(&dir.join("Scripts/python.exe"))?,
-                &as_text(&lock)?,
-            ],
-            cancel,
-        )
-        .context("PyPI")?;
-        for (name, data) in WORKER {
-            fs::write(dir.join(name), data)?;
-        }
-        Some(stage)
+            progress,
+        )?)
     } else {
         None
     };
@@ -486,42 +566,34 @@ fn install_one_with(
 
     if let Some(stage) = staged_env {
         paths::atomic_publish_dir_swap(&stage.path().join("env"), &env)?;
-    } else if !inspection.env.healthy {
-        let ready_file = env.join(paths::ready_marker_name());
-        if paths::extended_fs_path(&ready_file).is_file() {
-            let _ = fs::remove_file(paths::extended_fs_path(&ready_file));
-        }
-        for (name, data) in WORKER {
-            let file = env.join(name);
-            let same = paths::check_no_reparse_point(&file).is_ok()
-                && paths::extended_fs_path(&file).is_file()
-                && fs::read(paths::extended_fs_path(&file)).is_ok_and(|raw| raw == *data);
-            if !same {
-                write_file(&file, data)?;
-            }
-        }
     }
 
     progress(Step::Worker);
-    let ready_file = env.join(paths::ready_marker_name());
-    if paths::extended_fs_path(&ready_file).is_file() {
-        let _ = fs::remove_file(paths::extended_fs_path(&ready_file));
-    }
+    sync_workers(&env, &stamp(id), cancel)?;
     let cfg = configure(root, id).context("TTS")?;
     verify_worker(cfg, cancel).context("TTS")?;
-    let incomplete = env.join(paths::incomplete_marker_name());
-    if paths::extended_fs_path(&incomplete).is_file() {
-        let _ = fs::remove_file(paths::extended_fs_path(&incomplete));
-    }
-    let marker = serde_json::to_vec(&serde_json::json!({"engine":id,"device":"cpu"}))?;
-    write_file(&ready_file, &marker)?;
-    write_file(&env.join(".native-ready"), stamp(id).as_bytes())?;
-    Ok(())
+    publish_ready(&env, id, DeviceKind::Cpu, cancel)
 }
 
 pub fn install(
     root: &Path,
     selected: &[EngineId],
+    cancel: &AtomicBool,
+    notify: impl FnMut(EngineId, Step),
+) -> Result<Vec<(EngineId, Result<()>)>> {
+    install_selected(
+        root,
+        selected,
+        selected.contains(&EngineId::Omnivoice) && cuda::supported(),
+        cancel,
+        notify,
+    )
+}
+
+pub(super) fn install_selected(
+    root: &Path,
+    selected: &[EngineId],
+    add_cuda: bool,
     cancel: &AtomicBool,
     mut notify: impl FnMut(EngineId, Step),
 ) -> Result<Vec<(EngineId, Result<()>)>> {
@@ -544,7 +616,13 @@ pub fn install(
         }
         notify(id, Step::Inspect);
         let status = install_one(root, id, cancel, &mut |msg| notify(id, msg))
-            .and_then(|()| ready(root, id).map(|_| ()));
+            .and_then(|()| ready(root, id).map(|_| ()))
+            .and_then(|()| {
+                if id == EngineId::Omnivoice && add_cuda {
+                    cuda::install(root, cancel, &mut |msg| notify(id, msg))?;
+                }
+                Ok(())
+            });
         if cancel.load(Ordering::Acquire) && status.is_err() {
             break;
         }
@@ -590,6 +668,11 @@ mod tests {
         )?;
         let root = resolve_runtime(local, saved())?;
         assert_eq!(root, custom.join("TTS/v1"));
+        assert_eq!(voice_library(&root), custom.join("voices"));
+        assert_eq!(
+            voice_library(&legacy),
+            local.join("StoryAudiobookNative/voices")
+        );
         seed_valid_env(&root, EngineId::Espeak, &["pykakasi"])?;
         seed_valid_espeak_model(&root)?;
         assert!(inspect_fast(&root, EngineId::Espeak).model.healthy);

@@ -998,7 +998,6 @@ fn build_review_slots(
         .unwrap_or("vi");
     let same_language = source_lang == target_lang;
 
-    // 0: Clean source summary (without raw SHA-256)
     let (clean_source, chapter_count) = if is_sample {
         (
             i18n::text(
@@ -1027,7 +1026,6 @@ fn build_review_slots(
         clean_source.into()
     };
 
-    // 1: Provider & model summary
     let trimmed_url = ai_url.trim();
     let trimmed_model = ai_model.trim();
     let provider_label = match identify_provider(trimmed_url) {
@@ -1051,7 +1049,6 @@ fn build_review_slots(
         .into()
     };
 
-    // 13: Mode detail explanation
     slots[SLOT_MODE_DETAIL] =
         mode_detail_text(code, start_mode, analysis_only, same_language).into();
 
@@ -1076,7 +1073,6 @@ fn build_review_slots(
         slots[SLOT_HAS_PUBLISHED] = "1".into();
     }
 
-    // 2: Action & language summary
     let action_name = match start_mode {
         0 if analysis_only => i18n::text(code, "Analysis only", "Chỉ phân tích"),
         0 if has_prior => i18n::text(code, "Continue", "Tiếp tục"),
@@ -1113,7 +1109,6 @@ fn build_review_slots(
     };
     slots[SLOT_ACTION] = format!("{action_name} · {pair}{address_note}").into();
 
-    // Pricing & FX resolution
     let saved = SavedPricing::load(root);
     let draft_matches = price_for.is_empty()
         || price_for
@@ -1160,7 +1155,6 @@ fn build_review_slots(
     let remaining_plan =
         full_tokens.map(|full| compute_remaining(full, start_mode == 0, has_prior, &evidence));
 
-    // 3, 4, 5, 6: Estimated USD, VND, pricing metadata, FX hint
     match &price_match {
         PriceMatch::Matched { price, origin } => {
             let origin_tag = match origin {
@@ -1271,7 +1265,6 @@ fn build_review_slots(
         }
     }
 
-    // 7: Estimated duration (only with comparable provider/model history)
     let est_secs = proof
         .as_ref()
         .and_then(|(_, samples)| match &remaining_plan {
@@ -1296,7 +1289,6 @@ fn build_review_slots(
         .into(),
     };
 
-    // 8, 9, 10: Actual recorded usage & remaining work
     if let Some(usage) = &recorded {
         let in_text = format_recorded_count(usage.input_tokens, usage.input_known, usage.attempts);
         let out_text =

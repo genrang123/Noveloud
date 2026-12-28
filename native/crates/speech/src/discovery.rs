@@ -402,7 +402,6 @@ fn is_valid_espeak_dir(dir: &Path) -> bool {
 }
 
 fn find_vieneu_model(runtime_dir: &Path, models_dir: &Path) -> Result<(PathBuf, PathBuf)> {
-    // 1. Check HF-snapshot layout inside runtime/models.
     let hf_repo = models_dir.join("models--pnnbao-ump--VieNeu-TTS-v3-Turbo");
     if let Some(snap) = find_hf_snapshot(&hf_repo)
         && is_valid_vieneu_cpu_dir(&snap)
@@ -410,7 +409,6 @@ fn find_vieneu_model(runtime_dir: &Path, models_dir: &Path) -> Result<(PathBuf, 
         return Ok((snap, models_dir.to_path_buf()));
     }
 
-    // 2. Check direct VieNeu* directories under runtime/models or runtime/.
     for base in [models_dir, runtime_dir] {
         if let Ok(entries) = fs::read_dir(base) {
             let mut dirs: Vec<PathBuf> = entries
@@ -643,7 +641,6 @@ mod tests {
         let root = tmp.path();
         touch(&root.join(NATIVE_MONOREPO_WORKER_REL_PATH));
 
-        // Synthetic eSpeak NG bundle + .venv python
         touch(&root.join(".venv").join(py_rel()));
         let espeak = root.join("runtime/models/eSpeakNG");
         touch(&espeak.join("espeak-ng.exe"));
@@ -651,13 +648,11 @@ mod tests {
             touch(&espeak.join("espeak-ng-data").join(req));
         }
 
-        // Synthetic VieNeu bundle + runtime/venv
         touch(&root.join("runtime/venv").join(py_rel()));
         fs::create_dir_all(root.join("runtime/venv/Lib/site-packages/vieneu")).unwrap();
         fs::create_dir_all(root.join("runtime/venv/Lib/site-packages/onnxruntime")).unwrap();
         fs::create_dir_all(root.join("runtime/models/VieNeu-v3-Turbo/onnx_update")).unwrap();
 
-        // Synthetic Kokoro sherpa bundle
         fs::create_dir_all(root.join("runtime/venv/Lib/site-packages/sherpa_onnx")).unwrap();
         let kokoro = root.join("runtime/models/kokoro-multi-lang-v1_0");
         touch(&kokoro.join("model.onnx"));

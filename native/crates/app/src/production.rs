@@ -20,6 +20,8 @@ use std::{
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Recipe {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series: Option<crate::series::Link>,
     pub folder: PathBuf,
     pub language: String,
     pub voice: String,
@@ -37,6 +39,9 @@ pub struct Recipe {
     pub preface: bool,
     pub notes: bool,
     pub roles: BTreeMap<String, String>,
+    /// Original chapter IDs, in reading order. Older jobs use the title filters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapters: Option<Vec<i64>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Plan {
@@ -46,12 +51,19 @@ pub struct Plan {
     pub edition: String,
     pub destination: PathBuf,
     pub force: Option<usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub preserved_voices: BTreeMap<usize, String>,
 }
 
 impl Recipe {
     pub fn capture(ui: &Studio) -> Result<Self> {
         let o = quick::options(ui)?;
-        let folder = PathBuf::from(ui.get_quick_destination().as_str());
+        let selected = ui.get_quick_destination();
+        let folder = if selected.trim().is_empty() {
+            PathBuf::from(ui.get_prefs_output_dir().as_str())
+        } else {
+            PathBuf::from(selected.as_str())
+        };
         ensure!(folder.is_absolute(), "Choose an output folder");
         let lang = *LANGUAGES
             .get(ui.get_source_index() as usize)
@@ -62,7 +74,6 @@ impl Recipe {
         let pause_ms = *crate::preferences::PARAGRAPH_PAUSES_MS
             .get(ui.get_audio_pause() as usize)
             .context("Invalid pause")?;
-        let cuda = crate::model_install::choose_cuda(&o.engine, ui.get_prefs_device_mode());
         Ok(Self {
             folder,
             language: lang.into(),
@@ -73,7 +84,7 @@ impl Recipe {
             stereo: o.stereo,
             markup: o.markup,
             cover: ui.get_use_cover(),
-            cuda,
+            cuda: o.cuda,
             speed,
             bitrate: crate::preferences::bitrate_from_index(ui.get_prefs_bitrate_index()),
             pause_ms,
@@ -81,6 +92,8 @@ impl Recipe {
             preface: ui.get_include_preface(),
             notes: ui.get_include_author_notes(),
             roles: BTreeMap::new(),
+            chapters: None,
+            series: None,
         })
     }
     /// An individual import already has an editable language in the UI. In a
@@ -106,20 +119,54 @@ impl Recipe {
         Ok(recipe)
     }
 
-    fn include(&self, title: &str) -> bool {
-        match title.trim().to_lowercase().as_str() {
-            "copyright"
-            | "bản quyền"
-            | "trang bản quyền"
-            | "mục lục"
-            | "table of contents"
-            | "cover"
-            | "bìa sách" => false,
-            "lời tựa" | "preface" | "ngoại truyện" => self.preface,
-            "introduction" | "lời giới thiệu" => self.intro,
-            "author's note" | "author’s notes" | "ghi chú tác giả" => self.notes,
-            _ => true,
+    pub fn select_chapters(&mut self, path: &Path, selections: &ChapterSelections) -> Result<()> {
+        if let Some((expected, ids)) = selections.get(path) {
+            let current = if path.is_dir() {
+                open_project(path)?.revision_digest()?
+            } else {
+                crate::analysis::fingerprint(path)?
+            };
+            ensure!(&current == expected, "Book changed. Select chapters again.");
+            ensure!(!ids.is_empty(), "Select at least one chapter");
+            self.chapters = Some(ids.clone());
         }
+        Ok(())
+    }
+    pub fn filter_book(&self, book: &mut Book) -> Result<()> {
+        if let Some(ids) = &self.chapters {
+            let selected = ids
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>();
+            book.chapters.retain(|c| selected.contains(&c.id));
+            ensure!(
+                book.chapters.iter().map(|c| c.id).eq(ids.iter().copied()),
+                "Chapter selection changed"
+            );
+        } else {
+            book.chapters
+                .retain(|c| include_title(&c.title, self.preface, self.intro, self.notes));
+        }
+        ensure!(!book.chapters.is_empty(), "No selected chapters");
+        Ok(())
+    }
+}
+
+pub type ChapterSelections = BTreeMap<PathBuf, (String, Vec<i64>)>;
+
+pub fn include_title(title: &str, preface: bool, intro: bool, notes: bool) -> bool {
+    match title.trim().to_lowercase().as_str() {
+        "copyright"
+        | "bản quyền"
+        | "trang bản quyền"
+        | "mục lục"
+        | "table of contents"
+        | "cover"
+        | "bìa sách" => false,
+        "lời tựa" | "preface" | "ngoại truyện" => preface,
+        "introduction" | "lời giới thiệu" => intro,
+        "author's note" | "author’s notes" | "ghi chú tác giả" => notes,
+        _ => true,
     }
 }
 
@@ -211,6 +258,10 @@ impl Plan {
         force: Option<usize>,
         reserved: &[PathBuf],
     ) -> Result<Self> {
+        let mut recipe = recipe;
+        if recipe.engine == jobs::LEGACY_OMNI {
+            recipe.engine = jobs::OMNI_LOCAL.into();
+        }
         let folder = output_folder(&recipe.folder, &book.title)?;
         let destination = if recipe.split {
             next_path(&folder, "MP3", "", reserved)?
@@ -229,6 +280,7 @@ impl Plan {
             edition: edition.into(),
             destination,
             force,
+            preserved_voices: Default::default(),
         })
     }
     pub fn job(&self, title: &str) -> Result<NewJob> {
@@ -236,6 +288,11 @@ impl Plan {
         entry.project_id = self.project.display().to_string();
         entry.edition_id = self.edition.clone();
         entry.subtitle = self.recipe.engine.clone();
+        entry.total_units = self
+            .recipe
+            .chapters
+            .as_ref()
+            .map_or(0, |ids| ids.len() as u32);
         entry.dedupe_key = Some(format!(
             "{:x}",
             Sha256::digest(serde_json::to_vec(&(
@@ -243,6 +300,7 @@ impl Plan {
                 &self.revision,
                 &self.recipe,
                 &self.edition,
+                &self.preserved_voices,
                 self.force
             ))?)
         ));
@@ -255,8 +313,7 @@ impl Plan {
             "Project changed. Create a new task."
         );
         let opt = &self.recipe;
-        book.chapters.retain(|c| opt.include(&c.title));
-        ensure!(!book.chapters.is_empty(), "No selected chapters");
+        opt.filter_book(&mut book)?;
         let edition = book
             .languages
             .iter()
@@ -273,7 +330,7 @@ impl Plan {
             reuse: false,
             preview: false,
             preview_row: None,
-            engine: opt.engine.clone(),
+            engine: jobs::canonical_engine(&opt.engine).to_owned(),
             cuda: opt.cuda,
             voice: opt.voice.clone(),
             roles: opt.roles.clone(),
@@ -285,6 +342,16 @@ impl Plan {
     pub fn run(&self, ctx: &ContextJob) -> Result<PathBuf> {
         let r = &self.recipe;
         let mut task = self.task()?;
+        ctx.activity(jobs::AudioPhase::Rendering {
+            api: r.engine.starts_with("tts:"),
+            cuda: r.cuda,
+        });
+        if !self.preserved_voices.is_empty() {
+            let _ = ctx
+                .control
+                .preserved_voices
+                .set(self.preserved_voices.clone());
+        }
         let folder = output_folder(&r.folder, &task.book.title)?;
         ensure!(
             self.destination.parent() == Some(folder.as_path())
@@ -318,6 +385,7 @@ impl Plan {
 }
 
 pub struct Batch {
+    pub selections: ChapterSelections,
     pub sources: Vec<PathBuf>,
     pub project: Option<(PathBuf, String)>,
     pub recipe: Recipe,
@@ -338,16 +406,51 @@ impl Batch {
             .collect::<Vec<_>>();
         let mut failures = Vec::new();
         let mut count = 0;
-        let mut add = |project: &Path, edition: &str, recipe: Recipe| -> Result<()> {
+        let mut add = |project: &Path, edition: &str, mut recipe: Recipe| -> Result<()> {
+            if recipe.engine.starts_with("tts:") {
+                let db = reader_tts_api::store::Store::open(&ctx.workspace)?;
+                let s = db.resolve(&recipe.engine)?;
+                let voices = db.compatible(&s, &recipe.language, false)?;
+                if recipe.voice.is_empty() {
+                    recipe.voice = voices.first().map(|v| v.id.clone()).unwrap_or_default();
+                } else {
+                    ensure!(
+                        voices.iter().any(|v| v.id == recipe.voice),
+                        "Voice unavailable for this language"
+                    );
+                }
+                if !recipe.voice.is_empty() {
+                    db.remember(&recipe.engine, &recipe.language, &recipe.voice)?;
+                }
+            }
             let book = open_project(project)?;
+            crate::series::register_audio(&ctx.workspace, &recipe, project)?;
             let plan = Plan::build(recipe, &book, edition, None, &reserved)?;
-            queue.enqueue(plan.job(&book.title)?)?;
+            let mut job = plan.job(&book.title)?;
+            if job.total_units == 0 {
+                job.total_units = book
+                    .chapters
+                    .iter()
+                    .filter(|c| {
+                        include_title(
+                            &c.title,
+                            plan.recipe.preface,
+                            plan.recipe.intro,
+                            plan.recipe.notes,
+                        )
+                    })
+                    .count() as u32;
+            }
+            queue.enqueue(job)?;
             reserved.push(plan.destination);
             count += 1;
             Ok(())
         };
         if let Some((project, edition)) = &self.project {
-            add(project, edition, self.recipe)?;
+            let mut recipe = self.recipe;
+            recipe.select_chapters(project, &self.selections)?;
+            crate::series::bind(&ctx.workspace, &mut recipe, "", Some(project))?;
+            add(project, edition, recipe)?;
         } else {
             for path in &self.sources {
                 ctx.control.checkpoint()?;
@@ -358,7 +461,16 @@ impl Batch {
                 if let Err(e) = self
                     .recipe
                     .for_source(path, self.sources.len() > 1)
-                    .and_then(|recipe| {
+                    .and_then(|mut recipe| {
+                        recipe.select_chapters(path, &self.selections)?;
+                        if ctx.workspace.join("series.sqlite3").is_file() {
+                            crate::series::bind(
+                                &ctx.workspace,
+                                &mut recipe,
+                                &crate::analysis::fingerprint(path)?,
+                                None,
+                            )?;
+                        }
                         let lang = &recipe.language;
                         let p = local::import(&ctx.workspace, path, lang, lang, &control)?;
                         add(&p, "original", recipe)

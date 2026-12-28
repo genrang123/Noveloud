@@ -227,6 +227,25 @@ impl AnalysisContext<'_> {
                 .as_object_mut()
                 .ok_or_else(|| ScriptError::new("schema", "Expected segment").at(&path))?;
             self.fill_pov(row, wire, &path)?;
+            if wire {
+                // Extras are valid voice roles, but they cannot identify an individual
+                // listener. Keep the speaker and never guess a person's identity.
+                match row.get("addressee_kind").and_then(Value::as_str) {
+                    Some("character")
+                        if matches!(
+                            row.get("addressee_id").and_then(Value::as_str),
+                            Some("m" | "f" | identities::EXTRA_MALE | identities::EXTRA_FEMALE)
+                        ) =>
+                    {
+                        row.insert("addressee_kind".into(), json!("unknown"));
+                        row.insert("addressee_id".into(), Value::Null);
+                    }
+                    Some("group" | "self" | "unknown") => {
+                        row.entry("addressee_id").or_insert(Value::Null);
+                    }
+                    _ => {}
+                }
+            }
             let listener_fields = (
                 row.contains_key("addressee_kind"),
                 row.contains_key("addressee_id"),
@@ -355,6 +374,12 @@ impl AnalysisContext<'_> {
     }
 
     fn validate_result(&self, result: &mut Analysis, wire: bool) -> Result<(), ScriptError> {
+        if wire {
+            for entity in &mut result.temp_entities {
+                restore_quote(self.source, &mut entity.sample_context);
+                restore_quote(&entity.sample_context, &mut entity.description);
+            }
+        }
         let mut temps = BTreeMap::new();
         for (index, entity) in result.temp_entities.iter().enumerate() {
             let path = format!("/temp_entities/{index}");
@@ -506,8 +531,34 @@ impl AnalysisContext<'_> {
                 "Analysis is missing source sentences",
             ));
         }
+        let check_quote = |sentence: &mut i64, quote: &mut String| {
+            let exact = anchor(self.chunk, sentence, quote);
+            if wire
+                && exact.is_err()
+                && let Some(pattern) = whitespace_pattern(quote)
+            {
+                let cited = self
+                    .chunk
+                    .sentences
+                    .iter()
+                    .find(|row| i64::try_from(row.id).ok() == Some(*sentence));
+                let matched = if let Some(row) = cited.filter(|row| pattern.is_match(&row.text)) {
+                    unique_quote(&pattern, std::iter::once(row.text.as_str()))
+                } else {
+                    unique_quote(
+                        &pattern,
+                        self.chunk.sentences.iter().map(|row| row.text.as_str()),
+                    )
+                };
+                if let Some(original) = matched {
+                    *quote = original.to_owned();
+                    return anchor(self.chunk, sentence, quote);
+                }
+            }
+            exact
+        };
         for (i, fact) in result.facts.iter_mut().enumerate() {
-            anchor(self.chunk, &mut fact.sentence, &fact.quote)
+            check_quote(&mut fact.sentence, &mut fact.quote)
                 .map_err(|error| error.at(format!("/facts/{i}/quote")))?;
             if trim(&fact.claim).is_empty() {
                 return Err(ScriptError::new("evidence", "Fact claim cannot be blank")
@@ -520,7 +571,7 @@ impl AnalysisContext<'_> {
         );
         for (i, alias) in result.aliases.iter_mut().enumerate() {
             let path = format!("/aliases/{i}");
-            anchor(self.chunk, &mut alias.sentence, &alias.quote)
+            check_quote(&mut alias.sentence, &mut alias.quote)
                 .map_err(|error| error.at(format!("{path}/quote")))?;
             if trim(&alias.alias).is_empty() || !alias.quote.contains(&alias.alias) {
                 return Err(ScriptError::new(
@@ -539,7 +590,7 @@ impl AnalysisContext<'_> {
                 .map_err(|error| error.at(path))?;
         }
         for (i, pause) in result.pauses.iter_mut().enumerate() {
-            anchor(self.chunk, &mut pause.sentence, &pause.after_quote)
+            check_quote(&mut pause.sentence, &mut pause.after_quote)
                 .map_err(|error| error.at(format!("/pauses/{i}/after_quote")))?;
         }
         Ok(())
@@ -572,6 +623,47 @@ fn check_temp(
         ));
     }
     Ok(())
+}
+
+/// Only whitespace can vary. Escape every other character, including punctuation.
+fn whitespace_pattern(quote: &str) -> Option<regex::Regex> {
+    let parts = quote
+        .split_whitespace()
+        .map(regex::escape)
+        .collect::<Vec<_>>();
+    if parts.is_empty() {
+        return None;
+    }
+    regex::Regex::new(&parts.join(r"\s+")).ok()
+}
+
+/// Keep the actual source slice, including its original spacing and Unicode offsets.
+fn unique_quote<'a>(
+    pattern: &regex::Regex,
+    texts: impl Iterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let mut found = None;
+    for text in texts {
+        if let Some(hit) = pattern.find(text) {
+            // Check overlaps as well, e.g. "ha ha" in "ha ha ha".
+            let next = hit.start() + hit.as_str().chars().next()?.len_utf8();
+            if found.is_some() || pattern.is_match(&text[next..]) {
+                return None;
+            }
+            found = Some(hit.as_str());
+        }
+    }
+    found
+}
+
+/// Preserve exact replies. Leave unmatched and ambiguous values for the strict validator.
+pub(crate) fn restore_quote(source: &str, quote: &mut String) {
+    if !source.contains(quote.as_str())
+        && let Some(pattern) = whitespace_pattern(quote)
+        && let Some(original) = unique_quote(&pattern, std::iter::once(source))
+    {
+        *quote = original.to_owned();
+    }
 }
 
 /// Find an unambiguous source quote and correct an incorrect sentence number when possible.

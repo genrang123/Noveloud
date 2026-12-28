@@ -1,6 +1,6 @@
 # Noveloud 43 · Giọng đọc qua API
 
-**Đã chốt phạm vi Q1–Q80, gồm xác nhận cuối ở Q73. Thiết kế đang chờ duyệt.** Bản ứng dụng hiện hành vẫn là Native 42. Chưa triển khai mã, gọi API trả phí hoặc đóng gói bản 43.
+**Đã có bản thử nội bộ 0.1.0-alpha.43 trên Windows x64.** Phạm vi Q1–Q80 đã chốt. Giao diện lấy mốc Figma 01 và hai chỉnh sửa tiếp theo tại V12, V13. Theo dõi [kết quả kiểm thử và giới hạn hiện tại](../../native/ACCEPTANCE.md). Các kiểm thử giao thức dùng máy chủ giả. Chưa dùng tài khoản trả phí.
 
 [Mở prototype từ mục lục](https://www.figma.com/proto/HLSnyIC42JdOPfxnnIawtk/Noveloud?node-id=128-4295&starting-point-node-id=128%3A4295&scaling=contain) · [Mở trang Figma 43](https://www.figma.com/design/HLSnyIC42JdOPfxnnIawtk/Noveloud?node-id=128-4293) · [Xem luồng duyệt](04-giao-dien.md)
 

@@ -45,7 +45,7 @@ static XML_ENCODING_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)<\?xml[^>]*encoding\s*=\s*["']([^"']+)["']"#).expect("valid xml enc regex")
 });
 
-fn is_non_reading_type(tok: &str) -> bool {
+pub(super) fn is_non_reading_type(tok: &str) -> bool {
     matches!(
         tok,
         "cover"
@@ -65,7 +65,7 @@ fn is_non_reading_type(tok: &str) -> bool {
     )
 }
 
-fn is_ignored_language(lang: &str) -> bool {
+pub(super) fn is_ignored_language(lang: &str) -> bool {
     matches!(
         lang,
         "und" | "zxx" | "mul" | "mis" | "na" | "nil" | "xx" | "xxx" | "zz"
@@ -73,22 +73,22 @@ fn is_ignored_language(lang: &str) -> bool {
 }
 
 #[derive(Debug, Clone)]
-struct ManifestItem {
-    href: String,
-    media_type: String,
-    properties: Vec<String>,
+pub(super) struct ManifestItem {
+    pub(super) href: String,
+    pub(super) media_type: String,
+    pub(super) properties: Vec<String>,
 }
 
 impl ManifestItem {
-    fn has_property(&self, prop: &str) -> bool {
+    pub(super) fn has_property(&self, prop: &str) -> bool {
         self.properties.iter().any(|p| p == prop)
     }
 
-    fn has_non_reading_property(&self) -> bool {
+    pub(super) fn has_non_reading_property(&self) -> bool {
         self.properties.iter().any(|p| is_non_reading_type(p))
     }
 
-    fn is_html(&self) -> bool {
+    pub(super) fn is_html(&self) -> bool {
         if matches!(
             self.media_type.as_str(),
             "application/xhtml+xml" | "text/html"
@@ -102,7 +102,7 @@ impl ManifestItem {
     }
 }
 
-fn is_html_extension(href: &str) -> bool {
+pub(super) fn is_html_extension(href: &str) -> bool {
     let lower = href.to_ascii_lowercase();
     lower.ends_with(".xhtml") || lower.ends_with(".html") || lower.ends_with(".htm")
 }
@@ -122,6 +122,11 @@ struct ParsedOpf {
 }
 
 pub fn parse_epub(path: &Path) -> Result<ParsedBook> {
+    Ok(parse_epub_with_spine(path)?.0)
+}
+
+/// Each parsed chapter's original spine position, including gaps for skipped documents.
+pub fn parse_epub_with_spine(path: &Path) -> Result<(ParsedBook, Vec<usize>)> {
     ensure!(path.is_file(), "Story file not found: {}", path.display());
     ensure!(
         path.extension()
@@ -185,7 +190,8 @@ pub fn parse_epub(path: &Path) -> Result<ParsedBook> {
     non_reading_paths.extend(nav_non_reading);
 
     let mut chapters: Vec<DraftChapter> = Vec::new();
-    for (idref, nonlinear) in &parsed.spine_items {
+    let mut spine_positions = Vec::new();
+    for (spine_index, (idref, nonlinear)) in parsed.spine_items.iter().enumerate() {
         let item = parsed
             .manifest
             .get(idref)
@@ -218,6 +224,7 @@ pub fn parse_epub(path: &Path) -> Result<ParsedBook> {
             .or(extracted.head_title)
             .unwrap_or_else(|| format!("Section {}", chapters.len() + 1));
 
+        spine_positions.push(spine_index);
         chapters.push(DraftChapter {
             title,
             text: extracted.text,
@@ -234,13 +241,16 @@ pub fn parse_epub(path: &Path) -> Result<ParsedBook> {
 
     let cover = discover_epub_cover(&mut reader, &obfuscated_paths, opf_dir, &parsed);
 
-    Ok(ParsedBook {
-        author: parsed.author,
-        chapters,
-        title: parsed.book_title,
-        source_language: parsed.source_language,
-        cover,
-    })
+    Ok((
+        ParsedBook {
+            author: parsed.author,
+            chapters,
+            title: parsed.book_title,
+            source_language: parsed.source_language,
+            cover,
+        },
+        spine_positions,
+    ))
 }
 
 pub fn read_epub_metadata(path: &Path, include_cover: bool) -> Result<EpubMetadata> {
@@ -447,7 +457,7 @@ fn parse_container_xml(data: &[u8]) -> Result<String> {
     fallback.context("Invalid EPUB container.xml: missing OPF rootfile")
 }
 
-fn resolve_archive_path(
+pub(super) fn resolve_archive_path(
     base_dir: &str,
     raw_href: &str,
     allow_external: bool,
@@ -493,7 +503,7 @@ fn safe_resolve_optional_path(base_dir: &str, raw_href: &str) -> Option<String> 
         .flatten()
 }
 
-fn has_uri_scheme_or_netloc(s: &str) -> bool {
+pub(super) fn has_uri_scheme_or_netloc(s: &str) -> bool {
     if s.starts_with("//") {
         return true;
     }
@@ -517,7 +527,7 @@ fn has_uri_scheme_or_netloc(s: &str) -> bool {
     false
 }
 
-fn posix_dirname(path: &str) -> &str {
+pub(super) fn posix_dirname(path: &str) -> &str {
     match path.rfind('/') {
         Some(idx) => &path[..idx],
         None => "",
@@ -532,7 +542,7 @@ fn posix_ext_lower(path: &str) -> String {
     }
 }
 
-fn clean_epub_metadata_text(raw: &str) -> String {
+pub(super) fn clean_epub_metadata_text(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|ch| {
@@ -543,7 +553,7 @@ fn clean_epub_metadata_text(raw: &str) -> String {
     collapse_whitespace(&cleaned).trim().to_owned()
 }
 
-fn parse_optional_display_seq(raw: &str) -> Option<u64> {
+pub(super) fn parse_optional_display_seq(raw: &str) -> Option<u64> {
     if raw.is_empty() || !raw.is_ascii() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -572,33 +582,32 @@ fn title_type_priority(title_type: &str) -> u8 {
     }
 }
 
-fn select_book_title(
+pub(super) fn title_order(
+    id: &str,
+    index: usize,
+    title_types: &HashMap<String, String>,
+    display_seqs: &HashMap<String, u64>,
+) -> (u8, u64, usize) {
+    if id.is_empty() {
+        return (title_type_priority(""), DEFAULT_DISPLAY_SEQ, index);
+    }
+    let kind = title_types.get(id).map(String::as_str).unwrap_or("");
+    let seq = display_seqs.get(id).copied().unwrap_or(DEFAULT_DISPLAY_SEQ);
+    (title_type_priority(kind), seq, index)
+}
+
+pub(super) fn select_book_title(
     raw_titles: &[(String, String, usize)],
     title_types: &HashMap<String, String>,
     display_seqs: &HashMap<String, u64>,
 ) -> Option<String> {
     raw_titles
         .iter()
-        .min_by_key(|(title_id, _, doc_idx)| {
-            let ttype = if title_id.is_empty() {
-                ""
-            } else {
-                title_types.get(title_id).map(String::as_str).unwrap_or("")
-            };
-            let seq = if title_id.is_empty() {
-                DEFAULT_DISPLAY_SEQ
-            } else {
-                display_seqs
-                    .get(title_id)
-                    .copied()
-                    .unwrap_or(DEFAULT_DISPLAY_SEQ)
-            };
-            (title_type_priority(ttype), seq, *doc_idx)
-        })
+        .min_by_key(|(id, _, index)| title_order(id, *index, title_types, display_seqs))
         .map(|(_, text, _)| text.clone())
 }
 
-fn node_iter_text(node: Node<'_, '_>) -> String {
+pub(super) fn node_iter_text(node: Node<'_, '_>) -> String {
     let mut out = String::new();
     for desc in node.descendants() {
         if desc.is_text()

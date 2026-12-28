@@ -12,7 +12,77 @@ use crate::{
 use reader_ai::direct::RetryPart;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
+
+#[derive(Serialize, Deserialize)]
+struct AudioFollowup {
+    recipe: production::Recipe,
+    profiles: Option<(String, String)>,
+    policy: i32,
+}
+impl AudioFollowup {
+    fn job(
+        mut self,
+        ctx: &ContextJob,
+        edition: &Edition,
+        selected: Option<&[usize]>,
+    ) -> Result<queue::NewJob> {
+        ensure!(
+            edition.can_narrate_without_rebuild_review() && self.recipe.language == edition.target,
+            "Review translation before creating audio"
+        );
+        let folder = ctx.workspace.join("editions").join(&edition.hash);
+        let path = edition.export_to(&folder, edition.rebuild)?;
+        if let Some(selected) = selected {
+            // Translation keeps non-reading documents. The audio importer skips
+            // them, so map through the exported spine before assigning audio IDs.
+            let doc = reader_importer::translated_epub::Document::open(&path)?;
+            let positions = selected
+                .iter()
+                .map(|&index| {
+                    doc.chapter(index)
+                        .map(|c| c.spine_index)
+                        .context("Chapter selection changed")
+                })
+                .collect::<Result<std::collections::BTreeSet<_>>>()?;
+            let (book, spine) = reader_importer::parse_epub_with_spine(&path)?;
+            let ids: Vec<_> = book
+                .chapters
+                .iter()
+                .zip(spine)
+                .enumerate()
+                .filter(|(_, (c, pos))| c.included && positions.contains(pos))
+                .map(|(i, _)| i as i64 + 1)
+                .collect();
+            ensure!(!ids.is_empty(), "No selected chapters");
+            self.recipe.chapters = Some(ids);
+        }
+        if let Some(profiles) = self.profiles {
+            return ensemble::translated_job(
+                ctx,
+                path,
+                self.recipe,
+                profiles,
+                self.policy,
+                &edition.title,
+            );
+        }
+        let control = reader_importer::ImportControl {
+            ocr_pdf: false,
+            checkpoint: &|_, _| ctx.control.checkpoint(),
+        };
+        let project = local::import(
+            &ctx.workspace,
+            &path,
+            &edition.target,
+            &edition.target,
+            &control,
+        )?;
+        let book = production::open_project(&project)?;
+        crate::series::register_audio(&ctx.workspace, &self.recipe, &project)?;
+        production::Plan::build(self.recipe, &book, "original", None, &[])?.job(&edition.title)
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Draft {
@@ -23,9 +93,65 @@ pub(super) struct Draft {
     pub input: Option<Arc<analysis::Prepared>>,
     pub job_id: Option<i64>,
     pub auto_multi: Option<bool>,
+    pub audio_choice: Option<(String, String, i32)>,
+    pub chapter_selection: Vec<usize>,
+    pub chapter_indices: Vec<usize>,
     pub root: Option<PathBuf>,
 }
 
+pub(super) fn default_translation_chapter(title: &str, included: bool) -> bool {
+    if !included {
+        return false;
+    }
+    let title = title.trim().to_lowercase();
+    ![
+        "author note",
+        "author's note",
+        "author’s note",
+        "lời tác giả",
+        "lời bạt",
+        "afterword",
+        "postscript",
+        "epilogue",
+        "ngoại truyện",
+        "mục lục",
+        "table of contents",
+        "copyright",
+        "bản quyền",
+        "preface",
+        "lời tựa",
+        "foreword",
+        "lời nói đầu",
+    ]
+    .iter()
+    .any(|marker| title.contains(marker))
+}
+
+fn translated_options(ui: &Studio, root: &Path, reset: bool) -> Result<()> {
+    let target = ui.get_target_index();
+    let lang = preferences::language_code(target);
+    let db = reader_tts_api::store::Store::open(root)?;
+    let last = db.last(lang)?.unwrap_or_default();
+    if reset {
+        ui.set_translated_engine(quick::index(ui, target, &last.0));
+    }
+    ui.set_translated_voice(0);
+    ui.set_translated_labels(Default::default());
+    ui.set_translated_ids(Default::default());
+    if let Ok(k) = quick::engine_at(ui, target, ui.get_translated_engine())
+        && k.starts_with("tts:")
+    {
+        let list = db.compatible(&db.resolve(&k)?, lang, false)?;
+        ui.set_translated_voice(
+            list.iter()
+                .position(|v| v.id == last.1 && last.0 == k)
+                .unwrap_or(0) as i32,
+        );
+        ui.set_translated_labels(model(list.iter().map(|v| v.name.as_str().into()).collect()));
+        ui.set_translated_ids(model(list.into_iter().map(|v| v.id.into()).collect()));
+    }
+    Ok(())
+}
 impl Draft {
     fn display(&self, ui: &Studio) {
         let Some(e) = &self.edition else {
@@ -89,6 +215,34 @@ impl Draft {
         self.retry = None;
         self.job_id = None;
         self.auto_multi = None;
+        self.chapter_selection.clear();
+        self.chapter_indices.clear();
+        if let Ok(source) = input.direct_source()
+            && let Ok(doc) = validate_source_epub(source)
+        {
+            let readable: Vec<_> = doc
+                .chapters()
+                .iter()
+                .filter(|c| !c.units.is_empty())
+                .collect();
+            let names: Vec<_> = readable.iter().map(|c| c.title.clone().into()).collect();
+            self.chapter_indices = readable.iter().map(|c| c.index).collect();
+            self.chapter_selection = readable
+                .iter()
+                .filter(|c| default_translation_chapter(&c.title, c.included))
+                .map(|c| c.index)
+                .collect();
+            if self.chapter_selection.is_empty() {
+                self.chapter_selection = self.chapter_indices.clone();
+            }
+            ui.set_translation_chapter_names(model(names));
+            ui.set_translation_chapter_selected(model(
+                self.chapter_indices
+                    .iter()
+                    .map(|index| self.chapter_selection.contains(index))
+                    .collect(),
+            ));
+        }
         ui.set_translation_retry(false);
         ui.set_translation_title(title.into());
         if let Some(i) = source {
@@ -127,6 +281,10 @@ impl Draft {
                 ui.set_glossary(format_glossary_entries(&recovered.glossary).into());
             }
         }
+        if let Some(root) = &self.root {
+            let _ = translated_options(ui, root, true);
+        }
+        ui.set_translated_format(ui.get_quick_format().clamp(0, 2));
         input.show(ui);
         self.input = Some(input);
         self.display(ui);
@@ -200,23 +358,47 @@ impl Reader {
         self.studio.translation.job_id = Some(id);
         self.studio.translation.retry = None;
         self.studio.translation.auto_multi = plan.as_ref().ok().map(|p| p.multi_voice);
+        self.studio.translation.audio_choice =
+            plan.as_ref().ok().and_then(|p| p.audio_choice.clone());
         ui.set_translation_retry(false);
-        if ui.get_translation_title().is_empty() {
-            ui.set_translation_title(job.title.as_str().into());
-        }
+        ui.set_translation_title(job.title.as_str().into());
 
         self.run_job(ui, true, move |ctx| {
             let run = || -> Result<Outcome> {
                 let plan = plan?;
-                let auto = plan.auto_audio;
                 let edition = plan.run_queued(ctx, &q, id, generation)?;
+                let child = if plan.auto_audio
+                    && !edition.rebuild
+                    && let Some(raw) = plan.audio_settings
+                {
+                    let mut follow: AudioFollowup = serde_json::from_value(raw)?;
+                    crate::series::bind(
+                        &ctx.workspace,
+                        &mut follow.recipe,
+                        &plan.source_hash,
+                        Some(&plan.project),
+                    )?;
+                    ensure!(follow.recipe.series == plan.series, "Series changed");
+                    ensure!(
+                        plan.audio_choice
+                            .as_ref()
+                            .is_some_and(|(engine, voice, _)| engine == &follow.recipe.engine
+                                && (plan.series.is_some() || voice == &follow.recipe.voice))
+                            && plan.multi_voice == follow.profiles.is_some(),
+                        "Audio settings changed"
+                    );
+                    Some(follow.job(ctx, &edition, plan.selected_chapters.as_deref())?)
+                } else {
+                    None
+                };
+                let auto = plan.auto_audio && child.is_none();
                 let result_json = edition
                     .output
                     .as_ref()
                     .map(serde_json::to_string)
                     .transpose()?;
                 ensure!(
-                    q.done(id, generation, result_json.as_deref())?,
+                    q.done_with_child(id, generation, result_json.as_deref(), child.as_ref())?,
                     "Task changed during translation"
                 );
                 Ok(Outcome::Translated(Box::new(edition), auto))
@@ -275,6 +457,42 @@ impl Reader {
                     );
                 }
             }
+            "translated-source" | "translated-target" => {
+                translated_options(ui, &root, action == "translated-target")?
+            }
+            "translation-chapters-all" => {
+                let names = ui.get_translation_chapter_names();
+                self.studio.translation.chapter_selection =
+                    self.studio.translation.chapter_indices.clone();
+                ui.set_translation_chapter_selected(model(
+                    (0..names.row_count()).map(|_| true).collect(),
+                ));
+            }
+            "translation-chapters-none" => {
+                self.studio.translation.chapter_selection.clear();
+                ui.set_translation_chapter_selected(model(
+                    (0..ui.get_translation_chapter_names().row_count())
+                        .map(|_| false)
+                        .collect(),
+                ));
+            }
+            action if action.starts_with("translation-chapter-toggle:") => {
+                let index: usize = action["translation-chapter-toggle:".len()..].parse()?;
+                let mut selected = ui
+                    .get_translation_chapter_selected()
+                    .iter()
+                    .collect::<Vec<_>>();
+                ensure!(index < selected.len(), "Unknown translation chapter");
+                selected[index] = !selected[index];
+                self.studio.translation.chapter_selection = selected
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, checked)| {
+                        checked.then_some(*self.studio.translation.chapter_indices.get(i)?)
+                    })
+                    .collect();
+                ui.set_translation_chapter_selected(model(selected));
+            }
             "direct-start" | "direct-retry" => {
                 let Some(opts) = self.studio.connections.options(ui, 1) else {
                     ui.set_need_api(true);
@@ -294,6 +512,82 @@ impl Reader {
                     ui.set_need_api(true);
                     return Ok(true);
                 }
+                let choice = if auto {
+                    let engine =
+                        quick::engine_at(ui, ui.get_target_index(), ui.get_translated_engine())?;
+                    let voice = if multi {
+                        String::new()
+                    } else {
+                        ui.get_translated_ids()
+                            .row_data(ui.get_translated_voice() as usize)
+                            .unwrap_or_default()
+                            .to_string()
+                    };
+                    ensure!(
+                        multi || !engine.starts_with("tts:") || !voice.is_empty(),
+                        "No compatible saved voices"
+                    );
+                    Some((engine, voice, ui.get_translated_format()))
+                } else {
+                    None
+                };
+                let audio_settings = if let Some((engine, voice, format)) = &choice {
+                    let folder = PathBuf::from(ui.get_prefs_output_dir().as_str());
+                    self.output_root(ui, &folder)?;
+                    let a = &self.studio.defaults.audio;
+                    let profiles = if multi {
+                        Some((
+                            ensemble::provider(
+                                &self
+                                    .studio
+                                    .connections
+                                    .options(ui, 2)
+                                    .context("Missing analysis API")?,
+                            ),
+                            ensemble::provider(
+                                &self
+                                    .studio
+                                    .connections
+                                    .options(ui, 3)
+                                    .context("Missing casting API")?,
+                            ),
+                        ))
+                    } else {
+                        None
+                    };
+                    let recipe = production::Recipe {
+                        folder,
+                        language: opts.target.into(),
+                        voice: voice.clone(),
+                        engine: engine.clone(),
+                        format: if *format == 2 { 0 } else { *format },
+                        split: *format == 2,
+                        stereo: a.stereo,
+                        cuda: !engine.starts_with("tts:")
+                            && crate::model_install::choose_cuda(
+                                engine,
+                                ui.get_prefs_device_mode(),
+                            ),
+                        cover: a.use_cover,
+                        markup: false,
+                        speed: a.speed,
+                        bitrate: a.bitrate_kbps,
+                        pause_ms: a.paragraph_pause_ms,
+                        intro: a.include_introduction,
+                        preface: a.include_preface_extras,
+                        notes: a.include_author_notes,
+                        roles: Default::default(),
+                        chapters: None,
+                        series: None,
+                    };
+                    Some(serde_json::to_value(AudioFollowup {
+                        recipe,
+                        profiles,
+                        policy: a.missing_voice_policy.to_index(),
+                    })?)
+                } else {
+                    None
+                };
                 let input = self
                     .studio
                     .translation
@@ -321,6 +615,8 @@ impl Reader {
                     &glossary,
                 )?;
                 let q = self.studio.work.queue()?.clone();
+                let selected_chapters = self.studio.translation.chapter_selection.clone();
+                ensure!(!selected_chapters.is_empty(), "Select at least one chapter");
 
                 if action == "direct-retry" {
                     let existing = self
@@ -388,7 +684,11 @@ impl Reader {
                         retry: Some(PendingRetry::from(retry)),
                     };
                     self.run_job(ui, true, move |ctx| {
-                        let (plan, total) = TranslationPlan::prepare(&spec, ctx)?;
+                        let (mut plan, _) = TranslationPlan::prepare(&spec, ctx)?;
+                        plan.selected_chapters = Some(selected_chapters.clone());
+                        plan.audio_choice = choice;
+                        plan.audio_settings = audio_settings;
+                        let total = selected_chapters.len() as u32;
                         let _ = plan.enqueue(&q, total)?;
                         Ok(Outcome::Enqueued(vec![]))
                     });
@@ -457,8 +757,11 @@ impl Reader {
                     retry: None,
                 };
                 self.run_job(ui, true, move |ctx| {
-                    let (plan, total) = TranslationPlan::prepare(&spec, ctx)?;
-                    let job = plan.enqueue(&q, total)?;
+                    let (mut plan, _) = TranslationPlan::prepare(&spec, ctx)?;
+                    plan.selected_chapters = Some(selected_chapters.clone());
+                    plan.audio_choice = choice;
+                    plan.audio_settings = audio_settings;
+                    let job = plan.enqueue(&q, selected_chapters.len() as u32)?;
                     if job.state == JobState::NeedsAttention
                         && let Some(recovered) = recover_retry_for_job(&ctx.workspace, &q, &job)?
                     {
@@ -513,7 +816,6 @@ impl Reader {
                     let output = PathBuf::from(ui.get_prefs_output_dir().as_str());
                     self.output_root(ui, &output)?;
                     self.run_job(ui, true, move |ctx| {
-                        // Auto-save the latest edition before exporting EPUB.
                         edition.save(&ctx.workspace)?;
                         edition.export(&output, edition.rebuild)?;
                         edition.save(&ctx.workspace)?;
@@ -532,9 +834,9 @@ impl Reader {
                             .take()
                             .unwrap_or_else(|| ui.get_translation_multi())
                     } else {
-                        false
+                        ui.get_translation_multi()
                     };
-                    ui.set_translation_multi(auto && multi);
+                    ui.set_translation_multi(multi);
                     self.studio.translation.auto = auto;
                     // Auto-save latest edition and render a private staging copy without mutating
                     // the public output path; a tampered public file is never used as a TTS source.
@@ -542,6 +844,7 @@ impl Reader {
                         edition.save(&ctx.workspace)?;
                         let folder = ctx.workspace.join("editions").join(edition.hash.as_str());
                         let path = edition.export_to(&folder, edition.rebuild)?;
+                        crate::series::link_export(&ctx.workspace, &edition, &path)?;
                         Ok(Outcome::NarrateEdition(path, edition.target.clone()))
                     });
                 }

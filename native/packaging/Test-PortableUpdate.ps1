@@ -134,7 +134,8 @@ function New-SyntheticPortableBundle {
         [string]$ExeCacheDir,
         [string]$Channel = 'internal-preview',
         [bool]$PublicReleaseAllowed = $false,
-        [string]$Target = 'x86_64-pc-windows-gnu'
+        [string]$Target = 'x86_64-pc-windows-gnu',
+        [bool]$IncludeAudioTools = ($PackageVersion -notin @('0.1.0.0', '0.1.0.1'))
     )
     if (Test-Path -LiteralPath $StageDir) { Remove-Item -LiteralPath $StageDir -Recurse -Force }
     [void](New-Item -ItemType Directory -Path $StageDir)
@@ -151,6 +152,30 @@ function New-SyntheticPortableBundle {
     Write-Utf8 (Join-Path $licDir 'LICENSE') "Fixture MIT license.`n"
     Write-Utf8 (Join-Path $StageDir 'licenses/inventory.json') "{`"schema`":1,`"packages`":[]}`n"
 
+    $audioToolsMeta = $null
+    if ($IncludeAudioTools) {
+        $ffDir = Join-Path $StageDir 'ffmpeg'
+        [void](New-Item -ItemType Directory -Path $ffDir -Force)
+        $ffPath = Join-Path $ffDir 'ffmpeg.exe'
+        $fpPath = Join-Path $ffDir 'ffprobe.exe'
+        Copy-Item -LiteralPath $cachedExe -Destination $ffPath
+        Copy-Item -LiteralPath $cachedExe -Destination $fpPath
+        $ffLicDir = Join-Path $StageDir 'licenses/ffmpeg'
+        [void](New-Item -ItemType Directory -Path $ffLicDir -Force)
+        Write-Utf8 (Join-Path $ffLicDir 'FFMPEG-NOTICE.txt') "Synthetic FFmpeg notice fixture.`n"
+        Write-Utf8 (Join-Path $ffLicDir 'ffmpeg-pin.json') "{`"schema`":1,`"id`":`"fixture-ffmpeg`"}`n"
+        $audioToolsMeta = [ordered]@{
+            id = 'fixture-ffmpeg'
+            version = 'fixture'
+            license = 'LGPL-3.0-or-later'
+            ffmpegPath = 'ffmpeg/ffmpeg.exe'
+            ffmpegSha256 = Get-Sha256 $ffPath
+            ffprobePath = 'ffmpeg/ffprobe.exe'
+            ffprobeSha256 = Get-Sha256 $fpPath
+            pinPath = 'licenses/ffmpeg/ffmpeg-pin.json'
+        }
+    }
+
     $files = @(foreach ($name in Get-RelativeNames $StageDir) {
         $p = Join-Path $StageDir $name
         [ordered]@{ path = $name; size = (Get-Item -LiteralPath $p).Length; sha256 = Get-Sha256 $p }
@@ -164,6 +189,9 @@ function New-SyntheticPortableBundle {
         target = $Target
         testFixtureOnly = $true
         files = $files
+    }
+    if ($null -ne $audioToolsMeta) {
+        $manifest['audioTools'] = $audioToolsMeta
     }
     $manifestPath = Join-Path $StageDir 'package-manifest.json'
     Write-Utf8 $manifestPath (($manifest | ConvertTo-Json -Depth 12) + "`n")
@@ -285,6 +313,10 @@ try {
     $v2Weak = New-SyntheticPortableBundle -StageDir (Join-Path $bundlesDir 'stage-v2-weak') `
         -ZipPath (Join-Path $bundlesDir 'v2-weak.zip') -SigPath (Join-Path $bundlesDir 'v2-weak.zip.sig.json') `
         -AppVersion '0.1.0-alpha.2' -PackageVersion '0.1.0.2' -EmbeddedFileVersion '0.1.0.2' -Signer $signerWeak -ExeCacheDir $exeCacheDir
+    $v2NoAudioTools = New-SyntheticPortableBundle -StageDir (Join-Path $bundlesDir 'stage-v2-no-ffmpeg') `
+        -ZipPath (Join-Path $bundlesDir 'v2-no-ffmpeg.zip') -SigPath (Join-Path $bundlesDir 'v2-no-ffmpeg.zip.sig.json') `
+        -AppVersion '0.1.0-alpha.2' -PackageVersion '0.1.0.2' -EmbeddedFileVersion '0.1.0.2' -Signer $signerA -ExeCacheDir $exeCacheDir `
+        -IncludeAudioTools:$false
 
     # 3. Real unmocked gate test: unsigned binaries (including real release EXE) MUST be rejected by real Get-AuthenticodeSignature.
     Reject {
@@ -301,6 +333,15 @@ try {
         Copy-Item -LiteralPath $realExe -Destination (Join-Path $realStage 'Noveloud.exe')
         Copy-Item -LiteralPath (Join-Path $nativeRoot 'target/release/reader-mcp.exe') -Destination (Join-Path $realStage 'reader-mcp.exe')
         Write-Utf8 (Join-Path $realStage 'INTERNAL-PREVIEW.txt') "Real unsigned EXE test.`n"
+        $realFfDir = Join-Path $realStage 'ffmpeg'
+        [void](New-Item -ItemType Directory -Path $realFfDir)
+        $synthPe = Get-CachedSyntheticX64Executable -CacheDir $exeCacheDir -FileVersion '0.1.0.2'
+        Copy-Item -LiteralPath $synthPe -Destination (Join-Path $realFfDir 'ffmpeg.exe')
+        Copy-Item -LiteralPath $synthPe -Destination (Join-Path $realFfDir 'ffprobe.exe')
+        $realFfLic = Join-Path $realStage 'licenses/ffmpeg'
+        [void](New-Item -ItemType Directory -Path $realFfLic -Force)
+        Write-Utf8 (Join-Path $realFfLic 'FFMPEG-NOTICE.txt') "Fixture notice.`n"
+        Write-Utf8 (Join-Path $realFfLic 'ffmpeg-pin.json') "{`"schema`":1}`n"
         $realFiles = @(foreach ($n in Get-RelativeNames $realStage) {
             $p = Join-Path $realStage $n
             [ordered]@{ path = $n; size = (Get-Item -LiteralPath $p).Length; sha256 = Get-Sha256 $p }
@@ -310,7 +351,14 @@ try {
         $actualApp = $info.ProductVersion
         $realManifest = [ordered]@{
             schema = 1; appVersion = $actualApp; packageVersion = $actual; channel = 'internal-preview'
-            publicReleaseAllowed = $false; target = 'x86_64-pc-windows-gnu'; testFixtureOnly = $true; files = $realFiles
+            publicReleaseAllowed = $false; target = 'x86_64-pc-windows-gnu'; testFixtureOnly = $true
+            audioTools = [ordered]@{
+                id = 'fixture-ffmpeg'; version = 'fixture'; license = 'LGPL-3.0-or-later'
+                ffmpegPath = 'ffmpeg/ffmpeg.exe'; ffmpegSha256 = Get-Sha256 (Join-Path $realFfDir 'ffmpeg.exe')
+                ffprobePath = 'ffmpeg/ffprobe.exe'; ffprobeSha256 = Get-Sha256 (Join-Path $realFfDir 'ffprobe.exe')
+                pinPath = 'licenses/ffmpeg/ffmpeg-pin.json'
+            }
+            files = $realFiles
         }
         Write-Utf8 (Join-Path $realStage 'package-manifest.json') (($realManifest | ConvertTo-Json -Depth 10) + "`n")
         $realZip = Join-Path $bundlesDir 'real-unsigned.zip'
@@ -395,6 +443,42 @@ try {
                     -MaintenanceRoot $maintRoot -ApplicationIdle
             } '*not confirmed idle*' 'Rejects when reader-mcp process is running'
         } finally { Remove-Item Function:\Get-Process }
+
+        # Bundled ffmpeg running inside InstallRoot must block; unrelated external ffmpeg must not.
+        $bundledRunningPath = Join-Path $installRoot 'ffmpeg\ffmpeg.exe'
+        $mockBundledFfmpeg = {
+            param([string]$ErrorAction)
+            @([pscustomobject]@{ ProcessName = 'ffmpeg'; Path = $bundledRunningPath })
+        }.GetNewClosure()
+        Set-Item -Path Function:\Get-Process -Value $mockBundledFfmpeg
+        try {
+            Reject {
+                & $updateScript -InstallRoot $installRoot -CandidateZip $v2.ZipPath -ReleaseSignaturePath $v2.SigPath `
+                    -TrustedCertificatePath $signerA.CertPath -ExpectedZipSha256 $v2.ZipSha256 `
+                    -ExpectedSignerThumbprint $signerA.Thumbprint -CurrentVersion '0.1.0.1' -CandidateVersion '0.1.0.2' `
+                    -MaintenanceRoot $maintRoot -ApplicationIdle
+            } '*not confirmed idle*' 'Rejects when bundled ffmpeg process inside InstallRoot is running'
+        } finally { Remove-Item Function:\Get-Process }
+
+        $mockExternalFfmpeg = {
+            param([string]$ErrorAction)
+            @([pscustomobject]@{ ProcessName = 'ffmpeg'; Path = 'C:\ExternalTools\ffmpeg.exe' })
+        }
+        Set-Item -Path Function:\Get-Process -Value $mockExternalFfmpeg
+        try {
+            $extVerify = & $updateScript -InstallRoot $installRoot -CandidateZip $v2.ZipPath -ReleaseSignaturePath $v2.SigPath `
+                -TrustedCertificatePath $signerA.CertPath -ExpectedZipSha256 $v2.ZipSha256 `
+                -ExpectedSignerThumbprint $signerA.Thumbprint -CurrentVersion '0.1.0.1' -CandidateVersion '0.1.0.2' `
+                -MaintenanceRoot $maintRoot -ApplicationIdle -VerifyOnly
+            Check ($extVerify.verifiedOnly -eq $true) 'Unrelated external ffmpeg process does not block portable update'
+        } finally { Remove-Item Function:\Get-Process }
+
+        Reject {
+            & $updateScript -InstallRoot $installRoot -CandidateZip $v2NoAudioTools.ZipPath -ReleaseSignaturePath $v2NoAudioTools.SigPath `
+                -TrustedCertificatePath $signerA.CertPath -ExpectedZipSha256 $v2NoAudioTools.ZipSha256 `
+                -ExpectedSignerThumbprint $signerA.Thumbprint -CurrentVersion '0.1.0.1' -CandidateVersion '0.1.0.2' `
+                -MaintenanceRoot $maintRoot -ApplicationIdle
+        } '*audioTools*' 'Rejects candidate bundle missing bundled FFmpeg/FFprobe'
 
         Reject {
             & $updateScript -InstallRoot $installRoot -CandidateZip $v1.ZipPath -ReleaseSignaturePath $v1.SigPath `
@@ -589,8 +673,33 @@ try {
                     -MaintenanceRoot $maintRoot -ApplicationIdle
             } '*' 'Fails closed when file inside InstallRoot has open OS handle'
         } finally { $openExe.Dispose() }
-        $stillV1 = Assert-Payload $installRoot -AllowLegacyStudio
+        $stillV1 = Assert-Payload $installRoot -AllowLegacyStudio -AllowLegacyAudioTools
         Check ($stillV1.packageVersion -eq '0.1.0.1') 'InstallRoot remained intact at v1 after failed swap'
+
+        # Reject when bundled ffprobe.exe fails Authenticode even if Studio, MCP and ffmpeg.exe are valid
+        $rejectFfprobeMock = {
+            param([string]$LiteralPath)
+            $full = [IO.Path]::GetFullPath($LiteralPath)
+            if ($full.StartsWith($testRootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                if ([IO.Path]::GetFileName($full) -ieq 'ffprobe.exe') {
+                    return [pscustomobject]@{ Status = 'NotSigned'; SignerCertificate = $null }
+                }
+                $certObj = [pscustomobject]@{ Thumbprint = $trustedThumb }
+                return [pscustomobject]@{ Status = 'Valid'; SignerCertificate = $certObj }
+            }
+            & $realAuthCmd -LiteralPath $LiteralPath
+        }.GetNewClosure()
+        Set-Item -Path Function:\Get-AuthenticodeSignature -Value $rejectFfprobeMock
+        try {
+            Reject {
+                & $updateScript -InstallRoot $installRoot -CandidateZip $v2.ZipPath -ReleaseSignaturePath $v2.SigPath `
+                    -TrustedCertificatePath $signerA.CertPath -ExpectedZipSha256 $v2.ZipSha256 `
+                    -ExpectedSignerThumbprint $signerA.Thumbprint -CurrentVersion '0.1.0.1' -CandidateVersion '0.1.0.2' `
+                    -MaintenanceRoot $maintRoot -ApplicationIdle
+            } '*Authenticode signature invalid or signer mismatch*' 'Rejects when bundled ffprobe.exe is unsigned'
+        } finally {
+            Set-Item -Path Function:\Get-AuthenticodeSignature -Value $mockAuth
+        }
 
         # Reject when reader-mcp.exe fails Authenticode even if Noveloud.exe is valid
         $rejectMcpMock = {
@@ -623,7 +732,7 @@ try {
             -ExpectedSignerThumbprint $signerA.Thumbprint -CurrentVersion '0.1.0.1' -CandidateVersion '0.1.0.2' `
             -MaintenanceRoot $maintRoot -ApplicationIdle -VerifyOnly
         Check ($verifyRes.verifiedOnly -eq $true -and $verifyRes.updated -eq $false) 'VerifyOnly returns verifiedOnly=true without swapping'
-        Check ((Assert-Payload $installRoot -AllowLegacyStudio).packageVersion -eq '0.1.0.1') 'VerifyOnly leaves InstallRoot at v1'
+        Check ((Assert-Payload $installRoot -AllowLegacyStudio -AllowLegacyAudioTools).packageVersion -eq '0.1.0.1') 'VerifyOnly leaves InstallRoot at v1'
         Check (-not (Test-Path -LiteralPath $lockFile)) 'Lock file released and cleaned after VerifyOnly'
 
         # 4c. Happy-path atomic update v1 -> v2
@@ -637,9 +746,11 @@ try {
         Check ($installedV2.packageVersion -eq '0.1.0.2') 'Installed payload manifest is v2'
         Check ((Get-Item -LiteralPath (Join-Path $installRoot 'Noveloud.exe')).VersionInfo.FileVersionRaw -eq [version]'0.1.0.2') 'Installed EXE FileVersionRaw is 0.1.0.2'
         Check (Test-Path -LiteralPath $resV2.backupPath -PathType Container) 'Preserved backup directory exists'
-        $backupV1 = Assert-Payload $resV2.backupPath -AllowLegacyStudio
+        $backupV1 = Assert-Payload $resV2.backupPath -AllowLegacyStudio -AllowLegacyAudioTools
         Check (Test-Path -LiteralPath (Join-Path $resV2.backupPath 'story-audiobook-native.exe')) 'Pre-Noveloud Studio is retained in the backup'
         Check ($backupV1.packageVersion -eq '0.1.0.1') 'Preserved backup contains intact v1 payload'
+        Check (Test-Path -LiteralPath (Join-Path $installRoot 'ffmpeg/ffmpeg.exe') -PathType Leaf) 'Upgraded v2 payload includes bundled ffmpeg.exe'
+        Check (Test-Path -LiteralPath (Join-Path $installRoot 'ffmpeg/ffprobe.exe') -PathType Leaf) 'Upgraded v2 payload includes bundled ffprobe.exe'
         Check (-not (Test-Path -LiteralPath $lockFile)) 'Maintenance lock released after update'
         Check ((Get-Content -LiteralPath $userSentinelPath -Raw) -ceq "user-data-must-never-be-touched`n") 'Sibling user library untouched after update'
 

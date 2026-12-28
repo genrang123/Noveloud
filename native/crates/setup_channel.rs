@@ -15,13 +15,32 @@ pub enum Step {
     Inspect,
     Python,
     Packages,
+    CudaPackages,
+    CudaTest,
     Repair,
     Download(u64, u64),
+    CudaDownload(u64, u64),
+    BootstrapDownload(u64, u64),
     Extract,
     Verify,
     Worker,
     Ready,
     Failed,
+}
+
+impl Step {
+    pub fn transfer(self) -> Option<(u64, u64)> {
+        match self {
+            Self::Download(done, total)
+            | Self::CudaDownload(done, total)
+            | Self::BootstrapDownload(done, total)
+                if total > 0 =>
+            {
+                Some((done.min(total), total))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Display for Step {
@@ -30,8 +49,12 @@ impl std::fmt::Display for Step {
             Self::Inspect => "…",
             Self::Python => "Python 3.12 · uv",
             Self::Packages => "Python · PyPI",
+            Self::CudaPackages => "NVIDIA CUDA 12.8 · PyTorch 2.8",
+            Self::CudaTest => "CUDA · TTS",
             Self::Repair => "Repair",
-            Self::Download(done, total) => {
+            Self::Download(done, total)
+            | Self::CudaDownload(done, total)
+            | Self::BootstrapDownload(done, total) => {
                 return write!(
                     f,
                     "{:.1} / {:.1} MB",

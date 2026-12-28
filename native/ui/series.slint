@@ -1,0 +1,160 @@
+import { Locale } from "locale.slint";
+import { SeriesLibrary } from "series-library.slint";
+import { Action } from "action.slint";
+import { CheckBox, LineEdit, ComboBox } from "controls.slint";
+import { ScrollView, ListView } from "std-widgets.slint";
+
+export global SeriesUi {
+    in-out property <bool> opened;
+    in-out property <bool> waiting;
+    in-out property <int> page;
+    in-out property <string> error;
+    in-out property <string> note;
+    in-out property <string> summary;
+    in-out property <string> title;
+    in-out property <[string]> groups;
+    in-out property <int> group;
+    in-out property <bool> attaching;
+    in-out property <string> number;
+    in-out property <string> name;
+    in-out property <bool> narrator;
+    in-out property <bool> voices;
+    in-out property <bool> people;
+    in-out property <bool> settings;
+    in-out property <bool> terms;
+    in-out property <[string]> volumes;
+    in-out property <[string]> glossary;
+    in-out property <int> volume;
+    in-out property <[string]> members;
+    in-out property <int> member;
+    in-out property <string> character;
+    in-out property <string> aliases;
+    in-out property <string> bio;
+    in-out property <string> appearances;
+    in-out property <[string]> choices;
+    in-out property <int> voice;
+    in-out property <bool> locked;
+    in-out property <int> scope;
+    in-out property <bool> rebuild;
+    in-out property <[string]> matches;
+    in-out property <int> target: -1;
+    in-out property <string> hint;
+    in-out property <string> confirm;
+    in-out property <string> audio-label;
+    in-out property <string> translation-label;
+    in-out property <string> picker-label;
+}
+component Label inherits Text {
+    color: #514a69; font-size: 14px; min-width: 0px; overflow: elide; vertical-alignment: center;
+}
+component Caption inherits Label {color:#211b3b;font-weight:700;font-size:15px;}
+export component SeriesPanel inherits FocusScope {
+    callback command(string);
+    in property <bool> busy;
+    private property <bool> small: root.height < 540px;
+    capture-key-pressed(e) => {
+        if e.text == Key.Escape { if SeriesUi.confirm!="" {SeriesUi.confirm="";}else{root.command("close");}return accept; }
+        return reject;
+    }
+    Rectangle { background: #18132c77; TouchArea {} }
+    Rectangle {
+        width:min(770px,root.width - 32px); height:min(680px,root.height - 26px);
+        background:white;border-radius:14px;drop-shadow-blur:22px;drop-shadow-offset-y:8px;drop-shadow-color:#211b3b30;
+        VerticalLayout {
+            padding:root.small?14px:24px;spacing:root.small?8px:14px;
+            HorizontalLayout {height:40px;spacing:10px;
+                Caption {font-size:23px;horizontal-stretch:1;text:SeriesLibrary.adding?Locale.t("Add volume","Thêm tập"):SeriesUi.page==2?Locale.t("Characters","Nhân vật"):Locale.t("Book series","Bộ truyện");}
+                if SeriesUi.page!=0 && SeriesUi.attaching: Action {link:true;label:Locale.t("Settings","Thiết lập");clicked=>{root.command("settings");}}
+                if !SeriesLibrary.adding && SeriesUi.page!=1 && SeriesUi.group>=2: Action {link:true;label:Locale.t("Volumes","Các tập");clicked=>{root.command("volumes");}}
+                if !SeriesLibrary.adding && SeriesUi.page!=2 && SeriesUi.group>=2: Action {link:true;label:Locale.t("Voice cast","Phân vai");clicked=>{root.command("people");}}
+            }
+            if (SeriesUi.page==0 || SeriesUi.page==1) && !SeriesUi.attaching: ComboBox {height:42px;label:Locale.t("Book series","Bộ truyện");model:SeriesUi.groups;controlled:true;current-index:SeriesUi.group - 2;picked(i)=>{SeriesUi.group=i + 2;root.command("group");}}
+            if SeriesUi.page==0 && SeriesLibrary.adding:Caption {text:SeriesLibrary.destination;font-size:18px;height:25px;}
+            if (SeriesUi.page==0 || SeriesUi.page==1) && SeriesUi.attaching && !SeriesLibrary.adding: ComboBox {height:42px;label:Locale.t("Book series","Bộ truyện");model:SeriesUi.groups;current-index <=> SeriesUi.group;selected(v)=>{root.command("group");}}
+            if SeriesUi.summary!="":Label {height:21px;text:SeriesUi.summary;color:#5031cb;font-weight:700;}
+            if SeriesUi.page==0: ScrollView {vertical-stretch:1; min-height:48px;
+                VerticalLayout {padding-right:14px;spacing:10px;alignment:start;
+                    Caption {text:SeriesUi.title; height:25px;}
+                    if SeriesUi.group==0:Label {text:Locale.t("Standalone book","Sách độc lập");}
+                    if SeriesUi.group>0:HorizontalLayout {spacing:12px;height:72px;
+                        if SeriesUi.group==1: VerticalLayout {spacing:6px;
+                            Caption {text:Locale.t("Series name","Tên bộ truyện");}
+                            LineEdit {text <=> SeriesUi.name;description:Locale.t("Series name","Tên bộ truyện");}
+                        }
+                        VerticalLayout {max-width:190px;spacing:6px;
+                            Caption {text:Locale.t("First volume number","Số tập bắt đầu");}
+                            LineEdit {text <=> SeriesUi.number;description:Locale.t("First volume number","Số tập bắt đầu");}
+                        }
+                    }
+                    if SeriesUi.group>0 && SeriesUi.hint!="": Label {text:SeriesUi.hint;wrap:word-wrap;max-height:90px;}
+                    if SeriesUi.group>0: Caption {text:Locale.t("Inherit from the series","Kế thừa từ bộ truyện");height:26px;}
+                    if SeriesUi.group>0:CheckBox {checked <=> SeriesUi.narrator;text:Locale.t("Narrator","Giọng người kể chuyện");}
+                    if SeriesUi.group>0:CheckBox {checked <=> SeriesUi.people;text:Locale.t("Characters and aliases","Nhân vật và biệt danh");}
+                    if SeriesUi.group>0 && SeriesUi.people:Label {wrap:word-wrap; text:Locale.t("AI compares uncertain matches during casting. This may use tokens.","Khi phân vai, AI tự so sánh các hồ sơ chưa rõ. Bước này có thể tốn token.");}
+                    if SeriesUi.group>0:CheckBox {enabled:SeriesUi.people;checked <=> SeriesUi.voices;text:Locale.t("Character voices","Giọng nhân vật");}
+                    if SeriesUi.group>0:CheckBox {checked <=> SeriesUi.settings;text:Locale.t("Audio settings","Thiết lập Audio");}
+                    if SeriesUi.group>0:CheckBox {checked <=> SeriesUi.terms;text:Locale.t("Glossary and forms of address","Thuật ngữ và cách xưng hô");}
+                }
+            }
+            if SeriesUi.page==4: Rectangle {vertical-stretch:1;min-height:54px;clip:true;
+                ListView {for line[i] in SeriesUi.glossary: Rectangle {height:44px;background:mod(i,2)==0?#faf9fd:white;
+                    Label {x:12px;width:parent.width - 24px;height:parent.height;text:line;color:#211b3b;}
+                }}
+            }
+            if SeriesUi.page==1: Rectangle {vertical-stretch:1;min-height:54px;clip:true;
+                ListView { for entry[i] in SeriesUi.volumes: Rectangle {height:50px;background:i==SeriesUi.volume?#f1edff:area.has-hover?#faf9fd:white;
+                    Label {x:12px;width:parent.width - 24px;height:parent.height;text:entry;color:#211b3b;font-size:15px;}
+                    Rectangle {height:1px;y:parent.height - 1px;background:#efedf5;}
+                    area := TouchArea {clicked=>{SeriesUi.volume=i;root.command("volume");}}
+                } }
+            }
+            if SeriesUi.page==2: ComboBox {height:40px;model:SeriesUi.volumes;current-index <=> SeriesUi.volume;label:Locale.t("Volume","Tập");selected(v)=>{root.command("volume");}}
+            if SeriesUi.page==2: ScrollView {vertical-stretch:1;min-height:48px;
+                VerticalLayout {spacing:10px;padding-right:12px;alignment:start;
+                    ComboBox {height:42px;model:SeriesUi.members;current-index <=> SeriesUi.member;label:Locale.t("Character","Nhân vật");selected(v)=>{root.command("member");}}
+                    Label {text:SeriesUi.appearances;height:21px;}
+                    if SeriesUi.member>0: HorizontalLayout {spacing:12px;height:70px;
+                        VerticalLayout {spacing:4px; Caption {text:Locale.t("Character name","Tên nhân vật");} LineEdit {text <=> SeriesUi.character;description:Locale.t("Character name","Tên nhân vật");}}
+                        VerticalLayout {spacing:4px; Caption {text:Locale.t("Aliases","Biệt danh");} LineEdit {text <=> SeriesUi.aliases;placeholder-text:"Mai, Mai-san";}}
+                    }
+                    if SeriesUi.bio!="": Label {text:SeriesUi.bio;wrap:word-wrap;max-height:60px;}
+                    HorizontalLayout {height:42px;spacing:10px;
+                        ComboBox {model:SeriesUi.choices;current-index <=> SeriesUi.voice;label:Locale.t("Voice","Giọng đọc");placeholder:Locale.t("Voice","Chọn giọng");}
+                        Action {enabled:!root.busy && SeriesUi.voice>=0;label:Locale.t("Listen to sample","Nghe thử");clicked=>{root.command("listen");}}
+                    }
+                    HorizontalLayout {spacing:12px;height:42px;
+                        ComboBox {label:Locale.t("Scope","Phạm vi");current-index <=> SeriesUi.scope;model:[Locale.t("From this volume","Từ tập này trở đi"),Locale.t("Current volume only","Chỉ tập này"),Locale.t("Entire series","Toàn bộ bộ truyện")];}
+                        CheckBox {text:Locale.t("Lock voice","Khóa giọng");checked <=> SeriesUi.locked;}
+                    }
+                    CheckBox {enabled:!root.busy;checked <=> SeriesUi.rebuild;text:Locale.t("Queue affected audio again","Tạo lại Audio bị ảnh hưởng");}
+                    if SeriesUi.member>0:HorizontalLayout {height:40px;spacing:8px;
+                        ComboBox {model:SeriesUi.matches;current-index <=> SeriesUi.target;label:Locale.t("Merge destination","Gộp vào");placeholder:Locale.t("Merge destination","Gộp vào");}
+                        Action {enabled:SeriesUi.target>=0;label:Locale.t("Merge","Gộp");clicked=>{root.command("merge");}}
+                        Action {label:Locale.t("Split character","Tách nhân vật");clicked=>{root.command("split");}}
+                    }
+                }
+            }
+            if SeriesUi.note!="" || SeriesUi.error!="":Label { text:SeriesUi.error!=""?SeriesUi.error:SeriesUi.note; color:SeriesUi.error!=""?#a6223b:#246649;wrap:word-wrap;max-height:46px;}
+            HorizontalLayout {alignment:end;height:42px;spacing:10px;
+                Action {label:Locale.t("Close","Đóng");clicked=>{root.command("close");}}
+                if SeriesUi.page==0 && SeriesUi.group>0:Label {horizontal-stretch:1;wrap:word-wrap;max-lines:2;font-size:13px;text:Locale.t("Saving a volume does not start audio.","Lưu tập trước, tạo Audio sau.");}
+                if SeriesUi.page==0 && SeriesUi.attaching: Action {primary:true;label:SeriesUi.group==0?Locale.t("Apply","Áp dụng"):SeriesUi.group==1?Locale.t("Create series","Tạo bộ truyện"):Locale.t("Save volume","Lưu tập");clicked=>{root.command("apply");}}
+                if SeriesUi.page==1 && SeriesUi.glossary.length>0:Action {label:Locale.t("Glossary","Thuật ngữ");clicked=>{root.command("glossary");}}
+                if SeriesUi.page==1 && SeriesUi.group>=2 && SeriesUi.volumes.length>0:Action {primary:true;label:Locale.t("Characters","Nhân vật");clicked=>{root.command("people");}}
+                if SeriesUi.page==2:Action {primary:true;enabled:!root.busy;label:Locale.t("Save","Lưu");clicked=>{root.command("save");}}
+            }
+        }
+    }
+    if SeriesUi.waiting:Rectangle {background:#ffffff55;TouchArea {}}
+    if SeriesUi.confirm!="": Rectangle {background:#18132c66;TouchArea {}
+        Rectangle {width:min(500px,root.width - 48px);height:204px;background:white;border-radius:12px;
+            VerticalLayout {padding:20px;spacing:14px;
+                Caption {text:SeriesUi.confirm;wrap:word-wrap;vertical-stretch:1;}
+                HorizontalLayout {alignment:end;height:42px;spacing:10px;
+                    Action {label:Locale.t("Cancel","Hủy");clicked=>{SeriesUi.confirm="";}}
+                    Action {primary:true;label:Locale.t("Confirm","Xác nhận");clicked=>{root.command("confirm");}}
+                }
+            }
+        }
+    }
+}

@@ -1,11 +1,15 @@
 use super::{jobs::*, *};
 mod connections;
 mod ensemble;
+pub(super) mod epub;
 mod profiles;
 mod projects;
+mod series_panel;
+pub(crate) use series_panel::library::Update as LibraryUpdate;
 mod setup;
 mod tasks;
 mod translation;
+mod tts;
 use anyhow::{Context, bail, ensure};
 use reader_storage::editing::{Directory, ProfileDraft};
 use serde::{Deserialize, Serialize};
@@ -375,9 +379,13 @@ pub(super) struct StudioState {
     pub(crate) work: tasks::Work,
     defaults: preferences::SettingsV40,
     connections: connections::Profiles,
+    tts: tts::State,
     translation: translation::Draft,
     migrations: Vec<String>,
     imports: Vec<PathBuf>,
+    epub: epub::Picker,
+    series_panel: series_panel::Panel,
+    series_catalog: series_panel::library::Catalog,
     pub next_project: Option<PathBuf>,
     versions: Vec<reader_versions::Run>,
     prepared: Option<Arc<analysis::Prepared>>,
@@ -415,13 +423,28 @@ fn update_speakers(ui: &Studio, directory: &Directory) {
 }
 
 fn refresh_engines(ui: &Studio) -> Vec<String> {
-    let mut engines = model_install::engines();
-    if engines.iter().any(|e| e == "omnivoice") {
-        engines.push(OMNI_LOCAL.into());
-    }
+    let engines = model_install::engines();
+    let cuda = engines.iter().any(|e| e == OMNI_LOCAL)
+        && model_install::root().is_ok_and(|p| model_install::cuda::installed(&p))
+        && model_install::cuda::supported();
+    let devices = if cuda { "CPU + CUDA" } else { "CPU" };
+    ui.set_prefs_models_summary(
+        engines
+            .iter()
+            .map(|s| {
+                if s == OMNI_LOCAL {
+                    format!("OmniVoice ({devices})")
+                } else {
+                    s.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+            .into(),
+    );
     ui.set_summary(
         format!(
-            "Windows x64   ·   CPU   ·   {}\n{}",
+            "Windows x64   ·   {devices}   ·   {}\n{}",
             env!("CARGO_PKG_VERSION"),
             engines.join("   ·   ")
         )
@@ -437,6 +460,7 @@ impl StudioState {
         let code = preferred_language(prefs.as_ref(), installed_language().as_deref());
         i18n::bind(ui.global::<Locale>(), code);
         quick::bind(ui);
+        let _ = tts::sources(ui, &root);
         ui.set_sample_text(analysis::SOURCE.into());
         analysis::restore_provider(ui, &root);
         analysis::bind_pricing(ui, &root);
@@ -456,7 +480,12 @@ impl StudioState {
             ui.set_reduce_motion(p.reduce_motion);
             ui.set_source_index(p.input.clamp(0, 13));
             ui.set_target_index(p.target.clamp(0, 13));
-            ui.set_engine_index(engines.iter().position(|e| e == &p.engine).unwrap_or(0) as i32);
+            ui.set_engine_index(
+                engines
+                    .iter()
+                    .position(|e| e == canonical_engine(&p.engine))
+                    .unwrap_or(0) as i32,
+            );
         } else if let Some(i) = engines.iter().position(|e| e == "espeak") {
             ui.set_engine_index(i as i32);
         }
@@ -499,9 +528,13 @@ impl StudioState {
             work,
             defaults,
             connections,
+            tts: Default::default(),
             translation: Default::default(),
             migrations,
             imports: vec![],
+            epub: Default::default(),
+            series_panel: Default::default(),
+            series_catalog: Default::default(),
             next_project: None,
             versions: vec![],
             prepared: None,
@@ -568,6 +601,7 @@ impl StudioState {
 
 fn show_selection(ui: &Studio, paths: &[PathBuf]) {
     ui.set_import_title(Default::default());
+    ui.set_can_choose_chapters(paths.iter().any(|p| epub::is_epub(p)));
     ui.set_batch_saved(false);
     ui.set_import_chapters(0);
     ui.set_language_detected(false);
@@ -795,6 +829,9 @@ impl Reader {
                 self.studio
                     .translation
                     .loaded(ui, src, title, lang, edition);
+                ui.global::<SeriesLibrary>()
+                    .set_translation_note(Default::default());
+                self.series_badge(ui, "translation");
                 ui.set_default_target(saved);
                 if !ui.get_translation_ready() {
                     let tokens =
@@ -831,6 +868,7 @@ impl Reader {
             }
             Ok(Outcome::NarrateEdition(path, language)) => {
                 ui.invoke_studio_page(1);
+                self.reset_chapters(ui);
                 self.studio.imports = vec![path];
                 show_selection(ui, &self.studio.imports);
                 self.studio.work.project = None;
@@ -854,7 +892,20 @@ impl Reader {
                 );
                 self.apply_audio(ui);
                 ui.set_multi(ui.get_translation_multi());
-                if std::mem::take(&mut self.studio.translation.auto)
+                let auto = std::mem::take(&mut self.studio.translation.auto);
+                if auto
+                    && let Some((engine, voice, format)) =
+                        self.studio.translation.audio_choice.take()
+                {
+                    ui.set_quick_engine_index(quick::index(ui, ui.get_source_index(), &engine));
+                    let _ = tts::audio_models(ui, &self.studio.root, Some(&engine));
+                    ui.set_quick_voice(voice.into());
+                    ui.set_quick_format(format);
+                } else if auto && quick::engine(ui).is_ok_and(|k| k.starts_with("tts:")) {
+                    ui.set_quick_engine_index(-1);
+                }
+                if auto
+                    && ui.get_quick_engine_index() >= 0
                     && ui.get_quick_engines().row_count() > 0
                 {
                     self.tx.send(Event::Operation(
@@ -1056,7 +1107,12 @@ impl Reader {
                 self.studio.work.cast = None;
                 ui.set_cast_review(false);
                 ui.set_missing_groups(Default::default());
+                self.studio
+                    .epub
+                    .selected
+                    .retain(|path, _| selection.files.contains(path));
                 self.studio.imports = selection.files;
+                self.studio.epub.summary(ui);
                 show_selection(ui, &self.studio.imports);
                 ui.set_quick_audio(true);
                 ui.set_import_step(2);
@@ -1092,6 +1148,9 @@ impl Reader {
                     ui.set_language_detected(true);
                 }
                 self.apply_audio(ui);
+                ui.global::<SeriesLibrary>()
+                    .set_audio_note(Default::default());
+                self.series_badge(ui, "audio");
                 ui.set_pasting(false);
                 ui.set_direct_file(Default::default());
                 self.studio.direct_output = None;
@@ -1308,7 +1367,34 @@ impl Reader {
                     "Voice saved to the Native workspace.",
                 )
             }
+            Ok(Outcome::PublicVoices(id, page)) => {
+                if let Err(e) = self.public_voices(ui, id, page) {
+                    ui.set_tts_failed(true);
+                    ui.set_tts_status(e.to_string().into());
+                }
+                ui.get_tts_status()
+            }
+            Ok(Outcome::TtsReady(id, page)) => {
+                if let Err(e) = self.tts_ready(ui, id, page) {
+                    ui.set_tts_failed(true);
+                    ui.set_tts_status(e.to_string().into());
+                }
+                ui.get_tts_status()
+            }
             Ok(Outcome::QuickVoices(voices)) => {
+                if !ui.get_multi()
+                    && quick::engine(ui).is_ok_and(|v| v.starts_with("tts:"))
+                    && !voices
+                        .iter()
+                        .any(|(id, _)| id == ui.get_quick_voice().as_str())
+                {
+                    ui.set_quick_voice(
+                        voices
+                            .first()
+                            .map(|(id, _)| id.as_str().into())
+                            .unwrap_or_default(),
+                    );
+                }
                 let n = voices.len();
 
                 ui.set_quick_ids(model(
@@ -1589,6 +1675,47 @@ impl Reader {
             self.studio.control.cancel.store(true, Ordering::Release);
             return Ok(());
         }
+        if !ui.get_preview_approval().is_empty() {
+            if !self.demo && !ui.get_busy() && matches!(action, "preview-later" | "preview-resend")
+            {
+                ui.set_preview_approval(Default::default());
+                let retry = self.studio.tts.retry.take().context("Missing preview")?;
+                if action == "preview-resend" {
+                    self.run_job(ui, true, move |ctx| retry.resend(ctx));
+                }
+            }
+            return Ok(());
+        }
+        if let Some(cmd) = action.strip_prefix("tts:") {
+            if !self.demo
+                && !ui.get_busy()
+                && let Err(e) = self.tts_command(ui, cmd)
+            {
+                ui.set_tts_status(e.to_string().into());
+                ui.set_tts_failed(true);
+            }
+            return Ok(());
+        }
+        if let Some(cmd) = action.strip_prefix("volumes-") {
+            if let Err(e) = self.series_shelf_action(ui, cmd) {
+                ui.global::<SeriesLibrary>().set_error(e.to_string().into());
+            }
+            return Ok(());
+        }
+        if let Some(cmd) = action.strip_prefix("series-") {
+            if let Err(e) = self.series_action(ui, cmd) {
+                let u = ui.global::<SeriesUi>();
+                u.set_error(e.to_string().into());
+                u.set_opened(true);
+            }
+            return Ok(());
+        }
+        if let Some(cmd) = action.strip_prefix("epub-") {
+            if let Err(e) = self.epub_action(ui, cmd) {
+                self.epub_error(ui, e);
+            }
+            return Ok(());
+        }
         if action == "queue-pause" {
             return self.operation(ui, "pause");
         }
@@ -1603,6 +1730,7 @@ impl Reader {
                 let control = &self.studio.control;
                 match action {
                     "cancel" => {
+                        self.studio.work.note(ui, 0, AudioPhase::Stopping);
                         control.cancel.store(true, Ordering::Release);
                         if let Ok(mut state) = self.studio.job_status.lock() {
                             state.set_state("cancelling");
@@ -1613,6 +1741,7 @@ impl Reader {
                     }
                     "pause" => {
                         let pause = !ui.get_paused();
+                        self.studio.work.note(ui, 0, AudioPhase::Pause(pause));
                         control.pause.store(pause, Ordering::Release);
                         ui.set_paused(pause);
                         if let Ok(mut state) = self.studio.job_status.lock() {
@@ -2165,8 +2294,7 @@ impl Reader {
                     #[cfg(not(windows))]
                     let destination = PathBuf::new();
                     self.check_output(ui, &destination)?;
-                    let cuda = ui.get_cuda()
-                        && matches!(engine.as_str(), "omnivoice" | OMNI_LOCAL | "vieneu");
+                    let cuda = ui.get_cuda() && matches!(engine.as_str(), OMNI_LOCAL | "vieneu");
                     Some(Narration {
                         engine,
                         cuda,
@@ -2448,7 +2576,7 @@ impl Reader {
             "quick-voices" if !self.demo && ui.get_panel() == 1 && ui.get_quick_audio() => {
                 let engine = quick::engine(ui)?;
                 let lang = LANGUAGES[ui.get_source_index() as usize];
-                self.run_job(ui, true, move |ctx| quick::voices(ctx, engine, lang));
+                self.run_job(ui, true, move |ctx| quick::voices(ctx, &engine, lang));
             }
             #[cfg(windows)]
             "quick-destination" | "choose-output-dir" if !self.demo => {
@@ -2475,8 +2603,12 @@ impl Reader {
                 if action == "quick-preview" {
                     ensure!(ui.get_quick_audio(), "Select direct audio");
                     let audio = quick::options(ui)?;
+                    let selection = paths
+                        .first()
+                        .and_then(|p| self.studio.epub.selected.get(p))
+                        .cloned();
                     self.run_job(ui, true, move |ctx| {
-                        incoming::preview(ctx, paths, text, from, audio, ocr_pdf)
+                        incoming::preview(ctx, paths, text, from, audio, ocr_pdf, selection)
                     });
                     return Ok(());
                 }
@@ -2558,8 +2690,7 @@ impl Reader {
                     .get(self.chapter)
                     .context("Select a chapter")?;
                 let engine = engine(ui);
-                let cuda =
-                    ui.get_cuda() && matches!(engine.as_str(), "vieneu" | "omnivoice" | OMNI_LOCAL);
+                let cuda = ui.get_cuda() && matches!(engine.as_str(), "vieneu" | OMNI_LOCAL);
                 if matches!(action, "voices" | "create-voice") {
                     let lang = if ui.get_original() {
                         chapter.source_language.clone()
@@ -2569,7 +2700,7 @@ impl Reader {
                     if action == "create-voice" {
                         ensure!(
                             engine == OMNI_LOCAL && ui.get_panel() == 2,
-                            "Choose OmniVoice · Native"
+                            "Choose OmniVoice"
                         );
                         let label = ui.get_voice_label().to_string();
                         let text = ui.get_voice_text().to_string();
@@ -2880,7 +3011,9 @@ impl Reader {
         let engine_name = engine(ui);
         if synth {
             ensure!(
-                ui.get_engines().row_count() > 0 && !engine_name.is_empty(),
+                ui.get_engines().row_count() > 0
+                    && !engine_name.is_empty()
+                    && !engine_name.starts_with("tts:"),
                 "Select a local speech engine in Studio"
             );
         }
@@ -2897,8 +3030,7 @@ impl Reader {
         );
         self.check_output(ui, &destination)?;
         ensure!(!destination.try_exists()?, "Choose a new filename");
-        let cuda =
-            ui.get_cuda() && matches!(engine_name.as_str(), "vieneu" | "omnivoice" | OMNI_LOCAL);
+        let cuda = ui.get_cuda() && matches!(engine_name.as_str(), "vieneu" | OMNI_LOCAL);
         let roles = if synth {
             roles(&ui.get_casting())?
         } else {

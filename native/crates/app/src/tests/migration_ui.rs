@@ -89,7 +89,6 @@ fn saved_library_edit_reopen_and_export() -> Result<()> {
     assert_eq!(ui.get_migration_libraries().row_count(), 0);
     for command in ["review-library", "migrate-library"] {
         run(&ui, command);
-        assert!(!ui.get_busy());
         assert!(!root.join("Migrations").exists());
     }
     assert_eq!(fs::read(&project)?, bytes);

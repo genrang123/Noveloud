@@ -1,0 +1,78 @@
+import { Locale } from "locale.slint";
+import { SeriesUi } from "series.slint";
+import { SeriesLibrary } from "series-library.slint";
+import { Action } from "action.slint";
+import { CheckBox, ProgressIndicator } from "controls.slint";
+import { ListView } from "std-widgets.slint";
+
+component Label inherits Text {
+    min-width: 0px; overflow: elide; color: #514a69;
+    font-size: 14px; vertical-alignment: center;
+}
+
+export component EpubChapters inherits FocusScope {
+    in property <string> title;
+    in property <string> settings;
+    in property <string> error;
+    in property <bool> translating;
+    in property <bool> busy;
+    in property <[string]> names;
+    in property <[bool]> checked;
+    in property <int> count;
+    in property <int> index;
+    in property <int> total;
+    in property <bool> valid;
+    callback operation(string);
+    private property <bool> small: root.height < 540px;
+    capture-key-pressed(e) => {
+        if e.text == Key.Escape && !root.busy {root.operation("close");return accept;}
+        return reject;
+    }
+    Rectangle { background: #18132c66; TouchArea {} }
+    Rectangle {
+        width: min(680px, root.width - 40px);
+        height: min(root.height - 32px, root.total > 0 ? 640px : 200px);
+        background: white; border-radius: 14px;
+        drop-shadow-blur: 24px; drop-shadow-color: #211b3b32;
+        VerticalLayout {
+            padding: root.small ? 16px : 24px; spacing: root.small ? 7px : 12px;
+            HorizontalLayout { height: 32px; spacing: 10px;
+                Label { horizontal-stretch: 1; color: #211b3b; font-size: 22px; font-weight: 800;
+                    text: root.translating ? Locale.t("Chapters to translate", "Chương sẽ dịch") : Locale.t("Choose chapters", "Chọn chương"); }
+                if root.total > 1: Action { link: true; enabled: !root.busy && root.index > 0; label: Locale.t("Previous","Trước"); clicked => {root.operation("prev");} }
+                if root.total > 1: Label { text: (root.index + 1) + " / " + root.total; font-weight: 700; }
+                if root.total > 1: Action { link: true; enabled: !root.busy && root.index + 1 < root.total; label: Locale.t("Next","Tiếp"); clicked => {root.operation("next");} }
+            }
+            if root.total > 0: Label { height: 23px; text: root.title; font-size: 16px; color: #211b3b; font-weight: 700; }
+            if SeriesLibrary.picker-note!="":Label {height:20px;text:SeriesLibrary.picker-note;color:#166244;font-weight:700;}
+            if root.settings != "": Label { height: 20px; text: Locale.t("Current settings", "Thiết lập hiện tại") + " · " + root.settings; }
+            if root.total > 0: HorizontalLayout { height: 34px; spacing: 10px;
+                Label { horizontal-stretch: 1; color: root.count == 0 ? #a6223b : #5031cb; font-weight: 700;
+                    text: root.count + " / " + root.names.length + " " + Locale.t("chapters", "chương"); }
+                Action { link: true; enabled: !root.busy; label: Locale.t("Select all", "Chọn tất cả"); clicked => {root.operation("all");} }
+                Action { link: true; enabled: !root.busy; label: Locale.t("Deselect all", "Bỏ chọn"); clicked => {root.operation("none");} }
+            }
+            if root.total > 0: Rectangle {
+                vertical-stretch: 1; min-height: 44px; background: #faf9fd;
+                border-radius: 8px; border-width: 1px; border-color: #e2dfee; clip: true;
+                ListView { x: 6px; y: 4px; width: parent.width - 12px; height: parent.height - 8px;
+                    for name[i] in root.names: HorizontalLayout {
+                        height: 42px; padding-left: 8px; padding-right: 8px;
+                        CheckBox { enabled: !root.busy; controlled: true; checked: i < root.checked.length && root.checked[i];
+                            text: name; toggled => { root.operation("toggle:" + i); } }
+                    }
+                }
+            }
+            if root.busy: Label {text: Locale.t("Preparing…","Đang chuẩn bị…");}
+            if !root.busy && root.error != "": Label { text: root.error; color: #a6223b; wrap: word-wrap; max-height: 48px; }
+            if !root.busy && !root.valid && root.total > 0: Label { text: Locale.t("Select at least one chapter per book.","Chọn ít nhất một chương cho mỗi sách."); color: #a6223b; height: 20px; }
+            HorizontalLayout { alignment: end; height: 42px; spacing: 12px;
+                if root.total>0:Action {link:true;enabled:!root.busy;label:Locale.t("Book series","Bộ truyện")+SeriesUi.picker-label;clicked=>{root.operation("series");}}
+                Action { enabled: !root.busy; label: Locale.t("Close","Đóng"); clicked => {root.operation("close");} }
+                if root.total > 0: Action { enabled: root.valid && !root.busy; primary: true;
+                    label: root.settings == "" ? Locale.t("Apply", "Áp dụng") : Locale.t("Add to queue", "Thêm vào hàng đợi");
+                    clicked => { root.operation("apply"); } }
+            }
+        }
+    }
+}

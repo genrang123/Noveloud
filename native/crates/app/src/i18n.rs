@@ -93,6 +93,8 @@ fn studio_catalog_covers_setup_languages_and_preserves_placeholders() {
         names.sort();
         names
     };
+    assert_eq!(text("fr", "Deselect all", "Bỏ chọn"), "Effacer");
+    assert_eq!(text("fr", "Clear", "Trong trẻo"), "Clair");
     for (key, row) in CATALOG.iter() {
         for label in std::iter::once(key).chain(row.values()) {
             let normalized = label.to_lowercase().replace([' ', '-'], "");
@@ -117,14 +119,18 @@ fn studio_catalog_covers_setup_languages_and_preserves_placeholders() {
     for source in [
         include_str!("../../../ui/studio.slint"),
         include_str!("../../../ui/create-audio.slint"),
+        include_str!("../../../ui/epub-chapters.slint"),
+        include_str!("../../../ui/series.slint"),
+        include_str!("../../../ui/series-library.slint"),
         include_str!("../../../ui/tasks.slint"),
+        include_str!("../../../ui/audio-log.slint"),
+        include_str!("../../../ui/tts.slint"),
         include_str!("../../../ui/ensemble.slint"),
         include_str!("../../../ui/voice-profiles.slint"),
         include_str!("../../../ui/connect.slint"),
         include_str!("../../../ui/preferences.slint"),
         include_str!("../../../ui/translate.slint"),
         include_str!("../../../ui/shelf.slint"),
-        include_str!("../../../ui/playback.slint"),
         include_str!("../../../ui/production.slint"),
         include_str!("../../../ui/characters.slint"),
         include_str!("../../../ui/direction.slint"),
@@ -132,7 +138,10 @@ fn studio_catalog_covers_setup_languages_and_preserves_placeholders() {
         include_str!("../../../ui/language-picker.slint"),
         include_str!("../../../ui/model-setup.slint"),
     ] {
-        for literal in source.split("Locale.t(\"").skip(1) {
+        for literal in source.split("Locale.t(").skip(1) {
+            let Some(literal) = literal.trim_start().strip_prefix('"') else {
+                continue;
+            };
             let key = literal.split_once('"').unwrap().0;
             assert!(CATALOG.contains_key(key), "Missing translation for {key}");
         }

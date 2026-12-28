@@ -40,7 +40,7 @@ use std::path::Path;
 
 pub use epub::{
     MAX_COVER_BYTES, MAX_DOC_BYTES, MAX_META_BYTES, MAX_METADATA_EPUB_BYTES, MAX_TOTAL_EPUB_BYTES,
-    parse_epub, read_epub_metadata,
+    parse_epub, parse_epub_with_spine, read_epub_metadata,
 };
 pub use pdf::{MAX_PDF_BYTES, MAX_PDF_PAGES, MAX_PDF_TEXT_CHARS, parse_pdf};
 pub use project::{

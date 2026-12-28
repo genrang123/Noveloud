@@ -22,6 +22,7 @@ use story_audiobook_native::{preferences, queue};
 mod production;
 mod renders;
 mod sample;
+mod series;
 #[path = "../../setup_channel.rs"]
 mod setup_channel;
 #[path = "../../setup_locale.rs"]
@@ -35,7 +36,7 @@ use player::Command;
 use reader_core::{Timeline, waveform};
 use reader_storage::editing::{Change, Demo, Sentence, Writer};
 use reader_storage::{Book, Library, Row, Track, library};
-use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::{
     path::PathBuf,
     sync::{
@@ -96,10 +97,13 @@ fn connect_select(ui: &Studio) {
 enum Event {
     Operation(String),
     Dropped(Vec<PathBuf>),
+    Epub(Result<studio::epub::ResultEvent>),
+    SeriesLibrary(studio::LibraryUpdate),
     InterfaceLanguage,
     ShowShelf,
     Shelf(Arc<AtomicBool>, usize, shelf::Detail),
     Progress(f32, String),
+    AudioActivity(i64, jobs::AudioPhase),
     OtherProgress(i64, f32, String),
     OtherFinished(i64, Box<Result<jobs::Outcome>>),
     Finished(Box<Result<jobs::Outcome>>),
@@ -507,13 +511,26 @@ impl Reader {
         }
         match event {
             Event::Shelf(cancel, i, data) => self.shelf.apply(ui, &cancel, i, data),
+            Event::SeriesLibrary(update) => self.series_update(ui, update),
             Event::ShowShelf => {
+                self.refresh_series_library(ui);
                 self.remember(ui, true);
                 self.scan_shelf(ui);
             }
             Event::InterfaceLanguage => {
                 if let Some(tray) = &self.studio.tray {
                     i18n::tray_labels(tray, i18n::code(ui.global::<Locale>().get_current()));
+                }
+            }
+            Event::Epub(result) => self.finish_epub(ui, result),
+            Event::Dropped(_) if ui.get_epub_open() => {}
+            Event::Dropped(paths)
+                if ui.get_can_append_epub()
+                    && matches!(ui.get_panel(), 1 | 4 | 11)
+                    && !self.demo =>
+            {
+                if let Err(e) = self.open_chapters(ui, paths, true) {
+                    self.epub_error(ui, e);
                 }
             }
             Event::Dropped(paths)
@@ -532,7 +549,7 @@ impl Reader {
             Event::Dropped(paths) => {
                 if !ui.get_busy()
                     && !self.demo
-                    && matches!(ui.get_panel(), 1 | 7)
+                    && matches!(ui.get_panel(), 1 | 7 | 11)
                     && !paths.is_empty()
                 {
                     ui.invoke_studio_page(1);
@@ -557,6 +574,7 @@ impl Reader {
                     }
                 }
             }
+            Event::AudioActivity(id, phase) => self.studio.work.note(ui, id, phase),
             Event::Progress(value, text) => {
                 self.studio.work.record(ui, value, &text);
                 self.studio.update_progress(ui, value, text)
@@ -673,6 +691,10 @@ impl Reader {
                 if !data.unavailable.is_empty() {
                     ui.set_library_state(2);
                     ui.set_warning(data.unavailable.join("\n").into());
+                }
+                if ui.get_panel() == 9 && ui.global::<SeriesLibrary>().get_names().row_count() == 0
+                {
+                    self.refresh_series_library(ui);
                 }
                 if data.books.is_empty() {
                     reader_message(ui, "Chưa mở được sách.", "No books available.");
@@ -1062,6 +1084,13 @@ fn connect(ui: &Studio, folder: Option<PathBuf>, writer: Option<Writer>) -> Time
     connect_workspace(ui, folder, writer, workspace_dir().unwrap())
 }
 
+fn accepts_book_drop(ui: &Studio) -> bool {
+    !ui.get_epub_open()
+        && !ui.global::<SeriesUi>().get_opened()
+        && ((!ui.get_busy() && matches!(ui.get_panel(), 1 | 4 | 7 | 11))
+            || (ui.get_can_append_epub() && matches!(ui.get_panel(), 1 | 4 | 11)))
+}
+
 // Windows delivers one event per file, even when a group is dropped together.
 #[cfg(windows)]
 fn bind_file_drop(ui: &Studio, tx: Dispatcher) {
@@ -1074,12 +1103,10 @@ fn bind_file_drop(ui: &Studio, tx: Dispatcher) {
         if let Some(ui) = weak.upgrade() {
             match event {
                 WindowEvent::HoveredFileCancelled => ui.set_dropping(false),
-                WindowEvent::HoveredFile(_) => {
-                    ui.set_dropping(!ui.get_busy() && matches!(ui.get_panel(), 1 | 4 | 7))
-                }
+                WindowEvent::HoveredFile(_) => ui.set_dropping(accepts_book_drop(&ui)),
                 WindowEvent::DroppedFile(path) => {
                     ui.set_dropping(false);
-                    if !ui.get_busy() && matches!(ui.get_panel(), 1 | 4 | 7) {
+                    if accepts_book_drop(&ui) {
                         pending.borrow_mut().push(path.clone());
                         let files = pending.clone();
                         let sender = tx.clone();
@@ -1195,7 +1222,6 @@ fn connect_events(
         position: Duration::ZERO,
     };
     ui.set_tray_ready(state.studio.tray.is_some());
-    state.audio_defaults(ui);
     if let Some(path) = folder {
         state.handle(ui, Event::Browse(path));
     } else {
@@ -1322,6 +1348,10 @@ fn dev_data_and_worker_stay_in_the_sandbox() -> Result<()> {
     assert_eq!(model_install::root()?, data_location::managed(&root));
     assert_ne!(data_location::saved()?.as_deref(), Some(dev));
     let cfg = model_install::config("omnivoice", false)?;
+    assert_eq!(
+        cfg.voice_dir.as_deref().unwrap().canonicalize()?,
+        root.join("voices").canonicalize()?
+    );
     assert!(cfg.model_path.starts_with(&root) && cfg.python.starts_with(&root));
     let store = reader_speech::PresetStore::new(root.join("voices"))?;
     let voices = store.list_user_presets()?;
@@ -1360,7 +1390,13 @@ fn main() -> Result<()> {
     }
     let ui = Studio::new()?;
     ui.set_system_reduced(system_reduced_motion());
-    let root = match workspace_dir() {
+    // A demo never opens the configured library, queue or TTS store.
+    let editing = first.as_deref() == Some(std::ffi::OsStr::new("--edit-demo"));
+    let demo_root = editing.then(tempfile::tempdir).transpose()?;
+    let root = match demo_root
+        .as_ref()
+        .map_or_else(workspace_dir, |d| Ok(d.path().to_owned()))
+    {
         Ok(path) => path,
         Err(e) => {
             #[cfg(windows)]
@@ -1380,7 +1416,6 @@ fn main() -> Result<()> {
         && !root.join("preferences.json").exists()
         && !root.join("Migrations").exists();
     let startup_home = first.is_none() && !first_launch;
-    let editing = first.as_deref() == Some(std::ffi::OsStr::new("--edit-demo"));
     let folder = if editing {
         args.next().map(PathBuf::from)
     } else {

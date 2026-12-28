@@ -47,14 +47,14 @@ fn record_to_item(record: &ProfileRecord, vi: bool) -> VoiceProfileItem {
         id: record.preset.id.as_str().into(),
         name: record.preset.label.as_str().into(),
         gender: voices::gender_label(&record.traits.gender, vi).into(),
+        age: voices::age_label(&record.meta.age, vi).into(),
         tone: voices::tone_summary(&record.traits.tone, vi).into(),
         language: format_languages(record).into(),
-        language_code: primary_lang_code(record).into(),
         emotions,
         has_happy: s.happy,
         has_sad: s.sad,
         has_angry: s.angry,
-        revision: record.preset.revision.as_str().into(),
+        favorite: record.meta.favorite,
     }
 }
 
@@ -103,7 +103,8 @@ fn set_status(ui: &Studio, msg: impl Into<SharedString>, error: bool) {
 }
 
 fn refresh_list(ui: &Studio, root: &Path) -> Result<()> {
-    let all = voices::list_profiles(root)?;
+    let mut all = voices::list_profiles(root)?;
+    all.sort_by_key(|record| !record.meta.favorite);
     let total = all.len() as i32;
     let vi = is_vi(ui);
     let filter_lang = ui.get_profile_filter_lang();
@@ -123,8 +124,8 @@ fn refresh_list(ui: &Studio, root: &Path) -> Result<()> {
         let item = record_to_item(record, vi);
         if !query.is_empty() {
             let haystack = format!(
-                "{} {} {} {}",
-                item.name, item.gender, item.tone, item.language
+                "{} {} {} {} {}",
+                item.name, item.gender, item.age, item.tone, item.language
             );
             if !search_key(&haystack).contains(&query) {
                 continue;
@@ -159,15 +160,19 @@ fn load_into_editor(ui: &Studio, record: &ProfileRecord) {
     }
 
     ui.set_profile_creating(false);
+    ui.set_profile_editing(false);
     ui.set_profile_id(record.preset.id.as_str().into());
     ui.set_profile_revision(record.preset.revision.as_str().into());
     ui.set_profile_name(record.preset.label.as_str().into());
     ui.set_profile_gender(voices::gender_to_index(&record.traits.gender));
+    ui.set_profile_age(voices::age_to_index(&record.meta.age));
     ui.set_profile_tone_flags(model(tone_flags));
     ui.set_profile_tone_note(tone_note.into());
     ui.set_profile_emotions(model(slots_from_record(record)));
     ui.set_profile_language_index(primary_idx);
     ui.set_profile_lang_flags(model(lang_flags));
+    ui.set_profile_favorite(record.meta.favorite);
+    ui.set_profile_ai_enabled(record.meta.ai_enabled);
     ui.set_profile_unsaved(false);
 }
 
@@ -181,15 +186,19 @@ fn reset_new_editor(ui: &Studio) {
     let lang_flags = vec![false; LANGUAGES.len()];
 
     ui.set_profile_creating(true);
+    ui.set_profile_editing(true);
     ui.set_profile_id(SharedString::default());
     ui.set_profile_revision(SharedString::default());
     ui.set_profile_name(SharedString::default());
     ui.set_profile_gender(0);
+    ui.set_profile_age(0);
     ui.set_profile_tone_flags(model(vec![false; TONE_TAGS.len()]));
     ui.set_profile_tone_note(SharedString::default());
     ui.set_profile_emotions(model(empty_slots()));
     ui.set_profile_language_index(default_lang);
     ui.set_profile_lang_flags(model(lang_flags));
+    ui.set_profile_favorite(false);
+    ui.set_profile_ai_enabled(true);
     ui.set_profile_unsaved(false);
 }
 
@@ -241,6 +250,9 @@ fn collect_draft(ui: &Studio) -> Result<ProfileDraft> {
     let flags: Vec<bool> = ui.get_profile_tone_flags().iter().collect();
     let tone = voices::compose_tone(&flags, ui.get_profile_tone_note().as_str());
     let gender = voices::gender_from_index(ui.get_profile_gender()).to_owned();
+    let age = voices::age_from_index(ui.get_profile_age()).to_owned();
+    let favorite = ui.get_profile_favorite();
+    let ai_enabled = ui.get_profile_ai_enabled();
 
     let slots: Vec<VoiceEmotionSlot> = ui.get_profile_emotions().iter().collect();
     let pending_path = |idx: usize| -> Option<PathBuf> {
@@ -259,9 +271,12 @@ fn collect_draft(ui: &Studio) -> Result<ProfileDraft> {
     Ok(ProfileDraft {
         name: ui.get_profile_name().to_string(),
         gender,
+        age,
         tone,
         language: primary_lang,
         supported_languages,
+        favorite,
+        ai_enabled,
         neutral_wav: pending_path(0),
         happy_wav: pending_path(1),
         sad_wav: pending_path(2),
@@ -325,6 +340,7 @@ impl Reader {
             "profile-open" => {
                 ui.invoke_studio_page(13);
                 ui.set_profile_view(0);
+                ui.set_profile_editing(false);
                 ui.set_profile_unsaved(false);
                 set_status(ui, SharedString::default(), false);
                 seed_preview_text(ui);
@@ -338,6 +354,11 @@ impl Reader {
                 set_status(ui, SharedString::default(), false);
                 reset_new_editor(ui);
                 ui.set_profile_view(1);
+            }
+            "profile-edit" => {
+                if ui.get_profile_view() == 1 {
+                    ui.set_profile_editing(true);
+                }
             }
             a if a.starts_with("profile-select:") => {
                 let id = &a["profile-select:".len()..];
@@ -463,6 +484,7 @@ impl Reader {
                 let _archived = voices::archive(&root, &id, &rev, &cast_draft)?;
                 ui.set_profile_id(SharedString::default());
                 ui.set_profile_revision(SharedString::default());
+                ui.set_profile_editing(false);
                 ui.set_profile_unsaved(false);
                 ui.set_profile_view(0);
                 refresh_list(ui, &root)?;
@@ -547,7 +569,7 @@ impl Reader {
                     "{}",
                     tr(ui, "Hãy nhập văn bản nghe thử.", "Enter sample text first.")
                 );
-                let cuda = ui.get_prefs_device_mode() == 1;
+                let cuda = model_install::choose_cuda(OMNI_LOCAL, ui.get_prefs_device_mode());
                 if fallback {
                     set_status(
                         ui,
@@ -569,6 +591,7 @@ impl Reader {
                 set_status(ui, SharedString::default(), false);
                 if ui.get_profile_view() != 0 {
                     ui.set_profile_view(0);
+                    ui.set_profile_editing(false);
                     ui.set_profile_unsaved(false);
                     refresh_list(ui, &root)?;
                 } else if ui.get_profile_from_audio() {
@@ -581,6 +604,7 @@ impl Reader {
             a if a.starts_with("profile-nav:") => {
                 let sec = a["profile-nav:".len()..].parse::<i32>()?;
                 ensure!((0..=6).contains(&sec), "Invalid settings section");
+                ui.set_profile_editing(false);
                 ui.set_profile_unsaved(false);
                 set_status(ui, SharedString::default(), false);
                 ui.invoke_navigate(5 + sec);

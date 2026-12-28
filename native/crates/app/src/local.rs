@@ -177,7 +177,7 @@ pub fn merge_people(
         for edition in 0..book.languages.len() {
             for &engine in reader_speech::SUPPORTED_ENGINES
                 .iter()
-                .chain(std::iter::once(&jobs::OMNI_LOCAL))
+                .chain(std::iter::once(&jobs::LEGACY_OMNI))
             {
                 let file = root.join("casting").join(cast_name(book, edition, engine)?);
                 if file.try_exists()? {
@@ -278,7 +278,12 @@ pub(super) fn optional_cast(
     edition: usize,
     engine: &str,
 ) -> Result<Option<Casting>> {
-    let path = root.join("casting").join(cast_name(book, edition, engine)?);
+    let directory = root.join("casting");
+    let mut path = directory.join(cast_name(book, edition, engine)?);
+    if !path.try_exists()? && engine == jobs::OMNI_LOCAL {
+        // Preserve the previous personal-library cast until the next explicit save.
+        path = directory.join(cast_name(book, edition, jobs::LEGACY_OMNI)?);
+    }
     if !path.try_exists()? {
         return web_cast(root, book, edition, engine);
     }

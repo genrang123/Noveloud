@@ -13,18 +13,312 @@ use process::{checkpoint, run};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
+    ffi::OsStr,
     fs::{self, File},
     io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::AtomicBool,
+    sync::{LazyLock, atomic::AtomicBool},
     time::Duration,
 };
 
 /// Shared normalized PCM timeline: mono signed 16-bit little endian at 24 kHz.
 pub const SAMPLE_RATE: u32 = 24_000;
 
-/// Binaries may be absolute bundled paths. Defaults resolve `ffmpeg`/`ffprobe` through PATH.
+const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(86_400);
+const FFMPEG_PIN_JSON: &str = include_str!("../../../packaging/ffmpeg-pin.json");
+
+#[derive(Deserialize)]
+struct PinnedToolSpec {
+    #[serde(rename = "payloadPath")]
+    payload_path: String,
+    size: u64,
+    sha256: String,
+}
+
+#[derive(Deserialize)]
+struct PinnedBinaries {
+    ffmpeg: PinnedToolSpec,
+    ffprobe: PinnedToolSpec,
+}
+
+#[derive(Deserialize)]
+struct PinnedAudioTools {
+    binaries: PinnedBinaries,
+}
+
+static PINNED_TOOLS: LazyLock<PinnedAudioTools> = LazyLock::new(|| {
+    let pin: PinnedAudioTools =
+        serde_json::from_str(FFMPEG_PIN_JSON).expect("valid packaging/ffmpeg-pin.json");
+    assert_eq!(pin.binaries.ffmpeg.payload_path, "ffmpeg/ffmpeg.exe");
+    assert_eq!(pin.binaries.ffprobe.payload_path, "ffmpeg/ffprobe.exe");
+    assert_eq!(pin.binaries.ffmpeg.sha256.len(), 64);
+    assert_eq!(pin.binaries.ffprobe.sha256.len(), 64);
+    pin
+});
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolKind {
+    Ffmpeg,
+    Ffprobe,
+}
+
+impl ToolKind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Ffmpeg => "ffmpeg",
+            Self::Ffprobe => "ffprobe",
+        }
+    }
+
+    const fn exe_name(self) -> &'static str {
+        #[cfg(windows)]
+        {
+            match self {
+                Self::Ffmpeg => "ffmpeg.exe",
+                Self::Ffprobe => "ffprobe.exe",
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self.label()
+        }
+    }
+
+    fn pinned_spec(self) -> &'static PinnedToolSpec {
+        match self {
+            Self::Ffmpeg => &PINNED_TOOLS.binaries.ffmpeg,
+            Self::Ffprobe => &PINNED_TOOLS.binaries.ffprobe,
+        }
+    }
+}
+
+const fn is_release_bundled_only() -> bool {
+    cfg!(all(windows, not(debug_assertions), not(test)))
+        && option_env!("NOVELOUD_DEV_DATA").is_none()
+}
+
+fn clean_absolute(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str()
+            && let Some(stripped) = s.strip_prefix(r"\\?\")
+            && !stripped.starts_with(r"UNC\")
+        {
+            return PathBuf::from(stripped);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let a = clean_absolute(a);
+    let b = clean_absolute(b);
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .replace('/', "\\")
+            .eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn current_app_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let parent = exe.parent()?;
+    Some(clean_absolute(parent))
+}
+
+fn bundled_dir(app_dir: &Path) -> PathBuf {
+    clean_absolute(app_dir).join("ffmpeg")
+}
+
+fn bundled_tool_path(app_dir: &Path, kind: ToolKind) -> PathBuf {
+    bundled_dir(app_dir).join(kind.exe_name())
+}
+
+fn resolve_in_path(kind: ToolKind, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let raw = path_env?;
+    for dir in std::env::split_paths(raw) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join(kind.exe_name());
+        if fs::metadata(&candidate).is_ok_and(|m| m.is_file()) {
+            let resolved = fs::canonicalize(&candidate)
+                .map(|p| clean_absolute(&p))
+                .unwrap_or_else(|_| clean_absolute(&candidate));
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+fn resolve_tools(
+    app_dir: Option<&Path>,
+    release_strict: bool,
+    path_env: Option<&OsStr>,
+) -> AudioTools {
+    let bundled_present = app_dir.is_some_and(|dir| {
+        fs::symlink_metadata(bundled_dir(dir)).is_ok()
+            || fs::symlink_metadata(bundled_tool_path(dir, ToolKind::Ffmpeg)).is_ok()
+            || fs::symlink_metadata(bundled_tool_path(dir, ToolKind::Ffprobe)).is_ok()
+    });
+    if release_strict || bundled_present {
+        let (ffmpeg, ffprobe) = match app_dir {
+            Some(dir) => (
+                bundled_tool_path(dir, ToolKind::Ffmpeg),
+                bundled_tool_path(dir, ToolKind::Ffprobe),
+            ),
+            None => (PathBuf::new(), PathBuf::new()),
+        };
+        return AudioTools {
+            ffmpeg,
+            ffprobe,
+            command_timeout: DEFAULT_COMMAND_TIMEOUT,
+        };
+    }
+
+    let fallback = |kind: ToolKind| {
+        resolve_in_path(kind, path_env).unwrap_or_else(|| match app_dir {
+            Some(dir) => bundled_tool_path(dir, kind),
+            None => {
+                #[cfg(windows)]
+                {
+                    PathBuf::new()
+                }
+                #[cfg(not(windows))]
+                {
+                    PathBuf::from(kind.label())
+                }
+            }
+        })
+    };
+    AudioTools {
+        ffmpeg: fallback(ToolKind::Ffmpeg),
+        ffprobe: fallback(ToolKind::Ffprobe),
+        command_timeout: DEFAULT_COMMAND_TIMEOUT,
+    }
+}
+
+fn verify_bundled_binary(
+    app_dir: &Path,
+    tool_path: &Path,
+    kind: ToolKind,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<File> {
+    let dir = bundled_dir(app_dir);
+    let expected_path = bundled_tool_path(app_dir, kind);
+    ensure!(
+        app_dir.is_absolute()
+            && tool_path.is_absolute()
+            && tool_path.file_name() == Some(OsStr::new(kind.exe_name()))
+            && tool_path.parent().is_some_and(|p| same_path(p, &dir))
+            && same_path(tool_path, &expected_path),
+        "bundled {} path must match application ffmpeg directory without traversal: {}",
+        kind.label(),
+        tool_path.display()
+    );
+    let app_meta = fs::symlink_metadata(app_dir).with_context(|| {
+        format!(
+            "inspect application directory for bundled {}: {}",
+            kind.label(),
+            app_dir.display()
+        )
+    })?;
+    ensure!(
+        app_meta.is_dir() && !is_reparse_or_symlink(&app_meta),
+        "application directory uses a symbolic link or reparse point: {}",
+        app_dir.display()
+    );
+    let dir_meta = fs::symlink_metadata(&dir).with_context(|| {
+        format!(
+            "bundled {} directory missing: {}",
+            kind.label(),
+            dir.display()
+        )
+    })?;
+    ensure!(
+        dir_meta.is_dir() && !is_reparse_or_symlink(&dir_meta),
+        "bundled {} directory uses a symbolic link or reparse point: {}",
+        kind.label(),
+        dir.display()
+    );
+    let file_meta = fs::symlink_metadata(tool_path).with_context(|| {
+        format!(
+            "bundled {} missing or inaccessible: {}",
+            kind.label(),
+            tool_path.display()
+        )
+    })?;
+    ensure!(
+        file_meta.is_file() && !is_reparse_or_symlink(&file_meta),
+        "bundled {} is not a regular file or uses a reparse point: {}",
+        kind.label(),
+        tool_path.display()
+    );
+
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ only: allows execution while blocking concurrent writes/deletes.
+        options.share_mode(1);
+    }
+    let mut file = options
+        .open(tool_path)
+        .with_context(|| format!("open bundled {}: {}", kind.label(), tool_path.display()))?;
+    let actual_size = file.metadata()?.len();
+    ensure!(
+        actual_size == expected_size,
+        "bundled {} size mismatch (untrusted binary): {}",
+        kind.label(),
+        tool_path.display()
+    );
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual_sha256 = format!("{:x}", hasher.finalize());
+    ensure!(
+        actual_sha256.eq_ignore_ascii_case(expected_sha256),
+        "bundled {} SHA-256 mismatch (untrusted binary): {}",
+        kind.label(),
+        tool_path.display()
+    );
+    Ok(file)
+}
+
+/// Absolute paths to FFmpeg and FFprobe binaries.
+/// Release builds resolve and SHA-256-verify pinned bundled executables under `<exe_dir>/ffmpeg/`.
+/// Development builds prefer verified bundled binaries when present and otherwise resolve
+/// existing tools from absolute `PATH` entries (never searching the current/book directory).
+/// Tests may supply explicit absolute overrides directly on the public fields.
 #[derive(Clone, Debug)]
 pub struct AudioTools {
     pub ffmpeg: PathBuf,
@@ -34,11 +328,13 @@ pub struct AudioTools {
 }
 impl Default for AudioTools {
     fn default() -> Self {
-        Self {
-            ffmpeg: "ffmpeg".into(),
-            ffprobe: "ffprobe".into(),
-            command_timeout: Duration::from_secs(86_400),
-        }
+        let app_dir = current_app_dir();
+        let path_env = std::env::var_os("PATH");
+        resolve_tools(
+            app_dir.as_deref(),
+            is_release_bundled_only(),
+            path_env.as_deref(),
+        )
     }
 }
 
@@ -168,6 +464,7 @@ pub fn export_audio_with_options(
         !options.tools.command_timeout.is_zero(),
         "process timeout must be positive"
     );
+    let _tool_guards = options.tools.verify_both()?;
     let tempo = atempo_filter(options.speed)?;
     ensure!(
         options.bitrate_kbps.is_none_or(|b| (32..=320).contains(&b)),
@@ -359,7 +656,7 @@ pub fn export_audio_with_options(
         &chapter_cues,
         cancel,
     )?;
-    let info = options.tools.probe(staged.path(), cancel)?;
+    let info = options.tools.probe_verified(staged.path(), cancel)?;
     ensure!(info.codec == format.codec, "unexpected encoded codec");
     ensure!(
         info.sample_rate == SAMPLE_RATE && info.channels == if options.stereo { 2 } else { 1 },
@@ -425,10 +722,6 @@ fn atempo_filter(speed: f32) -> Result<Option<String>> {
     while remaining > 2.0 {
         stages.push("atempo=2.0".to_owned());
         remaining /= 2.0;
-    }
-    while remaining < 0.5 {
-        stages.push("atempo=0.5".to_owned());
-        remaining /= 0.5;
     }
     stages.push(format!("atempo={remaining:.6}"));
     Ok(Some(stages.join(",")))
@@ -768,8 +1061,75 @@ struct Probe {
 }
 
 impl AudioTools {
+    /// Verify and return pinned bundled FFmpeg/FFprobe paths inside an application directory.
+    pub fn verify_bundled_in(app_dir: &Path) -> Result<Self> {
+        let ffmpeg = bundled_tool_path(app_dir, ToolKind::Ffmpeg);
+        let ffprobe = bundled_tool_path(app_dir, ToolKind::Ffprobe);
+        let ff_spec = ToolKind::Ffmpeg.pinned_spec();
+        let fp_spec = ToolKind::Ffprobe.pinned_spec();
+        let _ff_guard = verify_bundled_binary(
+            app_dir,
+            &ffmpeg,
+            ToolKind::Ffmpeg,
+            ff_spec.size,
+            &ff_spec.sha256,
+        )?;
+        let _fp_guard = verify_bundled_binary(
+            app_dir,
+            &ffprobe,
+            ToolKind::Ffprobe,
+            fp_spec.size,
+            &fp_spec.sha256,
+        )?;
+        Ok(Self {
+            ffmpeg,
+            ffprobe,
+            command_timeout: DEFAULT_COMMAND_TIMEOUT,
+        })
+    }
+
+    fn verify_tool(&self, kind: ToolKind) -> Result<Option<File>> {
+        let path = match kind {
+            ToolKind::Ffmpeg => &self.ffmpeg,
+            ToolKind::Ffprobe => &self.ffprobe,
+        };
+        let raw = path.to_string_lossy();
+        ensure!(
+            !path.as_os_str().is_empty() && !raw.contains('\0'),
+            "{} path is empty or invalid",
+            kind.label()
+        );
+        #[cfg(windows)]
+        ensure!(
+            path.is_absolute(),
+            "{} path must be absolute: {}",
+            kind.label(),
+            path.display()
+        );
+        if let Some(app_dir) = current_app_dir()
+            && same_path(path, &bundled_tool_path(&app_dir, kind))
+        {
+            let spec = kind.pinned_spec();
+            let guard = verify_bundled_binary(&app_dir, path, kind, spec.size, &spec.sha256)?;
+            return Ok(Some(guard));
+        }
+        Ok(None)
+    }
+
+    /// Keep the returned handles alive across all decoder processes in one render.
+    pub fn verify_both(&self) -> Result<(Option<File>, Option<File>)> {
+        let ff = self.verify_tool(ToolKind::Ffmpeg)?;
+        let fp = self.verify_tool(ToolKind::Ffprobe)?;
+        Ok((ff, fp))
+    }
+
     /// Inspect metadata with FFprobe. This alone does not prove the complete audio decodes.
     pub fn probe(&self, path: &Path, cancel: &AtomicBool) -> Result<MediaInfo> {
+        let _guard = self.verify_tool(ToolKind::Ffprobe)?;
+        self.probe_verified(path, cancel)
+    }
+
+    fn probe_verified(&self, path: &Path, cancel: &AtomicBool) -> Result<MediaInfo> {
         let path = fs::canonicalize(path)?;
         let mut command = Command::new(&self.ffprobe);
         command
@@ -868,7 +1228,8 @@ impl AudioTools {
         cancel: &AtomicBool,
     ) -> Result<MediaInfo> {
         checkpoint(cancel)?;
-        let info = self.probe(path, cancel)?;
+        let _guards = self.verify_both()?;
+        let info = self.probe_verified(path, cancel)?;
         let folder = tempfile::Builder::new()
             .prefix(".reader-verify-")
             .tempdir_in(scratch_parent)?;
@@ -901,6 +1262,7 @@ impl AudioTools {
             "invalid waveform bin count"
         );
         checkpoint(cancel)?;
+        let _guard = self.verify_tool(ToolKind::Ffmpeg)?;
         let folder = tempfile::Builder::new()
             .prefix(".reader-waveform-")
             .tempdir_in(scratch_parent)?;

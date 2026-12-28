@@ -46,7 +46,7 @@ pub(super) fn update(
                 for engine in reader_speech::SUPPORTED_ENGINES
                     .iter()
                     .copied()
-                    .chain(std::iter::once(jobs::OMNI_LOCAL))
+                    .chain(std::iter::once(jobs::LEGACY_OMNI))
                 {
                     let file = dir.join(local::cast_name(book, i, engine)?);
                     if file.try_exists()? {

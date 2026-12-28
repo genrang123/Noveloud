@@ -627,28 +627,12 @@ fn spans_cover(db: &Connection, chapter_id: i64, start: i64, end: i64) -> Result
 }
 
 fn analyze_status_done(db: &Connection, chapter_id: i64) -> Result<bool> {
-    let mut stmt =
-        db.prepare("SELECT state FROM work WHERE chapter=?1 AND kind IN ('script','reconcile')")?;
-    let states = stmt
-        .query_map([chapter_id], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-    if states.contains("uncertain") || states.iter().any(|s| s != "done") {
-        return Ok(false);
-    }
     let chunk_uncertain: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM script_chunks WHERE chapter=?1 AND unit<0 AND state='uncertain')",
         [chapter_id],
         |r| r.get(0),
     )?;
     if chunk_uncertain {
-        return Ok(false);
-    }
-    let analyze_uncertain: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM work WHERE chapter=?1 AND kind='analyze' AND version='' AND state='uncertain')",
-        [chapter_id],
-        |r| r.get(0),
-    )?;
-    if analyze_uncertain {
         return Ok(false);
     }
     let state: Option<String> = db

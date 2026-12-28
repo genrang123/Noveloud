@@ -456,15 +456,6 @@ impl<'a> PdfDoc<'a> {
                 }
                 _ => {}
             }
-            if contents.is_empty()
-                && let PdfObj::Array(arr) = self.resolve(c_obj, 0)?
-            {
-                for item in arr {
-                    if let Some(r) = item.as_ref() {
-                        contents.push(r);
-                    }
-                }
-            }
         }
 
         out.push(PageNode {
@@ -502,7 +493,6 @@ impl<'a> PdfDoc<'a> {
             fonts,
             xobjects,
             output: String::new(),
-            in_text: false,
             current_font: None,
             font_size: 12.0,
             leading: 14.0,
@@ -639,7 +629,6 @@ struct TextExtractor<'a, 'b> {
     fonts: HashMap<String, PdfFont>,
     xobjects: HashMap<String, (u32, u16)>,
     output: String,
-    in_text: bool,
     current_font: Option<String>,
     font_size: f64,
     leading: f64,
@@ -693,12 +682,10 @@ impl TextExtractor<'_, '_> {
                 }
             }
             "BT" => {
-                self.in_text = true;
                 self.line_x = 0.0;
                 self.line_y = 0.0;
             }
             "ET" => {
-                self.in_text = false;
                 if self.has_emitted_text && !self.output.ends_with('\n') {
                     self.output.push('\n');
                 }
@@ -810,12 +797,8 @@ impl TextExtractor<'_, '_> {
                             if let Some(res_dict) = resolved.as_dict() {
                                 let new_fonts = self.doc.resolve_fonts(res_dict)?;
                                 let new_xo = self.doc.resolve_xobject_refs(res_dict)?;
-                                if !new_fonts.is_empty() {
-                                    self.fonts.extend(new_fonts);
-                                }
-                                if !new_xo.is_empty() {
-                                    self.xobjects.extend(new_xo);
-                                }
+                                self.fonts.extend(new_fonts);
+                                self.xobjects.extend(new_xo);
                             }
                         }
                         let res = self.run_stream(&decoded, depth + 1);

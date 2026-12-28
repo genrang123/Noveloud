@@ -1,0 +1,52 @@
+import { ListView } from "std-widgets.slint";
+import { Locale } from "locale.slint";
+import { Sk } from "sakuga.slint";
+import { Action } from "action.slint";
+
+export struct AudioLogEntry { elapsed: string, book: string, detail: string, tone: int }
+
+export component AudioLog inherits Rectangle {
+    in property <[AudioLogEntry]> entries;
+    in property <bool> compact;
+    in property <length> inset;
+    private property <bool> folded;
+    height: folded ? 48px : compact ? 110px : 170px;
+    vertical-stretch: 0;
+    HorizontalLayout {
+        padding-left: root.inset; padding-right: root.inset; padding-bottom: 6px;
+        Rectangle {
+            background: white; border-color: #dedbe9; border-width: 1px; border-radius: 10px;
+            VerticalLayout {
+                padding-left: 16px; padding-right: 12px; padding-bottom: 4px;
+                HorizontalLayout {
+                    height: 38px; spacing: 12px;
+                    Text {
+                        text: Locale.t("Audio creation log", "Nhật ký tạo Audio");
+                        color: Sk.ink; font-size: 15px; font-weight: 800;
+                        vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; overflow: elide;
+                    }
+                    Action {
+                        height: 32px; link: true;
+                        label: root.folded ? Locale.t("Show log", "Hiện nhật ký") : Locale.t("Collapse", "Thu gọn");
+                        clicked => { root.folded = !root.folded; }
+                    }
+                }
+                if !root.folded: ListView {
+                    vertical-stretch: 1; min-height: 0px;
+                    for entry[i] in root.entries: Rectangle {
+                        height: 30px;
+                        background: i == 0 ? #f3efff : transparent; border-radius: 5px;
+                        HorizontalLayout {
+                            padding-left: 8px; padding-right: 8px; spacing: 10px;
+                            Text { text: entry.elapsed; width: 72px; font-size: 13px; font-weight: 600; color: #625978; vertical-alignment: center; overflow: elide; }
+                            Text { text: entry.book; width: clamp(root.width * 0.21, 68px, 210px); font-size: 13px; font-weight: 700; color: #514a69; vertical-alignment: center; overflow: elide; }
+                            Text { text: entry.detail; horizontal-stretch: 1; min-width: 0px; font-size: 14px; font-weight: i == 0 ? 700 : 500;
+                                color: entry.tone == 1 ? #116345 : entry.tone == 2 ? #934c1b : i == 0 ? #5031cb : Sk.ink;
+                                vertical-alignment: center; overflow: elide; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

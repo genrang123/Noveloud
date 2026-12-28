@@ -2,7 +2,7 @@
 
 [Phạm vi](01-san-pham.md) · [Kiến trúc](02-kien-truc.md) · [Giao diện](04-giao-dien.md)
 
-Đây là kế hoạch sau khi duyệt thiết kế. Các kiểm thử Native dưới đây chưa chạy cho bản 43. Mỗi chặng kết thúc bằng bằng chứng chạy được trên môi trường phát triển. Mọi dịch vụ tính phí dùng máy chủ giả và văn bản tổng hợp trong quá trình phát triển.
+Các mục dưới đây mô tả tiêu chí nghiệm thu. [Kết quả kiểm thử](../../native/ACCEPTANCE.md) ghi riêng những tình huống đã chạy và phần chưa xác minh trên bản 43. Mọi dịch vụ tính phí dùng máy chủ giả và văn bản tổng hợp trong quá trình phát triển.
 
 ## Thứ tự thực hiện
 

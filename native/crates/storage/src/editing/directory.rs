@@ -1,5 +1,4 @@
 //! A directory is a revision of one project, including every alias owner.
-//! Only the original run of a Native analysis in the private workspace is writable.
 mod merge;
 use super::{Demo, active_run, read_db, setting, validate};
 use crate::Book;

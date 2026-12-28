@@ -1,0 +1,2061 @@
+import { ScrollView } from "std-widgets.slint";
+import { Action } from "action.slint";
+import { CheckBox, ComboBox, LineEdit, Status, TextEdit } from "controls.slint";
+import { Locale } from "locale.slint";
+import { Sk } from "sakuga.slint";
+
+export struct TtsItem {
+    id: string,
+    name: string,
+    detail: string,
+    source: string,
+    selected: bool,
+}
+
+component TtsHeading inherits Text {
+    color: Sk.ink;
+    font-size: 19px;
+    font-weight: 800;
+    wrap: word-wrap;
+    min-width: 0px;
+}
+
+component TtsLabel inherits Text {
+    color: Sk.ink;
+    font-size: 13.5px;
+    font-weight: 800;
+    wrap: word-wrap;
+    min-width: 0px;
+}
+
+component TtsMuted inherits Text {
+    color: Sk.muted;
+    font-size: 13px;
+    font-weight: 600;
+    wrap: word-wrap;
+    min-width: 0px;
+}
+
+component TtsDivider inherits Rectangle {
+    height: 1px;
+    background: #dedbe9;
+}
+
+component TtsBadge inherits Rectangle {
+    in property <string> text;
+    in property <int> tone: 0; // 0 neutral, 1 violet, 2 success, 3 warning, 4 danger
+    height: 24px;
+    min-width: 0px;
+    horizontal-stretch: 0;
+    preferred-width: label.preferred-width + 18px;
+    border-radius: 12px;
+    background: root.tone == 1 ? #f0ebff : root.tone == 2 ? #e6f6ef : root.tone == 3 ? #fff3d6 : root.tone == 4 ? #fef2f2 : #f1eff6;
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 9px;
+        label := Text {
+            text: root.text;
+            font-size: 12px;
+            font-weight: 700;
+            color: root.tone == 1 ? #5031cb : root.tone == 2 ? #146647 : root.tone == 3 ? #86510d : root.tone == 4 ? #a6223b : Sk.muted;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+component TtsCallout inherits Rectangle {
+    in property <string> text;
+    in property <int> tone: 0; // 0 info (lavender), 1 warning (amber), 2 danger (red), 3 success (mint)
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: root.tone == 1 ? #f2d89f : root.tone == 2 ? #f3c4ce : root.tone == 3 ? #bfe5d5 : #e6e0fb;
+    background: root.tone == 1 ? #fff6e0 : root.tone == 2 ? #fef2f2 : root.tone == 3 ? #ecf9f3 : #f5f2ff;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: start;
+            padding-top: 2px;
+            horizontal-stretch: 0;
+            Image {
+                width: 16px;
+                height: 16px;
+                source: @image-url("info.svg");
+                colorize: root.tone == 1 ? #86510d : root.tone == 2 ? #a6223b : root.tone == 3 ? #146647 : #5031cb;
+            }
+        }
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: root.text;
+            font-size: 13px;
+            font-weight: 600;
+            color: root.tone == 1 ? #7c4a09 : root.tone == 2 ? #991f38 : root.tone == 3 ? #146647 : #4428b5;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component TtsChoice inherits FocusScope {
+    in property <string> label;
+    in property <bool> selected;
+    in property <bool> available: true;
+    in property <length> box-height: 40px;
+    callback clicked;
+    height: root.box-height;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    opacity: root.available ? 1 : 0.55;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    accessible-enabled: root.available;
+    accessible-action-default => { if root.available { root.clicked(); } }
+    key-pressed(e) => {
+        if root.available && (e.text == Key.Return || e.text == " ") {
+            root.clicked();
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        border-radius: 8px;
+        border-width: root.has-focus ? 2px : root.selected ? 1.5px : 1px;
+        border-color: root.has-focus || root.selected ? #5031cb : touch.has-hover ? #7c62e8 : #d1cce2;
+        background: root.selected ? (touch.pressed ? #e1d9fc : #f0ebff) : touch.pressed ? #eee9fd : touch.has-hover ? #f8f6ff : white;
+        animate background { duration: 140ms; }
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            Text {
+                text: root.label;
+                font-size: 13.5px;
+                font-weight: root.selected ? 800 : 700;
+                color: root.selected || touch.has-hover ? #5031cb : Sk.ink;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+                min-width: 0px;
+                horizontal-stretch: 1;
+            }
+        }
+    }
+    touch := TouchArea {
+        enabled: root.available;
+        mouse-cursor: root.available ? pointer : default;
+        clicked => { root.focus(); root.clicked(); }
+    }
+}
+
+component TtsPlayButton inherits FocusScope {
+    in property <string> label;
+    in property <bool> available: true;
+    callback clicked;
+    width: 38px;
+    height: 38px;
+    horizontal-stretch: 0;
+    opacity: root.available ? 1 : 0.52;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.available;
+    accessible-action-default => { if root.available { root.clicked(); } }
+    key-pressed(e) => {
+        if root.available && (e.text == Key.Return || e.text == " ") {
+            root.clicked();
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        border-radius: 8px;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? #5031cb : touch.has-hover ? #7c62e8 : #dcd8e8;
+        background: touch.pressed ? #ece6ff : touch.has-hover ? #f7f5ff : white;
+        animate background { duration: 130ms; }
+        Path {
+            x: (parent.width - self.width) / 2 + 1px;
+            y: (parent.height - self.height) / 2;
+            width: 12px;
+            height: 14px;
+            viewbox-width: 12;
+            viewbox-height: 14;
+            commands: "M 1 1 L 11 7 L 1 13 Z";
+            fill: touch.has-hover ? #5031cb : Sk.rail;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.available;
+        mouse-cursor: root.available ? pointer : default;
+        clicked => { root.focus(); root.clicked(); }
+    }
+}
+
+component TtsFilePicker inherits FocusScope {
+    in property <string> file-name;
+    in property <string> placeholder;
+    in property <string> label;
+    in property <bool> available: true;
+    callback browse;
+    height: 42px;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    opacity: root.available ? 1 : 0.55;
+    accessible-role: button;
+    accessible-label: root.label + ": " + (root.file-name != "" ? root.file-name : root.placeholder);
+    accessible-enabled: root.available;
+    accessible-action-default => { if root.available { root.browse(); } }
+    key-pressed(e) => {
+        if root.available && (e.text == Key.Return || e.text == " ") {
+            root.browse();
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        border-radius: 8px;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus ? #5031cb : touch.has-hover ? Sk.muted : Sk.border;
+        background: touch.pressed ? #f3f0ff : touch.has-hover ? Sk.paper : white;
+        animate background { duration: 130ms; }
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 10px;
+            Text {
+                text: root.file-name != "" ? root.file-name : root.placeholder;
+                color: root.file-name != "" ? Sk.ink : #716b80;
+                font-size: 14px;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+                min-width: 0px;
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Image {
+                    width: 18px;
+                    height: 18px;
+                    source: @image-url("folder.svg");
+                    colorize: Sk.muted;
+                }
+            }
+        }
+    }
+    touch := TouchArea {
+        enabled: root.available;
+        mouse-cursor: root.available ? pointer : default;
+        clicked => { root.focus(); root.browse(); }
+    }
+}
+
+component TtsReadOnlyField inherits Rectangle {
+    in property <string> text;
+    in property <bool> mono;
+    height: 42px;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: #dedbe9;
+    background: #faf9fd;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        Text {
+            text: root.text;
+            font-family: root.mono ? "IBM Plex Mono" : Locale.family;
+            font-size: root.mono ? 13px : 14px;
+            font-weight: 600;
+            color: Sk.ink;
+            vertical-alignment: center;
+            overflow: elide;
+            min-width: 0px;
+            horizontal-stretch: 1;
+        }
+    }
+}
+
+component TtsChip inherits FocusScope {
+    in property <string> label;
+    in property <bool> selected;
+    in property <bool> available: true;
+    callback clicked;
+    height: 28px;
+    horizontal-stretch: 0;
+    preferred-width: caption.preferred-width + 20px;
+    opacity: root.available ? 1 : 0.52;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-checked: root.selected;
+    accessible-checkable: true;
+    accessible-enabled: root.available;
+    accessible-action-default => { if root.available { root.clicked(); } }
+    key-pressed(e) => {
+        if root.available && (e.text == Key.Return || e.text == " ") {
+            root.clicked();
+            return accept;
+        }
+        return reject;
+    }
+    Rectangle {
+        border-radius: 14px;
+        border-width: root.has-focus ? 2px : 1px;
+        border-color: root.has-focus || root.selected ? #5031cb : touch.has-hover ? #7c62e8 : #d7d2e6;
+        background: root.selected ? #f0ebff : touch.has-hover ? #f8f6ff : white;
+        animate background { duration: 130ms; }
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            caption := Text {
+                text: root.label;
+                font-size: 12.5px;
+                font-weight: 700;
+                color: root.selected || touch.has-hover ? #5031cb : Sk.muted;
+                vertical-alignment: center;
+            }
+        }
+    }
+    touch := TouchArea {
+        enabled: root.available;
+        mouse-cursor: root.available ? pointer : default;
+        clicked => { root.focus(); root.clicked(); }
+    }
+}
+
+export component TtsPanel inherits Rectangle {
+    in property <[TtsItem]> items;
+    in-out property <int> page: 0;
+    in-out property <int> provider: 0;
+    in-out property <string> name;
+    in-out property <string> base;
+    in-out property <string> secret;
+    in-out property <string> model-name;
+    in-out property <string> catalog-path;
+    in property <bool> public-list;
+    in property <bool> public-next;
+    in property <bool> favorites;
+    in-out property <string> voice-id;
+    in-out property <string> language;
+    in-out property <string> query;
+    in-out property <string> preview-text;
+    in property <string> status;
+    in property <string> file-name;
+    in property <string> source-name;
+    in property <bool> busy;
+    in property <bool> failed;
+    callback command(string, string);
+
+    background: white;
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+    min-width: 280px;
+    min-height: 240px;
+    preferred-height: clamp(Sk.window-height - 342px, 260px, 500px);
+
+    private property <bool> narrow: root.width < 620px;
+    private property <bool> compact: root.height < 360px;
+    private property <length> pad-x: root.narrow ? 12px : 16px;
+    private property <length> pad-y: root.compact ? 8px : 14px;
+    private property <length> gap: root.compact ? 8px : 12px;
+    private property <length> ctl-h: root.compact ? 34px : 42px;
+    private property <length> head-size: root.compact ? 17px : 19px;
+
+    // 0 = follow host items[0].source ("manual" / "auto"), 1 = auto, 2 = manual
+    private property <int> key-mode-override: 0;
+    private property <bool> manual-keys: root.key-mode-override == 2
+        || (root.key-mode-override == 0 && root.items.length > 0 && root.items[0].source == "manual");
+
+    private property <[string]> provider-names: [
+        "ElevenLabs",
+        "MiniMax",
+        "OpenAI",
+        "Google Gemini TTS",
+        Locale.t("OpenAI Compatible · Self-hosted", "OpenAI Compatible · Tự triển khai"),
+    ];
+
+    private property <[string]> language-options: [
+        Locale.t("All languages", "Tất cả ngôn ngữ"),
+        Locale.t("Vietnamese", "Tiếng Việt"),
+        Locale.t("English", "Tiếng Anh"),
+        Locale.t("Japanese", "Tiếng Nhật"),
+        Locale.t("Chinese", "Tiếng Trung"),
+        Locale.t("Korean", "Tiếng Hàn"),
+        "Français", "Deutsch", "Español", "Italiano", "Português", "Русский", "हिन्दी", "ไทย", "Bahasa Indonesia",
+    ];
+
+    pure function language-index(code: string) -> int {
+        if code == "" { return 0; }
+        if code == "vi" || code == "Tiếng Việt" || code == "Vietnamese" { return 1; }
+        if code == "en" || code == "English" || code == "Tiếng Anh" { return 2; }
+        if code == "ja" || code == "Japanese" || code == "Tiếng Nhật" { return 3; }
+        if code == "zh" || code == "Chinese" || code == "Tiếng Trung" { return 4; }
+        if code == "ko" || code == "Korean" || code == "Tiếng Hàn" { return 5; }
+        if code=="fr" {return 6;} if code=="de" {return 7;} if code=="es" {return 8;} if code=="it" {return 9;} if code=="pt" {return 10;} if code=="ru" {return 11;} if code=="hi" {return 12;} if code=="th" {return 13;} if code=="id" {return 14;}
+        return -1;
+    }
+
+    pure function language-code(idx: int) -> string {
+        if idx == 1 { return "vi"; }
+        if idx == 2 { return "en"; }
+        if idx == 3 { return "ja"; }
+        if idx == 4 { return "zh"; }
+        if idx == 5 { return "ko"; }
+        if idx==6 {return "fr";} if idx==7 {return "de";} if idx==8 {return "es";} if idx==9 {return "it";} if idx==10 {return "pt";} if idx==11 {return "ru";} if idx==12 {return "hi";} if idx==13 {return "th";} if idx==14 {return "id";}
+        return "";
+    }
+
+    function open-add-connection() {
+        root.name = "";
+        root.base = "";
+        root.secret = "";
+        root.model-name = "";
+        root.page = 1;
+        root.command("new-connection", "");
+    }
+
+    function cancel-add-connection() {
+        root.secret = "";
+        root.page = 0;
+        root.command("cancel-add", "");
+    }
+
+    function open-add-key() {
+        root.secret = "";
+        root.page = 3;
+        root.command("new-key", "");
+    }
+
+    function cancel-add-key() {
+        root.secret = "";
+        root.page = 2;
+        root.command("cancel-add-key", "");
+    }
+
+    changed items => {
+        if root.items.length > 0 && (root.items[0].source == "manual" || root.items[0].source == "auto") {
+            root.key-mode-override = 0;
+        }
+    }
+
+    changed page => {
+        root.key-mode-override = 0;
+        scroll.content-y=0px;
+        if root.page != 1 && root.page != 3 {
+            root.secret = "";
+        }
+    }
+
+    FocusScope {
+        x: 0px;
+        y: 0px;
+        key-pressed(e) => {
+            if e.text == Key.Escape && !root.busy {
+                if root.page == 1 {
+                    root.cancel-add-connection();
+                    return accept;
+                }
+                if root.page == 3 {
+                    root.cancel-add-key();
+                    return accept;
+                }
+                if root.page == 10 {
+                    root.command("cancel-disconnect", "");
+                    return accept;
+                }
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+
+            scroll := ScrollView {
+                vertical-stretch: 1;
+                min-height: 0px;
+                horizontal-scrollbar-policy: always-off;
+                content-height: max(self.visible-height,tts-body.preferred-height);
+                tts-body := VerticalLayout {
+                    width: scroll.visible-width;
+                    padding-left: root.pad-x;
+                    padding-right: root.pad-x + 4px;
+                    padding-top: root.pad-y;
+                    padding-bottom: root.pad-y;
+                    spacing: root.gap;
+                    alignment: start;
+
+                    // ============================================================
+                    // PAGE 0: CONNECTIONS LIST (K1)
+                    // ============================================================
+                    if root.page == 0: VerticalLayout {
+                        spacing: root.gap;
+                        alignment: start;
+
+                        if !root.narrow: HorizontalLayout {
+                            spacing: 10px;
+                            TtsHeading {
+                                horizontal-stretch: 1;
+                                text: Locale.t("TTS connections", "Kết nối giọng đọc TTS");
+                                vertical-alignment: center;
+                            }
+                            Action {
+                                height: root.ctl-h;
+                                enabled: !root.busy;
+                                label: Locale.t("Voice library", "Thư viện giọng");
+                                clicked => { root.command("open-saved", ""); }
+                            }
+                            Action {
+                                height: root.ctl-h;
+                                primary: true;
+                                enabled: !root.busy;
+                                label: Locale.t("Add connection", "Thêm kết nối");
+                                clicked => { root.open-add-connection(); }
+                            }
+                        }
+
+                        if root.narrow: VerticalLayout {
+                            spacing: 8px;
+                            TtsHeading {
+                                text: Locale.t("TTS connections", "Kết nối giọng đọc TTS");
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                Action {
+                                    height: root.ctl-h;
+                                    primary: true;
+                                    enabled: !root.busy;
+                                    label: Locale.t("Add connection", "Thêm kết nối");
+                                    clicked => { root.open-add-connection(); }
+                                }
+                                Action {
+                                    height: root.ctl-h;
+                                    enabled: !root.busy;
+                                    label: Locale.t("Voice library", "Thư viện giọng");
+                                    clicked => { root.command("open-saved", ""); }
+                                }
+                            }
+                        }
+
+                        TtsDivider { }
+
+                        if root.status != "": TtsCallout {
+                            text: root.status;
+                            tone: root.failed ? 2 : 3;
+                        }
+
+                        if root.items.length == 0: Rectangle {
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: #ece9f5;
+                            background: #faf9fd;
+                            VerticalLayout {
+                                padding: 16px;
+                                spacing: 8px;
+                                TtsLabel {
+                                    text: Locale.t("No TTS API connected yet", "Chưa có kết nối giọng đọc TTS");
+                                    font-size: 15px;
+                                }
+                                TtsMuted {
+                                    text: Locale.t(
+                                        "Connect ElevenLabs, MiniMax, OpenAI, Google Gemini TTS, or a self-hosted OpenAI Compatible server. Local voices work offline without an API.",
+                                        "Kết nối ElevenLabs, MiniMax, OpenAI, Google Gemini TTS hoặc máy chủ tự triển khai tương thích OpenAI. Giọng trên máy vẫn chạy ngoại tuyến không cần API."
+                                    );
+                                }
+                            }
+                        }
+
+                        for item in root.items: VerticalLayout {
+                            HorizontalLayout {
+                                padding-top: root.compact ? 8px : 10px;
+                                padding-bottom: root.compact ? 8px : 10px;
+                                spacing: 12px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    spacing: 4px;
+                                    alignment: center;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        Text {
+                                            text: item.name;
+                                            font-size: 15px;
+                                            font-weight: 800;
+                                            color: Sk.ink;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                            min-width: 0px;
+                                        }
+                                        if item.selected: TtsBadge {
+                                            text: Locale.t("Active", "Đang dùng");
+                                            tone: 2;
+                                        }
+                                        if !item.selected && item.source != "": TtsBadge {
+                                            text: item.source;
+                                        }
+                                    }
+                                    if item.detail != "": TtsMuted {
+                                        text: item.detail;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 0;
+                                    Action {
+                                        height: root.ctl-h;
+                                        enabled: !root.busy;
+                                        label: Locale.t("Details", "Chi tiết");
+                                        clicked => { root.command("open-connection", item.id); }
+                                    }
+                                }
+                            }
+                            TtsDivider { }
+                        }
+
+                        TtsCallout {
+                            text: Locale.t(
+                                "API keys are stored in Windows Credential Manager. Connection checks never send book text.",
+                                "Khóa API được lưu trong Windows Credential Manager. Kiểm tra kết nối không gửi nội dung sách."
+                            );
+                        }
+                    }
+
+                    // ============================================================
+                    // PAGE 1: ADD CONNECTION (K2 / K4)
+                    // ============================================================
+                    if root.page == 1: VerticalLayout {
+                        spacing: root.gap;
+                        alignment: start;
+
+                        TtsHeading {
+                            text: Locale.t("Add TTS connection", "Thêm kết nối TTS");
+                        }
+                        TtsDivider { }
+
+                        if root.status != "": TtsCallout {
+                            text: root.status;
+                            tone: root.failed ? 2 : 0;
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            TtsLabel { text: Locale.t("Provider", "Nhà cung cấp"); }
+                            ComboBox {
+                                height: root.ctl-h;
+                                label: Locale.t("Provider", "Nhà cung cấp");
+                                enabled: !root.busy;
+                                model: root.provider-names;
+                                current-index <=> root.provider;
+                                picked(i) => { root.command("provider-changed", "" + i); }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            TtsLabel { text: Locale.t("Connection name", "Tên kết nối"); }
+                            LineEdit {
+                                height: root.ctl-h;
+                                enabled: !root.busy;
+                                text <=> root.name;
+                                placeholder-text: root.provider == 4
+                                    ? Locale.t("My local server", "Máy chủ cá nhân")
+                                    : Locale.t("e.g. ElevenLabs · Main", "VD: ElevenLabs · Chính");
+                            }
+                        }
+
+                        if root.provider == 4: VerticalLayout {
+                            spacing: 6px;
+                            TtsLabel { text: "Base URL"; }
+                            LineEdit {
+                                height: root.ctl-h;
+                                enabled: !root.busy;
+                                text <=> root.base;
+                                placeholder-text: "http://localhost:8000/v1";
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            TtsLabel {
+                                text: root.provider == 4
+                                    ? Locale.t("API key · Optional", "API key · Không bắt buộc")
+                                    : "API key";
+                            }
+                            LineEdit {
+                                height: root.ctl-h;
+                                enabled: !root.busy;
+                                password: true;
+                                text <=> root.secret;
+                                placeholder-text: root.provider == 4
+                                    ? Locale.t("Leave empty if server needs no key", "Để trống nếu máy chủ không yêu cầu khóa")
+                                    : Locale.t("Paste one API key", "Dán một khóa API");
+                            }
+                            TtsMuted {
+                                text: root.provider == 4
+                                    ? Locale.t(
+                                        "Use HTTP only on this machine. Remote servers require HTTPS.",
+                                        "Chỉ dùng HTTP trên máy này. Máy chủ từ xa cần HTTPS."
+                                    )
+                                    : Locale.t(
+                                        "Add one key at a time. You can add backup keys after connecting.",
+                                        "Mỗi lần thêm một khóa. Bạn có thể thêm khóa dự phòng sau khi kết nối."
+                                    );
+                            }
+                        }
+                    }
+
+                    // ============================================================
+                    // PAGE 2: CONNECTION DETAILS (K7 / K13 / Y4 / Y5)
+                    // ============================================================
+                    if root.page == 2: VerticalLayout {
+                        spacing: root.gap;
+                        alignment: start;
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            TtsHeading {
+                                horizontal-stretch: 1;
+                                font-size: root.head-size;
+                                text: root.source-name != "" ? root.source-name : (root.name != "" ? root.name : Locale.t("Connection details", "Chi tiết kết nối"));
+                                vertical-alignment: center;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                Status {
+                                    text: root.failed ? Locale.t("Check connection", "Cần kiểm tra") : Locale.t("Connected", "Đã kết nối");
+                                    failed: root.failed;
+                                }
+                            }
+                        }
+
+                        TtsDivider { }
+
+                        if root.status != "": TtsCallout {
+                            text: root.status;
+                            tone: root.failed ? 2 : 3;
+                        }
+
+                        if root.provider == 4: VerticalLayout {
+                            spacing: 6px;
+                            TtsLabel { text: "Base URL"; }
+                            TtsReadOnlyField { text:root.base; }
+                            TtsLabel {text:Locale.t("Voice catalog","Danh mục giọng");}
+                            HorizontalLayout {spacing:8px;
+                                LineEdit {height:root.ctl-h;enabled:!root.busy;text <=> root.catalog-path;placeholder-text:"audio/voices";}
+                                Action {height:root.ctl-h;enabled:!root.busy;label:Locale.t("Sync voices","Đồng bộ giọng");clicked=>{root.command("save-catalog","");}}
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            TtsLabel { text: Locale.t("Default model", "Model mặc định"); }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                LineEdit {
+                                    height: root.ctl-h;
+                                    enabled: !root.busy;
+                                    text <=> root.model-name;
+                                    placeholder-text: Locale.t("Model ID", "Mã model");
+                                    accepted(v) => { if !root.busy && v != "" { root.command("save-model", v); } }
+                                }
+                                Action {
+                                    height: root.ctl-h;
+                                    enabled: !root.busy && root.model-name != "";
+                                    label: Locale.t("Save model", "Lưu model");
+                                    clicked => { root.command("save-model", root.model-name); }
+                                }
+                            }
+                        }
+
+                        TtsDivider { }
+
+                        // API Keys section + manual/automatic mode + priority
+                        HorizontalLayout {
+                            spacing: 10px;
+                            TtsLabel {
+                                horizontal-stretch: 1;
+                                text: Locale.t("API keys", "Khóa API");
+                                font-size: 15px;
+                                vertical-alignment: center;
+                            }
+                            Action {
+                                height: root.ctl-h;
+                                enabled: !root.busy;
+                                label: Locale.t("Add key", "Thêm khóa");
+                                clicked => { root.open-add-key(); }
+                            }
+                        }
+
+                        // Manual vs Automatic mode switch (Y4 / Y5)
+                        HorizontalLayout {
+                            spacing: 8px;
+                            TtsChoice {
+                                box-height: root.compact ? 34px : 38px;
+                                available: !root.busy;
+                                selected: !root.manual-keys;
+                                label: Locale.t("Automatic by priority", "Tự động theo thứ tự");
+                                clicked => {
+                                    root.key-mode-override = 1;
+                                    root.command("key-mode", "auto");
+                                }
+                            }
+                            TtsChoice {
+                                box-height: root.compact ? 34px : 38px;
+                                available: !root.busy;
+                                selected: root.manual-keys;
+                                label: Locale.t("Manual selection", "Chọn thủ công");
+                                clicked => {
+                                    root.key-mode-override = 2;
+                                    root.command("key-mode", "manual");
+                                }
+                            }
+                        }
+
+                        if root.items.length == 0: TtsMuted {
+                            text: Locale.t(
+                                "No API key stored for this connection.",
+                                "Chưa lưu khóa API nào cho kết nối này."
+                            );
+                        }
+
+                        for item[idx] in root.items: VerticalLayout {
+                            if !root.narrow: HorizontalLayout {
+                                padding-top: 8px;
+                                padding-bottom: 8px;
+                                spacing: 8px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    spacing: 3px;
+                                    alignment: center;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        Text {
+                                            text: item.name;
+                                            font-family: "IBM Plex Mono";
+                                            font-size: 13.5px;
+                                            font-weight: 700;
+                                            color: Sk.ink;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                            min-width: 0px;
+                                        }
+                                        if item.selected: TtsBadge {
+                                            text: Locale.t("In use", "Đang dùng");
+                                            tone: 2;
+                                        }
+                                    }
+                                    if item.detail != "": TtsMuted {
+                                        text: item.detail;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 0;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: end;
+                                        if root.manual-keys && !item.selected: Action {
+                                            height: 36px;
+                                            size: 13.5px;
+                                            enabled: !root.busy;
+                                            label: Locale.t("Use key", "Dùng khóa");
+                                            clicked => { root.command("select-key", item.id); }
+                                        }
+                                        if !root.manual-keys && idx > 0: Action {
+                                            height: 36px;
+                                            size: 13.5px;
+                                            enabled: !root.busy;
+                                            label: Locale.t("Prioritize", "Ưu tiên");
+                                            clicked => { root.command("prioritize-key", item.id); }
+                                        }
+                                        Action {
+                                            height: 36px;
+                                            size: 13.5px;
+                                            enabled: !root.busy;
+                                            label: Locale.t("Test", "Kiểm tra");
+                                            clicked => { root.command("test-key", item.id); }
+                                        }
+                                        Action {
+                                            height: 36px;
+                                            size: 13.5px;
+                                            danger: true;
+                                            link: true;
+                                            enabled: !root.busy;
+                                            label: Locale.t("Remove", "Xóa");
+                                            clicked => { root.command("delete-key", item.id); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if root.narrow: VerticalLayout {
+                                padding-top: 8px;
+                                padding-bottom: 8px;
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    alignment: start;
+                                    Text {
+                                        text: item.name;
+                                        font-family: "IBM Plex Mono";
+                                        font-size: 13px;
+                                        font-weight: 700;
+                                        color: Sk.ink;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                        min-width: 0px;
+                                    }
+                                    if item.selected: TtsBadge {
+                                        text: Locale.t("In use", "Đang dùng");
+                                        tone: 2;
+                                    }
+                                }
+                                if item.detail != "": TtsMuted {
+                                    text: item.detail;
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: start;
+                                    if root.manual-keys && !item.selected: Action {
+                                        height: 34px;
+                                        size: 13px;
+                                        enabled: !root.busy;
+                                        label: Locale.t("Use key", "Dùng khóa");
+                                        clicked => { root.command("select-key", item.id); }
+                                    }
+                                    if !root.manual-keys && idx > 0: Action {
+                                        height: 34px;
+                                        size: 13px;
+                                        enabled: !root.busy;
+                                        label: Locale.t("Prioritize", "Ưu tiên");
+                                        clicked => { root.command("prioritize-key", item.id); }
+                                    }
+                                    Action {
+                                        height: 34px;
+                                        size: 13px;
+                                        enabled: !root.busy;
+                                        label: Locale.t("Test", "Kiểm tra");
+                                        clicked => { root.command("test-key", item.id); }
+                                    }
+                                    Action {
+                                        height: 34px;
+                                        size: 13px;
+                                        danger: true;
+                                        link: true;
+                                        enabled: !root.busy;
+                                        label: Locale.t("Remove", "Xóa");
+                                        clicked => { root.command("delete-key", item.id); }
+                                    }
+                                }
+                            }
+                            TtsDivider { }
+                        }
+
+                        TtsCallout {
+                            text: root.manual-keys
+                                ? Locale.t(
+                                    "When the selected key runs out of quota, the book pauses and keeps completed parts.",
+                                    "Khi khóa đã chọn hết hạn mức, sách sẽ dừng và giữ lại các phần đã đọc."
+                                )
+                                : Locale.t(
+                                    "Automatic failover only switches after confirmed quota exhaustion to a backup key with access to the same model and voices.",
+                                    "Chỉ chuyển sang khóa sau khi hết hạn mức và khóa dự phòng có đủ quyền dùng đúng model cùng toàn bộ giọng cần thiết."
+                                );
+                        }
+
+                        TtsDivider { }
+
+                        // Voice catalog sync & self-hosted voice entry (K7 / K13)
+                        VerticalLayout {
+                            spacing: 8px;
+                            TtsLabel {
+                                text: Locale.t("Voice catalog", "Danh mục giọng");
+                                font-size: 15px;
+                            }
+                            if root.provider == 4: TtsCallout {
+                                tone: 1;
+                                text: Locale.t(
+                                    "If this server has no voice catalog endpoint, add Voice IDs manually or import a CSV/JSON list.",
+                                    "Nếu máy chủ này không cung cấp danh sách giọng, bạn có thể thêm Voice ID hoặc nhập danh sách CSV/JSON."
+                                );
+                            }
+                            if !root.narrow: HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                Action {
+                                    height: root.ctl-h;
+                                    enabled: !root.busy;
+                                    loading: root.busy;
+                                    label: Locale.t("Sync voices", "Đồng bộ giọng");
+                                    clicked => { root.command("sync-voices", ""); }
+                                }
+                                if root.provider == 4: Action {
+                                    height: root.ctl-h;
+                                    enabled: !root.busy;
+                                    label: Locale.t("Add Voice ID", "Thêm Voice ID");
+                                    clicked => { root.command("open-manual-voice", ""); }
+                                }
+                                if root.provider == 4: Action {
+                                    height: root.ctl-h;
+                                    enabled: !root.busy;
+                                    label: Locale.t("Import CSV/JSON", "Nhập CSV/JSON");
+                                    clicked => { root.command("open-import", ""); }
+                                }
+                                Action {
+                                    height: root.ctl-h;
+                                    link: true;
+                                    enabled: !root.busy;
+                                    label: Locale.t("My voices", "Giọng của tôi");
+                                    clicked => { root.command("open-saved", ""); }
+                                }
+                            }
+                            if root.narrow: VerticalLayout {
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: start;
+                                    Action {
+                                        height: 36px;
+                                        size: 13.5px;
+                                        enabled: !root.busy;
+                                        loading: root.busy;
+                                        label: Locale.t("Sync voices", "Đồng bộ giọng");
+                                        clicked => { root.command("sync-voices", ""); }
+                                    }
+                                    if root.provider == 4: Action {
+                                        height: 36px;
+                                        size: 13.5px;
+                                        enabled: !root.busy;
+                                        label: Locale.t("Add Voice ID", "Thêm Voice ID");
+                                        clicked => { root.command("open-manual-voice", ""); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    alignment: start;
+                                    if root.provider == 4: Action {
+                                        height: 36px;
+                                        size: 13.5px;
+                                        enabled: !root.busy;
+                                        label: Locale.t("Import CSV/JSON", "Nhập CSV/JSON");
+                                        clicked => { root.command("open-import", ""); }
+                                    }
+                                    Action {
+                                        height: 36px;
+                                        size: 13.5px;
+                                        link: true;
+                                        enabled: !root.busy;
+                                        label: Locale.t("My voices", "Giọng của tôi");
+                                        clicked => { root.command("open-saved", ""); }
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: start;
+                            Action {
+                                height: 36px;
+                                danger: true;
+                                link: true;
+                                enabled: !root.busy;
+                                label: Locale.t("Disconnect", "Xóa kết nối");
+                                clicked => { root.command("open-disconnect", ""); }
+                            }
+                        }
+                    }
+
+                    // ============================================================
+                    // PAGE 3: ADD API KEY (K8)
+                    // ============================================================
+                    if root.page == 3: VerticalLayout {
+                        spacing: root.gap;
+                        alignment: start;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            TtsHeading {
+                                horizontal-stretch: 1;
+                                font-size: root.head-size;
+                                text: Locale.t("Add backup API key", "Thêm khóa dự phòng");
+                                vertical-alignment: center;
+                            }
+                            if root.source-name != "": VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                TtsBadge {
+                                    text: root.source-name;
+                                    tone: 1;
+                                }
+                            }
+                        }
+
+                        TtsDivider { }
+
+                        TtsMuted {
+                            text: Locale.t(
+                                "This key is only used when the previous key runs out of quota and has access to the same model and all required voices.",
+                                "Khóa này chỉ được dùng khi khóa trước hết hạn mức và có quyền dùng đúng model cùng tất cả giọng cần thiết."
+                            );
+                        }
+
+                        if root.status != "": TtsCallout {
+                            text: root.status;
+                            tone: root.failed ? 2 : 0;
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            TtsLabel { text: "API key"; }
+                            LineEdit {
+                                height: root.ctl-h;
+                                enabled: !root.busy;
+                                password: true;
+                                text <=> root.secret;
+                                placeholder-text: Locale.t("Paste one API key", "Dán một khóa API");
+                                accepted(v) => { if !root.busy && v != "" { root.command("add-key", ""); } }
+                            }
+                            TtsMuted {
+                                text: Locale.t(
+                                    "Add one key at a time. Keys are saved in Windows Credential Manager.",
+                                    "Mỗi lần thêm một khóa. Khóa được lưu trong Windows Credential Manager."
+                                );
+                            }
+                        }
+                    }
+
+                    // ============================================================
+                    // PAGE 4 & 5: SAVED VOICES (V1) & DISCOVER VOICES (V2 / V3)
+                    // ============================================================
+                    if root.page == 4 || root.page == 5: VerticalLayout {
+                        spacing: root.gap;
+                        alignment: start;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            TtsHeading {
+                                horizontal-stretch: 1;
+                                font-size: root.head-size;
+                                text: Locale.t("Voice library", "Thư viện giọng");
+                                vertical-alignment: center;
+                            }
+                            Action {
+                                height: 36px;
+                                size: 13.5px;
+                                link: true;
+                                enabled: !root.busy;
+                                label: Locale.t("Sync voices", "Đồng bộ giọng");
+                                clicked => { root.command("sync-voices", ""); }
+                            }
+                            Action {
+                                height: 36px;
+                                size: 13.5px;
+                                link: true;
+                                enabled: !root.busy;
+                                label: Locale.t("Connections", "Kết nối");
+                                clicked => { root.command("open-connections", ""); }
+                            }
+                        }
+
+                        TtsDivider { }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            TtsChoice {
+                                box-height: root.compact ? 34px : 40px;
+                                available: !root.busy;
+                                selected: root.page == 4;
+                                label: Locale.t("My voices", "Giọng của tôi");
+                                clicked => { root.command("open-saved", ""); }
+                            }
+                            TtsChoice {
+                                box-height: root.compact ? 34px : 40px;
+                                available: !root.busy;
+                                selected: root.page == 5;
+                                label: Locale.t("Discover voices", "Khám phá giọng");
+                                clicked => { root.command("open-discover", ""); }
+                            }
+                        }
+
+                        if root.page==4: CheckBox {text:Locale.t("Favorite","Yêu thích"); controlled:true;checked:root.favorites;enabled:!root.busy;toggled=>{root.command("filter-favorite","");}}
+                        if root.page==5 && root.provider==0 && root.source-name!="": HorizontalLayout {
+                            spacing:8px;alignment:start;
+                            Action {enabled:!root.busy;label:root.public-list?Locale.t("Voice catalog","Danh mục giọng"):"ElevenLabs Voice Library";clicked=>{root.command(root.public-list?"open-discover":"open-public","");}}
+                            if root.public-list && root.public-next: Action {enabled:!root.busy;label:Locale.t("Next","Tiếp theo");clicked=>{root.command("next-public","");}}
+                        }
+                        // Filter bar (desktop row vs narrow stack)
+                        if !root.narrow: HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit {
+                                height: root.ctl-h;
+                                horizontal-stretch: 2;
+                                enabled: !root.busy;
+                                text <=> root.query;
+                                placeholder-text: Locale.t("Search name or voice traits", "Tìm tên hoặc chất giọng");
+                                edited(v) => { root.command("search-voices", v); }
+                                accepted(v) => { root.command("search-voices", v); }
+                            }
+                            Action {
+                                height: root.ctl-h;
+                                size: 13.5px;
+                                enabled: !root.busy;
+                                label: root.source-name != "" ? root.source-name : Locale.t("All sources", "Tất cả nguồn");
+                                clicked => { root.command("filter-source", root.source-name); }
+                            }
+                            ComboBox {
+                                height: root.ctl-h;
+                                preferred-width: 156px;
+                                label: Locale.t("Language", "Ngôn ngữ");
+                                placeholder: root.language != "" ? root.language : Locale.t("All languages", "Tất cả ngôn ngữ");
+                                enabled: !root.busy;
+                                model: root.language-options;
+                                current-index: root.language-index(root.language);
+                                controlled: true;
+                                picked(i) => {
+                                    let code = root.language-code(i);
+                                    root.language = code;
+                                    root.command("filter-language", code);
+                                }
+                            }
+                        }
+
+                        if root.narrow: VerticalLayout {
+                            spacing: 6px;
+                            LineEdit {
+                                height: root.ctl-h;
+                                enabled: !root.busy;
+                                text <=> root.query;
+                                placeholder-text: Locale.t("Search name or voice traits", "Tìm tên hoặc chất giọng");
+                                edited(v) => { root.command("search-voices", v); }
+                                accepted(v) => { root.command("search-voices", v); }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Action {
+                                    height: root.ctl-h;
+                                    size: 13px;
+                                    enabled: !root.busy;
+                                    label: root.source-name != "" ? root.source-name : Locale.t("All sources", "Tất cả nguồn");
+                                    clicked => { root.command("filter-source", root.source-name); }
+                                }
+                                ComboBox {
+                                    height: root.ctl-h;
+                                    label: Locale.t("Language", "Ngôn ngữ");
+                                    placeholder: root.language != "" ? root.language : Locale.t("All languages", "Tất cả ngôn ngữ");
+                                    enabled: !root.busy;
+                                    model: root.language-options;
+                                    current-index: root.language-index(root.language);
+                                    controlled: true;
+                                    picked(i) => {
+                                        let code = root.language-code(i);
+                                        root.language = code;
+                                        root.command("filter-language", code);
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.failed && root.status != "": TtsCallout {
+                            text: root.status;
+                            tone: 2;
+                        }
+
+                        if root.items.length == 0: Rectangle {
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: #ece9f5;
+                            background: #faf9fd;
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 6px;
+                                TtsMuted {
+                                    text: root.page == 4
+                                        ? Locale.t(
+                                            "No saved voices match this filter. Open Discover voices, add a Voice ID, or import a CSV/JSON list.",
+                                            "Không có giọng đã lưu khớp bộ lọc. Hãy mở Khám phá giọng, thêm Voice ID hoặc nhập danh sách CSV/JSON."
+                                        )
+                                        : Locale.t(
+                                            "No catalog voices found. Sync voices from a connection or adjust your filter.",
+                                            "Chưa có giọng trong danh mục. Hãy đồng bộ giọng từ kết nối hoặc đổi bộ lọc."
+                                        );
+                                }
+                            }
+                        }
+
+                        for item in root.items: VerticalLayout {
+                            HorizontalLayout {
+                                padding-top: root.compact ? 7px : 9px;
+                                padding-bottom: root.compact ? 7px : 9px;
+                                spacing: 10px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 0;
+                                    TtsPlayButton {
+                                        available: !root.busy;
+                                        label: Locale.t("Preview voice", "Nghe thử giọng") + ": " + item.name;
+                                        clicked => { root.command("preview-voice", item.id); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    spacing: 2px;
+                                    alignment: center;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        Text {
+                                            text: item.name;
+                                            font-size: 14.5px;
+                                            font-weight: 800;
+                                            color: Sk.ink;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                            min-width: 0px;
+                                        }
+                                        if root.page == 4 && item.selected: TtsBadge {
+                                            text: Locale.t("Favorite", "Yêu thích");
+                                            tone: 1;
+                                        }
+                                    }
+                                    TtsMuted {
+                                        text: root.narrow && item.source != ""
+                                            ? (item.detail != "" ? item.detail + " · " + item.source : item.source)
+                                            : item.detail;
+                                        overflow: elide;
+                                    }
+                                }
+                                if !root.narrow && item.source != "": VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 0;
+                                    preferred-width: 112px;
+                                    Text {
+                                        text: item.source;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        color: Sk.muted;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 0;
+                                    if root.page == 4: Action {
+                                        height: 36px;
+                                        size: 13.5px;
+                                        enabled: !root.busy;
+                                        label: Locale.t("View profile", "Xem hồ sơ");
+                                        clicked => { root.command("open-voice", item.id); }
+                                    }
+                                    if root.page == 5 && !root.public-list: CheckBox {
+                                        width: 102px;
+                                        controlled: true;
+                                        enabled: !root.busy;
+                                        checked: item.selected;
+                                        text: item.selected ? Locale.t("Selected", "Đã chọn") : Locale.t("Select", "Chọn");
+                                        toggled => { root.command("toggle-select", item.id); }
+                                    }
+                                }
+                            }
+                            TtsDivider { }
+                        }
+                    }
+
+                    // ============================================================
+                    // PAGE 6: IMPORT VOICE LIST CSV/JSON (live/V13)
+                    // ============================================================
+                    if root.page == 6: VerticalLayout {
+                        spacing: root.gap;
+                        alignment: start;
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            TtsHeading {
+                                horizontal-stretch: 1;
+                                text: Locale.t("Import voice list", "Nhập danh sách giọng");
+                                vertical-alignment: center;
+                            }
+                            if root.source-name != "" || root.model-name != "": TtsMuted {
+                                text: root.source-name != "" && root.model-name != ""
+                                    ? root.source-name + " · " + root.model-name
+                                    : root.source-name != "" ? root.source-name : root.model-name;
+                                font-weight: 700;
+                                color: Sk.ink;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        TtsDivider { }
+
+                        if !root.narrow: HorizontalLayout {
+                            spacing: 16px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                preferred-width: 1px;
+                                min-width: 0px;
+                                spacing: 8px;
+                                alignment: start;
+                                TtsLabel { text: Locale.t("List file", "Tệp danh sách"); }
+                                TtsFilePicker {
+                                    available: !root.busy;
+                                    label: Locale.t("List file", "Tệp danh sách");
+                                    file-name: root.file-name;
+                                    placeholder: Locale.t("Choose CSV or JSON file…", "Chọn tệp CSV hoặc JSON…");
+                                    browse => { root.command("pick-import-file", ""); }
+                                }
+                                TtsMuted {
+                                    text: Locale.t(
+                                        "CSV or JSON lists need a Voice ID and voice name. Language is used for filtering when creating Audio.",
+                                        "Danh sách CSV hoặc JSON cần có Voice ID và tên giọng. Ngôn ngữ dùng để lọc khi tạo Audio."
+                                    );
+                                }
+                            }
+
+                            Rectangle {
+                                width: 1px;
+                                background: #dedbe9;
+                            }
+
+                            // Right column: import results per revised V13
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                preferred-width: 1px;
+                                min-width: 0px;
+                                spacing: 8px;
+                                alignment: start;
+                                TtsLabel {
+                                    font-size: 15px;
+                                    text: root.items.length > 0
+                                        ? root.items.length + " " + Locale.t("valid voices", "giọng hợp lệ")
+                                        : Locale.t("Import results", "Kết quả nhập");
+                                }
+                                if root.status != "": TtsCallout {
+                                    text: root.status;
+                                    tone: root.failed ? 2 : 1;
+                                }
+                                if root.status == "" && root.items.length == 0: TtsMuted {
+                                    text: Locale.t(
+                                        "Pick a CSV or JSON file to inspect valid voices and skipped duplicates before importing.",
+                                        "Chọn tệp CSV hoặc JSON để xem trước các giọng hợp lệ và dòng bỏ qua trước khi nhập."
+                                    );
+                                }
+
+                            }
+                        }
+
+                        if root.narrow: VerticalLayout {
+                            spacing: 10px;
+                            TtsLabel { text: Locale.t("List file", "Tệp danh sách"); }
+                            TtsFilePicker {
+                                available: !root.busy;
+                                label: Locale.t("List file", "Tệp danh sách");
+                                file-name: root.file-name;
+                                placeholder: Locale.t("Choose CSV or JSON file…", "Chọn tệp CSV hoặc JSON…");
+                                browse => { root.command("pick-import-file", ""); }
+                            }
+                            TtsMuted {
+                                text: Locale.t(
+                                    "CSV or JSON lists need a Voice ID and voice name. Language is used for filtering when creating Audio.",
+                                    "Danh sách CSV hoặc JSON cần có Voice ID và tên giọng. Ngôn ngữ dùng để lọc khi tạo Audio."
+                                );
+                            }
+                            TtsDivider { }
+                            TtsLabel {
+                                font-size: 14.5px;
+                                text: root.items.length > 0
+                                    ? root.items.length + " " + Locale.t("valid voices", "giọng hợp lệ")
+                                    : Locale.t("Import results", "Kết quả nhập");
+                            }
+                            if root.status != "": TtsCallout {
+                                text: root.status;
+                                tone: root.failed ? 2 : 1;
+                            }
+
+                        }
+                    }
+
+                    // ============================================================
+                    // PAGE 7: ADD MANUAL VOICE (K14)
+                    // ============================================================
+                    if root.page == 7: VerticalLayout {
+                        spacing: root.gap;
+                        alignment: start;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            TtsHeading {
+                                horizontal-stretch: 1;
+                                font-size: root.head-size;
+                                text: Locale.t("Add voice from server", "Thêm giọng từ máy chủ");
+                                vertical-alignment: center;
+                            }
+                            if root.source-name != "": VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                TtsBadge {
+                                    text: root.source-name;
+                                }
+                            }
+                        }
+                        TtsDivider { }
+
+                        if root.status != "": TtsCallout {
+                            text: root.status;
+                            tone: root.failed ? 2 : 0;
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            TtsLabel { text: "Voice ID"; }
+                            LineEdit {
+                                height: root.ctl-h;
+                                enabled: !root.busy;
+                                text <=> root.voice-id;
+                                placeholder-text: "vi_narrator_01";
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            TtsLabel { text: Locale.t("Display name", "Tên hiển thị"); }
+                            LineEdit {
+                                height: root.ctl-h;
+                                enabled: !root.busy;
+                                text <=> root.name;
+                                placeholder-text: Locale.t("Northern narrator", "Người kể miền Bắc");
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            TtsLabel { text: Locale.t("Supported language", "Ngôn ngữ hỗ trợ"); }
+                            LineEdit {
+                                height: root.ctl-h;
+                                enabled: !root.busy;
+                                text <=> root.language;
+                                placeholder-text: Locale.t("e.g. vi, en, ja", "VD: vi, en, ja");
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                TtsChip {
+                                    available: !root.busy;
+                                    selected: root.language == "vi";
+                                    label: Locale.t("Vietnamese", "Tiếng Việt");
+                                    clicked => { root.language = "vi"; }
+                                }
+                                TtsChip {
+                                    available: !root.busy;
+                                    selected: root.language == "en";
+                                    label: Locale.t("English", "Tiếng Anh");
+                                    clicked => { root.language = "en"; }
+                                }
+                                TtsChip {
+                                    available: !root.busy;
+                                    selected: root.language == "ja";
+                                    label: "JA";
+                                    clicked => { root.language = "ja"; }
+                                }
+                                TtsChip {
+                                    available: !root.busy;
+                                    selected: root.language == "zh";
+                                    label: "ZH";
+                                    clicked => { root.language = "zh"; }
+                                }
+                                TtsChip {
+                                    available: !root.busy;
+                                    selected: root.language == "ko";
+                                    label: "KO";
+                                    clicked => { root.language = "ko"; }
+                                }
+                            }
+                            TtsMuted {
+                                text: Locale.t(
+                                    "Choose the language documented by the model. Voices without a known language will not be auto-cast.",
+                                    "Chọn ngôn ngữ theo tài liệu model. Giọng chưa rõ ngôn ngữ sẽ không được tự động phân vai."
+                                );
+                            }
+                        }
+                    }
+
+                    // ============================================================
+                    // PAGE 8: VOICE DETAILS (V6)
+                    // ============================================================
+                    if root.page == 8: VerticalLayout {
+                        spacing: root.gap;
+                        alignment: start;
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            TtsHeading {
+                                horizontal-stretch: 1;
+                                text: Locale.t("API voice profile", "Hồ sơ giọng API");
+                                vertical-alignment: center;
+                            }
+                            Action {
+                                height: 36px;
+                                size: 13.5px;
+                                link: true;
+                                enabled: !root.busy;
+                                label: Locale.t("Preview text", "Nghe thử văn bản");
+                                clicked => { root.command("open-preview", root.voice-id); }
+                            }
+                        }
+
+                        TtsDivider { }
+
+                        if root.status != "": TtsCallout {
+                            text: root.status;
+                            tone: root.failed ? 2 : 3;
+                        }
+
+                        if !root.narrow: HorizontalLayout {
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                preferred-width: 1px;
+                                min-width: 0px;
+                                spacing: 6px;
+                                TtsLabel { text: Locale.t("Display name", "Tên hiển thị"); }
+                                LineEdit {
+                                    height: root.ctl-h;
+                                    enabled: !root.busy;
+                                    text <=> root.name;
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                preferred-width: 1px;
+                                min-width: 0px;
+                                spacing: 6px;
+                                TtsLabel { text: Locale.t("Source", "Nguồn"); }
+                                TtsReadOnlyField {
+                                    height: root.ctl-h;
+                                    text: root.source-name;
+                                }
+                            }
+                        }
+
+                        if root.narrow: VerticalLayout {
+                            spacing: 8px;
+                            VerticalLayout {
+                                spacing: 5px;
+                                TtsLabel { text: Locale.t("Display name", "Tên hiển thị"); }
+                                LineEdit {
+                                    height: root.ctl-h;
+                                    enabled: !root.busy;
+                                    text <=> root.name;
+                                }
+                            }
+                            VerticalLayout {
+                                spacing: 5px;
+                                TtsLabel { text: Locale.t("Source", "Nguồn"); }
+                                TtsReadOnlyField {
+                                    height: root.ctl-h;
+                                    text: root.source-name;
+                                }
+                            }
+                        }
+
+                        // Voice ID + Copy (Q64)
+                        VerticalLayout {
+                            spacing: 6px;
+                            TtsLabel { text: "Voice ID"; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                TtsReadOnlyField {
+                                    height: root.ctl-h;
+                                    mono: true;
+                                    text: root.voice-id;
+                                }
+                                Action {
+                                    height: root.ctl-h;
+                                    enabled: !root.busy && root.voice-id != "";
+                                    label: Locale.t("Copy", "Sao chép");
+                                    clicked => { root.command("copy-voice-id", root.voice-id); }
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            TtsLabel { text: Locale.t("Language", "Ngôn ngữ"); }
+                            LineEdit {
+                                height: root.ctl-h;
+                                enabled: !root.busy;
+                                text <=> root.language;
+                                placeholder-text: Locale.t("e.g. vi, en, ja", "VD: vi, en, ja");
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+                                TtsChip {
+                                    available: !root.busy;
+                                    selected: root.language == "vi";
+                                    label: Locale.t("Vietnamese", "Tiếng Việt");
+                                    clicked => { root.language = "vi"; }
+                                }
+                                TtsChip {
+                                    available: !root.busy;
+                                    selected: root.language == "en";
+                                    label: Locale.t("English", "Tiếng Anh");
+                                    clicked => { root.language = "en"; }
+                                }
+                                TtsChip {
+                                    available: !root.busy;
+                                    selected: root.language == "ja";
+                                    label: "JA";
+                                    clicked => { root.language = "ja"; }
+                                }
+                                TtsChip {
+                                    available: !root.busy;
+                                    selected: root.language == "zh";
+                                    label: "ZH";
+                                    clicked => { root.language = "zh"; }
+                                }
+                                TtsChip {
+                                    available: !root.busy;
+                                    selected: root.language == "ko";
+                                    label: "KO";
+                                    clicked => { root.language = "ko"; }
+                                }
+                            }
+                        }
+
+                        // Optional profile toggles / metadata provided via items
+                        for item in root.items: VerticalLayout {
+                            spacing: 4px;
+                            if item.source == "toggle": CheckBox {
+                                controlled: true;
+                                enabled: !root.busy;
+                                checked: item.selected;
+                                text: item.name;
+                                toggled => { root.command("toggle-voice-flag", item.id); }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: start;
+                            Action {
+                                height: 36px;
+                                danger: true;
+                                link: true;
+                                enabled: !root.busy;
+                                label: Locale.t("Remove from library", "Gỡ khỏi thư viện");
+                                clicked => { root.command("remove-voice", root.voice-id); }
+                            }
+                        }
+                    }
+
+                    // ============================================================
+                    // PAGE 9: PREVIEW WITH TEXT (V8)
+                    // ============================================================
+                    if root.page == 9: VerticalLayout {
+                        spacing: root.gap;
+                        alignment: start;
+
+                        TtsHeading {
+                            text: Locale.t("Preview with text", "Nghe thử văn bản");
+                        }
+                        TtsDivider { }
+
+                        if root.status != "": TtsCallout {
+                            text: root.status;
+                            tone: root.failed ? 2 : 3;
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            TtsLabel { text: Locale.t("Voice", "Giọng đọc"); }
+                            TtsReadOnlyField {
+                                height: root.ctl-h;
+                                text: root.source-name != "" ? root.name + " · " + root.source-name : root.name;
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            TtsLabel { text: Locale.t("Preview text", "Văn bản nghe thử"); }
+                            TextEdit {
+                                height: root.compact ? 84px : 110px;
+                                enabled: !root.busy;
+                                wrap: word-wrap;
+                                text <=> root.preview-text;
+                                placeholder-text: Locale.t(
+                                    "Enter a short passage to synthesize a voice sample…",
+                                    "Nhập một đoạn ngắn để tạo mẫu nghe thử…"
+                                );
+                            }
+                        }
+
+                        TtsCallout {
+                            text: Locale.t(
+                                "When you click Generate sample, only the text above is sent to the provider and may use API quota.",
+                                "Khi bấm Tạo mẫu, chỉ nội dung trên được gửi đến nhà cung cấp và có thể dùng hạn mức API."
+                            );
+                        }
+                    }
+
+                    // ============================================================
+                    // PAGE 10: DISCONNECT CONFIRMATION (K10)
+                    // ============================================================
+                    if root.page == 10: VerticalLayout {
+                        spacing: root.gap;
+                        alignment: start;
+
+                        Rectangle {
+                            border-radius: 10px;
+                            border-width: 1px;
+                            border-color: #f3c4ce;
+                            background: #fffafb;
+                            VerticalLayout {
+                                padding: root.compact ? 14px : 18px;
+                                spacing: 10px;
+                                TtsHeading {
+                                    text: Locale.t("Disconnect ", "Xóa kết nối ")
+                                        + (root.source-name != "" ? root.source-name : root.name) + "?";
+                                }
+                                if root.status != "": Text {
+                                    text: root.status;
+                                    font-size: 14px;
+                                    font-weight: 700;
+                                    color: root.failed ? #a6223b : Sk.ink;
+                                    wrap: word-wrap;
+                                }
+                                TtsMuted {
+                                    text: Locale.t(
+                                        "Noveloud will remove this connection's saved keys from Windows Credential Manager. Exported audio, cache, and project references stay intact, and you can reconnect later.",
+                                        "Noveloud sẽ xóa các khóa riêng của kết nối này trên máy. Âm thanh đã tạo, bộ nhớ đệm và tham chiếu dự án vẫn được giữ. Bạn có thể liên kết lại sau."
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ============================================================
+            // PINNED FOOTER ACTION BAR (pages 1..=10)
+            // ============================================================
+            if root.page > 0: Rectangle {
+                height: root.ctl-h + (root.compact ? 14px : 18px);
+                background: white;
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: 1px;
+                    background: #ece9f5;
+                }
+                HorizontalLayout {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    padding-left: root.pad-x;
+                    padding-right: root.pad-x;
+                    padding-top: root.compact ? 7px : 9px;
+                    padding-bottom: root.compact ? 7px : 9px;
+                    spacing: 8px;
+
+                    TtsMuted {
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        color: (root.page == 4 || root.page == 5) && root.failed ? #a6223b : Sk.muted;
+                        text: root.page == 1
+                            ? Locale.t("Connection tests do not create audio.", "Kiểm tra kết nối không tạo Audio.")
+                            : root.page == 2
+                            ? (root.manual-keys
+                                ? Locale.t("Manual key mode.", "Đang dùng khóa thủ công.")
+                                : Locale.t("Uses keys in priority order on quota exhaustion.", "Dùng từng khóa theo thứ tự khi hết hạn mức."))
+                            : root.page == 4 || root.page == 5
+                            ? root.status
+                            : root.page == 7
+                            ? (root.source-name != "" && root.model-name != ""
+                                ? root.source-name + " · " + root.model-name
+                                : root.source-name)
+                            : root.page == 8
+                            ? Locale.t("Changes are saved on this device only.", "Thay đổi chỉ lưu trên máy này.")
+                            : root.page == 9
+                            ? Locale.t("Only sends the preview box text.", "Chỉ gửi văn bản trong ô nghe thử.")
+                            : "";
+                    }
+
+                    if root.page == 1: Action {
+                        height: root.ctl-h;
+                        enabled: !root.busy;
+                        label: Locale.t("Cancel", "Hủy");
+                        clicked => { root.cancel-add-connection(); }
+                    }
+                    if root.page == 1: Action {
+                        height: root.ctl-h;
+                        primary: true;
+                        loading: root.busy;
+                        enabled: !root.busy && root.name != "" && (root.provider == 4 ? root.base != "" : root.secret != "");
+                        label: Locale.t("Connect", "Kết nối");
+                        clicked => { root.command("connect", ""); }
+                    }
+
+                    if root.page == 2: Action {
+                        height: root.ctl-h;
+                        enabled: !root.busy;
+                        label: Locale.t("Back", "Quay lại");
+                        clicked => { root.command("open-connections", ""); }
+                    }
+                    if root.page == 2: Action {
+                        height: root.ctl-h;
+                        primary: true;
+                        enabled: !root.busy;
+                        label: Locale.t("Discover voices", "Khám phá giọng");
+                        clicked => { root.command("open-discover", ""); }
+                    }
+
+                    if root.page == 3: Action {
+                        height: root.ctl-h;
+                        enabled: !root.busy;
+                        label: Locale.t("Cancel", "Hủy");
+                        clicked => { root.cancel-add-key(); }
+                    }
+                    if root.page == 3: Action {
+                        height: root.ctl-h;
+                        primary: true;
+                        loading: root.busy;
+                        enabled: !root.busy && (root.secret != "" || root.provider==4);
+                        label: Locale.t("Verify and add", "Kiểm tra và thêm");
+                        clicked => { root.command("add-key", ""); }
+                    }
+
+                    if root.page == 4 && root.provider == 4 && root.source-name != "": Action {
+                        height: root.ctl-h;
+                        size: root.narrow ? 13px : 14px;
+                        link: true;
+                        enabled: !root.busy;
+                        label: Locale.t("Add ID", "Thêm ID");
+                        clicked => { root.command("open-manual-voice", ""); }
+                    }
+                    if root.page == 4 && root.provider == 4 && root.source-name != "": Action {
+                        height: root.ctl-h;
+                        size: root.narrow ? 13px : 14px;
+                        link: true;
+                        enabled: !root.busy;
+                        label: Locale.t("Import", "Nhập tệp");
+                        clicked => { root.command("open-import", ""); }
+                    }
+                    if root.page == 4: Action {
+                        height: root.ctl-h;
+                        primary: true;
+                        enabled: !root.busy;
+                        label: Locale.t("Discover voices", "Khám phá giọng");
+                        clicked => { root.command("open-discover", ""); }
+                    }
+
+                    if root.page == 5: Action {
+                        height: root.ctl-h;
+                        enabled: !root.busy;
+                        label: Locale.t("Later", "Để sau");
+                        clicked => { root.command("open-saved", ""); }
+                    }
+                    if root.page == 5: Action {
+                        height: root.ctl-h;
+                        primary: true;
+                        loading: root.busy;
+                        enabled: !root.busy && !root.public-list;
+                        label: Locale.t("Add to library", "Thêm vào thư viện");
+                        clicked => { root.command("save-selected", ""); }
+                    }
+
+                    if root.page == 6: Action {
+                        height: root.ctl-h;
+                        enabled: !root.busy;
+                        label: Locale.t("Cancel", "Hủy");
+                        clicked => { root.command("cancel-import", ""); }
+                    }
+                    if root.page == 6: Action {
+                        height: root.ctl-h;
+                        primary: true;
+                        loading: root.busy;
+                        enabled: !root.busy && root.file-name != "";
+                        label: Locale.t("Import voices", "Nhập danh sách");
+                        clicked => { root.command("import-voices", ""); }
+                    }
+
+                    if root.page == 7: Action {
+                        height: root.ctl-h;
+                        enabled: !root.busy;
+                        label: Locale.t("Cancel", "Hủy");
+                        clicked => { root.command("cancel-manual-voice", ""); }
+                    }
+                    if root.page == 7: Action {
+                        height: root.ctl-h;
+                        primary: true;
+                        loading: root.busy;
+                        enabled: !root.busy && root.voice-id != "" && root.name != "";
+                        label: Locale.t("Add to library", "Thêm vào thư viện");
+                        clicked => { root.command("add-manual-voice", ""); }
+                    }
+
+                    if root.page == 8: Action {
+                        height: root.ctl-h;
+                        enabled: !root.busy;
+                        label: Locale.t("Back", "Quay lại");
+                        clicked => { root.command("open-saved", ""); }
+                    }
+                    if root.page == 8: Action {
+                        height: root.ctl-h;
+                        primary: true;
+                        loading: root.busy;
+                        enabled: !root.busy && root.name != "";
+                        label: Locale.t("Save changes", "Lưu thay đổi");
+                        clicked => { root.command("save-voice", root.voice-id); }
+                    }
+
+                    if root.page == 9: Action {
+                        height: root.ctl-h;
+                        enabled: !root.busy;
+                        label: Locale.t("Back", "Quay lại");
+                        clicked => { root.command("open-voice", root.voice-id); }
+                    }
+                    if root.page == 9: Action {
+                        height: root.ctl-h;
+                        primary: true;
+                        loading: root.busy;
+                        enabled: !root.busy && root.preview-text != "";
+                        label: Locale.t("Generate sample", "Tạo mẫu");
+                        clicked => { root.command("generate-preview", root.voice-id); }
+                    }
+
+                    if root.page == 10: Action {
+                        height: root.ctl-h;
+                        enabled: !root.busy;
+                        label: Locale.t("Cancel", "Hủy");
+                        clicked => { root.command("cancel-disconnect", ""); }
+                    }
+                    if root.page == 10: Action {
+                        height: root.ctl-h;
+                        primary: true;
+                        danger: true;
+                        loading: root.busy;
+                        enabled: !root.busy;
+                        label: Locale.t("Disconnect", "Xóa kết nối");
+                        clicked => { root.command("confirm-disconnect", ""); }
+                    }
+                }
+            }
+        }
+    }
+}

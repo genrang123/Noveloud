@@ -166,7 +166,6 @@ fn shelf_search_filter_navigation_and_locales() -> Result<()> {
     assert_eq!(ui.get_panel(), 11);
     ui.invoke_navigate(4);
     wait(&ui, || ui.get_panel() == 13);
-    assert_eq!(ui.get_panel(), 13);
     for section in 0..7 {
         ui.invoke_navigate(5 + section);
         assert_eq!((ui.get_panel(), ui.get_settings_section()), (3, section));

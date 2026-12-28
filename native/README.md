@@ -1,19 +1,50 @@
-# Noveloud 42 · Từ EPUB đến sách nói
+# Noveloud 47 · Từ EPUB đến sách nói
 
-**0.1.0-alpha.42 · Windows x64 · Bản thử nội bộ chưa ký số.** Dùng bản sao thư viện để đánh giá. Xem [nghiệm thu](ACCEPTANCE.md) và [quyết định sản phẩm](../docs/noveloud-40/01-san-pham.md).
+**0.1.0-alpha.47 · Windows x64 · Bản thử nội bộ chưa ký số.** Dùng bản sao thư viện để đánh giá. Xem [nghiệm thu](ACCEPTANCE.md) và [quyết định sản phẩm](../docs/noveloud-40/01-san-pham.md).
 
-Bản 42 tự chọn giọng phù hợp với ngôn ngữ văn bản. Trong **Tạo Audio** bạn vẫn có thể chọn giọng tương thích riêng cho sách. Khi nhập nhiều EPUB, mỗi cuốn có thể dùng ngôn ngữ riêng theo metadata. Khi xóa sách, đọc cảnh báo trước khi xác nhận. Các tác vụ chưa hoàn thành của sách cũng sẽ bị hủy. Cần dừng tác vụ đang chạy trước khi xóa.
+**Theo dõi tải model**. Thanh tiến độ nằm trên nút Dừng và hiển thị dung lượng đã tải, tổng dung lượng cùng phần trăm của lượt tải hiện tại. Tệp model, công cụ uv và hai gói PyTorch CUDA có bộ đếm riêng. Khi cài môi trường Python, giải nén hoặc kiểm tra giọng, cửa sổ hiển thị tên bước đang chạy. Mốc 100% đánh dấu tải xong. Hãy chờ thông báo cài xong trước khi dùng model.
+
+**Nhật ký tạo Audio** hiện khi bắt đầu và có thể thu gọn. Mở **Tác vụ** để xem lại 120 dòng gần nhất trong phiên. Dòng mới nhất ở trên cùng. Cột thời gian tính từ lúc bắt đầu ghi nhật ký trong phiên. Nhật ký ghi tên sách, thiết bị hoặc API, chương và đoạn đang xử lý, chương đã lưu hoặc dùng lại, trạng thái ghép tệp và kết quả. Nhật ký chỉ nằm trong bộ nhớ.
+
+**Bổ sung CUDA cho OmniVoice**. Sau khi cập nhật, chọn **Xem cài đặt Audio** trên màn hình cuối của Setup hoặc mở **Cài đặt → Audio → Quản lý model**. Chọn **NVIDIA GPU (CUDA)** dưới OmniVoice rồi bấm **Tải và cài đặt**. Trên máy tương thích, trình cài chọn sẵn tùy chọn này khi cài mới OmniVoice hoặc khi mở từ Setup với bản CPU có sẵn. Có thể bỏ chọn để chỉ dùng CPU. Không có lượt tải model nào khi chỉ cập nhật ứng dụng.
+
+Gói bổ sung tải tối đa khoảng 3,67 GB nếu bộ nhớ đệm trống. Cài mới model và cả hai môi trường cần tải khoảng 7,2 GB khi dùng lại các gói chung. Trên máy thử, tổng dung lượng sau khi cài là 13,34 GB, gồm cả Python và công cụ, đã loại trừ tệp trùng qua liên kết cứng. Nên để trống ít nhất 13 GB khi cài CUDA, ngoài phần cần cho model và CPU, để chứa tệp tải tạm và thư viện đã giải nén. Trình cài thử tạo giọng và đọc một câu mẫu trong thư mục tạm trước khi kích hoạt CUDA. Nếu gặp lỗi, CPU vẫn dùng được. Chế độ **Tự động** chọn CUDA cho tác vụ OmniVoice mới sau khi cài thành công. Tác vụ cũ giữ thiết bị đã lưu.
+
+**OmniVoice** dùng chung thư viện `voices` trong thư mục dữ liệu cho nghe thử, phân vai và tạo Audio. Nếu tác vụ cũ báo thiếu giọng tiếng Việt dù đã có hồ sơ phù hợp, hãy mở **Tác vụ → Tiếp tục** sau khi cập nhật. Các tác vụ đã lưu tên **OmniVoice · Native** vẫn dùng được giọng đã chọn.
+
+Khi đổi định dạng trong **Tạo Audio**, thư mục xuất của cuốn sách được giữ nguyên. Nếu chưa chọn thư mục riêng, ứng dụng dùng thư mục mặc định trong **Cài đặt → Audio**. Mặc định ban đầu là thư mục `Audiobooks` trong thư mục dữ liệu Noveloud.
+
+## Dùng giọng API
+
+Trong **Cài đặt → API → Giọng đọc TTS**, thêm kết nối ElevenLabs, MiniMax, OpenAI, Gemini hoặc máy chủ tương thích OpenAI tự triển khai. Với máy chủ riêng, điền Base URL và khóa nếu cần. Chọn giọng trong **Khám phá giọng** rồi thêm vào thư viện. Nếu máy chủ không có danh mục, bạn có thể nhập Voice ID, CSV hoặc JSON. Kiểm tra ngôn ngữ trong hồ sơ để giọng xuất hiện đúng sách.
+
+Kết nối và đồng bộ chỉ đọc thông tin dịch vụ. **Tạo Audio**, tạo mẫu nghe thử và tự động đọc sau dịch có thể gửi văn bản đến dịch vụ và phát sinh phí. Nếu mất phản hồi, hãy xem yêu cầu trước khi chọn **Gửi lại**. Khi đã nhận được mã tác vụ MiniMax, chọn **Tiếp tục** để tải kết quả. Xem [phạm vi và giới hạn kiểm thử](../docs/noveloud-43/README.md).
+
+Ứng dụng lọc giọng theo ngôn ngữ văn bản. Trong **Tạo Audio** bạn vẫn có thể chọn giọng tương thích riêng cho sách. Khi nhập nhiều EPUB, mỗi cuốn có thể dùng ngôn ngữ riêng theo metadata. Khi xóa sách, đọc cảnh báo trước khi xác nhận. Các tác vụ chưa hoàn thành của sách cũng sẽ bị hủy. Cần dừng tác vụ đang chạy trước khi xóa.
 
 **Tạo Audio → Nhiều giọng → Quản lý thư viện giọng** mở danh sách hồ sơ và **Quay lại** đưa bạn về sách đang làm. Dùng con lăn, thanh cuộn, Home, End, Page Up hoặc Page Down để xem các giọng ngoài khung. Nút quản lý model nằm trong **Cài đặt → Audio**.
 
 ## Bắt đầu
 
-1. Cài ứng dụng. Mở **Cài đặt → Audio** để kiểm tra model, hồ sơ giọng và thiết bị. Muốn xuất âm thanh, cần FFmpeg và FFprobe. Model TTS dùng Python riêng. Giao diện Slint và thư viện SQLite chạy trực tiếp trên Windows.
-2. Ở **Tạo Audio**, thả EPUB hoặc chọn tệp. Kiểm tra ngôn ngữ, giọng và thư mục kết quả. Một giọng chạy cục bộ. M4B giữ mục lục cho toàn cuốn. Có thể chọn một MP3 hoặc tách MP3 đánh số theo chương. Tệp trùng tên được cấp tên mới.
+1. Cài ứng dụng. Mở **Cài đặt → Audio** để kiểm tra model, hồ sơ giọng và thiết bị. Gói nội bộ kèm FFmpeg và FFprobe. Model TTS cục bộ dùng Python riêng. Giao diện Slint và thư viện SQLite chạy trực tiếp trên Windows.
+2. Ở **Tạo Audio**, thả EPUB hoặc chọn tệp. Bấm **Chọn chương** để chọn riêng từng chương. Nếu có nhiều sách, dùng **Trước** và **Tiếp** để chuyển sách. Mỗi cuốn cần ít nhất một chương. Bấm **Áp dụng**, rồi kiểm tra ngôn ngữ, giọng và thư mục kết quả. Một giọng API chạy trực tiếp từ Rust, không cần model cục bộ, Python hoặc GPU. M4B giữ mục lục cho toàn cuốn. Có thể chọn một MP3 hoặc tách MP3 đánh số theo chương. Tệp trùng tên được cấp tên mới.
 3. **Nhiều giọng** cần kết nối phân tích nhân vật và chọn giọng. Cấu hình trong **Cài đặt → API**. Nút **Tạo Audio** khởi chạy phân tích. Khi thiếu giọng, mở tác vụ để xem vai cần bổ sung. Mẫu cảm xúc dùng chung hồ sơ với mẫu bình thường.
-4. Trong **Dịch truyện**, chọn EPUB, ngôn ngữ, phong cách và thuật ngữ. **Bắt đầu dịch** gửi văn bản đến API đã chọn. Dịch từng chương và làm sạch trong cùng lượt. Có thể kiểm tra, sửa và lưu từng đoạn trước khi xuất EPUB hoặc tạo Audio từ bản dịch.
-5. **Tác vụ** lưu tiến độ. Nếu kết quả yêu cầu AI chưa rõ, kiểm tra nhà cung cấp trước khi chọn gửi lại. Một lần gửi thêm có thể tiêu tốn token. Khóa API đã lưu nằm trong Windows Credential Manager.
+4. Trong **Dịch truyện**, chọn EPUB, ngôn ngữ, chương, phong cách và thuật ngữ. **Bắt đầu dịch** gửi các chương đã chọn đến API. Chương bỏ chọn giữ nội dung gốc trong EPUB xuất và được bỏ qua khi tự động tạo Audio. Có thể kiểm tra, sửa và lưu từng đoạn trước khi xuất EPUB hoặc tạo Audio từ bản dịch.
+5. **Tác vụ** lưu tiến độ. Khi đang tạo Audio, phân vai hoặc dịch, kể cả khi tạm dừng, bạn có thể bấm **Thêm EPUB** ở đây hoặc kéo tệp vào danh sách. Kiểm tra thiết lập kế thừa từ tác vụ hiện tại, chọn chương cho từng sách rồi bấm **Thêm vào hàng đợi**. Thao tác này giữ nguyên trạng thái tạm dừng. Các sách mới có thể dùng API và phát sinh chi phí khi đến lượt chạy. Nếu kết quả yêu cầu AI chưa rõ, kiểm tra nhà cung cấp trước khi chọn gửi lại. Một lần gửi thêm có thể tiêu tốn token. Khóa API đã lưu nằm trong Windows Credential Manager.
 6. **Thư viện** quản lý dự án đã lưu. Nhấp phải hoặc nhấn Shift+F10 để mở lệnh cho sách. Sao lưu trước khi thử các thao tác xóa và nâng cấp. Chọn giữ dữ liệu khi gỡ để dùng lại trên máy.
+
+## Giữ giọng qua các tập
+
+- **Tập 1 đã có trong Thư viện**. Nhấp phải vào đúng bản đã phân tích và chọn **Bộ truyện → Tạo bộ truyện mới**. Đặt tên bộ, nhập số tập rồi bấm **Tạo bộ truyện**. Studio đọc danh sách nhân vật và phân vai đã lưu trên máy. Nếu có nhiều bản cùng tên, chọn bản có phân vai muốn giữ. Tệp Audio riêng lẻ không chứa đủ thông tin để khôi phục vai.
+- **Thêm tập 2**. Mở **Thư viện → Bộ truyện**, chọn tên bộ rồi bấm **Thêm tập**. Chọn một hoặc nhiều EPUB. Kiểm tra thứ tự tệp, số tập bắt đầu và các mục kế thừa rồi bấm **Lưu tập**. Các tập được đánh số liên tiếp và có bản sao EPUB trong thư mục dữ liệu `SeriesSources`. Với các tập đã liên kết từ bản cũ, ứng dụng tìm lại EPUB theo tên tệp cùng thư mục nguồn của bộ và kiểm tra nội dung. Nếu tệp đã di chuyển, bấm **Tìm lại EPUB** để chọn đúng bản gốc.
+- **Xem và xử lý từng tập**. Thư viện hiển thị tổng số tập, tổng số chương và trạng thái từng tập. **Sách đã lưu** liệt kê riêng các dự án đã có. Bấm **Đổi tên bộ** nếu tên bộ còn chứa số tập. Lưu tập chưa khởi chạy tác vụ. Chọn **Tạo Audio** hoặc **Dịch truyện** ở dòng của tập cần xử lý, chọn chương rồi kiểm tra thiết lập. Để kế thừa giọng, chọn **Nhiều giọng**, đúng ngôn ngữ và bộ đọc.
+- **Thêm từ màn hình khác**. Dùng **Bộ truyện** ở trang Tạo Audio, Dịch truyện hoặc trong cửa sổ **Thêm EPUB** khi tác vụ đang chạy. Chọn **Sách độc lập** để tách một tập khi không còn tác vụ đang chờ hoặc đang chạy cho tập đó.
+- **Kiểm tra vai**. Mở **Thư viện → Bộ truyện → Nhân vật và giọng**, chọn tập. Trong **Nhân vật**, sửa tên, biệt danh cách nhau bằng dấu phẩy, giọng và trạng thái khóa. Khi gộp, giọng của hồ sơ đích được ưu tiên. Khi tách, nhập tên mới trước khi bấm **Tách nhân vật**. Giọng chỉ được kế thừa trong cùng bộ đọc và ngôn ngữ. Nghe thử tại đây dùng WAV cục bộ OmniVoice.
+- **Nhận diện nhân vật tự động**. Khi phân vai nhiều giọng, Noveloud giữ các vai đã nhận diện và ưu tiên hồ sơ có tên hoặc biệt danh trùng khớp duy nhất. Mỗi hồ sơ chỉ được dùng cho một vai trong cùng tập. Nếu còn nhiều khả năng hoặc chỉ có tên gần giống, AI phân tích so sánh tên, biệt danh, giới tính và mô tả nhân vật. Bước này có thể tốn token. Khi không còn ứng viên phù hợp hoặc AI không xác định được, Noveloud tạo hồ sơ riêng và tiếp tục phân vai. Với tác vụ cũ đang chờ đối chiếu, bấm **Tiếp tục** để dùng lại kịch bản đã lưu. Bạn vẫn có thể sửa hồ sơ và giọng trong Thư viện.
+- **Đổi giọng**. Chọn phạm vi từ tập này trở đi, chỉ tập này hoặc cả bộ. Chọn **Tạo lại Audio bị ảnh hưởng** nếu muốn xếp bản xuất mới cho các tập có dự án và cấu hình phù hợp. Tệp đã xuất được giữ nguyên. Bộ nhớ đệm có thể tái sử dụng phần âm thanh không đổi. TTS qua API có thể phát sinh phí khi phải tổng hợp lại.
+- **Dịch truyện**. Chọn bộ trước khi bắt đầu dịch. Các tập có thể dùng thuật ngữ và cách xưng hô của các tập trước cùng ngôn ngữ đích. Một tác vụ đã bắt đầu giữ nguyên dữ liệu kế thừa khi tiếp tục. Chọn **Thuật ngữ** trong danh sách tập để xem dữ liệu đã lưu.
+
+Hồ sơ được lưu trong `series.sqlite3` tại thư mục dữ liệu. Hàng đợi giữ từng tập riêng. Sau khi phân vai thành công, bước tạo Audio được xếp riêng để có thể chạy trong lúc AI xử lý tập sau. Lỗi tổng hợp giọng không chặn phân vai các tập sau. Chế độ nhiều giọng vẫn cần phân tích nội dung mới của từng tập.
 
 ## Tài liệu các bản 38–39
 
@@ -56,7 +87,7 @@ Studio đặt sách trong `Books`, giọng tự tạo trong `voices` và các mo
 Đóng Studio và cửa sổ cài model. Mở **Uninstall** trong thư mục cài đặt, **Uninstall Noveloud** ở Start hoặc **Gỡ cài đặt** trong Windows Settings. Để cập nhật từ bản 20 trở về trước, chạy Setup 26, chọn ngôn ngữ và cài vào đúng thư mục cũ. Khi cài sửa chữa im lặng, lựa chọn đã lưu được giữ nguyên.
 
 - **Chỉ gỡ ứng dụng** là mặc định, kể cả khi gỡ im lặng. Các model đã tải vẫn dùng được với bản portable và lần cài sau.
-- **Gỡ ứng dụng và xóa model TTS** cần đánh dấu xác nhận xóa vĩnh viễn. Các bộ đọc CPU do Native quản lý, môi trường Python riêng và bộ nhớ đệm TTS dùng chung với bản portable sẽ bị xóa. Muốn dùng lại cần tải lại.
+- **Gỡ ứng dụng và xóa model TTS** cần đánh dấu xác nhận xóa vĩnh viễn. Các bộ đọc CPU và CUDA do Native quản lý, môi trường Python riêng và bộ nhớ đệm TTS dùng chung với bản portable sẽ bị xóa. Muốn dùng lại cần tải lại.
 
 Cả hai lựa chọn đều giữ sách, bản ghi, giọng tự tạo và cài đặt Studio. Thư mục chính chỉ hiện một mục **Uninstall** theo thiết lập mặc định của Explorer. Bản cài mới lưu các tệp hỗ trợ trong `App\Maintenance`. Khi nâng cấp, các tệp `uninsNNN.exe` và `uninsNNN.dat` cũ được ẩn tại chỗ để giữ nhật ký. Đừng xóa thủ công các tệp này. ZIP portable không tạo trình gỡ.
 
@@ -119,7 +150,7 @@ Nếu từng gặp “Could not install OmniVoice (Python)” ở bản 14a, đ�
 
 **Bạn có thể cài thêm model sau trong Cài đặt → Cài thêm model TTS** hoặc mở **Noveloud - TTS Models** trong Start. Bản ZIP cũng có nút này trong Studio. Nếu bạn bấm **Hủy** khi tải model hoặc quá trình cài model gặp lỗi, chọn **Thử lại** ngay trong Setup hoặc **Cài sau** để dùng Studio trước. Model đã cài hợp lệ được giữ lại. Cửa sổ quản lý model riêng vẫn mở khi bạn chủ động cài thêm từ Studio hoặc Start.
 
-Cửa sổ model tự kiểm tra môi trường CPU do Native quản lý. Dùng **Kiểm tra** để quét lại. Việc kiểm tra đọc tệp trên máy và không tải dữ liệu. Nếu có cảnh báo, chọn đúng các mục cần sửa và bấm **Sửa và cài đặt**. Khi chỉ thiếu mã worker hoặc dấu xác nhận tương thích, Studio có thể sửa cục bộ. Tải lại môi trường hoặc tệp model có thể cần Internet.
+Cửa sổ model tự kiểm tra môi trường CPU và gói CUDA của OmniVoice do Native quản lý. Dùng **Kiểm tra** để quét lại. Việc kiểm tra đọc tệp trên máy và không tải dữ liệu. Nếu có cảnh báo, chọn đúng các mục cần sửa và bấm **Sửa và cài đặt**. Khi chỉ thay đổi mã worker, Studio cập nhật các tệp Python và kiểm tra lại trên thiết bị đã chọn. Studio dùng lại thư viện CPU và CUDA nếu phiên bản Python, lockfile và các kiểm tra thư viện còn hợp lệ. Sau lần tải thành công, các gói PyTorch CUDA được giữ trong `TTS/v1/cuda-wheels` và kiểm tra kích thước cùng SHA-256 trước khi dùng lại. Bản cũ có thể chưa có bộ nhớ đệm này. Khi thực sự cần tạo lại môi trường, các gói thiếu hoặc hỏng có thể cần Internet.
 
 Bấm tên model để chọn hoặc bỏ chọn. Rê chuột lên **ⓘ** để xem ngôn ngữ đọc được trong Studio và cấu hình dự trù. Bấm **ⓘ** để xem thêm đặc điểm model gốc, tần số lấy mẫu, khả năng nhân bản giọng và tình trạng cài đặt trong Studio. Có thể dùng Tab để đến nút thông tin, Enter hoặc phím cách để mở và Esc để đóng. Ngôn ngữ của bộ cài độc lập với ngôn ngữ đọc sách.
 
@@ -131,7 +162,7 @@ Bấm tên model để chọn hoặc bỏ chọn. Rê chuột lên **ⓘ** để
 | eSpeak NG | Dự phòng cho máy yếu. Đọc 13 ngôn ngữ ngoài tiếng Việt, giọng máy | 16 MB | 512 MB–1 GB | 1 GB | Không cần |
 | Supertonic 3 | Đọc nhanh, có sẵn 10 giọng tiếng Anh | 439 MB | 2–4 GB | 2 GB | Không cần |
 
-RAM và VRAM là ước tính thực tế cho từng bộ đọc. Chưa đo ngưỡng tối thiểu. Cần tính thêm bộ nhớ của Windows, ứng dụng chạy cùng lúc, dung lượng sách, bản ghi và bộ nhớ đệm. Setup cài gói CPU cho Windows x64. GPU của VieNeu và OmniVoice cần môi trường CUDA riêng. OmniVoice có thể chạy chậm trên CPU.
+RAM và VRAM là ước tính thực tế cho từng bộ đọc. Chưa đo ngưỡng tối thiểu. Cần tính thêm bộ nhớ của Windows, ứng dụng chạy cùng lúc, dung lượng sách, bản ghi và bộ nhớ đệm. Trình quản lý model hỗ trợ CPU trên Windows x64 và CUDA 12.8 cho OmniVoice. VieNeu GPU vẫn cần môi trường riêng. OmniVoice có thể chạy chậm trên CPU.
 
 **Model gốc và gói trong Studio**
 

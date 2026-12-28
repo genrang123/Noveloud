@@ -414,7 +414,6 @@ fn epub3_preserves_structure_images_links_footnotes_metadata_nav_ncx() {
     assert_eq!(ch1.units()[11].kind, UnitKind::Footnote);
     assert_eq!(ch1.units()[11].barrier_before, Some(MergeBarrier::Footnote));
 
-    // Build validated translations for chapter 1 (ch128) and chapter 2 (ch129).
     let u = &ch1.units;
     let ch1_edits = ChapterTranslation::new(
         1,
@@ -487,7 +486,6 @@ fn epub3_preserves_structure_images_links_footnotes_metadata_nav_ncx() {
         doc1.source_sha256()
     );
 
-    // Inspect raw output archive entries directly.
     let mut zip = BudgetedZipReader::open(&out_path, 64 * 1024 * 1024, 64 * 1024 * 1024).unwrap();
     assert_eq!(zip.read("mimetype", 64).unwrap(), b"application/epub+zip");
     assert_eq!(
@@ -537,7 +535,6 @@ fn epub3_preserves_structure_images_links_footnotes_metadata_nav_ncx() {
     assert!(out_ncx.contains("<text>Chương 128. Đột phá</text>"));
     assert!(out_ncx.contains("<text>Chương 129. Ra khơi</text>"));
 
-    // Verify full compatibility with existing public importer APIs!
     let parsed = parse_epub(&out_path).unwrap();
     assert_eq!(parsed.title.as_deref(), Some("Ngọn Hải Đăng Bờ Kia"));
     assert_eq!(parsed.author.as_deref(), Some("林青"));
@@ -981,13 +978,11 @@ fn malformed_fixed_layout_script_and_svg_text_trigger_rebuild_standard_fallback(
             .contains("Cá & Khoai tây chiên")
     );
 
-    // Verify scripts were completely stripped from rebuilt chapter 2.
     let mut zip = BudgetedZipReader::open(&out_path, 64 * 1024 * 1024, 64 * 1024 * 1024).unwrap();
     let ch2_out =
         String::from_utf8(zip.read(&reopened.chapters()[1].href, 65536).unwrap()).unwrap();
     assert!(!ch2_out.contains("<script"));
 
-    // Standard importer also reads the rebuilt EPUB cleanly.
     let parsed = parse_epub(&out_path).unwrap();
     assert_eq!(parsed.chapters.len(), 2);
     assert_eq!(parsed.chapters[0].title, "Phần 1");
@@ -1267,7 +1262,6 @@ fn illustration_chapter_omit_referenced_anchor_and_partial_translation_preserve_
     let c1 = &doc.chapters()[0];
     let c2 = &doc.chapters()[1];
 
-    // Omitting the lone broken-image notice on an illustration chapter succeeds.
     let c1_tr = ChapterTranslation::new(
         0,
         vec![UnitTranslation::omit(
@@ -1370,7 +1364,6 @@ fn rebuild_standard_remaps_cross_chapter_links_footnotes_and_image_positions() {
         rebuilt_ch1.contains(r##"href="chapter_0003.xhtml#sec2""##),
         "remapped link missing: {rebuilt_ch1}"
     );
-    // Inline noteref and footnote aside preserved in rebuilt chapter!
     assert!(rebuilt_ch1.contains(r##"epub:type="noteref""##));
     assert!(rebuilt_ch1.contains(r#"<aside epub:type="footnote" id="fn1">"#));
     assert!(rebuilt_ch1.contains("Chú thích đấu khí."));

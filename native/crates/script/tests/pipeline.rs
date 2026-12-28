@@ -98,6 +98,63 @@ fn scoped_codes_bind_fixed_pov_and_restore_analysis_defaults() {
 }
 
 #[test]
+fn wire_listener_defaults_preserve_speaker_and_require_real_character_ids() {
+    let source = "“Đi thôi!”";
+    let chunks = plan(source, &[]).unwrap();
+    let ids = identities();
+    let context = AnalysisContext {
+        chunk: &chunks[0],
+        source,
+        identities: &ids,
+        prior_temps: &BTreeMap::new(),
+        chapter_pov: Some(&Pov {
+            pov_type: PovType::ThirdPerson,
+            pov_character_id: None,
+        }),
+        mode: AnalysisMode::Metadata,
+    };
+    let mut raw = json!({"segments":[{"first":1,"last":1,"type":"dialogue","speaker_id":"f",
+        "emotion":"happy","addressee_kind":"character"}],"temp_entities":[]});
+    assert!(context.validate_wire(&raw).is_err());
+    for id in ["f", "m", "SYS_EXTRA_FEMALE", "SYS_EXTRA_MALE"] {
+        raw["segments"][0]["addressee_id"] = json!(id);
+        let analysis = context.validate_wire(&raw).unwrap();
+        let row = &analysis.segments[0];
+        assert_eq!(row.speaker_id, EXTRA_FEMALE);
+        assert_eq!(row.emotion, "happy");
+        assert_eq!(row.addressee_kind, ListenerKind::Unknown);
+        assert_eq!(row.addressee_id, None);
+        assert_eq!(
+            context.validate_receipt(&json!(analysis)).unwrap(),
+            analysis
+        );
+    }
+    for id in ["c99", "TEMP_missing", "g", "n", "SYS_NARRATOR"] {
+        raw["segments"][0]["addressee_id"] = json!(id);
+        assert!(context.validate_wire(&raw).is_err());
+    }
+    raw["segments"][0]["addressee_id"] = json!("c2");
+    let valid = context.validate_wire(&raw).unwrap();
+    assert_eq!(valid.segments[0].addressee_id.as_deref(), Some("char_z"));
+    raw["segments"][0]["addressee_kind"] = json!("group");
+    assert!(context.validate_wire(&raw).is_err());
+    raw["segments"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("addressee_id");
+    for (kind, expected) in [
+        ("group", ListenerKind::Group),
+        ("unknown", ListenerKind::Unknown),
+        ("self", ListenerKind::SelfAddress),
+    ] {
+        raw["segments"][0]["addressee_kind"] = json!(kind);
+        let result = context.validate_wire(&raw).unwrap();
+        assert_eq!(result.segments[0].addressee_kind, expected);
+        assert_eq!(result.segments[0].addressee_id, None);
+    }
+}
+
+#[test]
 fn aliases_check_all_registered_owners_but_do_not_register_each_other() {
     let mut a = person("char_a", "Sudō");
     a.aliases = vec!["SUDOU".into(), "Straße".into()];
@@ -177,6 +234,112 @@ fn validates_protected_ranges_and_temp_evidence() {
     raw["temp_entities"] = json!([{ "temp_id":"TEMP_a","description":"Aiko","sample_context":"Aiko attends.","gender":"female","canonical_name":"Aiko" }]);
     assert!(context.validate_wire(&raw).is_ok());
     raw["temp_entities"][0]["description"] = json!("Other Name");
+    assert_eq!(context.validate_wire(&raw).unwrap_err().code, "evidence");
+}
+
+#[test]
+fn wire_evidence_restores_source_whitespace_and_offsets_without_rewriting_receipts() {
+    let source = "Người\u{a0}bán  hàng gọi Mai. Mai đáp.";
+    let chunks = plan(source, &[]).unwrap();
+    let chunk = &chunks[0];
+    let ids = identities();
+    let context = AnalysisContext {
+        chunk,
+        source,
+        identities: &ids,
+        prior_temps: &BTreeMap::new(),
+        chapter_pov: Some(&Pov {
+            pov_type: PovType::ThirdPerson,
+            pov_character_id: None,
+        }),
+        mode: AnalysisMode::Metadata,
+    };
+    let raw = json!({
+        "segments":[{"first":1,"last":2,"type":"narration","speaker_id":"n"}],
+        "temp_entities":[{"temp_id":"TEMP_1","gender":"unknown","canonical_name":"",
+            "description":" Người bán\thàng ","sample_context":"Người bán hàng gọi Mai.\n\n"}],
+        "facts":[{"sentence":1,"quote":" Người bán hàng ","kind":"diễn biến","claim":"Gọi Mai","provenance":"stated"}],
+        "aliases":[{"sentence":1,"quote":"\ngọi   Mai.\t","alias":"Mai","canonical_id":"char_z"}],
+        "pauses":[{"sentence":2,"after_quote":"bán hàng\n","level":"longer"}]
+    });
+    let output = context.validate_wire(&raw).unwrap();
+    let entity = &output.temp_entities[0];
+    assert_eq!(entity.sample_context, "Người\u{a0}bán  hàng gọi Mai.");
+    assert_eq!(entity.description, "Người\u{a0}bán  hàng");
+    assert_eq!(output.facts[0].quote, entity.description);
+    assert_eq!(output.aliases[0].quote, "gọi Mai.");
+    let pause = &output.pauses[0];
+    assert_eq!(pause.sentence, 1);
+    assert_eq!(pause.after_quote, "bán  hàng");
+    let mut id = pause.sentence;
+    let (start, end) = reader_script::analysis::anchor(chunk, &mut id, &pause.after_quote).unwrap();
+    assert_eq!(
+        source
+            .chars()
+            .skip(start)
+            .take(end - start)
+            .collect::<String>(),
+        pause.after_quote
+    );
+    assert_eq!(context.validate_receipt(&json!(output)).unwrap(), output);
+    let mut receipt = json!(output);
+    receipt["temp_entities"][0]["sample_context"] =
+        raw["temp_entities"][0]["sample_context"].clone();
+    assert!(context.validate_receipt(&receipt).is_err());
+    for (path, bad) in [
+        ("/temp_entities/0/sample_context", "Người bán hàng gọi Mai!"),
+        ("/temp_entities/0/description", "Người bán xe"),
+        ("/facts/0/quote", "Ngườibán hàng"),
+        ("/facts/0/quote", "\t\n"),
+        ("/facts/0/quote", "Mai. Mai"),
+        ("/aliases/0/quote", "bán hàng"),
+        ("/pauses/0/after_quote", "gọi Mài"),
+    ] {
+        let mut invalid = raw.clone();
+        *invalid.pointer_mut(path).unwrap() = json!(bad);
+        assert_eq!(
+            context.validate_wire(&invalid).unwrap_err().code,
+            "evidence",
+            "{path}"
+        );
+    }
+    let mut ambiguous = raw.clone();
+    ambiguous["temp_entities"][0]["sample_context"] = json!("Mai\n");
+    ambiguous["temp_entities"][0]["description"] = json!("Mai");
+    assert!(context.validate_wire(&ambiguous).is_err());
+    let mut ambiguous = raw.clone();
+    ambiguous["facts"][0]["sentence"] = json!(99);
+    ambiguous["facts"][0]["quote"] = json!("\nMai\n");
+    assert!(context.validate_wire(&ambiguous).is_err());
+}
+
+#[test]
+fn whitespace_fallback_rejects_overlapping_matches_and_preserves_literal_symbols() {
+    let source = "Ha Ha Ha + (Mai).";
+    let chunks = plan(source, &[]).unwrap();
+    let ids = identities();
+    let context = AnalysisContext {
+        chunk: &chunks[0],
+        source,
+        identities: &ids,
+        prior_temps: &BTreeMap::new(),
+        chapter_pov: Some(&Pov {
+            pov_type: PovType::ThirdPerson,
+            pov_character_id: None,
+        }),
+        mode: AnalysisMode::Metadata,
+    };
+    let mut raw = json!({
+        "segments":[{"first":1,"last":1,"type":"narration","speaker_id":"n"}],
+        "temp_entities":[],"pauses":[{"sentence":1,"after_quote":"Ha  Ha","level":"shorter"}]
+    });
+    assert_eq!(context.validate_wire(&raw).unwrap_err().code, "evidence");
+    raw["pauses"][0]["after_quote"] = json!("Ha  +  (Mai).\n");
+    assert_eq!(
+        context.validate_wire(&raw).unwrap().pauses[0].after_quote,
+        "Ha + (Mai)."
+    );
+    raw["pauses"][0]["after_quote"] = json!("Ha.*Mai");
     assert_eq!(context.validate_wire(&raw).unwrap_err().code, "evidence");
 }
 
@@ -403,6 +566,13 @@ fn reconciliation_requires_verbatim_merge_evidence_and_handles_fallback() {
             .as_deref(),
         Some("char_z")
     );
+    raw["mappings"][0]["evidence"][0]["quote"] = json!("The   visitor, Lan, spoke.\n\n");
+    let corrected = context.validate_wire(&raw).unwrap();
+    assert_eq!(
+        corrected.mappings[0].evidence[0].quote,
+        "The visitor, Lan, spoke."
+    );
+    assert_eq!(corrected.mappings[0].speaker_id.as_deref(), Some("char_z"));
     raw["mappings"][0]["evidence"][0]["quote"] = json!("Invented evidence.");
     assert_eq!(context.validate_wire(&raw).unwrap_err().code, "evidence");
     let row = serde_json::from_value::<reader_script::analysis::Segment>(json!({

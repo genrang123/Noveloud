@@ -12,22 +12,15 @@ use slint::{Model, ModelRc, SharedString};
 
 // Direct conversion uses the CPU. On small machines prefer the lightweight
 // multilingual engine when it supports the book language.
-fn order(cores: usize) -> [&'static str; 6] {
-    let mut choices = [
-        "vieneu",
-        "kokoro",
-        "supertonic",
-        "espeak",
-        OMNI_LOCAL,
-        "omnivoice",
-    ];
+fn order(cores: usize) -> [&'static str; 5] {
+    let mut choices = ["vieneu", "kokoro", "supertonic", "espeak", OMNI_LOCAL];
     if cores <= 2 {
         choices[1..=3].rotate_right(1);
     }
     choices
 }
 
-fn cpu_order() -> [&'static str; 6] {
+fn cpu_order() -> [&'static str; 5] {
     static CORES: std::sync::LazyLock<usize> =
         std::sync::LazyLock::new(|| std::thread::available_parallelism().map_or(4, usize::from));
     order(*CORES)
@@ -36,7 +29,6 @@ fn cpu_order() -> [&'static str; 6] {
 pub fn suggested_install(language: &str) -> Option<reader_runtime::EngineId> {
     cpu_order()
         .into_iter()
-        .filter(|&id| id != OMNI_LOCAL)
         .find(|id| MODELS.iter().any(|g| g.id == *id && supports(g, language)))
         .and_then(|id| id.parse().ok())
 }
@@ -55,40 +47,74 @@ fn available(engines: &ModelRc<SharedString>, source: i32) -> Vec<(&'static str,
     let mut available = vec![];
     // Prefer built-in voices over custom presets. eSpeak is the lightweight fallback.
     for key in cpu_order() {
-        if !engines.iter().any(|name| name == key) {
+        if !engines
+            .iter()
+            .any(|name| jobs::canonical_engine(&name) == key)
+        {
             continue;
         }
-        let id = if key == OMNI_LOCAL { "omnivoice" } else { key };
-        if let Some(guide) = MODELS.iter().find(|g| g.id == id && supports(g, language)) {
-            available.push((key, if key == OMNI_LOCAL { key } else { guide.title }));
+        if let Some(guide) = MODELS.iter().find(|g| g.id == key && supports(g, language)) {
+            available.push((key, guide.title));
         }
     }
     available
 }
 
 pub fn bind(ui: &Studio) {
-    ui.on_quick_choices(|engines, source| {
+    ui.on_quick_choices(|engines, source, sources| {
         model(
             available(&engines, source)
                 .into_iter()
                 .map(|(_, title)| title.into())
+                .chain(sources.iter())
                 .collect(),
         )
     });
 }
 
-pub fn engine(ui: &Studio) -> Result<&'static str> {
-    selected(
-        &ui.get_engines(),
-        ui.get_source_index(),
-        ui.get_quick_engine_index(),
-    )
+pub fn engine(ui: &Studio) -> Result<String> {
+    let base = engine_at(ui, ui.get_source_index(), ui.get_quick_engine_index())?;
+    if base.starts_with("tts:")
+        && base == ui.get_audio_model_source().as_str()
+        && let Some(m) = ui
+            .get_audio_models()
+            .row_data(ui.get_audio_model_index() as usize)
+    {
+        let id = base.split(':').nth(1).context("Unknown voice source")?;
+        return Ok(format!("tts:{id}:{m}"));
+    }
+    Ok(base)
+}
+pub fn engine_at(ui: &Studio, source: i32, selected: i32) -> Result<String> {
+    ensure!(selected >= 0, "Choose a voice source");
+    let index = selected as usize;
+    let choices = available(&ui.get_engines(), source);
+    if let Some((key, _)) = choices.get(index) {
+        return Ok((*key).into());
+    }
+    ui.get_tts_engines()
+        .row_data(index - choices.len())
+        .map(|v| v.to_string())
+        .context("Choose a voice engine")
 }
 pub fn index(ui: &Studio, source: i32, key: &str) -> i32 {
-    available(&ui.get_engines(), source)
-        .iter()
-        .position(|(k, _)| *k == key)
-        .unwrap_or(0) as i32
+    let choices = available(&ui.get_engines(), source);
+    if key.starts_with("tts:") {
+        return ui
+            .get_tts_engines()
+            .iter()
+            .position(|k| k.split(':').nth(1) == key.split(':').nth(1))
+            .map_or(-1, |i| (choices.len() + i) as i32);
+    }
+    let key = jobs::canonical_engine(key);
+    choices.iter().position(|(k, _)| *k == key).map_or(
+        if choices.is_empty() && !key.is_empty() {
+            -1
+        } else {
+            0
+        },
+        |i| i as i32,
+    )
 }
 pub fn selected(list: &ModelRc<SharedString>, source: i32, index: i32) -> Result<&'static str> {
     let engines = available(list, source);
@@ -101,7 +127,18 @@ pub fn selected(list: &ModelRc<SharedString>, source: i32, index: i32) -> Result
 pub fn voices(ctx: &ContextJob, engine: &str, language: &str) -> Result<Outcome> {
     // The local preset catalog has the same base voice metadata as the worker.
     // Loading a book must not initialize the synthesis model just to list profiles.
-    if engine == OMNI_LOCAL {
+    if engine.starts_with("tts:") {
+        let db = reader_tts_api::store::Store::open(&ctx.workspace)?;
+        let s = db.resolve(engine)?;
+        db.refresh_due(&ctx.workspace, &s)?;
+        let voices = db
+            .compatible(&s, language, false)?
+            .into_iter()
+            .map(|v| (v.id, v.name))
+            .collect();
+        return Ok(Outcome::QuickVoices(voices));
+    }
+    if jobs::canonical_engine(engine) == OMNI_LOCAL {
         let _lease = super::voices::lease(&ctx.workspace, false)?;
         let store = reader_speech::PresetStore::new(ctx.workspace.join("voices"))?;
         let voices = store.list_base_voice_choices(language)?;
@@ -133,13 +170,15 @@ pub fn options(ui: &Studio) -> Result<Audio> {
         3.. => index + 1,
         _ => index,
     };
+    let engine = engine(ui)?;
     Ok(Audio {
         destination: Default::default(),
         format,
         stereo: ui.get_stereo(),
-        engine: engine(ui)?.into(),
+        markup: ui.get_quick_markup() && !engine.starts_with("tts:"),
+        cuda: super::model_install::choose_cuda(&engine, ui.get_prefs_device_mode()),
+        engine,
         voice: ui.get_quick_voice().trim().into(),
-        markup: ui.get_quick_markup(),
     })
 }
 
@@ -157,6 +196,9 @@ fn voice_choices_follow_source_and_installed_engines() {
             .collect::<Vec<_>>()
     };
     assert_eq!(keys(0), ["vieneu", "omnivoice"]);
+    let both = model(vec![jobs::LEGACY_OMNI.into(), "omnivoice".into()]);
+    assert_eq!(available(&both, 0), [("omnivoice", "OmniVoice")]);
+    assert_eq!(selected(&both, 0, 0).unwrap(), "omnivoice");
     assert_eq!(order(2)[1], "espeak");
     assert_eq!(order(8)[1], "kokoro");
     assert_eq!(keys(1).len(), 4);

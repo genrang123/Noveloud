@@ -78,7 +78,7 @@ fn issue(error: &anyhow::Error) -> Issue {
         "Python" => Issue::Python,
         "PyPI" => Issue::Packages,
         "SHA-256" => Issue::Digest,
-        "TTS" => Issue::Worker,
+        "TTS" | "CUDA" => Issue::Worker,
         _ => Issue::Other,
     }
 }
@@ -110,12 +110,12 @@ fn attempt(
             return;
         }
         // Limit disk traffic during large transfers, but always send the final count.
-        if matches!(step, Step::Download(n, total) if n < total)
+        if step.transfer().is_some_and(|(n, total)| n > 0 && n < total)
             && last.is_some_and(|t: Instant| t.elapsed() < Duration::from_millis(140))
         {
             return;
         }
-        last = if matches!(step, Step::Download(..)) {
+        last = if step.transfer().is_some() {
             Some(Instant::now())
         } else {
             None

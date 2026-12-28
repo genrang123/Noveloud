@@ -1,5 +1,8 @@
 [CmdletBinding()]
-param([switch]$CompileInstaller)
+param(
+    [switch]$CompileInstaller,
+    [string]$FFmpegDir
+)
 . "$PSScriptRoot/Common.ps1"
 . "$PSScriptRoot/UpdatePolicy.ps1"
 $nativeRoot = Split-Path -Parent $PSScriptRoot
@@ -108,9 +111,21 @@ $pinned = (Get-Content -LiteralPath "$root/pinned-licenses/inventory.json" -Raw 
 Check ($pinned.upstreamRevision -ceq $pin.revision -and $pinned.reviewRequired) 'Retain review for repository-level terms'
 Check ((Get-Sha256 "$root/pinned-licenses/taffy-0.15.1/upstream/LICENSE") -ieq $pin.files[0].sha256) 'Preserve upstream license bytes'
 
+$ffmpegPin = Get-FFmpegPin
+$verifiedNotices = @(Assert-FFmpegNotices -NativeRoot $nativeRoot -Pin $ffmpegPin)
+Check ($verifiedNotices.Count -ge 4 -and $ffmpegPin.license -ceq 'LGPL-3.0-or-later') 'Pinned LGPL FFmpeg manifest and upstream notices verified'
+
 Check ($info.ProductName -ceq 'Noveloud' -and $info.OriginalFilename -ceq 'Noveloud.exe') 'Studio resources match the packaged Noveloud executable'
 Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'Noveloud.exe')
 Copy-Item -LiteralPath (Join-Path $nativeRoot 'target/release/reader-mcp.exe') -Destination (Join-Path $payload 'reader-mcp.exe')
+$fixtureFfmpegDir = Join-Path $payload 'ffmpeg'
+[void](New-Item -ItemType Directory -Path $fixtureFfmpegDir)
+Copy-Item -LiteralPath (Join-Path $nativeRoot 'target/release/reader-mcp.exe') -Destination (Join-Path $fixtureFfmpegDir 'ffmpeg.exe')
+Copy-Item -LiteralPath (Join-Path $nativeRoot 'target/release/reader-mcp.exe') -Destination (Join-Path $fixtureFfmpegDir 'ffprobe.exe')
+$fixtureFfmpegLic = Join-Path $payload 'licenses/ffmpeg'
+[void](New-Item -ItemType Directory -Path $fixtureFfmpegLic -Force)
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'ffmpeg-pin.json') -Destination (Join-Path $fixtureFfmpegLic 'ffmpeg-pin.json')
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'notices/ffmpeg/FFMPEG-NOTICE.txt') -Destination (Join-Path $fixtureFfmpegLic 'FFMPEG-NOTICE.txt')
 foreach ($name in @('INTERNAL-PREVIEW.txt', 'LICENSE-REVIEW.md')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $payload $name)
 }
@@ -118,6 +133,12 @@ $manifest = [ordered]@{
     schema = 1; channel = 'internal-preview'; publicReleaseAllowed = $false
     appVersion = $releaseName; packageVersion = $releaseVersion
     testFixtureOnly = $true
+    audioTools = [ordered]@{
+        id = [string]$ffmpegPin.id; version = [string]$ffmpegPin.version; license = [string]$ffmpegPin.license
+        ffmpegPath = 'ffmpeg/ffmpeg.exe'; ffmpegSha256 = Get-Sha256 (Join-Path $fixtureFfmpegDir 'ffmpeg.exe')
+        ffprobePath = 'ffmpeg/ffprobe.exe'; ffprobeSha256 = Get-Sha256 (Join-Path $fixtureFfmpegDir 'ffprobe.exe')
+        pinPath = 'licenses/ffmpeg/ffmpeg-pin.json'
+    }
     files = @(foreach ($name in Get-RelativeNames $payload) {
         $path = Join-Path $payload $name
         [ordered]@{ path = $name; size = (Get-Item -LiteralPath $path).Length; sha256 = Get-Sha256 $path }
@@ -125,6 +146,39 @@ $manifest = [ordered]@{
 }
 Write-Utf8 (Join-Path $payload 'package-manifest.json') ($manifest | ConvertTo-Json -Depth 12)
 $null = Assert-Payload $payload
+
+# Non-fixture payloads must reject unpinned/synthetic FFmpeg binaries against packaging/ffmpeg-pin.json.
+$nonFixtureManifest = [ordered]@{}
+foreach ($k in $manifest.Keys) {
+    if ($k -ne 'testFixtureOnly') { $nonFixtureManifest[$k] = $manifest[$k] }
+}
+Write-Utf8 (Join-Path $payload 'package-manifest.json') ($nonFixtureManifest | ConvertTo-Json -Depth 12)
+Reject { Assert-Payload $payload } 'Non-fixture payload rejects unpinned FFmpeg/FFprobe binaries'
+Write-Utf8 (Join-Path $payload 'package-manifest.json') ($manifest | ConvertTo-Json -Depth 12)
+
+# Tampered or missing bundled ffprobe.exe must fail payload verification.
+$savedFfprobe = Join-Path $root 'saved-ffprobe.exe'
+Copy-Item -LiteralPath (Join-Path $fixtureFfmpegDir 'ffprobe.exe') -Destination $savedFfprobe
+[IO.File]::AppendAllText((Join-Path $fixtureFfmpegDir 'ffprobe.exe'), 'tamper')
+Reject { Assert-Payload $payload } 'Tampered bundled ffprobe.exe rejected'
+Remove-Item -LiteralPath (Join-Path $fixtureFfmpegDir 'ffprobe.exe')
+Reject { Assert-Payload $payload } 'Missing bundled ffprobe.exe rejected'
+Copy-Item -LiteralPath $savedFfprobe -Destination (Join-Path $fixtureFfmpegDir 'ffprobe.exe') -Force
+
+# Staged FFmpeg directory verification rejects wrong hashes, extra binaries and junctions.
+$badStage = Join-Path $root 'bad-ffmpeg-stage'
+[void](New-Item -ItemType Directory -Path $badStage)
+Copy-Item -LiteralPath $savedFfprobe -Destination (Join-Path $badStage 'ffmpeg.exe')
+Copy-Item -LiteralPath $savedFfprobe -Destination (Join-Path $badStage 'ffprobe.exe')
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'notices/ffmpeg/b19b76de5528db185d0887a931957afbb16d3194-COPYING.LGPLv3.txt') -Destination (Join-Path $badStage 'LICENSE.txt')
+Reject { Assert-FFmpegDirectory -Directory $badStage -Pin $ffmpegPin -SkipCapabilityCheck } 'Unpinned FFmpeg stage rejected'
+$juncStage = Join-Path $root 'junction-ffmpeg-stage'
+New-Item -ItemType Junction -Path $juncStage -Target $badStage | Out-Null
+try {
+    Reject { Assert-FFmpegDirectory -Directory $juncStage -Pin $ffmpegPin -SkipCapabilityCheck } 'Reparse-point FFmpeg stage rejected'
+} finally {
+    if (Test-Path -LiteralPath $juncStage) { [IO.Directory]::Delete($juncStage) }
+}
 $zip1 = Join-Path $root "Noveloud-$releaseName-internal-portable.zip"
 $zip2 = Join-Path $root 'second.zip'
 New-ReproducibleZip $payload $zip1
@@ -136,6 +190,7 @@ Assert-Zip $zip1 $payload
 Write-Utf8 "$zip1.sha256" ((Get-Sha256 $zip1) + '  ' + [IO.Path]::GetFileName($zip1) + "`n")
 & "$PSScriptRoot/Verify-Packages.ps1" -PackageDirectory $root -ExpectedZipSha256 (Get-Sha256 $zip1)
 Check $true 'Public package verification command passes fixture ZIP'
+Reject { & "$PSScriptRoot/Verify-Packages.ps1" -PackageDirectory $root -RunToolCheck } 'Fixture metadata cannot authorize execution of unpinned binaries'
 $unpacked = Join-Path $root 'unpacked'
 [IO.Compression.ZipFile]::ExtractToDirectory($zip1, $unpacked)
 $null = Assert-Payload $unpacked
@@ -198,6 +253,8 @@ if ($CompileInstaller) {
     $translations = Get-Content -Raw -Encoding UTF8 -LiteralPath "$nativeRoot/ui/setup-locales.json" | ConvertFrom-Json
     $codes = @($translations.PSObject.Properties.Name)
     Check ($scriptText.Contains('AppName=Noveloud') -and $scriptText.Contains('Name: "{autodesktop}\Noveloud"; Filename: "{app}\Noveloud.exe"') -and $scriptText.Contains("''story-audiobook-native.exe'' OR Name = ''Noveloud.exe''")) 'Noveloud shortcuts and both generations of Studio process guards'
+    Check ($scriptText.Contains('Source: "{#PayloadDir}\ffmpeg\ffmpeg.exe"; DestDir: "{app}\ffmpeg"') -and $scriptText.Contains('Source: "{#PayloadDir}\ffmpeg\ffprobe.exe"; DestDir: "{app}\ffmpeg"') -and -not $scriptText.Contains('{#PayloadDir}\ffmpeg\*')) 'Inno explicitly allowlists only ffmpeg.exe and ffprobe.exe'
+    Check ($scriptText.Contains("Name = ''ffmpeg.exe'' OR Name = ''ffprobe.exe''") -and $scriptText.Contains('BundledFfmpeg')) 'Inno AppStopped checks bundled FFmpeg/FFprobe under {app}'
     Check ($codes.Count -eq 14 -and $codes[0] -eq 'en' -and $scriptText.Contains(',' + ($codes -join ',') + ',')) 'Inno accepts the same 14 languages as Setup'
     Check ($scriptText -notmatch 'InfoBeforeFile=' -and $ui.Contains('"optional_models"') -and $translations.en.optional_models.Contains('optional')) 'Brief localized model notice without the full manual'
     Check ($scriptText -match '(?m)^UsePreviousLanguage=no' -and $scriptText -match '(?m)^ShowLanguageDialog=no') 'Disable Inno language preselection and previous-language reuse'
@@ -206,7 +263,7 @@ if ($CompileInstaller) {
     Check ($engine.Contains('"/STORYTTS=0"') -and !$engine.Contains('/STORYTTS={') -and !$ui.Contains('ModelRow') -and $engine.Contains('cmd.arg("--tts-models")')) 'Interactive installation and maintenance use app-only mode, with a separate model manager'
     Check ($scriptText.Contains('Name: "{code:ShortcutFolder}\Uninstall"; Filename: "{uninstallexe}"') -and $scriptText.Contains('Name: "{group}\Uninstall Noveloud"; Filename: "{uninstallexe}"')) 'Both uninstall shortcuts use the registered Inno uninstaller'
     $location = Get-Content -Raw -Encoding UTF8 -LiteralPath "$PSScriptRoot/DataRoot.iss"
-    Check ($scriptText.Contains('#include "Uninstall.iss"') -and $scriptText.Contains('#include "DataRoot.iss"') -and $location.Contains("PinnedRuntime := Root + '\TTS\v1'") -and $location.Contains('DataMarker(Root)') -and $scriptText -notmatch '(?i)\[UninstallDelete\]') 'TTS uninstall scope uses only the validated managed subtree'
+    Check ($scriptText.Contains('#include "Uninstall.iss"') -and $scriptText.Contains('#include "DataRoot.iss"') -and $location.Contains("PinnedRuntime := Root + '\TTS\v1'") -and $location.Contains('DataMarker(Root)') -and $location.Contains("SafeParents(ExpandConstant('{app}\ffmpeg'))") -and $scriptText -notmatch '(?i)\[UninstallDelete\]') 'TTS uninstall scope uses only the validated managed subtree and guards {app}\ffmpeg'
     Check ($ui.Contains('text <=> root.folder') -and -not $ui.Contains('data-folder') -and ([regex]::Matches($ui, 'root\.browse\(')).Count -eq 1) 'Setup has exactly one folder picker'
     Check ($scriptText.Contains('ValueName: "InstallRoot"') -and $scriptText.Contains('ValueName: "DataRoot"') -and $location.Contains('DataRootDigest') -and $location.Contains('''\Data''')) 'App and Data share one root'
     foreach ($asset in @('art/studio.ico', 'art/studio.png', 'art/lighthouse.png', 'Vietnamese.isl', 'Uninstall.iss', 'DataRoot.iss', 'LegacyBrand.iss')) {
@@ -269,22 +326,34 @@ end;
 }
 # Exercise the complete portable build command without touching a concurrently
 # changing Cargo workspace. Mock only its read-only metadata subprocess.
+$resolvedFfmpegDir = if ($FFmpegDir) { $FFmpegDir } else { Join-Path $nativeRoot ".tools/ffmpeg/$($ffmpegPin.id)" }
 $fixtureMetadataJson = Get-Content -LiteralPath $metadataPath -Raw
 $fixtureBuildName = 'tests-build-' + [guid]::NewGuid().ToString('N')
 function cargo { $global:LASTEXITCODE = 0; $fixtureMetadataJson }
 try {
-    Reject { & "$PSScriptRoot/Build-Packages.ps1" -OutputName ('m6-internal-0-test-' + [guid]::NewGuid().ToString('N')) -SkipInstaller } 'Reject numbered release without matching alpha revision'
-    Reject { & "$PSScriptRoot/Build-Packages.ps1" -OutputName ($fixtureBuildName + '-invalid') -PackageVersion '0.0.0.0' -SkipInstaller } 'Reject different package and executable revisions'
-    & "$PSScriptRoot/Build-Packages.ps1" -OutputName $fixtureBuildName -SkipInstaller
+    Reject { & "$PSScriptRoot/Build-Packages.ps1" -OutputName ($fixtureBuildName + '-badffmpeg') -FFmpegDir $badStage -SkipInstaller } 'Reject unpinned FFmpeg directory in Build-Packages'
+    if (Test-Path -LiteralPath $resolvedFfmpegDir -PathType Container) {
+        Reject { & "$PSScriptRoot/Build-Packages.ps1" -OutputName ('m6-internal-0-test-' + [guid]::NewGuid().ToString('N')) -FFmpegDir $resolvedFfmpegDir -SkipInstaller } 'Reject numbered release without matching alpha revision'
+        Reject { & "$PSScriptRoot/Build-Packages.ps1" -OutputName ($fixtureBuildName + '-invalid') -PackageVersion '0.0.0.0' -FFmpegDir $resolvedFfmpegDir -SkipInstaller } 'Reject different package and executable revisions'
+        & "$PSScriptRoot/Build-Packages.ps1" -OutputName $fixtureBuildName -FFmpegDir $resolvedFfmpegDir -SkipInstaller
+    }
 } finally { Remove-Item Function:cargo }
-$fixtureBuildRoot = Join-Path $nativeRoot "target/packaging/$fixtureBuildName"
-Write-Utf8 (Join-Path $fixtureBuildRoot 'FIXTURE-ONLY.txt') "Synthetic license inventory. Packaging test only. Do not distribute.`n"
-& "$PSScriptRoot/Verify-Packages.ps1" -PackageDirectory $fixtureBuildRoot
-Check $true 'Complete portable builder and verifier pass with fixture Cargo metadata'
-foreach ($fontNotice in @('nunito.OFL.txt', 'ibm-plex-mono.OFL.txt')) {
-    $source = Join-Path $nativeRoot "ui/fonts/$fontNotice"
-    $copy = Join-Path $fixtureBuildRoot "payload/licenses/$fontNotice"
-    Check ((Get-Sha256 $source) -ceq (Get-Sha256 $copy)) "Font notice preserved: $fontNotice"
+if (Test-Path -LiteralPath $resolvedFfmpegDir -PathType Container) {
+    $fixtureBuildRoot = Join-Path $nativeRoot "target/packaging/$fixtureBuildName"
+    Write-Utf8 (Join-Path $fixtureBuildRoot 'FIXTURE-ONLY.txt') "Synthetic license inventory. Packaging test only. Do not distribute.`n"
+    & "$PSScriptRoot/Verify-Packages.ps1" -PackageDirectory $fixtureBuildRoot -RunToolCheck
+    Check $true 'Complete portable builder and verifier pass with fixture Cargo metadata and pinned LGPL FFmpeg'
+    foreach ($fontNotice in @('nunito.OFL.txt', 'ibm-plex-mono.OFL.txt')) {
+        $source = Join-Path $nativeRoot "ui/fonts/$fontNotice"
+        $copy = Join-Path $fixtureBuildRoot "payload/licenses/$fontNotice"
+        Check ((Get-Sha256 $source) -ceq (Get-Sha256 $copy)) "Font notice preserved: $fontNotice"
+    }
+    foreach ($ffNotice in @($ffmpegPin.notices)) {
+        $copy = Join-Path $fixtureBuildRoot ("payload/" + $ffNotice.payloadPath)
+        Check ((Get-Sha256 $copy) -ceq ([string]$ffNotice.sha256)) "FFmpeg notice preserved: $($ffNotice.name)"
+    }
+} else {
+    Write-Output "SKIP: Full Build-Packages.ps1 run skipped because pinned FFmpeg was not staged at $resolvedFfmpegDir (run packaging/Get-FFmpegTools.ps1 or pass -FFmpegDir)."
 }
 Write-Output "PASS: $script:checks packaging checks. Artifacts: $root"
 Write-Output 'Installer install/upgrade/uninstall GUI and clean-machine behavior were not exercised.'

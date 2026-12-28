@@ -1,0 +1,99 @@
+import { Locale } from "locale.slint";
+import { Action } from "action.slint";
+import { ComboBox, LineEdit, ProgressIndicator } from "controls.slint";
+import { ListView } from "std-widgets.slint";
+
+export struct VolumeItem {
+    number: int, title: string, details: string, status: string,
+    ready: bool, saved: bool, source: bool, complete: bool, attention: bool, recent: bool,
+}
+export global SeriesLibrary {
+    in-out property <bool> visible;
+    in-out property <[string]> names;
+    in-out property <int> index;
+    in-out property <[VolumeItem]> items;
+    in-out property <string> summary;
+    in-out property <string> notice;
+    in-out property <string> error;
+    in-out property <bool> loading;
+    in-out property <bool> renaming;
+    in-out property <string> draft;
+    in-out property <string> audio-note;
+    in-out property <string> translation-note;
+    in-out property <string> picker-note;
+    in-out property <bool> adding;
+    in-out property <string> destination;
+}
+component Label inherits Text {
+    min-width:0px;overflow:elide;vertical-alignment:center;color:#514a69;font-size:14px;font-weight:600;
+}
+export component MembershipNote inherits Rectangle {
+    in property<string> message;
+    callback view;
+    height:42px;background:#ecf8f1;border-radius:8px;
+    HorizontalLayout {padding-left:12px;padding-right:6px;spacing:6px;
+        Label {horizontal-stretch:1;text:root.message;color:#166244;}
+        Action {link:true;label:Locale.t("View series","Xem bộ truyện");clicked=>{root.view();}}
+    }
+}
+export component SeriesLibraryPage inherits FocusScope {
+    callback command(string);
+    in property<bool> busy;
+    private property<bool> compact:self.width<860px;
+    private property<bool> short:self.height<490px;
+    private property<length> inset:compact?22px:min(64px, self.width * 0.053);
+    capture-key-pressed(e)=>{if e.text==Key.Escape && SeriesLibrary.renaming {SeriesLibrary.renaming=false;return accept;}return reject;}
+    Rectangle {background:#faf9fd;}
+    VerticalLayout {
+        x:0px;y:0px;width:parent.width;height:parent.height;
+        VerticalLayout {padding-left:root.inset;padding-right:root.inset;padding-top:root.short?8px:26px;padding-bottom:root.short?8px:18px;spacing:root.short?6px:16px;
+            HorizontalLayout {height:root.short?38px:46px;spacing:12px;
+                Label {font-size:root.short?25px:32px;color:#16132f;font-weight:800;horizontal-stretch:1;text:Locale.t("Library","Thư viện");}
+                Action {link:true;label:Locale.t("Saved books","Sách đã lưu");clicked=>{root.command("books");}}
+                Action {tab:true;primary:true;label:Locale.t("Book series","Bộ truyện")+" · "+SeriesLibrary.names.length;clicked=>{root.command("refresh");}}
+            }
+            HorizontalLayout {height:42px;spacing:8px;
+                if !SeriesLibrary.renaming:Label {text:Locale.t("Book series","Bộ truyện");font-weight:700;}
+                if !SeriesLibrary.renaming: ComboBox {model:SeriesLibrary.names;label:Locale.t("Book series","Bộ truyện");current-index <=> SeriesLibrary.index;enabled:!SeriesLibrary.loading;selected(v)=>{root.command("refresh");}}
+                if !SeriesLibrary.renaming: Action {link:true;enabled:!root.busy && !SeriesLibrary.loading;label:Locale.t("Rename series","Đổi tên bộ");clicked=>{SeriesLibrary.draft=SeriesLibrary.names[SeriesLibrary.index];SeriesLibrary.renaming=true;}}
+                if SeriesLibrary.renaming:LineEdit {description:Locale.t("Series name","Tên bộ truyện");text <=> SeriesLibrary.draft;accepted=>{root.command("rename");}}
+                if SeriesLibrary.renaming:Action {label:Locale.t("Cancel","Hủy");clicked=>{SeriesLibrary.renaming=false;}}
+                if SeriesLibrary.renaming:Action {label:Locale.t("Save","Lưu");primary:true;clicked=>{root.command("rename");}}
+            }
+            if SeriesLibrary.loading:ProgressIndicator {height:4px;indeterminate:true;}
+            if SeriesLibrary.summary!="":Label {height:20px;text:SeriesLibrary.summary;}
+            if SeriesLibrary.error!="" || SeriesLibrary.notice!="":Label {height:22px;text:SeriesLibrary.error!=""?SeriesLibrary.error:SeriesLibrary.notice;color:SeriesLibrary.error!=""?#a6223b:#146647;font-weight:700;}
+            Rectangle {background:white;border-color:#dedbe9;border-width:1px;border-radius:10px;vertical-stretch:1;min-height:68px;clip:true;
+                if !SeriesLibrary.loading && SeriesLibrary.items.length==0:Label {text:Locale.t("Add the first volume to this series.","Bấm Thêm tập để chọn EPUB đầu tiên.");horizontal-alignment:center;}
+                ListView {x:1px;y:1px;width:parent.width - 2px;height:parent.height - 2px;horizontal-scrollbar-policy:always-off;
+                    for item[i] in SeriesLibrary.items: Rectangle {
+                        height:root.short?60px:92px;
+                        background:item.recent?#f1edff:white;
+                        if i>0:Rectangle {x:12px;y:0px;width:parent.width - 24px;height:1px;background:#e6e3ef;}
+                        HorizontalLayout {padding-left:root.compact?12px:20px;padding-right:root.compact?10px:20px;spacing:root.compact?10px:18px;
+                            Label {width:root.compact?48px:72px;text:Locale.t("Volume","Tập")+" "+item.number;color:#5031cb;font-weight:800;font-size:15px;}
+                            VerticalLayout {alignment:center;horizontal-stretch:1;spacing:5px;
+                                Label {text:item.title;color:#14132c;font-size:root.compact?15px:17px;font-weight:800;}
+                                HorizontalLayout {height:20px;spacing:8px;
+                                    if item.details!="":Label {text:item.details;font-size:13px;}
+                                    Label {text:item.status;horizontal-stretch:1;font-size:13px;color:item.attention?#965109:item.complete?#146647:#514a69;}
+                                }
+                            }
+                            if item.saved && !root.compact:VerticalLayout {alignment:center;Action {enabled:!root.busy;link:true;label:Locale.t("Open book","Mở sách");clicked=>{root.command("read:"+i);}}}
+                            if item.source:VerticalLayout {alignment:center;Action {enabled:!root.busy;link:true;label:root.compact?Locale.t("Translate","Dịch"):Locale.t("Translate","Dịch truyện");clicked=>{root.command("translate:"+i);}}}
+                            VerticalLayout {alignment:center;Action {enabled:!root.busy;label:item.ready?Locale.t("Create Audio","Tạo Audio"):Locale.t("Locate EPUB","Tìm lại EPUB");clicked=>{root.command((item.ready?"audio:":"locate:")+i);}}}
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle {height:root.short?58px:76px;background:white;
+            Rectangle {y:0px;height:1px;background:#dedbe9;}
+            HorizontalLayout {padding-left:root.inset;padding-right:root.inset;spacing:12px;
+                VerticalLayout {alignment:center;Action {height:42px;enabled:!root.busy && SeriesLibrary.items.length>0;label:Locale.t("Characters and voices","Nhân vật và giọng");clicked=>{root.command("cast");}}}
+                Rectangle {horizontal-stretch:1;}
+                VerticalLayout {alignment:center;Action {height:42px;enabled:!root.busy && !SeriesLibrary.loading;primary:true;label:Locale.t("Add volume","Thêm tập");clicked=>{root.command("add");}}}
+            }
+        }
+    }
+}

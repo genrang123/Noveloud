@@ -382,3 +382,321 @@ fn flac_segments_support_lossless_repack_speed_and_bitrate() {
         );
     }
 }
+
+#[test]
+fn pinned_ffmpeg_manifest_matches_expected_layout() {
+    let ff = ToolKind::Ffmpeg.pinned_spec();
+    let fp = ToolKind::Ffprobe.pinned_spec();
+    assert_eq!(ff.payload_path, "ffmpeg/ffmpeg.exe");
+    assert_eq!(fp.payload_path, "ffmpeg/ffprobe.exe");
+    assert!(ff.size > 0 && fp.size > 0);
+    assert!(
+        ff.sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    assert!(
+        fp.sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    );
+}
+
+#[test]
+fn release_lookup_uses_bundled_absolute_paths_and_ignores_path() {
+    let tmp = sandbox();
+    let app_dir = tmp.path().join("app");
+    let path_bin = tmp.path().join("path-bin");
+    fs::create_dir_all(&app_dir).unwrap();
+    fs::create_dir_all(&path_bin).unwrap();
+    fs::write(path_bin.join(ToolKind::Ffmpeg.exe_name()), b"path-ffmpeg").unwrap();
+    fs::write(path_bin.join(ToolKind::Ffprobe.exe_name()), b"path-ffprobe").unwrap();
+
+    let tools = resolve_tools(Some(&app_dir), true, Some(path_bin.as_os_str()));
+    assert_eq!(tools.ffmpeg, bundled_tool_path(&app_dir, ToolKind::Ffmpeg));
+    assert_eq!(
+        tools.ffprobe,
+        bundled_tool_path(&app_dir, ToolKind::Ffprobe)
+    );
+    assert!(tools.ffmpeg.is_absolute());
+    assert!(tools.ffprobe.is_absolute());
+
+    let missing_app = resolve_tools(None, true, Some(path_bin.as_os_str()));
+    assert!(missing_app.verify_both().is_err());
+}
+
+#[test]
+fn dev_lookup_resolves_trusted_path_skips_relative_and_prefers_bundled_dir() {
+    let tmp = sandbox();
+    let app_dir = tmp.path().join("dev-app");
+    let path_bin = tmp.path().join("trusted-bin");
+    fs::create_dir_all(&app_dir).unwrap();
+    fs::create_dir_all(&path_bin).unwrap();
+    let expected_ff = path_bin.join(ToolKind::Ffmpeg.exe_name());
+    let expected_fp = path_bin.join(ToolKind::Ffprobe.exe_name());
+    fs::write(&expected_ff, b"dev-ffmpeg").unwrap();
+    fs::write(&expected_fp, b"dev-ffprobe").unwrap();
+
+    let joined_path = std::env::join_paths([
+        PathBuf::from("."),
+        PathBuf::from("relative-book-dir"),
+        path_bin.clone(),
+    ])
+    .unwrap();
+    let tools = resolve_tools(Some(&app_dir), false, Some(joined_path.as_os_str()));
+    assert!(same_path(
+        &tools.ffmpeg,
+        &fs::canonicalize(&expected_ff).unwrap()
+    ));
+    assert!(same_path(
+        &tools.ffprobe,
+        &fs::canonicalize(&expected_fp).unwrap()
+    ));
+
+    // Empty PATH in dev must never fall back to bare relative names on Windows.
+    let empty_path_tools = resolve_tools(Some(&app_dir), false, Some(OsStr::new("")));
+    assert_eq!(
+        empty_path_tools.ffmpeg,
+        bundled_tool_path(&app_dir, ToolKind::Ffmpeg)
+    );
+    assert_eq!(
+        empty_path_tools.ffprobe,
+        bundled_tool_path(&app_dir, ToolKind::Ffprobe)
+    );
+
+    // If <app_dir>/ffmpeg exists in dev, do not silently fall back to PATH.
+    fs::create_dir_all(bundled_dir(&app_dir)).unwrap();
+    let bundled_pref = resolve_tools(Some(&app_dir), false, Some(joined_path.as_os_str()));
+    assert_eq!(
+        bundled_pref.ffmpeg,
+        bundled_tool_path(&app_dir, ToolKind::Ffmpeg)
+    );
+    assert_eq!(
+        bundled_pref.ffprobe,
+        bundled_tool_path(&app_dir, ToolKind::Ffprobe)
+    );
+}
+
+#[test]
+fn bundled_verification_rejects_missing_tampered_outside_and_reparse_points() {
+    let tmp = sandbox();
+    let app_dir = tmp.path().join("app");
+    let ff_dir = bundled_dir(&app_dir);
+    let book_dir = tmp.path().join("book");
+    fs::create_dir_all(&ff_dir).unwrap();
+    fs::create_dir_all(&book_dir).unwrap();
+
+    let fp_path = bundled_tool_path(&app_dir, ToolKind::Ffprobe);
+    let payload = b"synthetic-ffprobe-binary-bytes";
+    let expected_sha = format!("{:x}", Sha256::digest(payload));
+    fs::write(&fp_path, payload).unwrap();
+
+    let guard = verify_bundled_binary(
+        &app_dir,
+        &fp_path,
+        ToolKind::Ffprobe,
+        payload.len() as u64,
+        &expected_sha,
+    )
+    .unwrap();
+    #[cfg(windows)]
+    {
+        // FILE_SHARE_READ blocks concurrent write attempts while verified handle is held.
+        assert!(File::options().write(true).open(&fp_path).is_err());
+    }
+    drop(guard);
+
+    // 1-byte tamper preserving length -> SHA-256 mismatch.
+    let mut tampered = payload.to_vec();
+    tampered[0] ^= 0xFF;
+    fs::write(&fp_path, &tampered).unwrap();
+    let err = verify_bundled_binary(
+        &app_dir,
+        &fp_path,
+        ToolKind::Ffprobe,
+        payload.len() as u64,
+        &expected_sha,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("SHA-256 mismatch"), "{err:#}");
+
+    // Size mismatch.
+    let mut extended = payload.to_vec();
+    extended.push(b'!');
+    fs::write(&fp_path, &extended).unwrap();
+    let err = verify_bundled_binary(
+        &app_dir,
+        &fp_path,
+        ToolKind::Ffprobe,
+        payload.len() as u64,
+        &expected_sha,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("size mismatch"), "{err:#}");
+
+    // Missing ffprobe.exe.
+    fs::remove_file(&fp_path).unwrap();
+    assert!(
+        verify_bundled_binary(
+            &app_dir,
+            &fp_path,
+            ToolKind::Ffprobe,
+            payload.len() as u64,
+            &expected_sha,
+        )
+        .is_err()
+    );
+
+    // Fake binary in book directory is rejected as outside application ffmpeg dir.
+    let fake_in_book = book_dir.join(ToolKind::Ffprobe.exe_name());
+    fs::write(&fake_in_book, payload).unwrap();
+    assert!(
+        verify_bundled_binary(
+            &app_dir,
+            &fake_in_book,
+            ToolKind::Ffprobe,
+            payload.len() as u64,
+            &expected_sha,
+        )
+        .is_err()
+    );
+
+    // Parent traversal path rejected.
+    let traversal = ff_dir
+        .join("..")
+        .join("ffmpeg")
+        .join(ToolKind::Ffprobe.exe_name());
+    assert!(
+        verify_bundled_binary(
+            &app_dir,
+            &traversal,
+            ToolKind::Ffprobe,
+            payload.len() as u64,
+            &expected_sha,
+        )
+        .is_err()
+    );
+
+    // NTFS junction replacing <app_dir>/ffmpeg rejected.
+    #[cfg(windows)]
+    {
+        fs::remove_dir_all(&ff_dir).unwrap();
+        let target_dir = tmp.path().join("redirected-ffmpeg");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(target_dir.join(ToolKind::Ffprobe.exe_name()), payload).unwrap();
+        let clean_app = clean_absolute(&fs::canonicalize(&app_dir).unwrap());
+        let clean_ff_dir = bundled_dir(&clean_app);
+        let clean_target = clean_absolute(&fs::canonicalize(&target_dir).unwrap());
+        let status = Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/j"])
+            .arg(&clean_ff_dir)
+            .arg(&clean_target)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let junc_result = verify_bundled_binary(
+            &clean_app,
+            &bundled_tool_path(&clean_app, ToolKind::Ffprobe),
+            ToolKind::Ffprobe,
+            payload.len() as u64,
+            &expected_sha,
+        );
+        let _ = fs::remove_dir(&clean_ff_dir);
+        let err = junc_result.unwrap_err();
+        assert!(err.to_string().contains("reparse point"), "{err:#}");
+    }
+}
+
+#[test]
+fn explicit_overrides_allowed_and_unsafe_paths_rejected() {
+    let tmp = sandbox();
+    let custom = AudioTools {
+        ffmpeg: tmp.path().join("custom-ffmpeg.exe"),
+        ffprobe: tmp.path().join("custom-ffprobe.exe"),
+        command_timeout: Duration::from_secs(30),
+    };
+    assert!(custom.verify_both().is_ok());
+
+    let empty = AudioTools {
+        ffmpeg: PathBuf::new(),
+        ffprobe: tmp.path().join("custom-ffprobe.exe"),
+        command_timeout: Duration::from_secs(30),
+    };
+    assert!(empty.verify_both().is_err());
+
+    let nul = AudioTools {
+        ffmpeg: PathBuf::from(r"C:\tools\ff\0mpeg.exe".replace(r"\0", "\0")),
+        ffprobe: tmp.path().join("custom-ffprobe.exe"),
+        command_timeout: Duration::from_secs(30),
+    };
+    assert!(nul.verify_both().is_err());
+
+    #[cfg(windows)]
+    {
+        let bare = AudioTools {
+            ffmpeg: PathBuf::from("ffmpeg"),
+            ffprobe: PathBuf::from("ffprobe"),
+            command_timeout: Duration::from_secs(30),
+        };
+        assert!(bare.verify_both().is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires staged pinned FFmpeg and FFprobe"]
+fn pinned_lgpl_binaries_verify_and_export_required_formats_when_present() {
+    let staged = PathBuf::from(
+        std::env::var_os("NOVELOUD_TEST_FFMPEG")
+            .expect("Set NOVELOUD_TEST_FFMPEG to the staged binaries"),
+    );
+    let src_ff = staged.join("ffmpeg.exe");
+    let src_fp = staged.join("ffprobe.exe");
+    assert!(src_ff.is_file() && src_fp.is_file());
+
+    let tmp = sandbox();
+    let app_dir = tmp.path().join("packaged-app");
+    let ff_dir = bundled_dir(&app_dir);
+    let book_dir = tmp.path().join("book-folder");
+    fs::create_dir_all(&ff_dir).unwrap();
+    fs::create_dir_all(&book_dir).unwrap();
+
+    let dst_ff = ff_dir.join("ffmpeg.exe");
+    let dst_fp = ff_dir.join("ffprobe.exe");
+    fs::hard_link(&src_ff, &dst_ff)
+        .or_else(|_| fs::copy(&src_ff, &dst_ff).map(|_| ()))
+        .unwrap();
+    fs::hard_link(&src_fp, &dst_fp)
+        .or_else(|_| fs::copy(&src_fp, &dst_fp).map(|_| ()))
+        .unwrap();
+
+    // Plant decoy executables in the book directory to ensure they are never consulted.
+    fs::write(book_dir.join("ffmpeg.exe"), b"decoy-ffmpeg").unwrap();
+    fs::write(book_dir.join("ffprobe.exe"), b"decoy-ffprobe").unwrap();
+
+    let tools = AudioTools::verify_bundled_in(&app_dir).unwrap();
+    assert!(same_path(&tools.ffmpeg, &dst_ff));
+    assert!(same_path(&tools.ffprobe, &dst_fp));
+
+    let cancel = AtomicBool::new(false);
+    let wav = book_dir.join("input.wav");
+    write_tone_wav(&wav, SAMPLE_RATE / 2);
+    let chapters = vec![("Chapter 1".into(), vec![wav])];
+    for ext in ["mp3", "m4b", "flac", "ogg", "webm", "wav"] {
+        let dest = book_dir.join(format!("pinned.{ext}"));
+        let opts = ExportOptions {
+            tools: tools.clone(),
+            ..Default::default()
+        };
+        let index =
+            export_audio_with_options(&chapters, "Pinned Book", None, &dest, &cancel, &opts)
+                .unwrap();
+        assert_eq!(index.frame_count, u64::from(SAMPLE_RATE / 2));
+        let info = tools.verify(&dest, tmp.path(), &cancel).unwrap();
+        assert_eq!(info.sample_rate, SAMPLE_RATE);
+    }
+
+    // Tampered bundled ffprobe.exe must be rejected by verify_bundled_in.
+    fs::remove_file(&dst_fp).unwrap();
+    fs::write(&dst_fp, b"tampered-ffprobe").unwrap();
+    assert!(AudioTools::verify_bundled_in(&app_dir).is_err());
+}

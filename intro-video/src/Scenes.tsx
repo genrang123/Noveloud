@@ -58,9 +58,13 @@ const Signature = ({ dark = false }: { dark?: boolean }) => (
     <CanvasImage
       name="Logo"
       src={staticFile("icon.png")}
-      style={{ width: 64, height: 64, borderRadius: 16 }}
+      style={{
+        width: 64,
+        height: 64,
+        filter: dark ? "brightness(0) invert(1)" : undefined,
+      }}
     />
-    StoryAudiobook
+    Noveloud
   </div>
 );
 
@@ -279,9 +283,9 @@ export const Brand = ({ english }: Edition) => {
       <div style={{ position: "absolute", left: 130, top: 281, color: ink }}>
         <Rise>
           <CanvasImage
-            name="Biểu tượng StoryAudiobook"
+            name="Biểu tượng Noveloud"
             src={staticFile("icon.png")}
-            style={{ width: 126, height: 126, borderRadius: 31 }}
+            style={{ width: 126, height: 126 }}
           />
         </Rise>
         <Rise delay={4}>
@@ -294,7 +298,7 @@ export const Brand = ({ english }: Edition) => {
               marginTop: 30,
             }}
           >
-            StoryAudiobook
+            Noveloud
           </Interactive.Div>
         </Rise>
         <Rise delay={15}>
@@ -389,6 +393,32 @@ export const ImportBook = ({ english }: Edition) => {
           )}
           style={{ width: 1536, height: 960 }}
         />
+        <div
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            width: 74,
+            height: 76,
+            background: "#1d1836",
+            color: "#fff",
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            gap: 4,
+            paddingTop: 9,
+            boxSizing: "border-box",
+            fontSize: 11,
+            fontWeight: 850,
+          }}
+        >
+          <CanvasImage
+            name="Logo Noveloud trong Studio"
+            src={staticFile("icon.png")}
+            style={{ width: 30, height: 30, filter: "brightness(0) invert(1)" }}
+          />
+          Noveloud
+        </div>
         <div
           style={{
             position: "absolute",
@@ -797,12 +827,12 @@ export const Closing = ({ english }: Edition) => (
         <CanvasImage
           name="Dấu hiệu âm thanh"
           src={staticFile("icon.png")}
-          style={{ width: 122, height: 122, borderRadius: 31 }}
+          style={{ width: 122, height: 122, filter: "brightness(0) invert(1)" }}
         />
       </Rise>
       <Rise delay={3}>
         <Interactive.Div
-          name="StoryAudiobook"
+          name="Noveloud"
           style={{
             fontWeight: 1000,
             fontSize: 127,
@@ -810,7 +840,7 @@ export const Closing = ({ english }: Edition) => (
             marginTop: 12,
           }}
         >
-          StoryAudiobook
+          Noveloud
         </Interactive.Div>
       </Rise>
       <Rise delay={9}>
@@ -832,7 +862,7 @@ export const Closing = ({ english }: Edition) => (
           name="Địa chỉ dự án"
           style={{ marginTop: 50, fontSize: 38, fontWeight: 800 }}
         >
-          github.com/genrang123/StoryAudiobook
+          github.com/genrang123/Noveloud
         </Interactive.Div>
       </Rise>
     </div>

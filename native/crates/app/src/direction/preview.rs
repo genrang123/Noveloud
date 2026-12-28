@@ -90,8 +90,7 @@ pub fn preview_direction(
     let draft = super::draft(ui, d)?;
     let target =
         jobs::PreviewTarget::Direction(direction_override(d, &draft, span_id, book.migrated())?);
-    let cuda =
-        ui.get_cuda() && matches!(engine.as_str(), "vieneu" | "omnivoice" | jobs::OMNI_LOCAL);
+    let cuda = ui.get_cuda() && matches!(engine.as_str(), "vieneu" | jobs::OMNI_LOCAL);
     Ok(jobs::DraftPreview {
         book,
         chapter,
@@ -123,8 +122,7 @@ pub fn preview_role(
         "Unknown role"
     );
     ensure!(!engine.is_empty(), "Select an engine");
-    let cuda =
-        ui.get_cuda() && matches!(engine.as_str(), "vieneu" | "omnivoice" | jobs::OMNI_LOCAL);
+    let cuda = ui.get_cuda() && matches!(engine.as_str(), "vieneu" | jobs::OMNI_LOCAL);
     Ok(jobs::DraftPreview {
         book,
         chapter,

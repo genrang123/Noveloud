@@ -14,7 +14,7 @@ impl SavedCasts {
         for (index, language) in book.languages.iter().enumerate() {
             for &engine in reader_speech::SUPPORTED_ENGINES
                 .iter()
-                .chain(std::iter::once(&jobs::OMNI_LOCAL))
+                .chain(std::iter::once(&jobs::LEGACY_OMNI))
             {
                 let file = root.join("casting").join(cast_name(book, index, engine)?);
                 if file.try_exists()? {

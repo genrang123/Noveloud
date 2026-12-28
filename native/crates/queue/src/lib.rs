@@ -696,6 +696,13 @@ impl Queue {
     /// never running two jobs for the same non-empty `project_id`, and never claiming
     /// a job with unresolved `in_flight`/`uncertain` AI checkpoints.
     pub fn claim_next_with(&self, policy: &ClaimPolicy) -> Result<Option<JobRecord>> {
+        self.claim_scoped(policy, false)
+    }
+    /// Overlap a series production stage with a separate audio export only.
+    pub fn claim_series_lane(&self, lane: JobLane) -> Result<Option<JobRecord>> {
+        self.claim_scoped(&ClaimPolicy::for_lane(lane, 1, 2), true)
+    }
+    fn claim_scoped(&self, policy: &ClaimPolicy, series_only: bool) -> Result<Option<JobRecord>> {
         if policy.max_running == 0 || policy.max_running_in_lane == Some(0) {
             return Ok(None);
         }
@@ -724,6 +731,15 @@ impl Queue {
                      FROM queue_jobs j
                      WHERE j.state = 'queued'
                        AND (?1 IS NULL OR j.lane = ?1)
+                       AND (NOT ?2 OR coalesce(json_extract(j.payload_json,'$.recipe.series.id'),json_extract(j.payload_json,'$.series.id')) IS NOT NULL)
+                       AND (j.lane!='ai' OR NOT EXISTS (
+                           SELECT 1 FROM queue_jobs prior WHERE prior.lane='ai'
+                           AND prior.state NOT IN ('completed','cancelled') AND prior.id!=j.id
+                           AND coalesce(json_extract(prior.payload_json,'$.recipe.series.id'),json_extract(prior.payload_json,'$.series.id'))
+                             = coalesce(json_extract(j.payload_json,'$.recipe.series.id'),json_extract(j.payload_json,'$.series.id'))
+                           AND (coalesce(json_extract(prior.payload_json,'$.recipe.series.number'),json_extract(prior.payload_json,'$.series.number')),prior.id)
+                             < (coalesce(json_extract(j.payload_json,'$.recipe.series.number'),json_extract(j.payload_json,'$.series.number')),j.id)
+                       ))
                        AND (j.project_id = '' OR NOT EXISTS (
                            SELECT 1 FROM queue_jobs r
                            WHERE r.state = 'running' AND r.project_id = j.project_id
@@ -736,7 +752,7 @@ impl Queue {
                        )
                      ORDER BY j.position ASC, j.id ASC
                      LIMIT 1",
-                    [policy.lane.map(JobLane::as_str)],
+                    params![policy.lane.map(JobLane::as_str),series_only],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
@@ -803,6 +819,21 @@ impl Queue {
     /// Conditionally mark a `Running` job as `Completed` at `generation`.
     /// Refuses completion if any AI checkpoint is still `in_flight` or `uncertain`.
     pub fn done(&self, id: i64, generation: i64, result_json: Option<&str>) -> Result<bool> {
+        self.done_with_child(id, generation, result_json, None)
+    }
+
+    /// Publish completion and the dependent Audio job in one transaction. A stale
+    /// generation cannot publish a second child, even after the first has finished.
+    pub fn done_with_child(
+        &self,
+        id: i64,
+        generation: i64,
+        result_json: Option<&str>,
+        child: Option<&NewJob>,
+    ) -> Result<bool> {
+        if let Some(child) = child {
+            validate_new_job(child)?;
+        }
         if let Some(raw) = result_json {
             validate_json_no_secrets(raw)?;
         }
@@ -826,6 +857,9 @@ impl Queue {
                  WHERE id = ?4 AND state = 'running' AND generation = ?5",
                 params![JobState::Completed.as_str(), result_json, now, id, generation],
             )?;
+            if changed == 1 && let Some(child) = child {
+                insert_job_tx(tx, child, now)?;
+            }
             Ok(changed == 1)
         })
     }
@@ -865,6 +899,8 @@ impl Queue {
                          SET state = ?1, generation = generation + 1, owner_session = NULL,
                              pause_reason = NULL, attention_kind = ?2, attention_message = ?3,
                              retry_after_secs = ?4, needs_user_resume = ?5,
+                             progress_fraction = CASE WHEN ?5 = 1 THEN progress_fraction ELSE 0.0 END,
+                             progress_message = CASE WHEN ?5 = 1 THEN progress_message ELSE ?3 END,
                              error_message = ?3, updated_at_ms = ?6
                          WHERE id = ?7 AND state = 'running' AND generation = ?8",
                         params![

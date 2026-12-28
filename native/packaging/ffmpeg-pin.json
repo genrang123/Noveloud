@@ -1,0 +1,148 @@
+{
+  "schema": 1,
+  "id": "ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-9.1",
+  "version": "n9.1-7-gb19b76de55-20261130",
+  "branch": "9.1",
+  "platform": "win64",
+  "variant": "lgpl-static",
+  "license": "LGPL-3.0-or-later",
+  "publicReleaseAllowed": false,
+  "archive": {
+    "filename": "ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-9.1.zip",
+    "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-9.1.zip",
+    "releaseTag": "autobuild-2026-11-30-12-45",
+    "publishedUtc": "2026-11-30T12:46:47Z",
+    "retentionPolicy": "monthly-2-years",
+    "size": 178485182,
+    "sha256": "b6542fbb6d391bab3c52f77210e2403b3804b90241c3099f8497d8f4ca772536",
+    "checksumsUrl": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/checksums.sha256",
+    "checksumsSha256": "12562bc1a450a00acd788df0968a0c7178925c2c55f96148fef061206a7a391b"
+  },
+  "source": {
+    "ffmpegRepository": "https://github.com/FFmpeg/FFmpeg",
+    "ffmpegCommit": "b19b76de5528db185d0887a931957afbb16d3194",
+    "ffmpegSourceArchiveUrl": "https://github.com/FFmpeg/FFmpeg/archive/b19b76de5528db185d0887a931957afbb16d3194.tar.gz",
+    "buildRecipeRepository": "https://github.com/FFmpeg-Builds/FFmpeg-Builds",
+    "buildRecipeCommit": "c749f2e6531ef8ff4b83c5babe7af739d5243aa6",
+    "buildRecipeArchiveUrl": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/archive/c749f2e6531ef8ff4b83c5babe7af739d5243aa6.tar.gz",
+    "complianceNotes": "External release requires self-hosted corresponding source for FFmpeg, the build recipe, and all statically linked LGPL/copyleft libraries, complete third-party notice inventory, codec/EULA review, and Authenticode signing."
+  },
+  "requiredCapabilities": {
+    "forbidFlags": [
+      "--enable-gpl",
+      "--enable-nonfree"
+    ],
+    "requireFlags": [
+      "--enable-version3",
+      "--enable-libmp3lame",
+      "--enable-libvorbis"
+    ],
+    "encoders": [
+      "libmp3lame",
+      "aac",
+      "flac",
+      "pcm_s16le",
+      "libvorbis",
+      "mjpeg"
+    ],
+    "decoders": [
+      "pcm_s16le",
+      "mp3",
+      "aac",
+      "flac",
+      "vorbis",
+      "mjpeg",
+      "png"
+    ],
+    "formats": [
+      "mp3",
+      "ipod",
+      "mp4",
+      "mov",
+      "adts",
+      "wav",
+      "flac",
+      "ogg",
+      "webm",
+      "s16le",
+      "ffmetadata",
+      "jpeg_pipe",
+      "png_pipe"
+    ],
+    "filters": [
+      "atempo",
+      "pan",
+      "scale"
+    ]
+  },
+  "binaries": {
+    "ffmpeg": {
+      "archiveEntry": "ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-9.1/bin/ffmpeg.exe",
+      "payloadPath": "ffmpeg/ffmpeg.exe",
+      "size": 138398208,
+      "sha256": "4924d3c588793824472614caa2f081bdf59c76bcec7fd9f2943b5a70858f6722"
+    },
+    "ffprobe": {
+      "archiveEntry": "ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-9.1/bin/ffprobe.exe",
+      "payloadPath": "ffmpeg/ffprobe.exe",
+      "size": 138182656,
+      "sha256": "e37e57a0d53700409361302f3559ea75e410786eaaf5962020e90a04dda739d8"
+    }
+  },
+  "archiveLicense": {
+    "archiveEntry": "ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-9.1/LICENSE.txt",
+    "size": 7651,
+    "sha256": "da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768"
+  },
+  "notices": [
+    {
+      "name": "COPYING.LGPLv3.txt",
+      "sourceFile": "packaging/notices/ffmpeg/b19b76de5528db185d0887a931957afbb16d3194-COPYING.LGPLv3.txt",
+      "payloadPath": "licenses/ffmpeg/COPYING.LGPLv3.txt",
+      "size": 7651,
+      "sha256": "da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768"
+    },
+    {
+      "name": "COPYING.GPLv3.txt",
+      "sourceFile": "packaging/notices/ffmpeg/b19b76de5528db185d0887a931957afbb16d3194-COPYING.GPLv3.txt",
+      "payloadPath": "licenses/ffmpeg/COPYING.GPLv3.txt",
+      "size": 35147,
+      "sha256": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903"
+    },
+    {
+      "name": "LICENSE.md",
+      "sourceFile": "packaging/notices/ffmpeg/b19b76de5528db185d0887a931957afbb16d3194-LICENSE.md",
+      "payloadPath": "licenses/ffmpeg/LICENSE.md",
+      "size": 4352,
+      "sha256": "e6dc72d5665a1ebd6dcc841de59278dad4ca77ecc47b03f1064a55c3e9ea8bb8"
+    },
+    {
+      "name": "libvorbis-COPYING.txt",
+      "sourceFile": "packaging/notices/ffmpeg/1b75110b5a2754ba1931d82dd83cb822b266a21d-libvorbis-COPYING.txt",
+      "payloadPath": "licenses/ffmpeg/libvorbis-COPYING.txt",
+      "size": 1470,
+      "sha256": "ec1815db59fcd302846df949d7424876cb2e2dc5ed1606c5fb0b36787b1cf43a"
+    },
+    {
+      "name": "libogg-COPYING.txt",
+      "sourceFile": "packaging/notices/ffmpeg/06a5e0262cdc28aa4ae6797627a783b5010440f0-libogg-COPYING.txt",
+      "payloadPath": "licenses/ffmpeg/libogg-COPYING.txt",
+      "size": 1466,
+      "sha256": "d2ab5758336489da61c12cc5bb757da5339c4ae9001f9bb0562b4370249af814"
+    },
+    {
+      "name": "zlib-LICENSE.txt",
+      "sourceFile": "packaging/notices/ffmpeg/99623ef7097352da7993ba614161fd6a311e046e-zlib-LICENSE.txt",
+      "payloadPath": "licenses/ffmpeg/zlib-LICENSE.txt",
+      "size": 1002,
+      "sha256": "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2"
+    },
+    {
+      "name": "FFMPEG-NOTICE.txt",
+      "sourceFile": "packaging/notices/ffmpeg/FFMPEG-NOTICE.txt",
+      "payloadPath": "licenses/ffmpeg/FFMPEG-NOTICE.txt",
+      "size": 8068,
+      "sha256": "d6398ec4477e406b0144488f4a921d10382eb659d90aeb853c403fe0698a474b"
+    }
+  ]
+}

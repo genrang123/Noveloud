@@ -1,12 +1,42 @@
 import { Locale } from "locale.slint";
 import { Sk, Effects } from "sakuga.slint";
 import { ScrollView } from "std-widgets.slint";
-import { ProgressIndicator } from "controls.slint";
+import { CheckBox, ProgressIndicator } from "controls.slint";
 import { Action } from "action.slint";
 import { Info, HoverLayer } from "info.slint";
 
 import { ModelRow, TtsChoice } from "model-row.slint";
 export { TtsChoice }
+
+component InstallProgress inherits Rectangle {
+    in property <string> status;
+    in property <int> percent: -1;
+    in property <string> amount;
+    background: white;
+    vertical-stretch: 0;
+    VerticalLayout {
+        padding-left: 22px; padding-right: 22px; padding-top: 12px; spacing: 8px;
+        HorizontalLayout {
+            spacing: 12px;
+            Text {
+                text: root.status; wrap: word-wrap; color: Sk.ink; font-size: 14px; font-weight: 700;
+                vertical-alignment: center; horizontal-stretch: 1; min-width: 0px;
+            }
+            if root.percent >= 0: Text {
+                text: root.percent + "%"; color: #5031cb; font-size: 17px; font-weight: 800;
+                vertical-alignment: center; horizontal-alignment: right;
+            }
+        }
+        ProgressIndicator {
+            accessible-label: root.status;
+            indeterminate: root.percent < 0;
+            progress: max(root.percent, 0) / 100;
+        }
+        if root.amount != "": Text {
+            text: root.amount; color: Sk.muted; font-size: 13px; font-weight: 600;
+        }
+    }
+}
 
 export component ModelSetup inherits Window {
     init => { Sk.window-width = root.width; Sk.window-height = root.height; }
@@ -37,7 +67,14 @@ export component ModelSetup inherits Window {
     in property <bool> problem;
     in property <bool> disclosure;
     in property <bool> repair-selected;
+    in property <bool> gpu-available;
+    in property <bool> gpu-installed;
+    in property <bool> gpu-selected;
+    in property <string> gpu-size;
+    callback toggle-gpu();
     in property <string> status;
+    in property <int> download-percent: -1;
+    in property <string> download-amount;
     callback toggle(int);
     callback inspect();
     callback start();
@@ -66,7 +103,7 @@ export component ModelSetup inherits Window {
                     text: root.busy ? root.message("installing_tts") : root.problem ? root.message("incomplete") : root.message("models");
                     wrap: word-wrap; color: Sk.ink; font-size: root.compact ? 24px : 32px; font-weight: 800;
                 }
-                if !root.problem && root.status != "": Text {
+                if !root.busy && !root.problem && root.status != "": Text {
                     text: root.status; color: Sk.muted; wrap: word-wrap; font-size: root.compact ? 14px : 15px;
                 }
                 if root.problem: Rectangle {
@@ -75,13 +112,6 @@ export component ModelSetup inherits Window {
                         padding: 16px; spacing: 6px;
                         Text { text: root.message("incomplete"); color: #934c1b; font-size: 15px; font-weight: 800; wrap: word-wrap; }
                         if root.status != "": Text { text: root.status; color: Sk.ink; font-size: 14px; font-weight: 600; wrap: word-wrap; }
-                    }
-                }
-                if root.busy: Rectangle {
-                    background: white; border-radius: 8px;
-                    VerticalLayout {
-                        padding: 16px; spacing: 10px;
-                        ProgressIndicator { indeterminate: true; }
                     }
                 }
                 Rectangle {
@@ -112,6 +142,9 @@ export component ModelSetup inherits Window {
                 if root.disclosure: Text { text: root.message("license"); wrap: word-wrap; color: Sk.muted; font-size: 13px; font-weight: 600; }
                 Rectangle { vertical-stretch: 1; }
             }
+        }
+        if root.busy: InstallProgress {
+            status: root.status; percent: root.download-percent; amount: root.download-amount;
         }
         Rectangle {
             height: 68px; background: white;
@@ -174,7 +207,7 @@ export component ModelSetup inherits Window {
                         color: Sk.ink; font-size: root.compact ? 22px : 28px; font-weight: 800; wrap: word-wrap;
                     }
                     if !root.compact: Text {
-                        text: Locale.t("Local speech engine · CPU", "Bộ giọng nói cục bộ · CPU");
+                        text: root.gpu-available ? "OmniVoice · CPU + NVIDIA CUDA" : Locale.t("Local speech engine · CPU", "Bộ giọng nói cục bộ · CPU");
                         color: Sk.muted; font-size: 14.5px; wrap: word-wrap;
                     }
                 }
@@ -192,25 +225,40 @@ export component ModelSetup inherits Window {
                         }
                     }
                 }
-                if root.busy || (root.status != "" && !root.problem): Rectangle {
+                if !root.busy && root.status != "" && !root.problem: Rectangle {
                     background: white; border-radius: 8px;
                     VerticalLayout {
                         padding: 14px; spacing: 8px;
                         if root.status != "": Text {
                             text: root.status; wrap: word-wrap; color: Sk.ink; font-size: 14px; font-weight: 700;
                         }
-                        if root.busy: ProgressIndicator { indeterminate: true; }
                     }
                 }
                 Rectangle {
                     background: white; border-radius: 8px;
                     VerticalLayout {
                         padding-left: 12px; padding-right: 12px; padding-top: 6px; padding-bottom: 6px;
-                        for item[i] in root.choices: ModelRow {
-                            item: item;
-                            busy: root.busy;
-                            divider: i < root.choices.length - 1;
-                            toggle => { root.toggle(i); }
+                        for item[i] in root.choices: VerticalLayout {
+                            ModelRow {
+                                item: item;
+                                busy: root.busy;
+                                divider: i < root.choices.length - 1 && !(i == 2 && root.gpu-available);
+                                toggle => { root.toggle(i); }
+                            }
+                            if i == 2 && root.gpu-available: VerticalLayout {
+                                HorizontalLayout {
+                                    padding-left: 35px; padding-right: 8px; padding-bottom: 6px; spacing: 8px;
+                                    CheckBox {
+                                        text: "NVIDIA GPU (CUDA)"; horizontal-stretch: 1;
+                                        enabled: !root.busy && !root.gpu-installed;
+                                        controlled: true; checked: root.gpu-installed || root.gpu-selected;
+                                        toggled => { root.toggle-gpu(); }
+                                    }
+                                    Text { text: root.gpu-installed ? Locale.t("Installed", "Đã cài") : "+ " + root.gpu-size;
+                                        color: root.gpu-installed ? #216b50 : Sk.muted; font-size: 13px; font-weight: 700; vertical-alignment: center; }
+                                }
+                                Rectangle { height: 1px; background: #dedbe9; }
+                            }
                         }
                     }
                 }
@@ -220,6 +268,9 @@ export component ModelSetup inherits Window {
                 }
                 Rectangle { vertical-stretch: 1; }
             }
+        }
+        if root.busy: InstallProgress {
+            status: root.status; percent: root.download-percent; amount: root.download-amount;
         }
         Rectangle {
             height: 68px; background: white;

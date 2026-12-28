@@ -16,7 +16,7 @@ The inventory records missing declarations/texts and marks Slint crates for expl
 | Fonts | Embedded Nunito 400/700 and IBM Plex Mono 400 from `ui/fonts/`. SIL OFL 1.1 notices in `licenses/nunito.OFL.txt` and `licenses/ibm-plex-mono.OFL.txt` | Check font conversion, reserved names, upstream provenance and fallback assets before public release. Windows fonts are excluded. |
 | Studio TTS worker and helper source | Embedded in Studio | Verify distribution rights and notices for project source |
 | Private uv, Python and CPU wheel environments | Downloaded on selection. The separate CPU wheel inventory covers the five current locks. | Review the wheel evidence below, uv, python-build-standalone, bundled binaries and VC++ requirements separately from Cargo. |
-| FFmpeg / FFprobe | Not included | Choose redistributable builds, inspect build flags/codecs and corresponding LGPL/GPL/source obligations before bundling |
+| FFmpeg / FFprobe | Internal 47 pins a static Windows x64 LGPLv3 build under `ffmpeg/`. See [manifest](ffmpeg-pin.json) and [provenance](notices/ffmpeg/FFMPEG-NOTICE.txt). | Keep public release disabled pending corresponding sources, complete transitive notices, codec review and signing. |
 | Models, voice weights, presets and samples | Not included | Review licenses, consent and provenance for each optional download before release |
 | Demo text/audio and user libraries | Two original texts and eSpeak NG 1.52.0 speech samples embedded in Studio for internal tests. No external books or settings. | Verify distribution terms for these recordings and the project icon before release |
 | Inno Setup 7.1.1 | Local build tool only; setup engine embedded by its compiler | Review Inno Setup license and commercial-use requirements before external/commercial release; keep compiler and its installer out of the payload |
@@ -24,7 +24,9 @@ The inventory records missing declarations/texts and marks Slint crates for expl
 
 ## Cargo review for the Windows GNU build
 
-For Cargo.lock SHA-256 `022620a2df61238aad95267bb954d2d3126e00bd09ebff51cf4ba872ae831348` the inventory includes 47 additional texts from LICENSES directories. The inventory covers Studio and the Slint installer. Of 414 entries, 49 remain flagged. These comprise 16 workspace packages without a grant, 12 Slint packages requiring license selection and 21 other crates without standalone notices in the packaged inventory. All alternatives and dependencies still need legal review.
+The 47 development lockfile SHA-256 is `97514159c3041496499f539aa4bef22cd71a1d361476bf4a88c7a2bb1ab3c4df`. The Windows x64 GNU inventory generated from this lockfile covers 426 packages including the new speech service library and transport dependencies. 50 entries require review. Separate FFmpeg and FFprobe notices accompany the binaries.
+
+For the previous 42 Cargo.lock SHA-256 `022620a2df61238aad95267bb954d2d3126e00bd09ebff51cf4ba872ae831348` the inventory includes 47 additional texts from LICENSES directories. The inventory covers Studio and the Slint installer. Of 414 entries, 49 remain flagged. These comprise 16 workspace packages without a grant, 12 Slint packages requiring license selection and 21 other crates without standalone notices in the packaged inventory. All alternatives and dependencies still need legal review.
 
 For 20 of the latter 21 crates, the table links to upstream root license files at the commit from the locked crate's .cargo_vcs_info.json. Each downloaded file matched its Git blob ID at the referenced revision. These links document review evidence. Build 28 includes those 16 distinct texts under the matching package’s `upstream/` directory. The offline packager checks the version, the Git revision recorded by Cargo and the SHA-256 in `notices/index.json`. Each package retains its review flag pending confirmation of scope and distribution terms. Review the license scope for each subdirectory, embedded components and any separate source availability requirements, particularly for Symphonia (MPL-2.0). Some LICENSE-APACHE files contain a short header that refers to the full license.
 
@@ -44,6 +46,10 @@ For 20 of the latter 21 crates, the table links to upstream root license files a
 | `taffy` | [0064bd54c](https://github.com/DioxusLabs/taffy/tree/0064bd54cbe38bf1d8bcd6ec6ab0704d45fb048a) | [LICENSE](https://github.com/DioxusLabs/taffy/blob/0064bd54cbe38bf1d8bcd6ec6ab0704d45fb048a/LICENSE) |
 
 The remaining crate, unicode-casefold 0.2.0, declares MIT/Apache-2.0 and lacks .cargo_vcs_info.json. Its two Rust source files match [a390d60eb](https://github.com/lfairy/unicode-casefold/tree/a390d60eb53311169d9780ad70bd68985c44e7f3), but Cargo.toml differs. That tree has no standalone license. Verify provenance, attribution and the generated Unicode table terms separately.
+
+## Optional OmniVoice CUDA downloads
+
+The model manager installs a separate PyTorch 2.8.0 cu128 environment from the [pinned Windows wheels](../crates/app/tts/omnivoice-cu128.toml) and the remaining OmniVoice CPU lock entries. These wheels are fetched from PyTorch on selection. Review their third-party notices and the applicable NVIDIA component terms separately before public distribution. The CPU inventory below excludes these two alternative wheels.
 
 ## Optional CPU wheel downloads
 

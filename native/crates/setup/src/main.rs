@@ -225,7 +225,7 @@ fn real_install(ui: &Setup, previous: &Previous, local: &Path) {
     };
     let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let result = engine::run(&args, None, |_| {});
+        let result = engine::run(&args);
         let _ = weak.upgrade_in_event_loop(move |ui| finish_install(&ui, result.unwrap_or(-1)));
     });
 }
@@ -501,9 +501,6 @@ fn connect(ui: &Setup, previous: Previous, local: PathBuf, hooks: Hooks) -> Rc<C
         }
     });
 
-    let weak = ui.as_weak();
-    ui.on_clear_error(move || weak.unwrap().set_error("".into()));
-
     #[cfg(windows)]
     {
         let weak = ui.as_weak();
@@ -622,7 +619,7 @@ fn run() -> Result<i32> {
     };
     if engine::unattended(&args)? {
         let args = engine::deployment(&args, &previous, &local)?;
-        return engine::run(&args, None, |_| {});
+        return engine::run(&args);
     }
     let ui = Setup::new()?;
     ui.set_reduced(reduced(&local));

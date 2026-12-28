@@ -1,12 +1,20 @@
 import { Locale } from "locale.slint";
+import { SeriesUi, SeriesPanel } from "series.slint";
+export { SeriesUi }
+import { SeriesLibrary, SeriesLibraryPage, VolumeItem } from "series-library.slint";
+export { SeriesLibrary, VolumeItem }
 import { VoiceProfiles, VoiceProfileItem, VoiceEmotionSlot } from "voice-profiles.slint";
 export { VoiceProfileItem, VoiceEmotionSlot }
 import { Ensemble, CastMember } from "ensemble.slint";
 export { CastMember, MissingVoiceGroup }
 import { CreateAudio, AudioChapterItem, MissingVoiceGroup } from "create-audio.slint";
 export { AudioChapterItem }
+import { EpubChapters } from "epub-chapters.slint";
 import { Tasks, TaskRow } from "tasks.slint";
+import { AudioLogEntry } from "audio-log.slint";
+export { AudioLogEntry }
 import { Preferences } from "preferences.slint";
+import { TtsPanel, TtsItem } from "tts.slint";
 import { Connections } from "connect.slint";
 import { Translation } from "translate.slint";
 export { TaskRow }
@@ -14,7 +22,7 @@ import { Shelf, Cover, ShelfItem, Navigation } from "shelf.slint";
 export { ShelfItem }
 import { Sk, Effects } from "sakuga.slint";
 import { ListView, Palette, AboutSlint } from "std-widgets.slint";
-import { ComboBox, LineEdit, TextEdit, CheckBox, Status, WaveSlider } from "controls.slint";
+import { ComboBox, LineEdit, TextEdit, CheckBox, Status } from "controls.slint";
 export { Sk, Locale }
 
 import { Action } from "action.slint";
@@ -57,7 +65,12 @@ export component Studio inherits Window {
     title: "Noveloud";
     icon: @image-url("../packaging/art/studio.png");
     in-out property <int> panel;
-    changed panel => { hints.dismiss(); }
+    function clear-credentials() {
+        root.key-input=""; root.tts-secret=""; root.confirm-key=false; root.confirm-probe=false;
+    }
+    changed panel => { hints.dismiss(); if root.panel!=3 {root.clear-credentials();root.tts-open=false;} }
+    changed settings-section => { if root.settings-section!=2 {root.clear-credentials();root.tts-open=false;} }
+    changed tts-open => { root.clear-credentials(); }
     in property <[ShelfItem]> shelf-items;
     in property <[int]> shelf-order;
     in property <int> library-state;
@@ -85,6 +98,56 @@ export component Studio inherits Window {
     in property <int> pending-count;
     in property <int> recover-count;
     in-out property <bool> close-prompt;
+    in-out property <string> preview-approval;
+    changed preview-approval => {if root.preview-approval!="" {preview-modal.focus();}}
+    preview-modal := FocusScope {
+        visible: root.preview-approval!=""; enabled:self.visible; z:2050;
+        capture-key-pressed(e) => {
+            if e.text==Key.Escape {root.operation("preview-later");return accept;}
+            return reject;
+        }
+        Rectangle {background:#15112c75; TouchArea {}
+            Rectangle {width:min(558px,root.width - 32px); height:278px;background:white;border-radius:12px;
+                VerticalLayout {padding:24px; spacing:12px;
+                    Text {text:Locale.t("Audio not received","Chưa nhận được âm thanh");font-size:21px;font-weight:800;color:#111827;}
+                    Text {text:root.preview-approval;overflow:elide; font-weight:700;color:#211b3b;}
+                    Text {text:Locale.t("The service may have processed this request. Sending again may use more quota. Saved audio will be kept.","Dịch vụ có thể đã xử lý yêu cầu. Gửi lại có thể tốn thêm hạn mức. Các phần đã lưu sẽ được giữ.");wrap:word-wrap;color:#514a69;}
+                    HorizontalLayout {height:44px;spacing:12px;alignment:end;
+                        Action {label:Locale.t("Later","Để sau");clicked=>{root.operation("preview-later");}}
+                        Action {primary:true;label:Locale.t("Send again","Gửi lại");clicked=>{root.operation("preview-resend");}}
+                    }
+                }
+            }
+        }
+    }
+    in property <bool> can-choose-chapters;
+    in property <bool> can-append-epub;
+    in property <int> audio-chapter-count;
+    in property <bool> epub-open;
+    in property <bool> epub-busy;
+    in property <bool> epub-translate;
+    in property <bool> epub-valid;
+    in property <string> epub-title;
+    in property <string> epub-settings;
+    in property <string> epub-error;
+    in property <[string]> epub-names;
+    in property <[bool]> epub-checked;
+    in property <int> epub-count;
+    in property <int> epub-index;
+    in property <int> epub-total;
+    private property <bool> series-open: SeriesUi.opened;
+    changed series-open => {if self.series-open {series-panel.focus();}else if self.epub-open {chapter-picker.focus();}}
+    series-panel := SeriesPanel {x:0px;y:0px;width:root.width;height:root.height;z:1995;visible:SeriesUi.opened;enabled:self.visible;busy:root.busy;command(cmd)=>{root.operation("series-"+cmd);} }
+    changed epub-open => { if root.epub-open { chapter-picker.focus(); } }
+    chapter-picker := EpubChapters {
+        visible: root.epub-open; enabled: self.visible; z: 1990;
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        busy: root.epub-busy; valid: root.epub-valid; translating: root.epub-translate;
+        title: root.epub-title; settings: root.epub-settings; error: root.epub-error;
+        names: root.epub-names; checked: root.epub-checked; count: root.epub-count;
+        index: root.epub-index; total: root.epub-total;
+        operation(cmd) => {if cmd=="series" {root.operation("series-picker");}else{root.operation("epub-" + cmd);}}
+    }
     in property <bool> tray-ready;
     in-out property <bool> remember-close;
     if root.close-prompt || root.recover-count>0 || root.need-api: Rectangle {
@@ -148,9 +211,14 @@ export component Studio inherits Window {
         narrating: root.import-step >= 2;
         route(i) => {root.navigate(i);}
     }
+    series-shelf := SeriesLibraryPage {
+        x:0px;y:64px;width:root.width;height:root.height - 64px;visible:root.on-shelf && SeriesLibrary.visible;
+        enabled:self.visible && !SeriesUi.opened;busy:root.busy;
+        command(cmd)=>{root.operation("volumes-"+cmd);}
+    }
     shelf := Shelf {
         x: 0px; width: root.width;
-        visible: root.on-shelf; enabled: self.visible && !root.busy;
+        visible: root.on-shelf && !SeriesLibrary.visible; enabled: self.visible && !root.busy;
         y: 64px; height: root.height - 64px;
         home: false; items: root.shelf-items; current: root.book-index; state: root.library-state;
         project-title <=> root.project-title; project-author <=> root.project-author;
@@ -173,6 +241,7 @@ export component Studio inherits Window {
             if name == "add-voices" {root.operation("project-add-voices");}
             if name == "edit" {root.studio-page(0);root.show-reader();}
             if name == "cast" {root.operation("project-cast");}
+            if name == "series" || name=="series-book" {root.operation(name=="series"?"series-library":"series-book");}
             if name == "results" || name == "delete" || name == "rename" {root.operation("project-"+name);}
         }
     }
@@ -342,8 +411,33 @@ export component Studio inherits Window {
     in-out property <int> quick-engine-index;
     in-out property <[string]> quick-labels;
     in-out property <[string]> quick-ids;
-    pure callback quick-choices([string], int) -> [string];
-    out property <[string]> quick-engines: root.quick-choices(root.engines, root.source-index);
+    in property <[string]> tts-sources;
+    in property <[string]> tts-engines;
+    in-out property <string> tts-catalog-path;
+    in property <bool> tts-public;
+    in property <bool> tts-public-next;
+    in property <bool> tts-favorites;
+    in property <[string]> audio-models;
+    in-out property <int> audio-model-index: -1;
+    in property <string> audio-model-source;
+    pure callback quick-choices([string], int, [string]) -> [string];
+    out property <[string]> quick-engines: root.quick-choices(root.engines, root.source-index,root.tts-sources);
+    in-out property <bool> tts-open;
+    in-out property <int> tts-page;
+    in-out property <int> tts-provider;
+    in-out property <string> tts-name;
+    in-out property <string> tts-base;
+    in-out property <string> tts-secret;
+    in-out property <string> tts-model;
+    in-out property <string> tts-language;
+    in-out property <string> tts-query;
+    in-out property <string> tts-voice;
+    in-out property <string> tts-text;
+    in property <string> tts-source;
+    in property <string> tts-file;
+    in property <string> tts-status;
+    in property <bool> tts-failed;
+    in property <[TtsItem]> tts-items;
     // Only explicit changes reset the voice. Rust also restores per-language defaults.
     in-out property <bool> quick-markup;
     in-out property <bool> quick-audio;
@@ -379,7 +473,7 @@ export component Studio inherits Window {
         root.translation-open = false;
         root.panel = page==7 || page==8 ? 1 : page;
         if page==13 {voice-profiles.focus();return;}
-        if page == 9 {root.show-shelf();shelf.focus();return;}
+        if page == 9 {root.show-shelf();if SeriesLibrary.visible {series-shelf.focus();}else{shelf.focus();}return;}
         if root.panel==1 {root.show-shelf();return;}
         if page == 0 { shortcuts.focus(); } else if page == 5 { directory.focus(); } else if page == 6 { director.focus(); } else { production.focus(); }
     }
@@ -779,7 +873,6 @@ export component Studio inherits Window {
                             width: parent.width; height: parent.height;
                             spacing: root.short ? 6px : 12px;
 
-                            // Screen Header (Tiêu đề màn)
                             VerticalLayout {
                                 spacing: root.short ? 1px : 4px; vertical-stretch: 0;
                                 Text {
@@ -844,7 +937,6 @@ export component Studio inherits Window {
                                     }
                                 }
                                 Rectangle { horizontal-stretch: 1; min-width: 2px; }
-                                // Right reading tools: A- A+ · Paper tint / Full screen / Edition / Bookmark
                                 HorizontalLayout {
                                     spacing: root.compact ? 4px : 6px; horizontal-stretch: 0;
                                     dec-font := FocusScope {
@@ -935,7 +1027,6 @@ export component Studio inherits Window {
                                         padding: root.short ? 10px : 20px;
                                         spacing: root.short ? 6px : 12px;
 
-                                        // Paper Eyebrow + Inline View Toggles
                                         if root.rows.length > 0: HorizontalLayout {
                                             spacing: 10px; vertical-stretch: 0;
                                             Text {
@@ -1352,6 +1443,10 @@ export component Studio inherits Window {
     in-out property <int> profile-filter-lang: 0;
     in-out property <string> profile-query;
 
+    in-out property <bool> profile-editing;
+    in-out property <int> profile-age;
+    in-out property <bool> profile-favorite;
+    in-out property <bool> profile-ai-enabled:true;
     in-out property <bool> profile-creating;
     in-out property <string> profile-id;
     in-out property <string> profile-revision;
@@ -1372,7 +1467,6 @@ export component Studio inherits Window {
     in-out property <string> profile-status;
     in-out property <bool> profile-status-error;
 
-    // --- 3. Component instance inside Studio (panel 13) -------------------------
     voice-profiles := VoiceProfiles {
         visible: root.panel == 13;
         enabled: self.visible;
@@ -1396,9 +1490,9 @@ export component Studio inherits Window {
         filter-lang <=> root.profile-filter-lang;
         query <=> root.profile-query;
 
+        editing <=> root.profile-editing; age <=> root.profile-age; favorite <=> root.profile-favorite; ai-enabled <=> root.profile-ai-enabled;
         creating <=> root.profile-creating;
         active-id: root.profile-id;
-        revision: root.profile-revision;
         name <=> root.profile-name;
         gender <=> root.profile-gender;
         tone-flags: root.profile-tone-flags;
@@ -1428,6 +1522,8 @@ export component Studio inherits Window {
     }
     create-audio := CreateAudio {
         visible: root.panel == 1 && !root.cast-review;
+        can-choose-chapters: root.can-choose-chapters; chapter-count: root.audio-chapter-count;
+        can-append-epub: root.can-append-epub;
         missing-voice-groups:root.missing-groups;
         missing-lead-role:root.missing-lead;
         enabled: self.visible;
@@ -1439,6 +1535,8 @@ export component Studio inherits Window {
         import-step <=> root.import-step;
         quick-engines: root.quick-engines;
         quick-engine-index <=> root.quick-engine-index;
+        audio-models:root.audio-models; audio-model-index <=> root.audio-model-index;
+        remote-voice: root.tts-engines.length>0 && root.quick-engine-index>=root.quick-engines.length - root.tts-engines.length;
         quick-labels: root.voice-choices(root.quick-labels, Locale.t("Automatic", "Tự chọn"));
         quick-ids: root.quick-ids;
         quick-voice-index: root.voice-index(root.quick-ids, root.quick-voice);
@@ -1468,6 +1566,7 @@ export component Studio inherits Window {
         multi <=> root.multi;
         previewing <=> root.previewing;
         creating <=> root.creating;
+        audio-log: root.audio-log;
 
         busy: root.busy;
         paused: root.paused;
@@ -1495,6 +1594,7 @@ export component Studio inherits Window {
         operation(name) => {
             if name=="tasks" {root.navigate(3);}
             else if name=="library" {root.navigate(1);}
+            else if name=="tts-setup" || (name=="voices-page" && root.quick-engine-index>=root.quick-engines.length - root.tts-engines.length && root.tts-engines.length>0) {root.return-page=1; root.navigate(7);root.operation(name=="tts-setup"?"tts:open-connections:":"tts:audio-voices:");}
             else if name=="voices-page" {root.navigate(4);}
             else {root.operation(name);}
         }
@@ -1518,12 +1618,22 @@ export component Studio inherits Window {
     in-out property <string> style-prompt;
     in-out property <string> glossary;
     in-out property <bool> translation-multi;
+    in-out property <int> translated-engine;
+    in-out property <int> translated-format:1;
+    in-out property <int> translated-voice;
+    in property <[string]> translated-labels;
+    in property <[string]> translated-ids;
     out property <bool> translation-dirty: translator.dirty;
     translator := Translation {
+        can-append-epub: root.can-append-epub;
         visible:root.panel==4;enabled:self.visible;x:0px;y:64px;width:root.width;height:root.height - 64px;
         busy:root.busy;paused:root.paused;interruptible:root.interruptible;failed:root.failed;dropping:root.dropping;
         progress:root.progress;status:root.progress-text;title:root.translation-title;provider:root.translation-provider;
         tokens:root.translation-tokens;languages:root.language-list;source <=> root.source-index;target <=> root.target-index;
+        sources:root.quick-choices(root.engines,root.target-index,root.tts-sources);
+        chapter-names: root.translation-chapter-names; chapter-selected: root.translation-chapter-selected;
+        engine <=> root.translated-engine; audio-format <=> root.translated-format;
+        voice <=> root.translated-voice; voice-names:root.translated-labels;
         auto-audio <=> root.auto-audio;multi <=> root.translation-multi;epub <=> root.export-epub;preset <=> root.style-index;
         prompt <=> root.style-prompt;glossary <=> root.glossary;output:root.prefs-output-dir;file:root.translation-file;
         ready:root.translation-ready;rebuild:root.translation-rebuild;original:root.translation-source;reason:root.translation-reason;
@@ -1531,6 +1641,9 @@ export component Studio inherits Window {
         operation(name)=>{if name=="library" {root.navigate(1);}else if name=="audio-settings" {root.navigate(6);} else if name=="connection" {root.need-api=false;root.return-page=4;root.navigate(7);}else{root.operation(name);}}
     }
     in property <[TaskRow]> tasks;
+    in property <[string]> translation-chapter-names;
+    in property <[bool]> translation-chapter-selected;
+    in property <[AudioLogEntry]> audio-log;
     in-out property <string> api-name;
     in property <[string]> api-profiles;
     in-out property <int> api-index: -1;
@@ -1542,10 +1655,18 @@ export component Studio inherits Window {
     in-out property <bool> default-stereo;
     in-out property <bool> default-auto;
 
+    in-out property <string> replace-key;
+    in property <string> replace-title;
+    in property <[string]> replace-voices;
+    in-out property <int> replace-index;
+    in-out property <bool> replace-all;
     Tasks {
+        can-append-epub: root.can-append-epub;
+        audio-log: root.audio-log;
+        replace-key:root.replace-key; replace-title:root.replace-title;replace-voices:root.replace-voices;replace-index <=> root.replace-index;replace-all <=> root.replace-all;
         visible:root.panel==11;enabled:self.visible; y:64px; x:0px; width:root.width; height:root.height - 64px;
         rows:root.tasks;busy:root.busy;paused:root.paused;interruptible:root.interruptible;progress:root.progress;message:root.progress-text;count:root.pending-count;failed:root.failed;
-        operation(name)=>{if name=="new" {root.navigate(0);root.operation("source");}else if name=="settings" {root.navigate(10);}else{root.operation("queue-"+name);}}
+        operation(name)=>{if name=="new" && root.can-append-epub {root.operation("epub-append");}else if name=="new" {root.navigate(0);root.operation("source");}else if name=="settings" {root.navigate(10);}else{root.operation("queue-"+name);}}
     }
     in-out property <int> prefs-audio-view: 0;
 
@@ -1592,7 +1713,7 @@ export component Studio inherits Window {
 
         section <=> root.settings-section;
         audio-view <=> root.prefs-audio-view;
-        has-api-slot: true; api-returning:root.return-page>0; api-ready:root.ai-url!="" && root.ai-model!="";
+        tts-open:root.tts-open; api-returning:root.return-page>0; api-ready:root.ai-url!="" && root.ai-model!="";
         busy: root.busy;
         status-text: root.progress-text;
         status-error: root.failed;
@@ -1648,8 +1769,21 @@ export component Studio inherits Window {
         parallel-books <=> root.prefs-parallel-books;
 
         operation(name) => { if name=="voices-page" {root.navigate(4);} else if name=="browse" {root.browse();} else if name=="prefs-back" {root.navigate(0);} else { root.operation(name); } }
-        Connections {
-            visible: root.settings-section==2; enabled: self.visible;
+        HorizontalLayout {
+            visible:root.settings-section==2;
+            spacing:8px;
+            Action { label:Locale.t("Language models","Mô hình ngôn ngữ");primary:!root.tts-open; enabled:!root.busy; clicked=>{root.tts-open=false;root.tts-secret="";} }
+            Action { label:Locale.t("TTS voices","Giọng đọc TTS");primary:root.tts-open;enabled:!root.busy; clicked=>{root.operation("tts:open-connections:");} }
+        }
+        if root.settings-section==2 && root.tts-open: TtsPanel {
+            catalog-path <=> root.tts-catalog-path; public-list:root.tts-public; public-next:root.tts-public-next; favorites:root.tts-favorites;
+            items:root.tts-items; page <=> root.tts-page; provider <=> root.tts-provider;
+            name <=> root.tts-name; base <=> root.tts-base; secret <=> root.tts-secret; model-name <=> root.tts-model;
+            voice-id <=> root.tts-voice; language <=> root.tts-language; query <=> root.tts-query; preview-text <=> root.tts-text;
+            status:root.tts-status; file-name:root.tts-file; source-name:root.tts-source; busy:root.busy; failed:root.tts-failed;
+            command(cmd,id)=>{root.operation("tts:"+cmd+":"+id);}
+        }
+        if root.settings-section==2 && !root.tts-open: Connections {
             api-name <=> root.api-name; url <=> root.ai-url; model-name <=> root.ai-model; secret <=> root.key-input;
             stored <=> root.ai-credential; streaming <=> root.ai-stream; schema <=> root.ai-schema;
             usage <=> root.api-usage; profiles:root.api-profiles;index <=> root.api-index;
@@ -1683,7 +1817,7 @@ export component Studio inherits Window {
         import-title: root.import-title; import-chapters: root.import-chapters; language-detected: root.language-detected;
         can-translate-files: root.can-translate-files; direct-file: root.direct-file; batch-saved: root.batch-saved;
         translation-open: root.translation-open;
-        quick-destination <=> root.quick-destination; dropping: root.dropping;
+        dropping: root.dropping;
         import-step <=> root.import-step; audio-cancelled: root.audio-cancelled;
         save-source <=> root.save-source; source-saved: root.source-saved;
         quick-engines: root.quick-engines; quick-engine-index <=> root.quick-engine-index;
@@ -1743,7 +1877,6 @@ export component Studio inherits Window {
                         Text { text: root.locale-badge; color: #fff2d5; font-size: 12px; font-weight: 700; vertical-alignment: center; horizontal-stretch: 0; }
                     }
                 }
-                // Workspace (Tiêu đề màn + Form biên tập)
                 VerticalLayout {
                     vertical-stretch: 1; min-height: 0px;
                     padding-left: root.compact ? 16px : 24px; padding-right: root.compact ? 16px : 24px;

@@ -156,7 +156,18 @@ impl Reader {
                 let page = ui.get_return_page();
                 ui.set_key_input(Default::default());
                 ui.set_return_page(0);
+                let was_tts = ui.get_tts_open();
+                ui.set_tts_open(false);
+                ui.set_tts_secret(Default::default());
                 ui.invoke_studio_page(if page == 4 { 4 } else { 1 });
+                if was_tts
+                    && page == 1
+                    && ui.get_import_step() == 2
+                    && !ui.get_cast_review()
+                    && quick::engine(ui).is_ok()
+                {
+                    self.operation(ui, "quick-voices")?;
+                }
             }
             _ => return Ok(false),
         }

@@ -72,6 +72,8 @@ Name: desktopicon; Description: "{cm:DesktopIcon}"; Flags: unchecked
 Source: "{#RemovalWizard}"; DestDir: "{app}\Maintenance"; DestName: "wizard.exe"; Flags: ignoreversion
 Source: "{#PayloadDir}\reader-mcp.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\Noveloud.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PayloadDir}\ffmpeg\ffmpeg.exe"; DestDir: "{app}\ffmpeg"; Flags: ignoreversion
+Source: "{#PayloadDir}\ffmpeg\ffprobe.exe"; DestDir: "{app}\ffmpeg"; Flags: ignoreversion
 Source: "{#PayloadDir}\INTERNAL-PREVIEW.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\LICENSE-REVIEW.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\package-manifest.json"; DestDir: "{app}"; Flags: ignoreversion
@@ -166,14 +168,28 @@ end;
 
 function AppStopped: Boolean;
 var
-  Locator, Services, Processes: Variant;
+  Locator, Services, Processes, Item, RawPath: Variant;
+  BundledFfmpeg, BundledFfprobe, ExePath: String;
+  I: Integer;
 begin
   Result := False;
   try
     Locator := CreateOleObject('WbemScripting.SWbemLocator');
     Services := Locator.ConnectServer('.', 'root\CIMV2');
     Processes := Services.ExecQuery('SELECT ProcessId FROM Win32_Process WHERE Name = ''story-audiobook-native.exe'' OR Name = ''Noveloud.exe'' OR Name = ''reader-mcp.exe''');
-    Result := Processes.Count = 0;
+    if Processes.Count <> 0 then exit;
+    BundledFfmpeg := AddBackslash(ExpandConstant('{app}')) + 'ffmpeg\ffmpeg.exe';
+    BundledFfprobe := AddBackslash(ExpandConstant('{app}')) + 'ffmpeg\ffprobe.exe';
+    Processes := Services.ExecQuery('SELECT ExecutablePath FROM Win32_Process WHERE Name = ''ffmpeg.exe'' OR Name = ''ffprobe.exe''');
+    for I := 0 to Processes.Count - 1 do begin
+      Item := Processes.ItemIndex(I);
+      RawPath := Item.ExecutablePath;
+      if not VarIsNull(RawPath) and not VarIsEmpty(RawPath) then begin
+        ExePath := RawPath;
+        if (CompareText(ExePath, BundledFfmpeg) = 0) or (CompareText(ExePath, BundledFfprobe) = 0) then exit;
+      end;
+    end;
+    Result := True;
   except
     Log('Cannot verify that the application is stopped: ' + GetExceptionMessage);
   end;

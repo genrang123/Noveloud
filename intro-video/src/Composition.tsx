@@ -59,7 +59,7 @@ export const Film = ({ english }: { english: boolean }) => {
         <Sequence name="Lá thư trong chai" durationInFrames={188}>
           <Opening english={english} />
         </Sequence>
-        <Sequence name="StoryAudiobook" from={188} durationInFrames={150}>
+        <Sequence name="Noveloud" from={188} durationInFrames={150}>
           <Brand english={english} />
         </Sequence>
         <Sequence name="Mở sách" from={338} durationInFrames={112}>
@@ -77,7 +77,7 @@ export const Film = ({ english }: { english: boolean }) => {
         <Sequence name="Định dạng xuất" from={844} durationInFrames={131}>
           <ExportBook english={english} />
         </Sequence>
-        <Sequence name="Tải StoryAudiobook" from={975} durationInFrames={150}>
+        <Sequence name="Tải Noveloud" from={975} durationInFrames={150}>
           <Closing english={english} />
         </Sequence>
       </Track>

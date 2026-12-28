@@ -920,7 +920,7 @@ pub(crate) fn inspect_runtime_fs(
         plan.runtime.require_cuda_torch || (native_kokoro && device == DeviceKind::Cuda);
     let require_cuda_ort = !native_kokoro && plan.runtime.require_cuda_ort;
 
-    let (pkgs_ok, missing_pkgs, wrong_backend) =
+    let (_, missing_pkgs, wrong_backend) =
         inspect_site_packages_fs(py_path, &packages, require_cuda_torch, require_cuda_ort);
 
     if !missing_pkgs.is_empty() {
@@ -948,14 +948,6 @@ pub(crate) fn inspect_runtime_fs(
                 "Installed Python runtime for {} does not have CUDA support",
                 spec.label
             )],
-        );
-    }
-
-    if !pkgs_ok {
-        return (
-            false,
-            RuntimeMarkerState::Missing,
-            vec![format!("Missing packages for {}", spec.label)],
         );
     }
 

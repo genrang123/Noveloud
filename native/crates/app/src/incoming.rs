@@ -152,6 +152,7 @@ pub struct Audio {
     pub format: i32,
     pub stereo: bool,
     pub engine: String,
+    pub cuda: bool,
     pub voice: String,
     pub markup: bool,
 }
@@ -197,6 +198,7 @@ impl Audio {
             ctx,
             control,
             Some((&destination, position)),
+            None,
         )?;
         Ok(destination)
     }
@@ -208,6 +210,7 @@ impl Audio {
         ctx: &ContextJob,
         control: &reader_importer::ImportControl<'_>,
         output: Option<(&Path, (usize, usize))>,
+        first_id: Option<i64>,
     ) -> Result<jobs::Outcome> {
         let scratch = tempfile::tempdir_in(&ctx.workspace)?;
         reader_importer::import_book_controlled(
@@ -231,9 +234,17 @@ impl Audio {
             .iter()
             .position(|l| l == "original" || l == language)
             .context("Original edition missing")?;
+        let chapter = match first_id {
+            Some(id) => book
+                .chapters
+                .iter()
+                .position(|c| c.id == id)
+                .context("Chapter selection changed")?,
+            None => 0,
+        };
         let task = Render {
             book: Arc::new(book),
-            chapter: 0,
+            chapter,
             edition,
             scope: if output.is_some() { 2 } else { 0 },
             format: if output.is_some() { self.format } else { 0 },
@@ -243,7 +254,7 @@ impl Audio {
             preview: output.is_none(),
             preview_row: None,
             engine: self.engine.clone(),
-            cuda: false,
+            cuda: self.cuda,
             voice: self.voice.clone(),
             roles: Default::default(),
             pause_ms: 0,
@@ -264,13 +275,23 @@ pub fn preview(
     language: &str,
     audio: Audio,
     ocr_pdf: bool,
+    selection: Option<(String, Vec<i64>)>,
 ) -> Result<jobs::Outcome> {
     let (_scratch, files) = inputs(ctx, files, text)?;
     let control = reader_importer::ImportControl {
         ocr_pdf,
         checkpoint: &|_, _| ctx.control.checkpoint(),
     };
-    audio.render(&files[0], language, ctx, &control, None)
+    let first_id = if let Some((hash, ids)) = selection {
+        ensure!(
+            crate::analysis::fingerprint(&files[0])? == hash,
+            "Book changed. Select chapters again."
+        );
+        Some(*ids.first().context("No selected chapters")?)
+    } else {
+        None
+    };
+    audio.render(&files[0], language, ctx, &control, None, first_id)
 }
 
 fn inputs(

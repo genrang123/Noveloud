@@ -391,6 +391,13 @@ fn attempt_resumable_download(
     };
 
     let mut written_total = if append_mode { resume_from } else { 0 };
+    // Only report a restored offset once the server accepted the Range request.
+    emit_dl_progress(
+        progress,
+        artifact,
+        base_downloaded.saturating_add(written_total),
+        total_bytes,
+    );
     let mut last_report_time = Instant::now();
     let mut last_report_bytes = written_total;
 
@@ -652,13 +659,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let handler = Arc::new(handler);
-        let stop = Arc::new(AtomicBool::new(false));
         let handle = std::thread::spawn(move || {
             let mut req_idx = 0usize;
             for stream in listener.incoming() {
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
                 let Ok(mut stream) = stream else { break };
                 req_idx += 1;
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -1007,6 +1010,7 @@ mod tests {
         .unwrap();
 
         let dest = tmp.path().join("staged/model.bin");
+        let mut updates = Vec::new();
         let cfg = DownloadConfig {
             allowlist: HostAllowlist::loopback_for_tests(Some(port)),
             timeout: Duration::from_secs(5),
@@ -1018,13 +1022,15 @@ mod tests {
             &artifact,
             &dest,
             &cache,
-            (0, artifact.size_bytes),
+            (64, 64 + artifact.size_bytes),
             &cfg,
-            None,
+            Some(&mut |ev| updates.push((ev.downloaded_bytes, ev.total_bytes))),
             &cancel,
         )
         .unwrap();
-
+        let total = 64 + artifact.size_bytes;
+        assert_eq!(updates.first(), Some(&(96, Some(total))));
+        assert_eq!(updates.last(), Some(&(total, Some(total))));
         assert_eq!(fs::read(&dest).unwrap(), payload);
         assert_eq!(*seen_ranges.lock().unwrap(), vec![Some(32)]);
         assert!(!part_path.exists());

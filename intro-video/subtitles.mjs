@@ -6,6 +6,6 @@ const language = process.argv[2] === "en" ? "en" : "vi";
 const cues = JSON.parse(readFileSync(`${language}.json`, "utf8"));
 mkdirSync("out", { recursive: true });
 writeFileSync(
-  `out/StoryAudiobook.${language}.srt`,
+  `out/Noveloud.${language}.srt`,
   serializeSrt({ lines: cues.map((cue) => [cue]) }) + "\n",
 );

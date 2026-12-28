@@ -206,10 +206,17 @@ pub struct AttemptMetadata {
     pub http_status: Option<u16>,
     pub failure_code: Option<FailureCode>,
     pub timings: Timings,
+    #[serde(skip)]
+    pub(crate) assistant_text: Option<String>,
 }
 
 pub(crate) fn elapsed_ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
+}
+
+pub(crate) struct ReceivedResponse {
+    pub(crate) value: Value,
+    pub(crate) text: String,
 }
 
 pub struct ChatClient {
@@ -285,7 +292,7 @@ impl ChatClient {
         usage: &mut Usage,
         metadata: &mut AttemptMetadata,
         started: Instant,
-    ) -> Result<Value> {
+    ) -> Result<ReceivedResponse> {
         let mut req = self
             .http
             .post(self.config.endpoint.0.clone())
@@ -368,12 +375,16 @@ impl ChatClient {
         };
         metadata.timings.receive = Some(elapsed_ms(receiving));
         let content = content?;
+        metadata.assistant_text = Some(content.clone());
         let decoding = Instant::now();
         let result = self.decode(&content, prompt);
         metadata.timings.decode = Some(elapsed_ms(decoding));
-        result
+        result.map(|value| ReceivedResponse {
+            value,
+            text: content,
+        })
     }
-    fn decode(&self, content: &str, prompt: &Prompt) -> Result<Value> {
+    pub(crate) fn decode(&self, content: &str, prompt: &Prompt) -> Result<Value> {
         let mut text = content.trim();
         if self.prompt_schema()
             && text.starts_with("```")

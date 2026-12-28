@@ -221,10 +221,14 @@ fn continues_across_phases_and_batches_preserving_edits_and_unicode_offsets() {
                 );
                 analysis(
                     payload,
-                    json!([{"temp_id":"TEMP_girl","description":"Cô gái","sample_context":"Cô gái tên Mai","gender":"female","canonical_name":""}]),
+                    json!([{"temp_id":"TEMP_girl","description":"Cô gái","sample_context":"Cô gái tên Mai\n\n","gender":"female","canonical_name":""}]),
                 )
             }
             Phase::Reconciliation => {
+                assert_eq!(
+                    payload["temp_entities"][0]["sample_context"],
+                    "Cô gái tên Mai"
+                );
                 json!({"mappings":[{"temp_id":"TEMP_girl","action":"merge","speaker_id":"c1","canonical_name":null,"gender":"female","aliases":["Cô gái"],"evidence":[{"quote":"Cô gái tên Mai"}]}]})
             }
             Phase::Translation { .. } => {
@@ -428,6 +432,71 @@ fn uncertain_analysis_requires_exact_retry_and_original_skips_translation() {
         Err(PipelineError::Input(_))
     ));
     assert_eq!(server.calls().len(), 3);
+}
+
+#[test]
+fn extra_listeners_and_group_defaults_reuse_the_same_analysis_after_reopen() {
+    use reader_script::analysis::ListenerKind;
+    let input = chapter("“Xin chào!”\n“Đợi đã!”".into(), "original");
+    let server = Server::start(|phase, _| match phase {
+        Phase::Prescan => Some(scan(json!([]))),
+        Phase::Analysis => Some(json!({"segments":[
+            {"first":1,"last":1,"type":"dialogue","speaker_id":"f","emotion":"happy","addressee_kind":"character","addressee_id":"f"},
+            {"first":2,"last":2,"type":"dialogue","speaker_id":"m","addressee_kind":"group"}
+        ],"temp_entities":[]})),
+        _ => panic!("unexpected phase"),
+    });
+    let dir = scratch();
+    let path = dir.path().join("test.db");
+    let (client, consent) = server.client(&input.key);
+    let run = |retry| {
+        let pipe = Pipeline::open(&path).unwrap();
+        let RunState::Complete(out) = pipe
+            .run(&input, &client, &consent, retry, |_| false)
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(out.passages[0].speaker_id, "SYS_EXTRA_FEMALE");
+        assert_eq!(out.passages[0].emotion, "happy");
+        assert_eq!(out.passages[0].addressee_kind, ListenerKind::Unknown);
+        assert_eq!(out.passages[1].speaker_id, "SYS_EXTRA_MALE");
+        assert_eq!(out.passages[1].addressee_kind, ListenerKind::Group);
+        assert!(out.passages.iter().all(|row| row.addressee_id.is_none()));
+        assert_eq!(
+            out.passages
+                .iter()
+                .map(|row| row.source.as_str())
+                .collect::<String>(),
+            input.source
+        );
+        out.receipts
+            .into_iter()
+            .find(|r| r.phase == Phase::Analysis)
+            .unwrap()
+    };
+    let first = run(None);
+    assert!(!first.reused);
+    for retry in [
+        None,
+        Some(Retry::Repair {
+            attempt: first.attempt,
+        }),
+    ] {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "UPDATE ai_attempts SET state='invalid',failure_code='validation' WHERE id=?",
+            [first.attempt],
+        )
+        .unwrap();
+        drop(db);
+        for receipt in [run(retry), run(None)] {
+            assert!(receipt.reused);
+            assert_eq!(receipt.attempt, first.attempt);
+            assert_eq!(receipt.usage, first.usage);
+        }
+    }
+    assert_eq!(server.calls(), [Phase::Prescan, Phase::Analysis]);
 }
 
 #[test]

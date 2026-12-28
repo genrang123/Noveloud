@@ -1284,9 +1284,6 @@ export component Shelf inherits FocusScope {
             : root.items.length + " " + Locale.t("projects", "dự án") + "   ·   " + Locale.t("Saved on this computer", "Lưu trên máy");
 
     function find-item-index(book-number: int) -> int {
-        if book-number >= 0 && book-number < root.items.length && root.items[book-number].number == book-number {
-            return book-number;
-        }
         return clamp(book-number, 0, max(0, root.items.length - 1));
     }
 
@@ -1454,7 +1451,6 @@ export component Shelf inherits FocusScope {
         VerticalLayout {
             x: 0px; y: 0px; width: parent.width; height: parent.height;
 
-            // Main workspace (header, search + tools, error banner, project list or state card)
             VerticalLayout {
                 vertical-stretch: 1;
                 padding-left: root.pad-x;
@@ -1547,7 +1543,6 @@ export component Shelf inherits FocusScope {
                     }
                 }
 
-                // Error banner (state == 2)
                 if root.action-error != "": Text {
                     text: root.action-error;
                     color: #a6223b;
@@ -1751,7 +1746,6 @@ export component Shelf inherits FocusScope {
                 }
             }
 
-            // Footer bar (Thao tác)
             Rectangle {
                 height: root.short ? 58px : 76px;
                 background: white;
@@ -1770,6 +1764,9 @@ export component Shelf inherits FocusScope {
                         font-weight: 600;
                         vertical-alignment: center;
                         overflow: elide;
+                    }
+                    if !root.demo: VerticalLayout {alignment:center;
+                        ShelfButton {height:root.short?40px:44px;width:135px;active:root.enabled;label:Locale.t("Book series","Bộ truyện");clicked=>{root.command("series");}}
                     }
                     if !root.demo: VerticalLayout {
                         alignment: center;
@@ -1791,7 +1788,7 @@ export component Shelf inherits FocusScope {
     context-popup := PopupWindow {
         property <length> item-h: root.short ? 38px : 42px;
         width: min(296px, max(210px, root.width - 24px));
-        height: 7 * self.item-h + 9px + 16px;
+        height: 8 * self.item-h + 9px + 16px;
         x: clamp(root.menu-x, 12px, max(12px, root.width - self.width - 12px));
         y: clamp(
             root.menu-y + self.height + 12px <= root.height ? root.menu-y : root.menu-y - self.height,
@@ -1809,7 +1806,7 @@ export component Shelf inherits FocusScope {
                 }
             }
             pure function item-enabled(i: int) -> bool {
-                return root.enabled && (!root.demo || (i != 1 && i != 3 && i != 6));
+                return root.enabled && (!root.demo || (i != 1 && i != 3 && i < 6));
             }
             function invoke-entry(i: int) {
                 if !self.item-enabled(i) { return; }
@@ -1820,16 +1817,17 @@ export component Shelf inherits FocusScope {
                 else if i == 3 { root.begin-rename(); }
                 else if i == 4 { root.run-book-command(target, "cast"); }
                 else if i == 5 { root.run-book-command(target, "results"); }
-                else if i == 6 { root.begin-delete(); }
+                else if i == 6 {root.run-book-command(target,"series-book");}
+                else if i == 7 {root.begin-delete();}
             }
             capture-key-pressed(e) => {
                 if e.text == Key.Escape { root.close-context-menu(true); return accept; }
                 if e.text == Key.Tab { root.close-context-menu(false); return reject; }
                 if e.text == Key.Return || e.text == " " { self.invoke-entry(self.cursor); return accept; }
-                if e.text == Key.UpArrow { self.cursor = self.cursor <= 0 ? 6 : self.cursor - 1; return accept; }
-                if e.text == Key.DownArrow { self.cursor = self.cursor >= 6 ? 0 : self.cursor + 1; return accept; }
+                if e.text == Key.UpArrow { self.cursor = self.cursor <= 0 ? 7 : self.cursor - 1; return accept; }
+                if e.text == Key.DownArrow { self.cursor = self.cursor >= 7 ? 0 : self.cursor + 1; return accept; }
                 if e.text == Key.Home { self.cursor = 0; return accept; }
-                if e.text == Key.End { self.cursor = 6; return accept; }
+                if e.text == Key.End { self.cursor = 7; return accept; }
                 return reject;
             }
             Rectangle {
@@ -1850,6 +1848,7 @@ export component Shelf inherits FocusScope {
                         Locale.t("Edit book details", "Sửa thông tin sách"),
                         Locale.t("View voice cast", "Xem phân vai"),
                         Locale.t("Open results folder", "Mở thư mục kết quả"),
+                        Locale.t("Book series", "Bộ truyện"),
                     ]: Rectangle {
                         property <bool> is-enabled: context-keys.item-enabled(i);
                         height: context-popup.item-h;
@@ -1889,17 +1888,17 @@ export component Shelf inherits FocusScope {
                         }
                     }
                     Rectangle {
-                        property <bool> is-enabled: context-keys.item-enabled(6);
+                        property <bool> is-enabled: context-keys.item-enabled(7);
                         height: context-popup.item-h;
                         border-radius: 6px;
                         opacity: self.is-enabled ? 1 : 0.45;
-                        background: context-keys.cursor == 6 ? #fff0f3 : del-touch.has-hover && self.is-enabled ? #fff0f3 : white;
-                        border-width: context-keys.cursor == 6 ? 1.5px : 0px;
+                        background: context-keys.cursor == 7 ? #fff0f3 : del-touch.has-hover && self.is-enabled ? #fff0f3 : white;
+                        border-width: context-keys.cursor == 7 ? 1.5px : 0px;
                         border-color: #a6223b;
                         accessible-role: list-item;
                         accessible-label: Locale.t("Delete book", "Xóa sách");
                         accessible-enabled: self.is-enabled;
-                        accessible-action-default => { context-keys.invoke-entry(6); }
+                        accessible-action-default => { context-keys.invoke-entry(7); }
                         Text {
                             x: 14px;
                             width: max(0px, parent.width - 28px);
@@ -1914,7 +1913,7 @@ export component Shelf inherits FocusScope {
                         del-touch := TouchArea {
                             enabled: parent.is-enabled;
                             mouse-cursor: parent.is-enabled ? pointer : default;
-                            clicked => { context-keys.invoke-entry(6); }
+                            clicked => { context-keys.invoke-entry(7); }
                         }
                     }
                 }

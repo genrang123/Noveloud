@@ -2686,8 +2686,6 @@ fn is_32_hex_uuid(s: &str) -> bool {
 fn is_safe_single_filename(name: &str) -> bool {
     !name.is_empty()
         && name == name.trim()
-        && name != "."
-        && name != ".."
         && !name.starts_with('.')
         && !name.ends_with('.')
         && !has_control_chars(name)

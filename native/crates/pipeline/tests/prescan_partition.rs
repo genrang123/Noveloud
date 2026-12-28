@@ -340,6 +340,8 @@ fn oversized_volume_partitions_propagates_deterministically_and_replays_after_re
                 let mai_id = registry[0]["id"].as_str().unwrap();
                 assert!(mai_id.starts_with("char_native_"));
                 assert_eq!(registry[0]["canonical_name"], "Mai");
+                let mut copied_id = mai_id.to_owned();
+                copied_id.remove("char_native_".len() + 25);
                 Some(json!({
                     "new_or_updated_characters": [{
                         "id": mai_id,
@@ -351,7 +353,7 @@ fn oversized_volume_partitions_propagates_deterministically_and_replays_after_re
                     }],
                     "chapter_povs": [
                         {"chapter": 3, "pov_type": "third_person", "pov_character_id": null},
-                        {"chapter": 4, "pov_type": "first_person", "pov_character_id": mai_id},
+                        {"chapter": 4, "pov_type": "first_person", "pov_character_id": copied_id},
                     ],
                 }))
             }
@@ -420,9 +422,38 @@ fn oversized_volume_partitions_propagates_deterministically_and_replays_after_re
             .all(|r| r.phase == Phase::Prescan && !r.reused)
     );
 
-    // Reopen journal and run again: zero server calls, all receipts reused, identical output.
+    // An older validator rejected this POV. Continue must reuse the exact capture.
     let calls_before_reopen = server.call_count();
     drop(pipeline);
+    let db = Connection::open(&journal).unwrap();
+    let capture = || {
+        db.query_row(
+            "SELECT response_text,result,usage FROM ai_attempts WHERE id=?",
+            [history[1].id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    let original = capture();
+    let raw: Value = serde_json::from_str(&original.0).unwrap();
+    assert_eq!(
+        raw["chapter_povs"][1]["pov_character_id"]
+            .as_str()
+            .unwrap()
+            .len(),
+        mai.id.len() - 1
+    );
+    db.execute(
+        "UPDATE ai_attempts SET state='invalid',failure_code='validation' WHERE id=?",
+        [history[1].id],
+    )
+    .unwrap();
     let reopened = Pipeline::open(&journal).unwrap();
     let replayed = reopened
         .run_volume(&inputs, &client, &consent, None, |_, _| false)
@@ -430,10 +461,81 @@ fn oversized_volume_partitions_propagates_deterministically_and_replays_after_re
         .unwrap();
     assert_eq!(server.call_count(), calls_before_reopen);
     assert_eq!(replayed.len(), output.len());
+    assert_eq!(capture(), original);
+    let after = reopened.history(&inputs[0].key, Phase::Prescan).unwrap();
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[1].id, history[1].id);
+    assert_eq!(after[1].state, "done");
     for (a, b) in replayed.iter().zip(&output) {
         assert_eq!(a.passages, b.passages);
         assert_eq!(a.registry, b.registry);
         assert!(a.receipts.iter().all(|r| r.reused));
+    }
+}
+
+#[test]
+fn continue_rechecks_rejected_prescan_without_a_second_send() {
+    let inputs = vec![
+        padded_chapter("saved-scan", "run-1", 1, "Linh… Mai.", 55_000),
+        padded_chapter("saved-scan", "run-1", 2, "Trời mưa.", 55_000),
+    ];
+    let server = Server::start(|phase, payload, _| {
+        assert_eq!(phase, Phase::Prescan);
+        Some(json!({
+            "new_or_updated_characters":[{"id":"char_linh","canonical_name":"Linh Mai",
+                "aliases":["Linh"],"gender":"female","traits":"",
+                "evidence":[{"chapter":1,"quote":"Linh… Mai."}]}],
+            "chapter_povs":third_person_povs(payload)
+        }))
+    });
+    let (client, consent) = server.client(&inputs[0].key);
+    let dir = scratch();
+    let path = dir.path().join("checkpoint.sqlite3");
+    let run = || {
+        let pipeline = Pipeline::open(&path).unwrap();
+        let mut scans = 0;
+        let result = pipeline
+            .run_volume(&inputs, &client, &consent, None, |_, phase| {
+                assert_eq!(phase, Phase::Prescan);
+                scans += 1;
+                scans == 2
+            })
+            .unwrap();
+        assert!(result.is_none());
+        assert_eq!(scans, 2);
+        pipeline.history(&inputs[0].key, Phase::Prescan).unwrap()
+    };
+    let first = run();
+    // A missing or inconsistent capture cannot be promoted or trigger a resend.
+    let db = Connection::open(&path).unwrap();
+    for replacement in [None, Some("{}"), Some("invalid")] {
+        db.execute("UPDATE ai_attempts SET state='invalid',failure_code='validation', response_text=? WHERE id=?", rusqlite::params![replacement,first[0].id]).unwrap();
+        let pipeline = Pipeline::open(&path).unwrap();
+        let error = pipeline
+            .run_volume(&inputs, &client, &consent, None, |_, _| false)
+            .unwrap_err();
+        assert!(
+            matches!(error, PipelineError::Request {phase: Phase::Prescan, source: AiError::NeedsConfirmation(id)} if id == first[0].id)
+        );
+        assert_eq!(server.call_count(), 1);
+    }
+    // Simulate a complete receipt written by the older, exact-only validator.
+    assert_eq!(
+        db.execute(
+            "UPDATE ai_attempts SET response_text=result WHERE id=?",
+            [first[0].id]
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    for _ in 0..2 {
+        let history = run();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].id, first[0].id);
+        assert_eq!(history[0].usage, first[0].usage);
+        assert_eq!(history[0].state, "done");
+        assert_eq!(server.call_count(), 1);
     }
 }
 

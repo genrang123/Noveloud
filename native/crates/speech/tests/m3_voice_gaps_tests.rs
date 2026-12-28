@@ -193,10 +193,6 @@ for line in sys.stdin:
         VOICES.append(voice_entry)
         reply({"ok": True, "result": {"voice": voice_entry, "preview": str(preview_path)}})
     elif cmd == "synthesize":
-        synth_log = os.environ.get("TEST_SYNTH_LOG", "")
-        if synth_log:
-            with open(synth_log, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(req) + "\n")
         write_pcm_wav(req["output_path"], 1200)
         reply({"ok": True, "result": {"output_path": req["output_path"], "sample_rate": 24000}})
     elif cmd == "close":
@@ -254,16 +250,11 @@ for line in sys.stdin:
 
     // OmniVoice create_voice flow
     let create_log = tmp.path().join("create_log.jsonl");
-    let synth_log = tmp.path().join("synth_log.jsonl");
     let mut cfg = WorkerConfig::new(Engine::OmniVoice, &python, &script, &model_dir);
     cfg.voice_dir = Some(voice_dir.clone());
     cfg.env.push((
         "TEST_CREATE_LOG".into(),
         create_log.to_string_lossy().into_owned(),
-    ));
-    cfg.env.push((
-        "TEST_SYNTH_LOG".into(),
-        synth_log.to_string_lossy().into_owned(),
     ));
 
     let mut worker = TtsWorker::spawn(cfg, &cancel).unwrap();

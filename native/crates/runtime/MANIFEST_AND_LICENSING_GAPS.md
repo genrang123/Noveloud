@@ -12,7 +12,7 @@ Model weights and release archives below match the curated manifests in `src/sto
 - **eSpeak NG (`espeak`, CPU)** — GitHub Release `espeak-ng/espeak-ng` `1.52.0` Windows x64 MSI (`espeak-ng.msi`) with pinned size (`12,765,862` bytes) + SHA-256 and per-locale `espeak-ng-data` file checks.
 - **Supertonic 3 (`supertonic`, CPU)** — Hugging Face `Supertone/supertonic-3` @ `3cadd1ee6394adea1bd021217a0e650ede09a323` with pinned `LICENSE` SHA-256, core ONNX files, and the 10 stock voice styles (`F1`–`F5`, `M1`–`M5`).
 
-## Internal Native CPU installer
+## Internal Native model installer
 
 Studio embeds worker source and five [Windows CPU locks](../app/tts/) for CPython 3.12. It verifies both the uv 0.13.15 PyPI wheel and extracted binary by SHA-256. The pinned uv build manages private Python 3.12.16 with its own interpreter catalog. Studio uses isolated environments and syncs explicit hashed wheel URLs with no index, source builds or ambient uv configuration. Model installation uses this crate's pinned manifests. Studio requires a real local worker load before activation. This path is independent of the WebApp installer described below.
 
@@ -23,7 +23,7 @@ Studio embeds worker source and five [Windows CPU locks](../app/tts/) for CPytho
    - For M6 user-local packaging on clean Windows machines without pre-installed Python, a real pinned manifest is needed for a redistributable Windows x64 Python runtime (e.g., `python-build-standalone` or Windows embeddable archive) with exact URL, byte size, SHA-256, and Python license/VC++ runtime notice.
 2. **Offline Wheelhouse / Pinned Dependency Hash Lockfile (Critical)**
    - Currently, Python runtime specs list version-pinned `pip` requirements (`vieneu==3.8.4`, `sherpa-onnx==2.0.3`, `omnivoice==0.2.1`, `supertonic==1.3.1`, `torch==2.8.0` on `cu128`) without per-wheel SHA-256 hashes or transitive dependency lockfiles (`pip --require-hashes`).
-   - The Native installer has CPU locks. CUDA cu128 locks, offline wheel bundles and a reviewed dependency license inventory remain outstanding.
+   - The Native model manager also pins the [two CUDA wheels](../app/tts/omnivoice-cu128.toml) for OmniVoice and reuses the other packages from its CPU lock. VieNeu CUDA locks, offline wheel bundles and a reviewed dependency license inventory remain outstanding.
 3. **Signed Remote Manifest Index & Key Pinning**
    - Curated manifests are currently compiled into the crate (or loaded from local JSON for offline tests).
    - Remote manifest updates require a signed manifest envelope (Ed25519 / Authenticode signature + pinned public key + monotonic manifest version/epoch to block downgrade attacks).

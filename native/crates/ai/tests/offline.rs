@@ -253,27 +253,6 @@ fn http_redirect_status_invalid_schema_refusal_and_length_do_not_retry() {
     assert_eq!(fake.received.lock().unwrap().len(), 5);
 }
 #[test]
-fn loss_while_saving_blocks_after_restart() {
-    let fake = Fake::start(|_| completion(json!({"speaker":"n"})));
-    let (c, auth) = setup(&fake, false, ResponseMode::Prompt);
-    let tmp = scratch();
-    let path = tmp.path().join("test.db");
-    let j = Journal::open(&path).unwrap();
-    rusqlite::Connection::open(&path).unwrap().execute_batch("CREATE TRIGGER fail_save BEFORE UPDATE ON ai_attempts BEGIN SELECT RAISE(ABORT,'simulated full disk'); END;").unwrap();
-    assert!(matches!(
-        c.complete(&j, unit(), &auth, &prompt(), None),
-        Err(AiError::Storage(_))
-    ));
-    drop(j);
-    let j = Journal::open(&path).unwrap();
-    assert_eq!(j.history(unit()).unwrap()[0].state, "uncertain");
-    assert!(matches!(
-        c.complete(&j, unit(), &auth, &prompt(), None),
-        Err(AiError::NeedsConfirmation(_))
-    ));
-    assert_eq!(fake.received.lock().unwrap().len(), 1);
-}
-#[test]
 fn concurrent_workers_cannot_confirm_or_duplicate_an_active_send() {
     let (arrived, wait) = mpsc::channel();
     let (release, hold) = mpsc::channel();

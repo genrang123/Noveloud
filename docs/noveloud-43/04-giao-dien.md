@@ -4,6 +4,11 @@
 
 Trang `128:4293`, mốc Figma `2434098931803157434`. Nhấn **Home** trong prototype để trở về mục lục H1. Phím này trong ứng dụng thật vẫn dùng cho điều hướng danh sách và văn bản. Màn hình 43 kế thừa bản duyệt 02 của 40 và các sửa đổi 41–42. Giữ Nunito, màu tím mực, bìa hải đăng, năm mục chính, hành động cuối cửa sổ và thư viện giọng trong Cài đặt → Audio.
 
+## Chỉnh sửa sau mốc 01
+
+- V12 (`128:4325`) nhóm các trường thông tin hồ sơ giọng cục bộ, tách các lựa chọn yêu thích và cho phép AI phân vai.
+- V13 (`128:4326`) đặt tệp CSV/JSON cạnh kết quả nhập ở cửa sổ rộng. Tên máy chủ nằm trên tiêu đề. Cảnh báo nằm dưới kết quả. Khi cửa sổ hẹp, hai vùng xếp dọc.
+
 ## Nên duyệt theo thứ tự nào?
 
 1. Mở **Kết nối lần đầu**, chọn ElevenLabs và bấm Kết nối. Nghe mẫu có sẵn, chọn hai giọng, thêm vào thư viện rồi tạo Audio. Lần sau bắt đầu từ A1.

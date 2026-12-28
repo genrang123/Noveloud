@@ -43,6 +43,15 @@ foreach ($exe in @($studio,$adapter)) {
     } else { Join-Path "$PSScriptRoot/../target/release" $cargoName }
     if ((Get-FileHash -LiteralPath $exe).Hash -ne (Get-FileHash -LiteralPath $reference).Hash) {throw 'Extracted EXE differs from verified reference.'}
 }
+$ffmpegPin = Get-FFmpegPin
+$extractedFfmpeg = Join-Path $target 'ffmpeg/ffmpeg.exe'
+$extractedFfprobe = Join-Path $target 'ffmpeg/ffprobe.exe'
+if ((Get-Sha256 $extractedFfmpeg) -cne ([string]$ffmpegPin.binaries.ffmpeg.sha256) -or
+    (Get-Sha256 $extractedFfprobe) -cne ([string]$ffmpegPin.binaries.ffprobe.sha256)) {
+    throw 'Extracted bundled FFmpeg/FFprobe differs from pinned manifest.'
+}
+Assert-FFmpegCapabilities -FfmpegExe $extractedFfmpeg -FfprobeExe $extractedFfprobe -Pin $ffmpegPin
+Write-Output 'PASS: extracted bundled LGPL FFmpeg and FFprobe match pinned SHA-256 and codec capabilities.'
 $help = Start-Process -FilePath $adapter -ArgumentList '--help' -NoNewWindow -Wait -PassThru
 if ($help.ExitCode -ne 0) {throw 'MCP adapter did not start.'}
 # tools/list is handled entirely by the extracted adapter without contacting Studio.

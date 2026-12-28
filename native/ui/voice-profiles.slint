@@ -2,21 +2,21 @@ import { ScrollView } from "std-widgets.slint";
 import { Locale } from "locale.slint";
 import { Sk } from "sakuga.slint";
 import { Action } from "action.slint";
-import { ComboBox, LineEdit, TextEdit, ProgressIndicator } from "controls.slint";
+import { ComboBox, LineEdit, TextEdit, ProgressIndicator, CheckBox } from "controls.slint";
 import { Hint } from "info.slint";
 
 export struct VoiceProfileItem {
     id: string,
     name: string,
     gender: string,
+    age: string,
     tone: string,
     language: string,
-    language-code: string,
     emotions: int,
     has-happy: bool,
     has-sad: bool,
     has-angry: bool,
-    revision: string,
+    favorite: bool,
 }
 
 export struct VoiceEmotionSlot {
@@ -58,6 +58,58 @@ component HelperText inherits Text {
 component Divider inherits Rectangle {
     height: 1px;
     background: #dedbe9;
+}
+
+component ReadOnlyField inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <string> placeholder;
+    in property <bool> dropdown;
+    in property <bool> interactive;
+    in property <bool> available: true;
+    callback clicked;
+
+    height: 44px;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: root.interactive && root.available && hit.has-hover ? Sk.muted : Sk.border;
+    background: root.interactive && root.available && hit.has-hover ? #faf9fd : white;
+    accessible-role: text;
+    accessible-label: root.label;
+    accessible-value: root.value != "" ? root.value : root.placeholder;
+    animate background { duration: 130ms; }
+    animate border-color { duration: 130ms; }
+
+    Text {
+        x: 12px;
+        width: max(0px, parent.width - (root.dropdown ? 38px : 24px));
+        height: parent.height;
+        text: root.value != "" ? root.value : root.placeholder;
+        font-size: 14px;
+        font-weight: 600;
+        color: root.value != "" ? Sk.ink : Sk.muted;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    if root.dropdown: Image {
+        x: parent.width - 28px;
+        y: (parent.height - self.height) / 2;
+        width: 17px;
+        height: 17px;
+        source: @image-url("chevron-down.svg");
+        colorize: #58557a;
+    }
+    hit := TouchArea {
+        enabled: root.interactive && root.available;
+        mouse-cursor: root.interactive && root.available ? pointer : default;
+        clicked => {
+            if root.interactive && root.available {
+                root.clicked();
+            }
+        }
+    }
 }
 
 component RailTab inherits FocusScope {
@@ -373,18 +425,22 @@ export component VoiceProfiles inherits FocusScope {
     in-out property <string> query;
 
     // ------------------------------------------------------------------------
-    // Profile editor / creator (F6 & F21 — 5 Q11 field groups)
+    // Profile editor / creator (Figma V12 + 42 Q11/Q21/Q34)
     // ------------------------------------------------------------------------
     in-out property <bool> creating;
+    in-out property <bool> editing;
     in property <string> active-id;
-    in property <string> revision;
+    in property <string> source-label;
     in-out property <string> name;
     in-out property <int> gender: 0; // 0=Unspecified, 1=Female, 2=Male, 3=Neutral
+    in-out property <int> age: 0; // 0=Unspecified, 1=Young, 2=Adult, 3=Middle-aged, 4=Older
     in property <[bool]> tone-flags; // 14 Q34 tags (0..2 Age, 3..8 Timbre, 9..13 Manner)
     in-out property <string> tone-note;
     in property <[VoiceEmotionSlot]> emotions; // 4 slots: [neutral, happy, sad, angry]
     in-out property <int> language-index: 0;
     in property <[bool]> lang-flags; // 14 language flags matching language-list
+    in-out property <bool> favorite: false;
+    in-out property <bool> ai-enabled: true;
     in-out property <bool> unsaved;
 
     // ------------------------------------------------------------------------
@@ -422,11 +478,21 @@ export component VoiceProfiles inherits FocusScope {
         Locale.t("About", "Giới thiệu"),
     ];
 
+
+
     private property <[string]> gender-names: [
         Locale.t("Unspecified", "Chưa rõ"),
         Locale.t("Female", "Nữ"),
         Locale.t("Male", "Nam"),
         Locale.t("Neutral", "Trung tính"),
+    ];
+
+    private property <[string]> age-names: [
+        Locale.t("Unspecified", "Chưa rõ"),
+        Locale.t("Young", "Trẻ"),
+        Locale.t("Adult", "Trưởng thành"),
+        Locale.t("Middle-aged", "Trung niên"),
+        Locale.t("Older", "Lớn tuổi"),
     ];
 
     private property <[string]> emotion-names: [
@@ -480,6 +546,87 @@ export component VoiceProfiles inherits FocusScope {
         return i == root.language-index || (i >= 0 && i < root.lang-flags.length && root.lang-flags[i]);
     }
 
+    pure function join-tag(acc: string, active: bool, label: string) -> string {
+        return !active ? acc : (acc == "" ? label : acc + ", " + label);
+    }
+
+    pure function tone-tags-text() -> string {
+        return root.join-tag(
+            root.join-tag(
+                root.join-tag(
+                    root.join-tag(
+                        root.join-tag(
+                            root.join-tag(
+                                root.join-tag(
+                                    root.join-tag(
+                                        root.join-tag(
+                                            root.join-tag(
+                                                root.join-tag(
+                                                    root.join-tag(
+                                                        root.join-tag(
+                                                            root.join-tag("", root.tag-on(0) && root.age != 1, root.tag-names[0]),
+                                                            root.tag-on(1) && root.age != 3, root.tag-names[1]
+                                                        ),
+                                                        root.tag-on(2) && root.age != 4, root.tag-names[2]
+                                                    ),
+                                                    root.tag-on(3), root.tag-names[3]
+                                                ),
+                                                root.tag-on(4), root.tag-names[4]
+                                            ),
+                                            root.tag-on(5), root.tag-names[5]
+                                        ),
+                                        root.tag-on(6), root.tag-names[6]
+                                    ),
+                                    root.tag-on(7), root.tag-names[7]
+                                ),
+                                root.tag-on(8), root.tag-names[8]
+                            ),
+                            root.tag-on(9), root.tag-names[9]
+                        ),
+                        root.tag-on(10), root.tag-names[10]
+                    ),
+                    root.tag-on(11), root.tag-names[11]
+                ),
+                root.tag-on(12), root.tag-names[12]
+            ),
+            root.tag-on(13), root.tag-names[13]
+        );
+    }
+
+    private property <bool> edit-mode: root.creating || root.editing;
+    private property <string> resolved-source-label: root.source-label != ""
+        ? root.source-label
+        : "OmniVoice";
+    private property <string> gender-display:
+        root.gender >= 0 && root.gender < root.gender-names.length ? root.gender-names[root.gender] : "";
+    private property <string> age-display:
+        root.age >= 0 && root.age < root.age-names.length ? root.age-names[root.age] : "";
+    private property <int> extra-lang-count:
+        (root.language-index != 0 && root.lang-on(0) ? 1 : 0)
+        + (root.language-index != 1 && root.lang-on(1) ? 1 : 0)
+        + (root.language-index != 2 && root.lang-on(2) ? 1 : 0)
+        + (root.language-index != 3 && root.lang-on(3) ? 1 : 0)
+        + (root.language-index != 4 && root.lang-on(4) ? 1 : 0)
+        + (root.language-index != 5 && root.lang-on(5) ? 1 : 0)
+        + (root.language-index != 6 && root.lang-on(6) ? 1 : 0)
+        + (root.language-index != 7 && root.lang-on(7) ? 1 : 0)
+        + (root.language-index != 8 && root.lang-on(8) ? 1 : 0)
+        + (root.language-index != 9 && root.lang-on(9) ? 1 : 0)
+        + (root.language-index != 10 && root.lang-on(10) ? 1 : 0)
+        + (root.language-index != 11 && root.lang-on(11) ? 1 : 0)
+        + (root.language-index != 12 && root.lang-on(12) ? 1 : 0)
+        + (root.language-index != 13 && root.lang-on(13) ? 1 : 0);
+    private property <string> language-display:
+        root.language-index >= 0 && root.language-index < root.language-list.length
+            ? (root.extra-lang-count > 0
+                ? root.language-list[root.language-index] + " +" + root.extra-lang-count
+                : root.language-list[root.language-index])
+            : "";
+    private property <string> tone-display:
+        root.tone-tags-text() == "" ? root.tone-note
+        : root.tone-note == "" ? root.tone-tags-text()
+        : root.tone-tags-text() + " · " + root.tone-note;
+
     private property <int> first-age: root.tag-on(0) ? 0 : root.tag-on(1) ? 1 : root.tag-on(2) ? 2 : -1;
     private property <int> first-timbre: root.tag-on(3) ? 3 : root.tag-on(4) ? 4 : root.tag-on(5) ? 5 : root.tag-on(6) ? 6 : root.tag-on(7) ? 7 : root.tag-on(8) ? 8 : -1;
     private property <int> first-manner: root.tag-on(9) ? 9 : root.tag-on(10) ? 10 : root.tag-on(11) ? 11 : root.tag-on(12) ? 12 : root.tag-on(13) ? 13 : -1;
@@ -510,7 +657,7 @@ export component VoiceProfiles inherits FocusScope {
         root.view == 2 ? Locale.t("Preview text", "Nghe thử văn bản")
         : root.view == 1 ? (root.creating
             ? Locale.t("New voice profile", "Thêm hồ sơ giọng")
-            : Locale.t("Voice profile", "Hồ sơ giọng"))
+            : Locale.t("Local voice profile", "Hồ sơ giọng cục bộ"))
         : Locale.t("Voice library", "Thư viện giọng");
 
     private property <string> active-filter-name:
@@ -521,7 +668,9 @@ export component VoiceProfiles inherits FocusScope {
     private property <string> footer-hint:
         root.status-text != "" ? root.status-text
         : root.view == 2 ? Locale.t("Local preview only; no project is created.", "Nghe thử cục bộ, không tạo dự án.")
-        : root.view == 1 ? Locale.t("Missing emotion samples fall back to the neutral sample.", "Thiếu mẫu cảm xúc sẽ dùng mẫu bình thường.")
+        : root.view == 1 ? (root.edit-mode
+            ? Locale.t("Missing emotion samples fall back to the neutral sample.", "Thiếu mẫu cảm xúc sẽ dùng mẫu bình thường.")
+            : "")
         : root.total-count > 0
             ? root.active-filter-name + root.items.length + Locale.t(" of ", " trong ") + root.total-count + Locale.t(" profiles", " hồ sơ")
             : Locale.t("Each profile counts as one voice with optional emotion samples.", "Mỗi hồ sơ tính là một giọng, có thể kèm nhiều mẫu cảm xúc.");
@@ -574,7 +723,7 @@ export component VoiceProfiles inherits FocusScope {
             }
             return reject;
         }
-        if e.modifiers.control && (e.text == "s" || e.text == "S") && root.view == 1 && root.can-save {
+        if e.modifiers.control && (e.text == "s" || e.text == "S") && root.view == 1 && (root.edit-mode || root.unsaved) && root.can-save {
             root.operation("profile-save");
             return accept;
         }
@@ -589,7 +738,6 @@ export component VoiceProfiles inherits FocusScope {
         width: root.width;
         height: root.height;
 
-        // Main workspace
         VerticalLayout {
             vertical-stretch: 1;
             min-height: 0px;
@@ -651,7 +799,6 @@ export component VoiceProfiles inherits FocusScope {
                     }
                 }
 
-                // Main content card
                 Rectangle {
                     horizontal-stretch: 1;
                     vertical-stretch: 1;
@@ -669,7 +816,6 @@ export component VoiceProfiles inherits FocusScope {
                         padding-bottom: root.short ? 12px : 18px;
                         spacing: root.short ? 10px : 14px;
 
-                        // Card Header
                         HorizontalLayout {
                             vertical-stretch: 0;
                             spacing: 8px;
@@ -690,8 +836,23 @@ export component VoiceProfiles inherits FocusScope {
                                 label: Locale.t("Preview text", "Nghe thử văn bản");
                                 clicked => { root.operation("profile-preview-open"); }
                             }
-                            if root.view == 1 && !root.creating: HorizontalLayout {
-                                spacing: 4px;
+                            if root.view == 1 && !root.creating && !root.edit-mode: Action {
+                                height: 38px;
+                                size: 14px;
+                                enabled: root.busy ? root.interruptible : root.neutral-ready;
+                                label: root.busy && root.interruptible
+                                    ? Locale.t("Stop", "Dừng")
+                                    : Locale.t("Preview", "Nghe thử");
+                                clicked => {
+                                    if root.busy {
+                                        root.operation("cancel");
+                                    } else {
+                                        root.operation("profile-play-slot:0");
+                                    }
+                                }
+                            }
+                            if root.view == 1 && !root.creating && root.edit-mode: HorizontalLayout {
+                                spacing: 6px;
                                 horizontal-stretch: 0;
                                 Action {
                                     link: true;
@@ -700,6 +861,21 @@ export component VoiceProfiles inherits FocusScope {
                                     enabled: !root.busy;
                                     label: Locale.t("Preview text", "Nghe thử văn bản");
                                     clicked => { root.operation("profile-preview-open:" + root.active-id); }
+                                }
+                                if !root.tight: Action {
+                                    height: 36px;
+                                    size: 14px;
+                                    enabled: root.busy ? root.interruptible : root.neutral-ready;
+                                    label: root.busy && root.interruptible
+                                        ? Locale.t("Stop", "Dừng")
+                                        : Locale.t("Preview", "Nghe thử");
+                                    clicked => {
+                                        if root.busy {
+                                            root.operation("cancel");
+                                        } else {
+                                            root.operation("profile-play-slot:0");
+                                        }
+                                    }
                                 }
                                 Action {
                                     link: true;
@@ -753,7 +929,6 @@ export component VoiceProfiles inherits FocusScope {
                             }
                         }
 
-                        // Scrollable Body
                         card-scroll := ProfileScroll {
                             vertical-stretch: 1;
                             min-height: 0px;
@@ -765,7 +940,6 @@ export component VoiceProfiles inherits FocusScope {
                                 spacing: 10px;
                                 padding-right: 6px;
 
-                                // Search & Language Filter bar
                                 if !root.tight: HorizontalLayout {
                                     spacing: 10px;
                                     height: 44px;
@@ -821,7 +995,6 @@ export component VoiceProfiles inherits FocusScope {
                                     }
                                 }
 
-                                // Empty state
                                 if root.items.length == 0: Rectangle {
                                     min-height: 180px;
                                     border-radius: 10px;
@@ -870,7 +1043,6 @@ export component VoiceProfiles inherits FocusScope {
                                     }
                                 }
 
-                                // Voice profile rows
                                 for item in root.items: VerticalLayout {
                                     HorizontalLayout {
                                         padding-top: 12px;
@@ -902,6 +1074,21 @@ export component VoiceProfiles inherits FocusScope {
                                                     min-width: 0px;
                                                     vertical-alignment: center;
                                                 }
+                                                if item.favorite: Rectangle {
+                                                    horizontal-stretch: 0;
+                                                    height: 24px;
+                                                    preferred-width: fav-chip-t.preferred-width + 14px;
+                                                    border-radius: 6px;
+                                                    background: #fff3dd;
+                                                    fav-chip-t := Text {
+                                                        text: "★";
+                                                        font-size: 12px;
+                                                        font-weight: 800;
+                                                        color: #9a5d07;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
                                                 if item.language != "": Rectangle {
                                                     horizontal-stretch: 0;
                                                     height: 24px;
@@ -920,6 +1107,7 @@ export component VoiceProfiles inherits FocusScope {
                                             }
                                             Text {
                                                 text: (item.gender != "" ? item.gender + "   ·   " : "")
+                                                    + (item.age != "" ? item.age + "   ·   " : "")
                                                     + (item.tone != "" ? item.tone + "   ·   " : "")
                                                     + item.emotions + Locale.t(" emotions", " cảm xúc");
                                                 font-size: 13.5px;
@@ -945,54 +1133,44 @@ export component VoiceProfiles inherits FocusScope {
                             }
 
                             // ================================================
-                            // VIEW 1: F6 · Profile Editor / Creator (Q11, Q21, Q34)
+                            // VIEW 1: V12 · Local Voice Profile (View / Edit / Create)
                             // ================================================
                             if root.view == 1: VerticalLayout {
-                                spacing: 14px;
+                                spacing: root.edit-mode ? 12px : 16px;
                                 padding-right: 6px;
 
-                                // Groups 1 (Name), 2 (Gender), 5a (Primary Language)
+                                // Row 1: Display name + Source (V12 2-column row)
                                 if !root.tight: HorizontalLayout {
                                     spacing: 14px;
                                     VerticalLayout {
-                                        horizontal-stretch: 2;
+                                        horizontal-stretch: 1;
                                         min-width: 0px;
                                         spacing: 6px;
-                                        FieldLabel { text: Locale.t("Name", "Tên"); }
-                                        LineEdit {
+                                        FieldLabel { text: Locale.t("Display name", "Tên hiển thị"); }
+                                        if root.edit-mode: LineEdit {
                                             height: 44px;
                                             enabled: !root.busy;
                                             placeholder-text: Locale.t("e.g. Minh Anh", "Ví dụ: Minh Anh");
                                             text <=> root.name;
                                             edited(v) => { root.unsaved = true; }
                                         }
-                                    }
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        min-width: 124px;
-                                        spacing: 6px;
-                                        FieldLabel { text: Locale.t("Gender", "Giới tính"); }
-                                        ComboBox {
-                                            height: 44px;
-                                            enabled: !root.busy;
-                                            label: Locale.t("Gender", "Giới tính");
-                                            model: root.gender-names;
-                                            current-index <=> root.gender;
-                                            selected(v) => { root.unsaved = true; }
+                                        if !root.edit-mode: ReadOnlyField {
+                                            label: Locale.t("Display name", "Tên hiển thị");
+                                            value: root.name;
+                                            placeholder: Locale.t("e.g. Minh Anh", "Ví dụ: Minh Anh");
+                                            interactive: true;
+                                            available: !root.busy;
+                                            clicked => { root.editing = true; }
                                         }
                                     }
                                     VerticalLayout {
-                                        horizontal-stretch: 1.3;
-                                        min-width: 152px;
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
                                         spacing: 6px;
-                                        FieldLabel { text: Locale.t("Language", "Ngôn ngữ"); }
-                                        ComboBox {
-                                            height: 44px;
-                                            enabled: !root.busy;
-                                            label: Locale.t("Language", "Ngôn ngữ");
-                                            model: root.language-list;
-                                            current-index <=> root.language-index;
-                                            selected(v) => { root.unsaved = true; }
+                                        FieldLabel { text: Locale.t("Source", "Nguồn"); }
+                                        ReadOnlyField {
+                                            label: Locale.t("Source", "Nguồn");
+                                            value: root.resolved-source-label;
                                         }
                                     }
                                 }
@@ -1001,22 +1179,116 @@ export component VoiceProfiles inherits FocusScope {
                                     spacing: 10px;
                                     VerticalLayout {
                                         spacing: 6px;
-                                        FieldLabel { text: Locale.t("Name", "Tên"); }
-                                        LineEdit {
+                                        FieldLabel { text: Locale.t("Display name", "Tên hiển thị"); }
+                                        if root.edit-mode: LineEdit {
                                             height: 42px;
                                             enabled: !root.busy;
                                             placeholder-text: Locale.t("e.g. Minh Anh", "Ví dụ: Minh Anh");
                                             text <=> root.name;
                                             edited(v) => { root.unsaved = true; }
                                         }
+                                        if !root.edit-mode: ReadOnlyField {
+                                            height: 42px;
+                                            label: Locale.t("Display name", "Tên hiển thị");
+                                            value: root.name;
+                                            placeholder: Locale.t("e.g. Minh Anh", "Ví dụ: Minh Anh");
+                                            interactive: true;
+                                            available: !root.busy;
+                                            clicked => { root.editing = true; }
+                                        }
                                     }
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        FieldLabel { text: Locale.t("Source", "Nguồn"); }
+                                        ReadOnlyField {
+                                            height: 42px;
+                                            label: Locale.t("Source", "Nguồn");
+                                            value: root.resolved-source-label;
+                                        }
+                                    }
+                                }
+
+                                // Row 2: Gender + Age + Language (V12 3-column row)
+                                if !root.tight: HorizontalLayout {
+                                    spacing: 14px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        spacing: 6px;
+                                        FieldLabel { text: Locale.t("Gender", "Giới tính"); }
+                                        if root.edit-mode: ComboBox {
+                                            height: 44px;
+                                            enabled: !root.busy;
+                                            label: Locale.t("Gender", "Giới tính");
+                                            model: root.gender-names;
+                                            current-index <=> root.gender;
+                                            selected(v) => { root.unsaved = true; }
+                                        }
+                                        if !root.edit-mode: ReadOnlyField {
+                                            label: Locale.t("Gender", "Giới tính");
+                                            value: root.gender-display;
+                                            dropdown: true;
+                                            interactive: true;
+                                            available: !root.busy;
+                                            clicked => { root.editing = true; }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        spacing: 6px;
+                                        FieldLabel { text: Locale.t("Age", "Độ tuổi"); }
+                                        if root.edit-mode: ComboBox {
+                                            height: 44px;
+                                            enabled: !root.busy;
+                                            label: Locale.t("Age", "Độ tuổi");
+                                            model: root.age-names;
+                                            current-index <=> root.age;
+                                            selected(v) => { root.unsaved = true; }
+                                        }
+                                        if !root.edit-mode: ReadOnlyField {
+                                            label: Locale.t("Age", "Độ tuổi");
+                                            value: root.age-display;
+                                            dropdown: true;
+                                            interactive: true;
+                                            available: !root.busy;
+                                            clicked => { root.editing = true; }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        spacing: 6px;
+                                        FieldLabel { text: Locale.t("Language", "Ngôn ngữ"); }
+                                        if root.edit-mode: ComboBox {
+                                            height: 44px;
+                                            enabled: !root.busy;
+                                            label: Locale.t("Language", "Ngôn ngữ");
+                                            model: root.language-list;
+                                            current-index <=> root.language-index;
+                                            selected(v) => { root.unsaved = true; }
+                                        }
+                                        if !root.edit-mode: ReadOnlyField {
+                                            label: Locale.t("Language", "Ngôn ngữ");
+                                            value: root.language-display;
+                                            dropdown: true;
+                                            interactive: true;
+                                            available: !root.busy;
+                                            clicked => { root.editing = true; }
+                                        }
+                                    }
+                                }
+
+                                if root.tight: VerticalLayout {
+                                    spacing: 10px;
                                     HorizontalLayout {
                                         spacing: 10px;
                                         VerticalLayout {
                                             horizontal-stretch: 1;
+                                            min-width: 0px;
                                             spacing: 6px;
                                             FieldLabel { text: Locale.t("Gender", "Giới tính"); }
-                                            ComboBox {
+                                            if root.edit-mode: ComboBox {
                                                 height: 42px;
                                                 enabled: !root.busy;
                                                 label: Locale.t("Gender", "Giới tính");
@@ -1024,25 +1296,65 @@ export component VoiceProfiles inherits FocusScope {
                                                 current-index <=> root.gender;
                                                 selected(v) => { root.unsaved = true; }
                                             }
+                                            if !root.edit-mode: ReadOnlyField {
+                                                height: 42px;
+                                                label: Locale.t("Gender", "Giới tính");
+                                                value: root.gender-display;
+                                                dropdown: true;
+                                                interactive: true;
+                                                available: !root.busy;
+                                                clicked => { root.editing = true; }
+                                            }
                                         }
                                         VerticalLayout {
                                             horizontal-stretch: 1;
+                                            min-width: 0px;
                                             spacing: 6px;
-                                            FieldLabel { text: Locale.t("Language", "Ngôn ngữ"); }
-                                            ComboBox {
+                                            FieldLabel { text: Locale.t("Age", "Độ tuổi"); }
+                                            if root.edit-mode: ComboBox {
                                                 height: 42px;
                                                 enabled: !root.busy;
-                                                label: Locale.t("Language", "Ngôn ngữ");
-                                                model: root.language-list;
-                                                current-index <=> root.language-index;
+                                                label: Locale.t("Age", "Độ tuổi");
+                                                model: root.age-names;
+                                                current-index <=> root.age;
                                                 selected(v) => { root.unsaved = true; }
                                             }
+                                            if !root.edit-mode: ReadOnlyField {
+                                                height: 42px;
+                                                label: Locale.t("Age", "Độ tuổi");
+                                                value: root.age-display;
+                                                dropdown: true;
+                                                interactive: true;
+                                                available: !root.busy;
+                                                clicked => { root.editing = true; }
+                                            }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 6px;
+                                        FieldLabel { text: Locale.t("Language", "Ngôn ngữ"); }
+                                        if root.edit-mode: ComboBox {
+                                            height: 42px;
+                                            enabled: !root.busy;
+                                            label: Locale.t("Language", "Ngôn ngữ");
+                                            model: root.language-list;
+                                            current-index <=> root.language-index;
+                                            selected(v) => { root.unsaved = true; }
+                                        }
+                                        if !root.edit-mode: ReadOnlyField {
+                                            height: 42px;
+                                            label: Locale.t("Language", "Ngôn ngữ");
+                                            value: root.language-display;
+                                            dropdown: true;
+                                            interactive: true;
+                                            available: !root.busy;
+                                            clicked => { root.editing = true; }
                                         }
                                     }
                                 }
 
-                                // Group 5b: Optional additional supported languages (flush left with fields)
-                                VerticalLayout {
+                                // Optional additional supported languages (42 preserved in edit/create mode)
+                                if root.edit-mode: VerticalLayout {
                                     spacing: 6px;
                                     HorizontalLayout {
                                         alignment: start;
@@ -1154,153 +1466,199 @@ export component VoiceProfiles inherits FocusScope {
                                     }
                                 }
 
-                                // Group 3: Voice Tone (Q34 — optional tags + free-form note)
+                                // Row 3: Voice tone (V12 full-width box; Q34 tags + note in edit/create mode)
                                 VerticalLayout {
                                     spacing: 8px;
                                     FieldLabel { text: Locale.t("Voice tone", "Chất giọng"); }
 
-                                    // Compact active tag row (matching F6.png)
-                                    HorizontalLayout {
+                                    if !root.edit-mode: ReadOnlyField {
+                                        label: Locale.t("Voice tone", "Chất giọng");
+                                        value: root.tone-display;
+                                        placeholder: "—";
+                                        interactive: true;
+                                        available: !root.busy;
+                                        clicked => { root.editing = true; }
+                                    }
+
+                                    if root.edit-mode: VerticalLayout {
                                         spacing: 8px;
-                                        alignment: start;
-                                        if root.first-age >= 0: TagPill {
-                                            label: root.tag-names[root.first-age];
-                                            active: true;
-                                            available: !root.busy;
-                                            clicked => { root.operation("profile-tag:" + root.first-age); }
+                                        LineEdit {
+                                            height: 44px;
+                                            enabled: !root.busy;
+                                            placeholder-text: Locale.t("Optional free-form note (e.g. Northern accent, clear diction.)", "Mô tả tự do tùy chọn (ví dụ: Giọng miền Bắc, phát âm rõ.)");
+                                            text <=> root.tone-note;
+                                            edited(v) => { root.unsaved = true; }
                                         }
-                                        if root.first-timbre >= 0: TagPill {
-                                            label: root.tag-names[root.first-timbre];
-                                            active: true;
-                                            available: !root.busy;
-                                            clicked => { root.operation("profile-tag:" + root.first-timbre); }
-                                        }
-                                        if root.first-manner >= 0: TagPill {
-                                            label: root.tag-names[root.first-manner];
-                                            active: true;
-                                            available: !root.busy;
-                                            clicked => { root.operation("profile-tag:" + root.first-manner); }
-                                        }
-                                        TagPill {
-                                            dashed: true;
-                                            available: !root.busy;
-                                            label: root.tags-expanded
-                                                ? Locale.t("Done tags", "Thu gọn thẻ")
-                                                : root.extra-tag-count > 0
-                                                    ? "+" + root.extra-tag-count + " · " + Locale.t("Tags", "Thêm thẻ")
-                                                    : Locale.t("+ Add tag", "+ Thêm thẻ");
-                                            clicked => { root.tags-expanded = !root.tags-expanded; }
-                                        }
-                                    }
 
-                                    // Expanded categorized Q34 tag picker (Age / Timbre / Manner)
-                                    if root.tags-expanded: Rectangle {
-                                        border-radius: 8px;
-                                        background: #faf9fd;
-                                        border-width: 1px;
-                                        border-color: #ece9f5;
-                                        VerticalLayout {
-                                            padding: 12px;
-                                            spacing: 10px;
-                                            HelperText {
-                                                text: Locale.t("Optional tags help AI match characters accurately without seeing file names.", "Các thẻ tùy chọn giúp AI phân vai chính xác mà không đọc tên tệp.");
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            alignment: start;
+                                            if root.first-age >= 0: TagPill {
+                                                label: root.tag-names[root.first-age];
+                                                active: true;
+                                                available: !root.busy;
+                                                clicked => { root.operation("profile-tag:" + root.first-age); }
                                             }
-                                            // Age
-                                            VerticalLayout {
-                                                spacing: 6px;
-                                                Text {
-                                                    text: Locale.t("Age", "Tuổi");
-                                                    font-size: 12.5px;
-                                                    font-weight: 800;
-                                                    color: Sk.muted;
-                                                }
-                                                HorizontalLayout {
-                                                    spacing: 8px;
-                                                    alignment: start;
-                                                    for i in [0, 1, 2]: TagPill {
-                                                        label: root.tag-names[i];
-                                                        active: root.tag-on(i);
-                                                        available: !root.busy;
-                                                        clicked => { root.operation("profile-tag:" + i); }
-                                                    }
-                                                }
+                                            if root.first-timbre >= 0: TagPill {
+                                                label: root.tag-names[root.first-timbre];
+                                                active: true;
+                                                available: !root.busy;
+                                                clicked => { root.operation("profile-tag:" + root.first-timbre); }
                                             }
-                                            // Timbre (2 rows of 3)
-                                            VerticalLayout {
-                                                spacing: 6px;
-                                                Text {
-                                                    text: Locale.t("Timbre", "Âm sắc");
-                                                    font-size: 12.5px;
-                                                    font-weight: 800;
-                                                    color: Sk.muted;
-                                                }
-                                                HorizontalLayout {
-                                                    spacing: 8px;
-                                                    alignment: start;
-                                                    for i in [3, 4, 5]: TagPill {
-                                                        label: root.tag-names[i];
-                                                        active: root.tag-on(i);
-                                                        available: !root.busy;
-                                                        clicked => { root.operation("profile-tag:" + i); }
-                                                    }
-                                                }
-                                                HorizontalLayout {
-                                                    spacing: 8px;
-                                                    alignment: start;
-                                                    for i in [6, 7, 8]: TagPill {
-                                                        label: root.tag-names[i];
-                                                        active: root.tag-on(i);
-                                                        available: !root.busy;
-                                                        clicked => { root.operation("profile-tag:" + i); }
-                                                    }
-                                                }
+                                            if root.first-manner >= 0: TagPill {
+                                                label: root.tag-names[root.first-manner];
+                                                active: true;
+                                                available: !root.busy;
+                                                clicked => { root.operation("profile-tag:" + root.first-manner); }
                                             }
-                                            // Manner (rows of 3 + 2)
+                                            TagPill {
+                                                dashed: true;
+                                                available: !root.busy;
+                                                label: root.tags-expanded
+                                                    ? Locale.t("Done tags", "Thu gọn thẻ")
+                                                    : root.extra-tag-count > 0
+                                                        ? "+" + root.extra-tag-count + " · " + Locale.t("Tags", "Thêm thẻ")
+                                                        : Locale.t("+ Add tag", "+ Thêm thẻ");
+                                                clicked => { root.tags-expanded = !root.tags-expanded; }
+                                            }
+                                        }
+
+                                        // Expanded categorized Q34 tag picker (Age / Timbre / Manner)
+                                        if root.tags-expanded: Rectangle {
+                                            border-radius: 8px;
+                                            background: #faf9fd;
+                                            border-width: 1px;
+                                            border-color: #ece9f5;
                                             VerticalLayout {
-                                                spacing: 6px;
-                                                Text {
-                                                    text: Locale.t("Manner", "Phong thái");
-                                                    font-size: 12.5px;
-                                                    font-weight: 800;
-                                                    color: Sk.muted;
+                                                padding: 12px;
+                                                spacing: 10px;
+                                                HelperText {
+                                                    text: Locale.t("Optional tags help AI match characters accurately without seeing file names.", "Các thẻ tùy chọn giúp AI phân vai chính xác mà không đọc tên tệp.");
                                                 }
-                                                HorizontalLayout {
-                                                    spacing: 8px;
-                                                    alignment: start;
-                                                    for i in [9, 10, 11]: TagPill {
-                                                        label: root.tag-names[i];
-                                                        active: root.tag-on(i);
-                                                        available: !root.busy;
-                                                        clicked => { root.operation("profile-tag:" + i); }
+                                                VerticalLayout {
+                                                    spacing: 6px;
+                                                    Text {
+                                                        text: Locale.t("Age", "Tuổi");
+                                                        font-size: 12.5px;
+                                                        font-weight: 800;
+                                                        color: Sk.muted;
+                                                    }
+                                                    HorizontalLayout {
+                                                        spacing: 8px;
+                                                        alignment: start;
+                                                        for i in [0, 1, 2]: TagPill {
+                                                            label: root.tag-names[i];
+                                                            active: root.tag-on(i);
+                                                            available: !root.busy;
+                                                            clicked => { root.operation("profile-tag:" + i); }
+                                                        }
                                                     }
                                                 }
-                                                HorizontalLayout {
-                                                    spacing: 8px;
-                                                    alignment: start;
-                                                    for i in [12, 13]: TagPill {
-                                                        label: root.tag-names[i];
-                                                        active: root.tag-on(i);
-                                                        available: !root.busy;
-                                                        clicked => { root.operation("profile-tag:" + i); }
+                                                VerticalLayout {
+                                                    spacing: 6px;
+                                                    Text {
+                                                        text: Locale.t("Timbre", "Âm sắc");
+                                                        font-size: 12.5px;
+                                                        font-weight: 800;
+                                                        color: Sk.muted;
+                                                    }
+                                                    HorizontalLayout {
+                                                        spacing: 8px;
+                                                        alignment: start;
+                                                        for i in [3, 4, 5]: TagPill {
+                                                            label: root.tag-names[i];
+                                                            active: root.tag-on(i);
+                                                            available: !root.busy;
+                                                            clicked => { root.operation("profile-tag:" + i); }
+                                                        }
+                                                    }
+                                                    HorizontalLayout {
+                                                        spacing: 8px;
+                                                        alignment: start;
+                                                        for i in [6, 7, 8]: TagPill {
+                                                            label: root.tag-names[i];
+                                                            active: root.tag-on(i);
+                                                            available: !root.busy;
+                                                            clicked => { root.operation("profile-tag:" + i); }
+                                                        }
+                                                    }
+                                                }
+                                                VerticalLayout {
+                                                    spacing: 6px;
+                                                    Text {
+                                                        text: Locale.t("Manner", "Phong thái");
+                                                        font-size: 12.5px;
+                                                        font-weight: 800;
+                                                        color: Sk.muted;
+                                                    }
+                                                    HorizontalLayout {
+                                                        spacing: 8px;
+                                                        alignment: start;
+                                                        for i in [9, 10, 11]: TagPill {
+                                                            label: root.tag-names[i];
+                                                            active: root.tag-on(i);
+                                                            available: !root.busy;
+                                                            clicked => { root.operation("profile-tag:" + i); }
+                                                        }
+                                                    }
+                                                    HorizontalLayout {
+                                                        spacing: 8px;
+                                                        alignment: start;
+                                                        for i in [12, 13]: TagPill {
+                                                            label: root.tag-names[i];
+                                                            active: root.tag-on(i);
+                                                            available: !root.busy;
+                                                            clicked => { root.operation("profile-tag:" + i); }
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
-                                    }
-
-                                    // Free-form voice description (Q34)
-                                    LineEdit {
-                                        height: 44px;
-                                        enabled: !root.busy;
-                                        placeholder-text: Locale.t("Optional free-form note (e.g. Northern accent, clear diction.)", "Mô tả tự do tùy chọn (ví dụ: Giọng miền Bắc, phát âm rõ.)");
-                                        text <=> root.tone-note;
-                                        edited(v) => { root.unsaved = true; }
                                     }
                                 }
 
-                                // Group 4: Emotion WAV Samples (Q21)
-                                VerticalLayout {
-                                    spacing: 10px;
+                                Divider { }
+
+                                // Row 4: V12 Favorite & AI Casting Opt-In checkboxes
+                                if !root.tight: HorizontalLayout {
+                                    spacing: 32px;
+                                    alignment: start;
+                                    CheckBox {
+                                        horizontal-stretch: 0;
+                                        text: Locale.t("Favorite", "Yêu thích");
+                                        checked <=> root.favorite;
+                                        enabled: !root.busy;
+                                        toggled => { root.unsaved = true; }
+                                    }
+                                    CheckBox {
+                                        horizontal-stretch: 0;
+                                        text: Locale.t("Allow AI casting", "Cho phép AI phân vai");
+                                        checked <=> root.ai-enabled;
+                                        enabled: !root.busy;
+                                        toggled => { root.unsaved = true; }
+                                    }
+                                }
+
+                                if root.tight: VerticalLayout {
+                                    spacing: 8px;
+                                    CheckBox {
+                                        text: Locale.t("Favorite", "Yêu thích");
+                                        checked <=> root.favorite;
+                                        enabled: !root.busy;
+                                        toggled => { root.unsaved = true; }
+                                    }
+                                    CheckBox {
+                                        text: Locale.t("Allow AI casting", "Cho phép AI phân vai");
+                                        checked <=> root.ai-enabled;
+                                        enabled: !root.busy;
+                                        toggled => { root.unsaved = true; }
+                                    }
+                                }
+
+                                // Row 5: Emotion WAV Samples (42 Q21 preserved in edit/create mode)
+                                if root.edit-mode: VerticalLayout {
+                                    spacing: 12px;
+                                    Divider { }
                                     HorizontalLayout {
                                         spacing: 8px;
                                         Text {
@@ -1527,7 +1885,6 @@ export component VoiceProfiles inherits FocusScope {
             }
         }
 
-        // Sticky Footer Bar
         Rectangle {
             height: root.short ? 58px : 76px;
             vertical-stretch: 0;
@@ -1567,7 +1924,14 @@ export component VoiceProfiles inherits FocusScope {
                             label: Locale.t("Add voice", "Thêm giọng");
                             clicked => { root.operation("profile-new"); }
                         }
-                        if root.view == 1: Action {
+                        if root.view == 1 && !root.edit-mode && !root.unsaved: Action {
+                            height: root.short ? 38px : 44px;
+                            primary: true;
+                            enabled: !root.busy;
+                            label: Locale.t("Edit", "Chỉnh sửa");
+                            clicked => { root.editing = true; }
+                        }
+                        if root.view == 1 && (root.edit-mode || root.unsaved): Action {
                             height: root.short ? 38px : 44px;
                             primary: true;
                             enabled: root.can-save;

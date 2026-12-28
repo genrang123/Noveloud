@@ -27,6 +27,8 @@ pub struct CpuInfo {
 pub struct GpuDeviceInfo {
     pub name: String,
     pub driver_version: String,
+    #[serde(default)]
+    pub compute_capability: Option<String>,
     pub vram_total_mb: Option<u64>,
     pub vram_free_mb: Option<u64>,
 }
@@ -159,6 +161,7 @@ impl StaticHardwareProbe {
                 gpus: vec![GpuDeviceInfo {
                     name: "NVIDIA GeForce RTX Test".into(),
                     driver_version: "560.94".into(),
+                    compute_capability: Some("8.9".into()),
                     vram_total_mb: Some(vram_total_mb),
                     vram_free_mb: Some(vram_total_mb.saturating_sub(512)),
                 }],
@@ -308,7 +311,7 @@ fn query_nvidia_smi() -> (bool, Vec<GpuDeviceInfo>) {
     };
     let mut cmd = Command::new(&bin);
     cmd.args([
-        "--query-gpu=name,driver_version,memory.total,memory.free",
+        "--query-gpu=name,driver_version,memory.total,memory.free,compute_cap",
         "--format=csv,noheader,nounits",
     ])
     .stdin(Stdio::null())
@@ -347,6 +350,7 @@ pub(crate) fn parse_nvidia_smi_csv(csv: &str) -> Vec<GpuDeviceInfo> {
         out.push(GpuDeviceInfo {
             name: cols[0].to_string(),
             driver_version: cols[1].to_string(),
+            compute_capability: cols.get(4).map(|s| s.to_string()),
             vram_total_mb,
             vram_free_mb,
         });
@@ -380,7 +384,6 @@ pub fn recommend_device(spec: &EngineSpec, caps: &HardwareCapabilities) -> Devic
 
     let min_vram_mb = match spec.engine {
         EngineId::Omnivoice => 4096,
-        EngineId::Vieneu => 2048,
         _ => 2048,
     };
     if let Some(vram) = caps.max_vram_total_mb()
@@ -603,44 +606,45 @@ fn probe_python_runtime_subprocess(
     let mods_json =
         serde_json::to_string(&requirement.required_imports).unwrap_or_else(|_| "[]".into());
     let probe_code = format!(
-        "import importlib, importlib.util, json, pathlib\n\
-         mods = {mods_json}\n\
-         missing = []\n\
-         for m in mods:\n\
-             try:\n\
-                 importlib.import_module(m)\n\
-             except Exception as exc:\n\
-                 missing.append(f'{{m}}: {{exc}}')\n\
-         cuda_ok = True\n\
-         cuda_detail = ''\n\
-         if not missing and {req_torch}:\n\
-             import torch\n\
-             cuda_ok = bool(torch.cuda.is_available())\n\
-             if not cuda_ok:\n\
-                 has_cuda_build = bool(getattr(getattr(torch, 'version', None), 'cuda', None))\n\
-                 cuda_detail = 'hardware' if has_cuda_build else 'cpu_wheel'\n\
-         if not missing and {req_ort}:\n\
-             cuda_ok = False\n\
-             cuda_detail = 'ort_provider'\n\
-             checked_bundled = False\n\
-             sherpa = importlib.import_module('sherpa_onnx')\n\
-             pkg_file = getattr(sherpa, '__file__', None)\n\
-             if isinstance(pkg_file, str) and pkg_file:\n\
-                 lib_dir = pathlib.Path(pkg_file).resolve().parent / 'lib'\n\
-                 if lib_dir.is_dir():\n\
-                     entries = list(lib_dir.iterdir())\n\
-                     if any('providers_cuda' in c.name.lower() and c.is_file() for c in entries):\n\
-                         cuda_ok = True\n\
-                         cuda_detail = ''\n\
-                         checked_bundled = True\n\
-                     elif any('onnxruntime' in c.name.lower() and c.is_file() for c in entries):\n\
-                         checked_bundled = True\n\
-             if not checked_bundled and importlib.util.find_spec('onnxruntime') is not None:\n\
-                 import onnxruntime as ort\n\
-                 if 'CUDAExecutionProvider' in ort.get_available_providers():\n\
-                     cuda_ok = True\n\
-                     cuda_detail = ''\n\
-         print(json.dumps({{'ok': (not missing) and cuda_ok, 'missing': missing, 'cuda_detail': cuda_detail}}))\n",
+        r"import importlib, importlib.util, json, pathlib
+mods = {mods_json}
+missing = []
+for m in mods:
+    try:
+        importlib.import_module(m)
+    except Exception as exc:
+        missing.append(f'{{m}}: {{exc}}')
+cuda_ok = True
+cuda_detail = ''
+if not missing and {req_torch}:
+    import torch
+    cuda_ok = bool(torch.cuda.is_available())
+    if not cuda_ok:
+        has_cuda_build = bool(getattr(getattr(torch, 'version', None), 'cuda', None))
+        cuda_detail = 'hardware' if has_cuda_build else 'cpu_wheel'
+if not missing and {req_ort}:
+    cuda_ok = False
+    cuda_detail = 'ort_provider'
+    checked_bundled = False
+    sherpa = importlib.import_module('sherpa_onnx')
+    pkg_file = getattr(sherpa, '__file__', None)
+    if isinstance(pkg_file, str) and pkg_file:
+        lib_dir = pathlib.Path(pkg_file).resolve().parent / 'lib'
+        if lib_dir.is_dir():
+            entries = list(lib_dir.iterdir())
+            if any('providers_cuda' in c.name.lower() and c.is_file() for c in entries):
+                cuda_ok = True
+                cuda_detail = ''
+                checked_bundled = True
+            elif any('onnxruntime' in c.name.lower() and c.is_file() for c in entries):
+                checked_bundled = True
+    if not checked_bundled and importlib.util.find_spec('onnxruntime') is not None:
+        import onnxruntime as ort
+        if 'CUDAExecutionProvider' in ort.get_available_providers():
+            cuda_ok = True
+            cuda_detail = ''
+print(json.dumps({{'ok': (not missing) and cuda_ok, 'missing': missing, 'cuda_detail': cuda_detail}}))
+",
         req_torch = if requirement.require_cuda_torch {
             "True"
         } else {
@@ -732,13 +736,51 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn python_probe_reports_actual_import_results() {
+        let executable = if cfg!(windows) {
+            "python.exe"
+        } else {
+            "python3"
+        };
+        let python = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(executable))
+            .find(|p| p.is_file())
+            .expect("Python 3.11+ on PATH");
+        let bundle = ManifestBundle::builtin();
+        let engine = EngineId::Espeak;
+        let device = DeviceKind::Cpu;
+        let mut req = bundle
+            .engine(engine)
+            .unwrap()
+            .plan(device)
+            .unwrap()
+            .runtime
+            .clone();
+        req.required_imports = vec!["json".into()];
+        let probe = |req: &RuntimeRequirement| {
+            probe_python_runtime_subprocess(&python, engine, device, req)
+        };
+        let ok = probe(&req);
+        assert!(ok.ok, "{}", ok.detail);
+        req.required_imports
+            .push("_noveloud_missing_test_module".into());
+        let missing = probe(&req);
+        assert!(!missing.ok);
+        assert_eq!(missing.missing_imports.len(), 1, "{}", missing.detail);
+        assert!(missing.missing_imports[0].starts_with("_noveloud_missing_test_module:"));
+    }
+
+    #[test]
     fn parses_nvidia_smi_csv_rows() {
-        let csv = "NVIDIA GeForce RTX 4070, 560.94, 12282, 11800\n\
+        let csv = "NVIDIA GeForce RTX 4070, 560.94, 12282, 11800, 8.9\n\
                    NVIDIA GeForce GTX 1650, 560.94, 4096, 3900\n";
         let gpus = parse_nvidia_smi_csv(csv);
         assert_eq!(gpus.len(), 2);
         assert_eq!(gpus[0].name, "NVIDIA GeForce RTX 4070");
         assert_eq!(gpus[0].vram_total_mb, Some(12282));
+        assert_eq!(gpus[0].compute_capability.as_deref(), Some("8.9"));
+        assert_eq!(gpus[1].compute_capability, None);
         assert_eq!(gpus[1].vram_free_mb, Some(3900));
     }
 

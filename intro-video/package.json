@@ -1,8 +1,11 @@
 {
   "name": "intro-video",
   "version": "1.0.0",
-  "description": "StoryAudiobook introduction in English and Vietnamese",
-  "repository": {},
+  "description": "Noveloud introduction in English and Vietnamese",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/genrang123/Noveloud.git"
+  },
   "license": "UNLICENSED",
   "engines": {
     "node": "^20.19.0 || ^22.13.0 || >=24"
@@ -28,9 +31,10 @@
   "scripts": {
     "dev": "remotion studio",
     "prerender": "node subtitles.mjs",
-    "render": "remotion render StoryAudiobook out/StoryAudiobook.mp4 --crf=16 --concurrency=5 --audio-bitrate=256k",
+    "render": "remotion render Noveloud out/Noveloud.mp4 --crf=16 --concurrency=5 --audio-bitrate=256k",
     "prerender:en": "node subtitles.mjs en",
-    "render:en": "remotion render StoryAudiobookEN out/StoryAudiobook.en.mp4 --crf=16 --concurrency=5 --audio-bitrate=256k",
+    "render:en": "remotion render NoveloudEN out/Noveloud.en.mp4 --crf=16 --concurrency=5 --audio-bitrate=256k",
+    "gif": "node scripts/readme-gif.mjs",
     "build": "remotion bundle",
     "upgrade": "remotion upgrade",
     "lint": "eslint src && tsc"

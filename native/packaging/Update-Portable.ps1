@@ -28,7 +28,8 @@ $script:MaxManifestBytes = 2MB
 $script:MaxSignatureEnvelopeBytes = 256KB
 $script:MaxCertificateBytes = 64KB
 $script:MaxZipEntries = 4096
-$script:MaxTotalExtractedBytes = 512MB
+# Covers Studio, reader-mcp, bundled static LGPL FFmpeg/FFprobe (~264 MiB), and notices.
+$script:MaxTotalExtractedBytes = 768MB
 $script:ExpectedChannel = 'internal-preview'
 $script:ExpectedTarget = 'x86_64-pc-windows-gnu'
 
@@ -86,11 +87,32 @@ function Get-RequiredProperty($Object, [string]$Name, [string]$Context) {
 }
 
 function Get-RunningAppProcessCount([string]$TargetRoot) {
-    $null = $TargetRoot
-    $matches = @(Get-Process -ErrorAction Stop | Where-Object {
-        $_.ProcessName -in @('Noveloud', 'story-audiobook-native', 'reader-mcp')
-    })
-    $matches.Count
+    $targetPrefix = if ([string]::IsNullOrWhiteSpace($TargetRoot)) { '' } else {
+        [IO.Path]::GetFullPath($TargetRoot).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    }
+    $count = 0
+    foreach ($proc in @(Get-Process -ErrorAction Stop)) {
+        if ($proc.ProcessName -in @('Noveloud', 'story-audiobook-native', 'reader-mcp')) {
+            $count++
+            continue
+        }
+        if ($targetPrefix -and $proc.ProcessName -in @('ffmpeg', 'ffprobe')) {
+            $procPath = ''
+            $pathProp = $proc.PSObject.Properties['Path']
+            if ($null -ne $pathProp -and -not [string]::IsNullOrWhiteSpace([string]$pathProp.Value)) {
+                $procPath = [string]$pathProp.Value
+            }
+            if ($procPath) {
+                try {
+                    $fullProcPath = [IO.Path]::GetFullPath($procPath)
+                    if ($fullProcPath.StartsWith($targetPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                        $count++
+                    }
+                } catch {}
+            }
+        }
+    }
+    $count
 }
 
 function Assert-ApplicationIdleState([string]$TargetRoot, [bool]$IdleConfirmed) {
@@ -315,6 +337,17 @@ function Read-ZipManifestAndPreflight([IO.Compression.ZipArchive]$Archive, [vers
     if (-not $expectedPaths.Contains('Noveloud.exe')) {
         throw 'Candidate manifest does not contain Noveloud.exe.'
     }
+    $audioTools = Get-RequiredProperty $manifest 'audioTools' 'candidate manifest'
+    if ([string](Get-RequiredProperty $audioTools 'ffmpegPath' 'candidate audioTools') -cne 'ffmpeg/ffmpeg.exe' -or
+        [string](Get-RequiredProperty $audioTools 'ffprobePath' 'candidate audioTools') -cne 'ffmpeg/ffprobe.exe' -or
+        [string](Get-RequiredProperty $audioTools 'pinPath' 'candidate audioTools') -cne 'licenses/ffmpeg/ffmpeg-pin.json') {
+        throw 'Candidate manifest has invalid audioTools paths.'
+    }
+    foreach ($reqAudio in @('ffmpeg/ffmpeg.exe', 'ffmpeg/ffprobe.exe', 'licenses/ffmpeg/ffmpeg-pin.json', 'licenses/ffmpeg/FFMPEG-NOTICE.txt')) {
+        if (-not $expectedPaths.Contains($reqAudio)) {
+            throw "Candidate manifest does not contain required bundled audio artifact: $reqAudio"
+        }
+    }
     foreach ($zipPath in $entryMap.Keys) {
         if (-not $expectedPaths.Contains($zipPath)) {
             throw "ZIP contains unlisted entry: $zipPath"
@@ -372,8 +405,8 @@ function Assert-InstalledDirectory(
     [version]$PreviousVersionForPolicy
 ) {
     $null = Assert-RegularDirectory $Root 'application directory'
-    # An installed or rolled-back pre-Noveloud release still uses the old file name.
-    $manifest = Assert-Payload $Root -AllowLegacyStudio:(!$RequireAuthenticode)
+    # An installed or rolled-back pre-Noveloud/pre-43 release may still use the old layout without bundled FFmpeg.
+    $manifest = Assert-Payload $Root -AllowLegacyStudio:(!$RequireAuthenticode) -AllowLegacyAudioTools:(!$RequireAuthenticode)
     $pkgVer = [string](Get-RequiredProperty $manifest 'packageVersion' 'installed manifest')
     if ($pkgVer -notmatch '^\d+\.\d+\.\d+\.\d+$' -or [version]$pkgVer -ne $ExpectedPackageVersion) {
         throw "Payload packageVersion ($pkgVer) does not match expected version ($ExpectedPackageVersion)."
@@ -390,6 +423,10 @@ function Assert-InstalledDirectory(
     $mcpPath = Join-Path $Root 'reader-mcp.exe'
     if (Test-Path -LiteralPath $mcpPath -PathType Leaf) {
         Assert-X64Executable $mcpPath
+    }
+    if ($RequireAuthenticode) {
+        Assert-X64Executable (Join-Path $Root 'ffmpeg/ffmpeg.exe')
+        Assert-X64Executable (Join-Path $Root 'ffmpeg/ffprobe.exe')
     }
 
     if ($RequireAuthenticode) {

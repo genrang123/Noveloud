@@ -95,7 +95,6 @@ export component Characters inherits FocusScope {
         VerticalLayout {
             padding: 0px;
 
-            // Dark header
             Rectangle {
                 height: 55px;
                 background: Sk.rail;
@@ -134,7 +133,6 @@ export component Characters inherits FocusScope {
                 }
             }
 
-            // Scrollable workspace
             body := ScrollView {
                 horizontal-scrollbar-policy: always-off;
                 vertical-stretch: 1;
@@ -149,7 +147,6 @@ export component Characters inherits FocusScope {
                     padding-right: root.narrow ? 20px : 24px;
                     spacing: root.short ? 12px : root.medium-short ? 14px : 20px;
 
-                    // Screen heading
                     VerticalLayout {
                         spacing: root.short ? 5px : 6px;
                         HorizontalLayout {
@@ -256,7 +253,6 @@ export component Characters inherits FocusScope {
                         }
                     }
 
-                    // White form card
                     Rectangle {
                         background: white;
                         border-radius: 10px;
@@ -469,7 +465,6 @@ export component Characters inherits FocusScope {
                 }
             }
 
-            // Footer divider + white action bar
             Rectangle { height: 1px; background: #dedbe9; }
             Rectangle {
                 background: white;

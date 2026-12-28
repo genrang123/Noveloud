@@ -26,6 +26,32 @@ fn sample_job(project: &str, title: &str, lane: JobLane) -> NewJob {
 }
 
 #[test]
+fn translation_and_audio_are_committed_together_once() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let q = Queue::open(temp.path())?;
+    q.enqueue(sample_job("original", "Translation", JobLane::Ai))?;
+    let p = q.claim_next()?.unwrap();
+    let child = sample_job("translated", "Audio", JobLane::Audio);
+    let db = Connection::open(q.db_path())?;
+    db.execute_batch("CREATE TRIGGER no_space BEFORE INSERT ON queue_jobs BEGIN SELECT RAISE(ABORT,'full'); END;")?;
+    assert!(
+        q.done_with_child(p.id, p.generation, None, Some(&child))
+            .is_err()
+    );
+    assert_eq!(q.get(p.id)?.unwrap().state, JobState::Running);
+    db.execute_batch("DROP TRIGGER no_space")?;
+    assert!(q.done_with_child(p.id, p.generation, None, Some(&child))?);
+    drop(db);
+    drop(q);
+    let q = Queue::open(temp.path())?;
+    assert!(!q.done_with_child(p.id, p.generation, None, Some(&child))?);
+    assert_eq!(q.snapshot()?.jobs.len(), 2);
+    assert!(q.claim_next()?.is_none());
+    assert_eq!(q.resume_interrupted()?.len(), 1);
+    assert_eq!(q.claim_next()?.unwrap().title, "Audio");
+    Ok(())
+}
+#[test]
 fn project_removal_is_scoped_and_rejects_running_or_unsafe_books() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let q = Queue::open(temp.path())?;

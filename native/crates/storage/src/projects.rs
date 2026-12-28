@@ -260,7 +260,6 @@ struct RemovalPlan {
 
 struct DbTx {
     db: Option<Connection>,
-    committed: bool,
     wal: bool,
 }
 
@@ -274,11 +273,7 @@ impl DbTx {
         let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
         let wal = mode.eq_ignore_ascii_case("wal");
         db.execute_batch("BEGIN IMMEDIATE;")?;
-        Ok(Self {
-            db: Some(db),
-            committed: false,
-            wal,
-        })
+        Ok(Self { db: Some(db), wal })
     }
 
     fn conn(&self) -> &Connection {
@@ -292,7 +287,6 @@ impl DbTx {
             let _ = db.close();
             return Err(err.into());
         }
-        self.committed = true;
         if self.wal {
             let (busy, log, checkpointed): (i64, i64, i64) =
                 db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
@@ -311,9 +305,7 @@ impl DbTx {
 impl Drop for DbTx {
     fn drop(&mut self) {
         if let Some(db) = self.db.take() {
-            if !self.committed {
-                let _ = db.execute_batch("ROLLBACK;");
-            }
+            let _ = db.execute_batch("ROLLBACK;");
             let _ = db.close();
         }
     }

@@ -61,7 +61,58 @@ struct Request {
     source: Option<PathBuf>,
     identity: String,
 }
-fn provider(options: &analysis::Options) -> String {
+pub(super) fn translated_job(
+    ctx: &ContextJob,
+    path: PathBuf,
+    recipe: Recipe,
+    profiles: (String, String),
+    policy: i32,
+    title: &str,
+) -> Result<NewJob> {
+    let input = analysis::Prepared::open(&path, &ctx.workspace)?;
+    let req = Request {
+        approval: None,
+        recipe,
+        policy,
+        analysis: profiles.0,
+        voices: profiles.1,
+        source: Some(path),
+        project: None,
+        identity: input.direct_key().into(),
+    };
+    let mut job = NewJob::new("ensemble", JobLane::Ai, title, serde_json::to_string(&req)?);
+    job.dedupe_key = Some(ensemble_key(&req.identity, &req.recipe)?);
+    job.total_units = req
+        .recipe
+        .chapters
+        .as_ref()
+        .map_or(0, |ids| ids.len() as u32);
+    job.project_id = req.identity;
+    job.subtitle = req.recipe.engine;
+    Ok(job)
+}
+fn ensemble_key(identity: &str, recipe: &Recipe) -> Result<String> {
+    if let Some(l) = &recipe.series {
+        return Ok(format!(
+            "ensemble-{identity}-{}",
+            reader_ai::fingerprint(&[json!(l), json!(recipe.chapters)])?
+        ));
+    }
+    match &recipe.chapters {
+        Some(ids) => Ok(format!(
+            "ensemble-{identity}-{}",
+            reader_ai::fingerprint(&[json!(ids)])?
+        )),
+        None => Ok(format!("ensemble-{identity}")),
+    }
+}
+
+pub(super) fn settings(job: &JobRecord) -> Result<(Recipe, (String, String), i32)> {
+    let r: Request = serde_json::from_str(&job.payload_json)?;
+    Ok((r.recipe, (r.analysis, r.voices), r.policy))
+}
+
+pub(super) fn provider(options: &analysis::Options) -> String {
     format!(
         "{:x}",
         Sha256::digest(format!(
@@ -146,8 +197,9 @@ impl Request {
                 } else {
                     casting::analyze(
                         ctx,
-                        analysis::Prepared::from_book(book, &ctx.workspace)?,
-                        a,
+                        analysis::Prepared::from_book(book, &ctx.workspace)?
+                            .for_audio(self.recipe.chapters.as_deref())?,
+                        a.clone(),
                         script_retry,
                     )?
                 }
@@ -157,7 +209,12 @@ impl Request {
                     &ctx.workspace,
                 )?;
                 ensure!(input.direct_key() == self.identity, "Source changed");
-                casting::analyze(ctx, input, a, script_retry)?
+                casting::analyze(
+                    ctx,
+                    input.for_audio(self.recipe.chapters.as_deref())?,
+                    a.clone(),
+                    script_retry,
+                )?
             };
             remember(q, job, "script", &self.identity, &p, None)?;
             p
@@ -167,11 +224,12 @@ impl Request {
             q.attach_project(job.id, job.generation, &project)?,
             "Task changed"
         );
+        ctx.activity(AudioPhase::Casting);
         let result = casting::select(
             ctx,
             project,
             self.recipe,
-            v,
+            (&a, &v),
             self.policy,
             previous.as_ref(),
             voice_retry,
@@ -196,6 +254,34 @@ impl Request {
             return Ok(Outcome::AutoCast(cast));
         }
         let plan = cast.build(&ctx.workspace)?;
+        if plan.recipe.series.is_some() {
+            let mut child = plan.job(&job.title)?;
+            // Different volumes can have identical display titles. Reserve outputs
+            // of pending jobs, including a previous volume still being rendered.
+            let reserved = q
+                .snapshot()?
+                .jobs
+                .into_iter()
+                .filter(|j| j.kind == "audio" && !j.state.is_terminal())
+                .filter_map(|j| {
+                    serde_json::from_str::<production::Plan>(&j.payload_json)
+                        .ok()
+                        .map(|p| p.destination)
+                })
+                .collect::<Vec<_>>();
+            if reserved.contains(&plan.destination) {
+                let book = open_project(&plan.project)?;
+                child =
+                    production::Plan::build(plan.recipe, &book, &plan.edition, None, &reserved)?
+                        .job(&job.title)?;
+            }
+            ensure!(
+                q.done_with_child(job.id, job.generation, None, Some(&child))?,
+                "Task changed"
+            );
+            return Ok(Outcome::Enqueued(vec![]));
+        }
+        let _ = ctx.control.tts_job.set(super::tasks::tts_key(job));
         let path = plan.run(ctx)?;
         ensure!(
             q.done(job.id, job.generation, Some(&serde_json::to_string(&path)?))?,
@@ -220,6 +306,7 @@ impl Reader {
         self.output_root(ui, &recipe.folder)?;
         let q = self.studio.work.queue()?.clone();
         let sources = self.studio.imports.clone();
+        let selections = self.studio.epub.selected.clone();
         let project = self.studio.work.project.clone();
         let title = ui.get_import_title().to_string();
         let policy = ui.get_missing_policy();
@@ -227,6 +314,8 @@ impl Reader {
         if batch {
             ui.invoke_studio_page(11)
         }
+        self.studio.work.preparing(ui);
+        ui.set_creating(true);
         self.run_job(ui, true, move |ctx| {
             let mut jobs = Vec::new();
             let mut errors = Vec::new();
@@ -236,9 +325,14 @@ impl Reader {
                            title: String,
                            recipe: &Recipe|
              -> Result<()> {
+                let mut recipe = recipe.clone();
+                if let Some(path) = project.as_ref().or(source.as_ref()) {
+                    recipe.select_chapters(path, &selections)?;
+                }
+                crate::series::bind(&ctx.workspace, &mut recipe, &identity, project.as_deref())?;
                 let req = Request {
                     approval: None,
-                    recipe: recipe.clone(),
+                    recipe,
                     analysis: provider(&a),
                     voices: provider(&v),
                     project: project.clone(),
@@ -250,8 +344,13 @@ impl Reader {
                     NewJob::new("ensemble", JobLane::Ai, title, serde_json::to_string(&req)?);
                 job.project_id =
                     project.map_or_else(|| identity.clone(), |p| p.display().to_string());
-                job.dedupe_key = Some(format!("ensemble-{identity}"));
-                job.subtitle = recipe.engine.clone();
+                job.dedupe_key = Some(ensemble_key(&identity, &req.recipe)?);
+                job.total_units = req
+                    .recipe
+                    .chapters
+                    .as_ref()
+                    .map_or(0, |ids| ids.len() as u32);
+                job.subtitle = req.recipe.engine;
                 jobs.push(job);
                 Ok(())
             };
@@ -306,6 +405,7 @@ impl Reader {
         let a = self.studio.connections.options(ui, 2);
         let v = self.studio.connections.options(ui, 3);
         ui.set_creating(true);
+        self.studio.work.note(ui, 0, AudioPhase::Analyzing);
         self.run_job(ui,true,move|ctx|{
             let req:Request=serde_json::from_str(&job.payload_json)?;
             let result=req.run(ctx,&q,&job,a.context("Set up API")?,v.context("Set up API")?);
@@ -323,7 +423,9 @@ impl Reader {
     pub(super) fn approve_ensemble(&self, job: &JobRecord) -> Result<()> {
         let q = self.studio.work.queue()?;
         ensure!(
-            job.kind == "ensemble" && job.attention_kind == Some(AttentionKind::AiUncertain),
+            job.kind == "ensemble"
+                && job.state == queue::JobState::NeedsAttention
+                && job.attention_kind == Some(AttentionKind::AiUncertain),
             "No pending request"
         );
         let mut req: Request = serde_json::from_str(&job.payload_json)?;
@@ -401,7 +503,12 @@ impl Reader {
         ));
         if let Ok(book) = open_project(&cast.project) {
             ui.set_import_title(book.title.into());
-            ui.set_import_chapters(book.chapters.len() as i32);
+            ui.set_import_chapters(
+                cast.recipe
+                    .chapters
+                    .as_ref()
+                    .map_or(book.chapters.len(), Vec::len) as i32,
+            );
         }
         ui.set_import_step(2);
         ui.set_multi(true);
@@ -444,6 +551,17 @@ impl Reader {
         match action {
             "cast-back" => ui.set_cast_review(false),
             "cast-review" => ui.set_cast_review(true),
+            "cast-add" if cast.recipe.engine.starts_with("tts:") => {
+                ui.set_source_index(preferences::language_index(&cast.recipe.language));
+                ui.set_quick_engine_index(quick::index(
+                    ui,
+                    ui.get_source_index(),
+                    &cast.recipe.engine,
+                ));
+                ui.set_return_page(1);
+                ui.invoke_navigate(7);
+                self.tts_command(ui, "audio-voices:")?;
+            }
             "cast-add" => ui.invoke_navigate(4),
             "cast-match" => {
                 let Some(id) = self.studio.work.cast_job else {
@@ -508,7 +626,10 @@ impl Reader {
                     .get(role.voice.context("No voice")?)
                     .context("Unknown voice")?
                     .clone();
-                let book = open_project(&cast.project)?;
+                let mut book = open_project(&cast.project)?;
+                if cast.recipe.chapters.is_some() {
+                    cast.recipe.filter_book(&mut book)?;
+                }
                 let sample = book
                     .read_parts(
                         book.chapters.first().context("Empty book")?.id,
@@ -524,6 +645,7 @@ impl Reader {
                     .collect();
                 let opts = incoming::Audio {
                     engine: cast.recipe.engine,
+                    cuda: cast.recipe.cuda,
                     voice: id,
                     format: 0,
                     stereo: false,
@@ -538,6 +660,7 @@ impl Reader {
                         &cast.recipe.language,
                         opts,
                         false,
+                        None,
                     )
                 });
             }

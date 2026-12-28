@@ -432,7 +432,6 @@ export component Setup inherits Window {
     callback next();
     callback back();
     callback cancel();
-    callback clear-error();
 
     private property <bool> compact: self.width < 720px;
     private property <bool> tight: self.height < 520px || self.compact;
@@ -881,7 +880,6 @@ export component Setup inherits Window {
             }
         }
 
-        // Bottom action footer
         Rectangle {
             height: 76px;
             background: white;
@@ -980,7 +978,6 @@ export component Setup inherits Window {
         }
     }
 
-    out property <bool> showing-tip: hints.shown;
     hints := HoverLayer { z: 2100; }
     Effects { z: 2000; }
 }

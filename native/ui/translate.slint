@@ -1,12 +1,16 @@
 import { Locale } from "locale.slint";
+import { SeriesUi } from "series.slint";
+import { SeriesLibrary, MembershipNote } from "series-library.slint";
 import { ScrollView } from "std-widgets.slint";
 import { Action } from "action.slint";
+import { ListView } from "std-widgets.slint";
 import { CheckBox, ComboBox, LineEdit, TextEdit, ProgressIndicator } from "controls.slint";
 
 component Label inherits Text {color:#514a69;font-size:15px;font-weight:600;wrap:word-wrap;min-width:0px;}
 component Heading inherits Label {color:#111827;font-size:21px;font-weight:800;}
 export component Translation inherits FocusScope {
     in property <bool> busy;
+    in property <bool> can-append-epub;
     in property <bool> paused;
     in property <bool> interruptible;
     in property <bool> failed;
@@ -19,7 +23,15 @@ export component Translation inherits FocusScope {
     in property <[string]> languages;
     in-out property <int> source;
     in-out property <int> target;
+    in property <[string]> sources;
+    in property <[string]> chapter-names;
+    in property <[bool]> chapter-selected;
+    in property <[string]> voice-names;
+    in-out property <int> engine;
+    in-out property <int> voice;
+    in-out property <int> audio-format:1;
     in-out property <bool> auto-audio;
+    changed target=>{if root.auto-audio && root.visible && !root.busy {root.operation("translated-target");}}
     in-out property <bool> multi;
     in-out property <bool> epub;
     in-out property <int> preset;
@@ -68,7 +80,11 @@ export component Translation inherits FocusScope {
                     }
                     if !root.narrow: Image {width:274px;height:274px;source:@image-url("../packaging/art/lighthouse.png");image-fit:cover;}
                 }
-                if root.title!="": Heading {text:root.title;}
+                if root.title!="" && !root.busy && !root.editing && SeriesLibrary.translation-note!="": MembershipNote {message:SeriesLibrary.translation-note;view=>{root.operation("series-view-translation");}}
+                if root.title!="": HorizontalLayout {height:42px;spacing:12px;
+                    Heading {text:root.title;horizontal-stretch:1;min-width:0px;overflow:elide;}
+                    if !root.busy && !root.editing:Action {label:Locale.t("Book series","Bộ truyện")+SeriesUi.translation-label;clicked=>{root.operation("series-translation");}}
+                }
                 if !root.busy && root.title!="" && !root.ready: Rectangle {background:white;border-radius:10px;
                     VerticalLayout {padding:24px;spacing:14px;
                         HorizontalLayout {spacing:20px;
@@ -76,6 +92,21 @@ export component Translation inherits FocusScope {
                             VerticalLayout {spacing:6px;Label {text:Locale.t("Translate to","Dịch sang");} ComboBox {label:Locale.t("Translate to","Dịch sang");model:root.languages;current-index <=> root.target;}}
                         }
                         if root.source==root.target: Label {color:#a6223b;text:Locale.t("Choose a different language.","Hãy chọn ngôn ngữ đích khác ngôn ngữ nguồn.");}
+                        if root.chapter-names.length > 0: Rectangle {
+                            background: #fbfaff; border-color: #dedbe9; border-width: 1px; border-radius: 8px;
+                            VerticalLayout { padding: 14px; spacing: 8px;
+                                HorizontalLayout { height: 34px; spacing: 10px;
+                                    Label { text: Locale.t("Chapters to translate", "Chương sẽ dịch"); horizontal-stretch: 1; }
+                                    Action { link: true; label: Locale.t("Select all", "Chọn tất cả"); clicked => { root.operation("translation-chapters-all"); } }
+                                    Action { link: true; label: Locale.t("Deselect all", "Bỏ chọn"); clicked => { root.operation("translation-chapters-none"); } }
+                                }
+                                ListView { height: min(220px, root.chapter-names.length * 34px); for name[i] in root.chapter-names: HorizontalLayout {
+                                    height: 32px; spacing: 8px;
+                                    CheckBox { controlled: true; checked: i < root.chapter-selected.length ? root.chapter-selected[i] : false; text: name; toggled => { root.operation("translation-chapter-toggle:" + i); } }
+                                } }
+                                Label { text: Locale.t("Unselected chapters stay in the exported EPUB unchanged.", "Chương bỏ chọn vẫn giữ nguyên trong EPUB xuất ra."); font-size: 12px; color: #625978; }
+                            }
+                        }
                         Label {text:Locale.t("Translation style","Phong cách dịch");}
                         ComboBox {label:Locale.t("Translation style","Phong cách dịch");current-index <=> root.preset;model:[Locale.t("Automatic","Tự động"),Locale.t("Modern","Hiện đại"),Locale.t("Fantasy","Tiên hiệp, huyền huyễn"),Locale.t("Historical","Kiếm hiệp, cổ trang"),"Light novel",Locale.t("Western literature","Văn học phương Tây"),Locale.t("Literal","Sát nghĩa"),Locale.t("Custom","Tùy chỉnh")];}
                         if root.preset==7 || root.extra: TextEdit {height:82px;placeholder-text:Locale.t("Additional instructions","Hướng dẫn bổ sung");text <=> root.prompt;}
@@ -85,6 +116,13 @@ export component Translation inherits FocusScope {
                             Action {tab:true;primary:!root.multi;label:Locale.t("One voice","Một giọng");clicked=>{root.multi=false;}}
                             Action {tab:true;primary:root.multi;label:Locale.t("Multiple voices","Nhiều giọng");clicked=>{root.multi=true;}}
                             Action {link:true;label:Locale.t("Audio settings","Cài đặt Audio");clicked=>{root.operation("audio-settings");}}
+                        }
+                        if root.auto-audio: VerticalLayout {
+                            spacing:8px;
+                            Label {text:Locale.t("Voice source","Nguồn giọng đọc");}
+                            ComboBox {label:Locale.t("Voice source","Nguồn giọng đọc"); model:root.sources;current-index <=> root.engine;selected(v)=>{root.operation("translated-source");}}
+                            if !root.multi && root.voice-names.length>0: ComboBox {label:Locale.t("Voice","Giọng đọc");model:root.voice-names;current-index <=> root.voice;}
+                            ComboBox {label:Locale.t("Audio format","Định dạng Audio");model:["MP3","M4B",Locale.t("MP3 per chapter","MP3 từng chương")];current-index <=> root.audio-format;}
                         }
                         Label {text:root.output;}
                         HorizontalLayout {height:44px;alignment:start;spacing:12px;
@@ -130,6 +168,7 @@ export component Translation inherits FocusScope {
         if root.title!="" || root.busy: Rectangle {background:white;height:76px;
             HorizontalLayout {padding-left:root.pad;padding-right:root.pad;spacing:10px;
                 Label {text:root.stopping?Locale.t("Cancel this task?","Hủy tác vụ này?"):root.tokens;vertical-alignment:center;horizontal-stretch:1;overflow:elide;}
+                if root.can-append-epub && !root.stopping: Action {label:Locale.t("Add EPUB","Thêm EPUB");clicked=>{root.operation("epub-append");}}
                 if root.busy && root.interruptible: Action {label:root.stopping?Locale.t("Back","Quay lại"):root.paused?Locale.t("Resume","Tiếp tục"):Locale.t("Pause","Tạm dừng");clicked=>{if root.stopping {root.stopping=false;}else{root.operation("pause");}}}
                 if root.busy && root.interruptible: Action {danger:true;primary:root.stopping;label:Locale.t("Cancel task","Hủy tác vụ");clicked=>{if root.stopping {root.operation("cancel");}root.stopping=!root.stopping;}}
                 if !root.busy && root.editing: Action {label:root.dirty?Locale.t("Discard changes","Bỏ thay đổi"):Locale.t("Done","Xong");clicked=>{root.draft=root.saved;root.editing=false;}}

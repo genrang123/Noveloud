@@ -87,7 +87,8 @@ impl Journal {
                 id INTEGER PRIMARY KEY AUTOINCREMENT, unit TEXT NOT NULL, fingerprint TEXT NOT NULL,
                 book TEXT NOT NULL, language TEXT NOT NULL, run TEXT NOT NULL, chapter INTEGER NOT NULL, name TEXT NOT NULL,
                 state TEXT NOT NULL CHECK(state IN ('uncertain','done','http_error','invalid')),
-                result TEXT, usage TEXT NOT NULL DEFAULT '{}', created_utc TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+                result TEXT, usage TEXT NOT NULL DEFAULT '{}', created_utc TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                response_text TEXT);
             CREATE INDEX ai_attempts_by_unit ON ai_attempts(unit,id);
             CREATE INDEX ai_attempts_by_run ON ai_attempts(book,language,run,id);")?;
         } else {
@@ -108,6 +109,7 @@ impl Journal {
             ("repair_draft", "TEXT"),
             ("repair_digest", "TEXT"),
             ("repair_of", "INTEGER"),
+            ("response_text", "TEXT"),
         ] {
             if !columns.iter().any(|c| c == name) {
                 tx.execute_batch(&format!(
@@ -147,6 +149,21 @@ impl Journal {
     /// Read safe metering diagnostics without changing the legacy history API.
     /// Legacy rows and unfinished stages have nullable values, never fabricated
     /// zero timings or an assumed send. A missing attempt returns None.
+    /// Return the assistant content received for an attempt, including responses that
+    /// failed schema or domain validation. The value is local journal data and may contain
+    /// source-derived text, so callers must keep it out of public logs and telemetry.
+    pub fn response_text(&self, attempt: i64) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT response_text FROM ai_attempts WHERE id=?",
+                [attempt],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     pub fn metadata(&self, attempt: i64) -> Result<Option<AttemptMetadata>> {
         let raw = self
             .db
@@ -176,6 +193,7 @@ impl Journal {
                     .transpose()
                     .map_err(|_| AiError::Invalid("corrupt saved request timings"))?
                     .unwrap_or_default(),
+                assistant_text: None,
             })
         })
         .transpose()
@@ -236,11 +254,43 @@ impl Journal {
     }
 }
 
+// Some script replies include the JSON separator in this one key. Preserve the
+// value for normal schema and listener validation. Never resolve conflicting keys.
+fn normalize_listener_key(prompt: &Prompt, value: &mut Value) -> bool {
+    if prompt.kind != reader_script::prompt::SCRIPT {
+        return false;
+    }
+    let Some(segments) = value.get_mut("segments").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for segment in segments.iter_mut().filter_map(Value::as_object_mut) {
+        if !segment.contains_key("addressee_kind")
+            && let Some(kind) = segment.remove("addressee_kind:")
+        {
+            segment.insert("addressee_kind".into(), kind);
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Inherited results must never fall through to a new, possibly billable request.
 pub enum RequestPolicy {
     ReplayOnly,
-    Send { retry: Option<i64> },
-    Repair { attempt: i64 },
+    /// First send or local revalidation by the pipeline's full prescan validator.
+    /// This never authorizes a second network request for an existing attempt.
+    ResumePrescan,
+    /// Only check the specified rejected analysis locally. Never sends a request.
+    RecheckAnalysis {
+        attempt: i64,
+    },
+    Send {
+        retry: Option<i64>,
+    },
+    Repair {
+        attempt: i64,
+    },
 }
 
 impl ChatClient {
@@ -320,6 +370,9 @@ impl ChatClient {
         {
             return Err(AiError::Consent);
         }
+        if matches!(policy, RequestPolicy::ResumePrescan) && prompt.kind != "volume_prescan" {
+            return Err(AiError::Input("expected a prescan prompt"));
+        }
         let mut body = self.body(prompt)?;
         let fp = fingerprint(&[
             json!(prompt.kind),
@@ -344,6 +397,13 @@ impl ChatClient {
             if prior_fp != fp {
                 return Err(AiError::Changed);
             }
+            if let RequestPolicy::RecheckAnalysis { attempt } = policy
+                && (attempt != id
+                    || state != "invalid"
+                    || prompt.kind != reader_script::prompt::SCRIPT)
+            {
+                return Err(AiError::Changed);
+            }
             if state == "done" {
                 let value =
                     serde_json::from_str(&raw.ok_or(AiError::Invalid("missing saved completion"))?)
@@ -360,10 +420,70 @@ impl ChatClient {
                 });
             }
             repair = journal.pending_repair(&key, &fp, id, prompt)?;
+            // Recheck only the exact original reply. A pending repair must still
+            // match its saved digest. Never treat a patch as a full response.
+            if state == "invalid"
+                && matches!(
+                    policy,
+                    RequestPolicy::ResumePrescan | RequestPolicy::RecheckAnalysis { .. }
+                )
+            {
+                let blocked = || {
+                    if repair.is_some() {
+                        AiError::NeedsRepair(id)
+                    } else {
+                        AiError::NeedsConfirmation(id)
+                    }
+                };
+                let saved: Option<(String, String)> = journal.db.query_row(
+                    "SELECT response_text,failure_code FROM ai_attempts WHERE id=?1 AND response_text IS NOT NULL
+                     AND (failure_code='validation' OR (?2 AND failure_code='schema' AND repair_draft IS NULL AND repair_digest IS NULL))
+                     AND sent=1 AND http_status BETWEEN 200 AND 299 AND repair_of IS NULL
+                     AND (repair_draft IS NULL OR (repair_draft=result AND ?2))",
+                    params![id, matches!(policy, RequestPolicy::RecheckAnalysis { .. })], |row| Ok((row.get(0)?, row.get(1)?)),
+                ).optional()?;
+                let (text, failure) = saved.ok_or_else(blocked)?;
+                let mut value = self.decode(&text, prompt).map_err(|_| blocked())?;
+                let original = value.to_string();
+                let corrected = normalize_listener_key(prompt, &mut value);
+                let canonical = value.to_string();
+                // Older schema failures saved the original JSON. New validation
+                // failures save the normalized draft used for the repair digest.
+                let expected = if failure == "schema" {
+                    if !corrected {
+                        return Err(blocked());
+                    }
+                    &original
+                } else {
+                    &canonical
+                };
+                if raw.as_ref() != Some(expected) {
+                    return Err(blocked());
+                }
+                schema::validate(&value, &prompt.schema).map_err(|_| blocked())?;
+                let usage = serde_json::from_str(&meter).map_err(|_| blocked())?;
+                validate(&value).map_err(|_| blocked())?;
+                let changed = journal.db.execute(
+                    "UPDATE ai_attempts SET state='done', failure_code=NULL, result=?
+                     WHERE id=? AND unit=? AND fingerprint=? AND state='invalid' AND response_text=? AND result=? AND failure_code=?",
+                    params![canonical, id, key, fp, text, raw, failure],
+                )?;
+                if changed != 1 {
+                    return Err(AiError::Changed);
+                }
+                return Ok(Completion {
+                    value,
+                    usage,
+                    attempt: id,
+                    reused: true,
+                });
+            }
             let approved = match policy {
                 RequestPolicy::Repair { attempt } => repair.is_some() && attempt == id,
                 RequestPolicy::Send { retry } => repair.is_none() && retry == Some(id),
-                RequestPolicy::ReplayOnly => false,
+                RequestPolicy::ReplayOnly
+                | RequestPolicy::ResumePrescan
+                | RequestPolicy::RecheckAnalysis { .. } => false,
             };
             if !approved {
                 return Err(
@@ -379,7 +499,10 @@ impl ChatClient {
             }
         } else if matches!(policy, RequestPolicy::ReplayOnly) {
             return Err(AiError::Invalid("inherited receipt missing"));
-        } else if !matches!(policy, RequestPolicy::Send { retry: None }) {
+        } else if !matches!(
+            policy,
+            RequestPolicy::Send { retry: None } | RequestPolicy::ResumePrescan
+        ) {
             return Err(AiError::Input("unknown retry attempt"));
         }
         // In autocommit mode each statement is a durable transaction. Until the result
@@ -393,15 +516,23 @@ impl ChatClient {
         let mut usage = Usage::default();
         let mut metadata = AttemptMetadata::default();
         let mut draft = None;
+        let mut response_text = None;
+        let mut received = None;
         let wire = repair.as_ref().map_or(prompt, |(_, plan)| &plan.prompt);
         let result = self
             .send(body, wire, &mut usage, &mut metadata, started)
             .and_then(|reply| {
+                response_text = Some(reply.text);
                 let is_repair = repair.is_some();
                 let value = match repair {
-                    Some((_, plan)) => plan.apply(&reply)?,
-                    None => reply,
+                    Some((_, plan)) => plan.apply(&reply.value)?,
+                    None => {
+                        let mut value = reply.value;
+                        normalize_listener_key(prompt, &mut value);
+                        value
+                    }
                 };
+                received = Some(value.clone());
                 let checked = schema::validate(&value, &prompt.schema).and_then(|()| {
                     validate(&value)
                         .inspect_err(|_| metadata.failure_code = Some(FailureCode::Validation))
@@ -417,6 +548,7 @@ impl ChatClient {
                 }
                 Ok(value)
             });
+        response_text = response_text.or(metadata.assistant_text.take());
         metadata.timings.total = Some(elapsed_ms(started));
         if let Err(error) = &result
             && metadata.failure_code.is_none()
@@ -434,10 +566,14 @@ impl ChatClient {
             Err(_) => "uncertain",
         };
         journal.db.execute(
-            "UPDATE ai_attempts SET state=?,result=?,usage=?,sent=?,http_status=?,failure_code=?,timings=?,repair_draft=?,repair_digest=? WHERE id=?",
+            "UPDATE ai_attempts SET state=?,result=?,usage=?,sent=?,http_status=?,failure_code=?,timings=?,repair_draft=?,repair_digest=?,response_text=? WHERE id=?",
             params![
                 state,
-                result.as_ref().ok().map(Value::to_string),
+                result
+                    .as_ref()
+                    .ok()
+                    .or(received.as_ref())
+                    .map(Value::to_string),
                 json!(usage).to_string(),
                 metadata.sent,
                 metadata.http_status,
@@ -445,6 +581,7 @@ impl ChatClient {
                 json!(metadata.timings).to_string(),
                 draft.as_ref().map(|(raw,_)|raw),
                 draft.as_ref().map(|(_,digest)|digest),
+                response_text,
                 id
             ],
         )?;

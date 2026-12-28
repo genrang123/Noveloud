@@ -4,8 +4,74 @@ use crate::{
     queue::{AttentionKind, JobRecord, JobState, ProgressUpdate, Queue},
 };
 
+mod activity;
+
+#[test]
+fn old_identity_pause_offers_normal_resume_and_no_review() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (ui, reader, _) = super::translation::tests::make_test_reader(tmp.path())?;
+    let q = reader.studio.work.queue()?.clone();
+    let mut job = queue::NewJob::new("ensemble", queue::JobLane::Ai, "Volume 2", "{}");
+    job.project_id = "saved".into();
+    q.enqueue(job)?;
+    let active = q.claim_next()?.unwrap();
+    assert!(q.fail(
+        active.id,
+        active.generation,
+        queue::JobFailure::needs_attention(AttentionKind::Other, crate::series::LEGACY_REVIEW)
+    )?);
+    reader.studio.work.refresh(&ui)?;
+    let row = ui.get_tasks().row_data(0).unwrap();
+    assert_eq!(row.state, "needs_attention");
+    assert_ne!(row.detail, crate::series::LEGACY_REVIEW);
+    assert!(q.resume(active.id)?);
+    assert_eq!(q.claim_next()?.unwrap().id, active.id);
+    Ok(())
+}
+
+#[test]
+fn cancelled_ensemble_never_inherits_pending_actions() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let (ui, mut reader, _) = super::translation::tests::make_test_reader(tmp.path())?;
+    let q = reader.studio.work.queue()?.clone();
+    for kind in [AttentionKind::AiUncertain, AttentionKind::MissingVoices] {
+        let mut job = queue::NewJob::new("ensemble", queue::JobLane::Ai, "Same book", "{}");
+        job.project_id = "book".into();
+        q.enqueue(job)?;
+        let active = q.claim_next()?.unwrap();
+        let failure = if kind == AttentionKind::AiUncertain {
+            queue::JobFailure::ai_uncertain("old warning")
+        } else {
+            queue::JobFailure::needs_attention(kind, "old warning")
+        };
+        assert!(q.fail(active.id, active.generation, failure)?);
+        reader.studio.work.refresh(&ui)?;
+        let pending = ui.get_tasks().row_data(0).unwrap();
+        assert_eq!(
+            pending.state,
+            if kind == AttentionKind::AiUncertain {
+                "resend"
+            } else {
+                "needs_attention"
+            }
+        );
+        reader.queue_command(&ui, &format!("cancel:{}", active.id))?;
+        reader.queue_command(&ui, &format!("resend:{}", active.id))?;
+        assert_eq!(q.get(active.id)?.unwrap().state, JobState::Cancelled);
+        assert!(ui.get_tasks().iter().all(|r| r.state == "cancelled"
+            && !r.current
+            && r.detail.is_empty()
+            && r.progress == 0.0
+            && !r.replace
+            && r.tts_attempt.is_empty()));
+        assert_eq!(ui.get_pending_count(), 0);
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub(crate) struct Work {
+    activity: activity::Activity,
     pub other: Option<(JobRecord, Arc<Control>)>,
     pub reopening: Option<analysis::direct::TranslationPlan>,
     pub cast: Option<crate::casting::Cast>,
@@ -17,24 +83,58 @@ pub(crate) struct Work {
     pub last: Option<Plan>,
     pub exit: bool,
     pub updated: Option<std::time::Instant>,
+    replacement: Option<(i64, i64, Vec<String>)>,
 }
 impl Work {
     pub fn queue(&self) -> Result<&Queue> {
         self.queue.as_ref().context("Task database unavailable")
     }
     pub fn refresh(&self, ui: &Studio) -> Result<()> {
+        ui.set_can_append_epub(
+            !self.exit
+                && self.running.as_ref().is_some_and(|j| {
+                    matches!(
+                        j.kind.as_str(),
+                        "audio" | "ensemble" | analysis::direct::JOB_KIND
+                    )
+                }),
+        );
         let snapshot = self.queue()?.snapshot()?;
         ui.set_pending_count(snapshot.counts.badge_count() as i32);
         let mut tasks = Vec::new();
+        let mut predecessors = std::collections::BTreeMap::new();
+        for job in &snapshot.jobs {
+            if job.lane == queue::JobLane::Ai
+                && !matches!(job.state, JobState::Cancelled | JobState::Completed)
+                && let Some(l) = crate::series::job_link(job)
+            {
+                let first = predecessors.entry(l.id).or_insert(l.number);
+                *first = (*first).min(l.number);
+            }
+        }
         let mut states =
             std::collections::HashMap::<String, (SharedString, bool, bool, bool, bool)>::new();
         for job in snapshot.jobs {
-            let current = self.running.as_ref().is_some_and(|r| r.id == job.id);
+            let link = crate::series::job_link(&job);
+            let current = job.state == JobState::Running
+                && self.running.as_ref().is_some_and(|r| r.id == job.id);
+            // Old queue rows retain the last error for diagnostics after cancellation.
+            let cancelled = job.state == JobState::Cancelled;
+            let attention = (job.state == JobState::NeedsAttention)
+                .then_some(job.attention_kind)
+                .flatten();
             let held = self
                 .other
                 .as_ref()
                 .is_some_and(|(j, ctrl)| j.id == job.id && ctrl.pause.load(Ordering::Acquire));
+            let cast_only = job.kind == "ensemble"
+                && job.state == JobState::Completed
+                && job.result_json.is_none();
+            let legacy_match = job.kind == "ensemble"
+                && job.state == JobState::NeedsAttention
+                && job.attention_message == crate::series::LEGACY_REVIEW;
             let status = match job.state {
+                JobState::Completed if cast_only => tr(ui, "Đã phân vai", "Cast ready"),
                 JobState::Running if held => tr(ui, "Tạm dừng", "Paused"),
                 JobState::Queued => tr(ui, "Đang chờ", "Queued"),
                 JobState::Running => tr(ui, "Đang tạo", "Running"),
@@ -44,24 +144,66 @@ impl Work {
                 JobState::Failed => tr(ui, "Thất bại", "Failed"),
                 JobState::NeedsAttention => tr(ui, "Cần xử lý", "Needs attention"),
             };
-            let detail = [
-                job.attention_message,
-                job.error_message,
-                job.progress_message,
-                job.subtitle,
-            ]
-            .into_iter()
-            .find(|s| !s.is_empty())
-            .unwrap_or_default();
+            let tts_id = tts_key(&job);
+            let speech = job.subtitle.starts_with("tts:")
+                && matches!(job.kind.as_str(), "audio" | "ensemble");
+            let service = if speech {
+                let root = self
+                    .queue()?
+                    .db_path()
+                    .parent()
+                    .context("Missing workspace")?;
+                reader_tts_api::store::Store::open(root)
+                    .and_then(|db| db.resolve(&job.subtitle))
+                    .map(|s| s.label())
+                    .unwrap_or_else(|_| {
+                        tr(ui, "Mất kết nối · Liên kết lại", "Disconnected · Reconnect").to_string()
+                    })
+            } else {
+                String::new()
+            };
+            let replace =
+                job.kind == "audio" && speech && attention == Some(AttentionKind::MissingVoices);
+            let extra = if cancelled || legacy_match {
+                service
+            } else if speech {
+                format!("{service} · {}", job.progress_message)
+            } else {
+                String::new()
+            };
+            let detail = if legacy_match {
+                tr(
+                    ui,
+                    "Bấm Tiếp tục để tự động nhận diện nhân vật.",
+                    "Resume to match characters automatically.",
+                )
+                .to_string()
+            } else if cancelled {
+                String::new()
+            } else {
+                [
+                    job.attention_message,
+                    job.error_message,
+                    job.progress_message,
+                    if canonical_engine(&job.subtitle) == OMNI_LOCAL {
+                        "OmniVoice".into()
+                    } else {
+                        job.subtitle
+                    },
+                ]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap_or_default()
+            };
             let item = states.entry(job.project_id.clone()).or_default();
             if job.state == JobState::Completed {
                 if matches!(job.kind.as_str(), "audio" | "ensemble") {
-                    item.2 = true;
+                    item.2 |= !cast_only;
                 } else {
                     item.3 = true;
                     item.4 = job.result_json.is_none();
                 }
-            } else if job.attention_kind == Some(AttentionKind::MissingVoices) {
+            } else if job.kind == "ensemble" && attention == Some(AttentionKind::MissingVoices) {
                 item.0 = detail.as_str().into();
                 item.1 = true;
             } else if !item.1 && !job.state.is_terminal() {
@@ -71,19 +213,50 @@ impl Work {
                     status.clone()
                 };
             }
+            let pending =
+                if job.state == JobState::NeedsAttention && job.payload_json.contains("tts:") {
+                    let root = self
+                        .queue()?
+                        .db_path()
+                        .parent()
+                        .context("Missing workspace")?;
+                    reader_tts_api::ledger::Ledger::open(root)?.requires_approval(&tts_id)?
+                } else {
+                    None
+                };
             tasks.push(TaskRow {
+                replace,
+                service: extra.into(),
+                tts_attempt: pending.map(|n| n.to_string().into()).unwrap_or_default(),
                 key: job.id.to_string().into(),
-                title: job.title.into(),
-                detail: detail.into(),
-                status,
-                state: if job.kind == "ensemble"
-                    && job.attention_kind == Some(AttentionKind::AiUncertain)
+                title: if let Some(l) = &link {
+                    format!("{} {} · {}", tr(ui, "Tập", "Vol."), l.number, job.title).into()
+                } else {
+                    job.title.into()
+                },
+                detail: if job.lane == queue::JobLane::Ai
+                    && job.state == JobState::Queued
+                    && let Some(l) = &link
+                    && let Some(before) = predecessors.get(&l.id)
+                    && *before < l.number
                 {
+                    format!("{} {before}", tr(ui, "Chờ tập", "Waiting for volume")).into()
+                } else {
+                    detail.into()
+                },
+                status,
+                state: if cast_only {
+                    "cast_done".into()
+                } else if job.kind == "ensemble" && attention == Some(AttentionKind::AiUncertain) {
                     "resend".into()
                 } else {
                     job.state.as_str().into()
                 },
-                progress: job.progress_fraction,
+                progress: if cancelled {
+                    0.0
+                } else {
+                    job.progress_fraction
+                },
                 current,
                 held,
             });
@@ -108,12 +281,18 @@ impl Work {
                 cards.set_row_data(i, card);
             }
         }
-        tasks.sort_by_key(|r| matches!(r.state.as_str(), "completed" | "cancelled" | "failed"));
+        tasks.sort_by_key(|r| {
+            matches!(
+                r.state.as_str(),
+                "completed" | "cancelled" | "failed" | "cast_done"
+            )
+        });
         ui.set_tasks(model(tasks));
         Ok(())
     }
     pub fn open(root: &Path, ui: &Studio) -> Self {
         let mut w = Self::default();
+        w.activity.bind(ui);
         match Queue::open(root) {
             Ok(queue) => {
                 if let Ok(s) = queue.snapshot() {
@@ -159,7 +338,8 @@ impl Work {
             card.task = format!("{} {:.0}%", tr(ui, "Đang tạo", "Running"), value * 100.).into();
             cards.set_row_data(i, card);
         }
-        if let Some((_, rest)) = text.split_once(' ')
+        if !matches!(job.kind.as_str(), "audio" | "ensemble")
+            && let Some((_, rest)) = text.split_once(' ')
             && let Some((current, total)) = rest.split_once('/')
             && let Ok(idx) = current.parse::<i32>()
             && total
@@ -187,34 +367,52 @@ impl Reader {
         let Some(job) = q.claim_next()? else {
             return self.studio.work.refresh(ui);
         };
-        if self.studio.defaults.advanced.parallel_independent_books
-            && job.kind == "audio"
-            && let Err(err) = self.parallel_audio(ui, &q)
-        {
-            ui.set_warning(err.to_string().into());
+        let mut job = job;
+        let series = crate::series::job_link(&job).is_some();
+        let parallel = if series && job.lane == queue::JobLane::Ai {
+            q.claim_series_lane(queue::JobLane::Audio)
+        } else if series && job.kind == "audio" {
+            q.claim_series_lane(queue::JobLane::Ai)
+                .map(|next| next.map(|next| std::mem::replace(&mut job, next)))
+        } else if self.studio.defaults.advanced.parallel_independent_books && job.kind == "audio" {
+            q.claim_next_with(&queue::ClaimPolicy::for_lane(queue::JobLane::Audio, 2, 2))
+        } else {
+            Ok(None)
+        };
+        if let Err(e) = parallel.and_then(|other| {
+            if let Some(audio) = other {
+                self.parallel_audio(ui, &q, audio)
+            } else {
+                Ok(())
+            }
+        }) {
+            ui.set_warning(e.to_string().into());
         }
+        self.start_claimed(ui, job)
+    }
+    pub(super) fn start_claimed(&mut self, ui: &Studio, job: JobRecord) -> Result<()> {
+        let q = self.studio.work.queue()?.clone();
         if job.kind == analysis::direct::JOB_KIND {
             return self.start_translation_job(ui, &job);
         }
+        self.studio.work.updated = None;
+        ui.set_import_step(2);
+        ui.set_import_title(job.title.as_str().into());
+        ui.set_import_chapters(job.total_units as i32);
+        ui.set_saved_chapters(0);
+        ui.set_saved_chapters_detail(Default::default());
+        ui.set_multi(job.kind == "ensemble");
         if job.kind == "ensemble" {
             self.studio.work.running = Some(job.clone());
             self.start_ensemble(ui, job)?;
             return self.studio.work.refresh(ui);
         }
         self.studio.work.running = Some(job.clone());
-        self.studio.work.updated = None;
-        ui.set_saved_chapters(0);
-        ui.set_saved_chapters_detail(Default::default());
         ui.set_creating(true);
         self.run_job(ui, true, move |ctx| render_job(ctx, &q, &job));
         self.studio.work.refresh(ui)
     }
-    fn parallel_audio(&mut self, ui: &Studio, q: &Queue) -> Result<()> {
-        let Some(job) =
-            q.claim_next_with(&queue::ClaimPolicy::for_lane(queue::JobLane::Audio, 2, 2))?
-        else {
-            return Ok(());
-        };
+    fn parallel_audio(&mut self, ui: &Studio, q: &Queue, job: JobRecord) -> Result<()> {
         let id = job.id;
         let control = Arc::new(Control {
             parallel_id: id,
@@ -289,6 +487,15 @@ impl Reader {
             self.finish_work(ui, result);
             return;
         }
+        if let Some((job, ctrl)) = &self.studio.work.other
+            && job.id == id
+        {
+            self.studio
+                .work
+                .log_result(ui, id, &result, ctrl.cancel.load(Ordering::Acquire));
+        } else {
+            return;
+        }
         if let Some((job, ctrl)) = self.studio.work.other.take()
             && let Ok(q) = self.studio.work.queue()
         {
@@ -357,6 +564,11 @@ impl Reader {
     }
     pub(super) fn queue_command(&mut self, ui: &Studio, action: &str) -> Result<()> {
         let q = self.studio.work.queue()?.clone();
+        if action == "close-voice" {
+            self.studio.work.replacement = None;
+            ui.set_replace_key(Default::default());
+            return Ok(());
+        }
         if action == "recover" || action == "defer" {
             if action == "recover" {
                 q.resume_interrupted()?;
@@ -367,15 +579,30 @@ impl Reader {
             ui.set_recover_count(0);
         } else {
             let (cmd, raw) = action.split_once(':').context("Invalid queue command")?;
+            let (raw, approval) = if matches!(cmd, "tts-resend" | "copy-tts") {
+                let (job, attempt) = raw.split_once(':').context("Missing approval")?;
+                (job, Some(attempt.parse::<i64>()?))
+            } else {
+                (raw, None)
+            };
             let id = raw.parse::<i64>()?;
             let job = q.get(id)?.context("Missing task")?;
+            if job.state == JobState::Cancelled {
+                return self.studio.work.refresh(ui);
+            }
             if let Some((j, ctrl)) = &self.studio.work.other
                 && j.id == id
             {
                 match cmd {
-                    "cancel" => ctrl.cancel.store(true, Ordering::Release),
+                    "cancel" => {
+                        ctrl.cancel.store(true, Ordering::Release);
+                        self.studio.work.note(ui, id, AudioPhase::Stopping);
+                    }
                     "pause" => {
-                        ctrl.pause.fetch_xor(true, Ordering::AcqRel);
+                        let was_paused = ctrl.pause.fetch_xor(true, Ordering::AcqRel);
+                        self.studio
+                            .work
+                            .note(ui, id, AudioPhase::Pause(!was_paused));
                     }
                     _ => bail!("Task changed"),
                 }
@@ -402,6 +629,89 @@ impl Reader {
                 return self.operation(ui, "cancel");
             }
             match cmd {
+                "choose-voice" | "replace-voice"
+                    if job.kind == "audio"
+                        && job.state == JobState::NeedsAttention
+                        && job.attention_kind == Some(AttentionKind::MissingVoices) =>
+                {
+                    let mut plan: Plan = serde_json::from_str(&job.payload_json)?;
+                    let db = reader_tts_api::store::Store::open(&self.studio.root)?;
+                    let source = db.resolve(&plan.recipe.engine)?;
+                    let list = db.compatible(&source, &plan.recipe.language, false)?;
+                    ensure!(
+                        reader_tts_api::ledger::Ledger::open(&self.studio.root)?
+                            .uncertain(&tts_key(&job))?
+                            .is_none(),
+                        "Check request first"
+                    );
+                    if cmd == "choose-voice" {
+                        ui.set_replace_title(format!("{} · {}", job.title, source.label()).into());
+                        ui.set_replace_voices(model(
+                            list.iter().map(|v| v.name.as_str().into()).collect(),
+                        ));
+                        ui.set_replace_index(-1);
+                        ui.set_replace_all(false);
+                        self.studio.work.replacement =
+                            Some((id, job.generation, list.into_iter().map(|v| v.id).collect()));
+                        ui.set_replace_key(id.to_string().into());
+                        return Ok(());
+                    }
+                    let (target, generation, ids) = self
+                        .studio
+                        .work
+                        .replacement
+                        .as_ref()
+                        .context("Selection expired")?;
+                    ensure!(
+                        *target == id && *generation == job.generation,
+                        "Task changed"
+                    );
+                    let voice = ids
+                        .get(ui.get_replace_index() as usize)
+                        .context("Select a voice")?;
+                    ensure!(list.iter().any(|v| v.id == *voice), "Voice unavailable");
+                    db.eligible(&source, std::slice::from_ref(voice))?;
+                    if ui.get_replace_all() {
+                        plan.preserved_voices.clear();
+                    } else {
+                        for i in 0..job.completed_units as usize {
+                            plan.preserved_voices
+                                .entry(i)
+                                .or_insert_with(|| plan.recipe.voice.clone());
+                        }
+                    }
+                    plan.recipe.voice = voice.clone();
+                    ensure!(
+                        q.update_payload(id, *generation, &serde_json::to_string(&plan)?)?,
+                        "Task changed"
+                    );
+                    self.studio.work.replacement = None;
+                    ui.set_replace_key(Default::default());
+                    q.resume(id)?;
+                }
+                "copy-tts" if job.subtitle.starts_with("tts:") => {
+                    let db = reader_tts_api::store::Store::open(&self.studio.root)?;
+                    let source = db.resolve(&job.subtitle)?;
+                    let diagnostic = format!(
+                        "Noveloud {} | TTS {:?} | {} | {} | {}",
+                        env!("CARGO_PKG_VERSION"),
+                        source.provider,
+                        job.state.as_str(),
+                        job.attention_kind.map_or("-", |v| v.as_str()),
+                        job.completed_units
+                    );
+                    arboard::Clipboard::new()?.set_text(diagnostic)?;
+                    return Ok(());
+                }
+                "tts-resend" if job.state == JobState::NeedsAttention => {
+                    let mut ledger = reader_tts_api::ledger::Ledger::open(&self.studio.root)?;
+                    ensure!(
+                        ledger.requires_approval(&tts_key(&job))? == approval,
+                        "Task changed"
+                    );
+                    ledger.approve(&tts_key(&job), approval.context("Missing approval")?)?;
+                    q.resume(id)?;
+                }
                 "resend" => self.approve_ensemble(&job)?,
                 "resume" | "open"
                     if job.kind == analysis::direct::JOB_KIND
@@ -430,6 +740,14 @@ impl Reader {
                     return self.reopen_ensemble(ui, id);
                 }
                 "resume" => {
+                    if job.payload_json.contains("tts:") {
+                        ensure!(
+                            reader_tts_api::ledger::Ledger::open(&self.studio.root)?
+                                .requires_approval(&tts_key(&job))?
+                                .is_none(),
+                            "Confirm resend first"
+                        );
+                    }
                     q.resume(id)?;
                 }
                 "up" => {
@@ -455,12 +773,27 @@ impl Reader {
         self.start_next(ui)
     }
     pub(super) fn enqueue_audio(&mut self, ui: &Studio) -> Result<()> {
-        let recipe = Recipe::capture(ui)?;
+        let mut recipe = Recipe::capture(ui)?;
+        if let Some((project, edition)) = &self.studio.work.project {
+            let book = production::open_project(project)?;
+            if let Some(index) = book
+                .languages
+                .iter()
+                .position(|language| language == edition)
+                && let Some(saved) =
+                    local::optional_cast(&self.studio.root, &book, index, &recipe.engine)?
+            {
+                recipe.voice = saved.voice;
+                recipe.roles = jobs::roles(&saved.speakers)?;
+                ui.set_multi(!recipe.roles.is_empty());
+            }
+        }
         self.output_root(ui, &recipe.folder)?;
         let q = self.studio.work.queue()?.clone();
         self.studio.work.duplicate = None;
         ui.set_duplicate_title(Default::default());
         let batch = Batch {
+            selections: self.studio.epub.selected.clone(),
             sources: self.studio.imports.clone(),
             project: self.studio.work.project.clone(),
             recipe,
@@ -470,6 +803,7 @@ impl Reader {
             ui.invoke_studio_page(11);
         }
         ui.set_import_errors(Default::default());
+        self.studio.work.preparing(ui);
         ui.set_creating(true);
         self.run_job(ui, true, move |ctx| {
             Ok(Outcome::Enqueued(batch.enqueue(ctx, &q)?))
@@ -514,8 +848,9 @@ impl Reader {
                     .find(|j| {
                         j.kind == "ensemble"
                             && j.project_id == project.display().to_string()
-                            && (j.state.is_terminal()
-                                || j.attention_kind == Some(AttentionKind::MissingVoices))
+                            && (j.state == JobState::Completed
+                                || (j.state == JobState::NeedsAttention
+                                    && j.attention_kind == Some(AttentionKind::MissingVoices)))
                     })
                 {
                     return self.reopen_ensemble(ui, j.id);
@@ -533,6 +868,7 @@ impl Reader {
                     .iter()
                     .find(|j| {
                         j.project_id == project.display().to_string()
+                            && j.state == JobState::NeedsAttention
                             && j.attention_kind == Some(AttentionKind::MissingVoices)
                     })
                     .context("No pending cast")?
@@ -547,6 +883,7 @@ impl Reader {
                     .find(|j| {
                         j.project_id == project.display().to_string()
                             && j.state == JobState::Completed
+                            && j.result_json.is_some()
                             && matches!(j.kind.as_str(), "audio" | "ensemble")
                     })
                     .context("No exported file")?;
@@ -610,11 +947,13 @@ impl Reader {
         self.studio.work.cast = None;
         ui.set_missing_groups(Default::default());
         ui.set_cast_review(false);
+        self.reset_chapters(ui);
         self.studio.imports.clear();
         self.studio.work.duplicate = None;
         ui.set_duplicate_title(Default::default());
         show_selection(ui, &[]);
         ui.set_import_names(model(vec![book.title.as_str().into()]));
+        ui.set_can_choose_chapters(!book.chapters.is_empty());
         ui.set_import_title(book.title.as_str().into());
         ui.set_import_author(book.author.as_deref().unwrap_or_default().into());
         ui.set_import_chapters(book.chapters.len() as i32);
@@ -629,18 +968,58 @@ impl Reader {
             ui.set_source_index(index as i32);
         }
         self.studio.work.project = Some((project, edition));
+        self.series_badge(ui, "audio");
         ui.invoke_studio_page(1);
         ui.set_quick_audio(true);
         ui.set_import_step(2);
-        ui.set_multi(false);
         self.apply_audio(ui);
         Ok(())
     }
 }
 
+pub(super) fn tts_key(job: &JobRecord) -> String {
+    format!("job-{}-{}", job.id, job.created_at_ms)
+}
 fn render_job(ctx: &ContextJob, q: &Queue, job: &JobRecord) -> Result<Outcome> {
+    let _ = ctx.control.tts_job.set(tts_key(job));
     let plan: Plan = serde_json::from_str(&job.payload_json)?;
-    let output = plan.run(ctx)?;
+    let output = match plan.run(ctx) {
+        Err(e)
+            if plan.recipe.engine.starts_with("tts:")
+                && e.downcast_ref::<reader_tts_api::Failure>()
+                    == Some(&reader_tts_api::Failure::MissingVoice) =>
+        {
+            let chapter = ctx.control.chapter_number.load(Ordering::Acquire);
+            let total = plan.task()?.book.chapters.len().max(1);
+            let msg = format!(
+                "{} {}/{}",
+                ctx.local("Chương", "Chapter"),
+                chapter + 1,
+                total
+            );
+            q.report_progress(
+                job.id,
+                job.generation,
+                ProgressUpdate {
+                    phase: "voice",
+                    message: &msg,
+                    completed_units: chapter as u32,
+                    total_units: total as u32,
+                    fraction: chapter as f32 / total as f32,
+                },
+            )?;
+            q.fail(
+                job.id,
+                job.generation,
+                queue::JobFailure::needs_attention(
+                    AttentionKind::MissingVoices,
+                    ctx.local("Giọng còn thiếu", "Missing voices"),
+                ),
+            )?;
+            return Err(e);
+        }
+        result => result?,
+    };
     let result = serde_json::to_string(&output)?;
     ensure!(
         q.done(job.id, job.generation, Some(&result))?,

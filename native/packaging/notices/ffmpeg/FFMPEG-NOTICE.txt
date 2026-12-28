@@ -1,0 +1,95 @@
+FFmpeg and FFprobe Attribution, Source Provenance, and Legal Review Notice
+==========================================================================
+
+Noveloud invokes unmodified standalone Windows x64 executables of FFmpeg
+(`ffmpeg/ffmpeg.exe`) and FFprobe (`ffmpeg/ffprobe.exe`) as separate child
+processes for audio decoding, metadata inspection, chapter muxing, cover
+normalization, and audiobook export. Noveloud does not statically or
+dynamically link against FFmpeg libraries (`libav*`).
+
+Pinned Build Provenance (Internal Preview)
+------------------------------------------
+- Build ID:           ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-9.1
+- FFmpeg Version:     n9.1-7-gb19b76de55-20261130 (release branch 9.1)
+- Target / Variant:   Windows x86_64 (win64), static LGPLv3 (no --enable-gpl, no --enable-nonfree)
+- Upstream Provider:  FFmpeg-Builds (https://github.com/FFmpeg-Builds/FFmpeg-Builds)
+- Release Tag:        autobuild-2026-11-30-12-45 (published 2026-11-30T12:46:47Z; 2-year monthly retention)
+- Archive File:       ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-9.1.zip
+- Archive Size:       178485182 bytes
+- Archive SHA-256:    b6542fbb6d391bab3c52f77210e2403b3804b90241c3099f8497d8f4ca772536
+- ffmpeg.exe Size:    138398208 bytes
+- ffmpeg.exe SHA-256: 4924d3c588793824472614caa2f081bdf59c76bcec7fd9f2943b5a70858f6722
+- ffprobe.exe Size:   138182656 bytes
+- ffprobe.exe SHA-256: e37e57a0d53700409361302f3559ea75e410786eaaf5962020e90a04dda739d8
+
+License Terms Included in This Directory
+----------------------------------------
+This build of FFmpeg is configured with `--enable-version3` and without
+`--enable-gpl` or `--enable-nonfree`. The resulting executables are licensed
+under the GNU Lesser General Public License, Version 3 or later
+(LGPL-3.0-or-later), which incorporates the GNU General Public License,
+Version 3 (GPL-3.0) by reference.
+
+Bundled license texts in `licenses/ffmpeg/`:
+- `COPYING.LGPLv3.txt`      GNU Lesser General Public License v3.0 (exact match to archive LICENSE.txt)
+- `COPYING.GPLv3.txt`       GNU General Public License v3.0 (incorporated by reference by LGPLv3)
+- `LICENSE.md`              FFmpeg project license summary at commit b19b76de5528db185d0887a931957afbb16d3194
+- `libvorbis-COPYING.txt`   Xiph.Org libvorbis BSD-3-Clause license (commit 1b75110b5a2754ba1931d82dd83cb822b266a21d)
+- `libogg-COPYING.txt`      Xiph.Org libogg BSD-3-Clause license (commit 06a5e0262cdc28aa4ae6797627a783b5010440f0)
+- `zlib-LICENSE.txt`        zlib license (commit 99623ef7097352da7993ba614161fd6a311e046e)
+- `ffmpeg-pin.json`         Machine-readable pin manifest, digests, and codec requirements
+
+Required Third-Party Credit (FFmpeg LICENSE.md)
+-----------------------------------------------
+Per FFmpeg's `LICENSE.md`, FFmpeg incorporates unmodified/adapted code from
+the Independent JPEG Group (IJG) in `libavcodec/jfdctfst.c`,
+`libavcodec/jfdctint_template.c`, and `libavcodec/jrevdct.c`. This software is
+based in part on the work of the Independent JPEG Group.
+
+Exact Upstream Corresponding Source Revisions
+---------------------------------------------
+- FFmpeg source commit:
+  https://github.com/FFmpeg/FFmpeg/commit/b19b76de5528db185d0887a931957afbb16d3194
+  Archive: https://github.com/FFmpeg/FFmpeg/archive/b19b76de5528db185d0887a931957afbb16d3194.tar.gz
+- FFmpeg-Builds recipe commit (includes pinned revisions for all statically linked libraries):
+  https://github.com/FFmpeg-Builds/FFmpeg-Builds/commit/c749f2e6531ef8ff4b83c5babe7af739d5243aa6
+  Archive: https://github.com/FFmpeg-Builds/FFmpeg-Builds/archive/c749f2e6531ef8ff4b83c5babe7af739d5243aa6.tar.gz
+- Key audio/packaging library revisions from the pinned recipe:
+  - libmp3lame (LGPL-2.0-or-later): https://svn.code.sf.net/p/lame/svn/trunk/lame@7153
+  - libvorbis  (BSD-3-Clause):      https://github.com/xiph/vorbis.git @ 1b75110b5a2754ba1931d82dd83cb822b266a21d
+  - libogg     (BSD-3-Clause):      https://github.com/xiph/ogg.git @ 06a5e0262cdc28aa4ae6797627a783b5010440f0
+  - zlib       (Zlib):              https://github.com/madler/zlib.git @ 99623ef7097352da7993ba614161fd6a311e046e
+
+Observed Build Configuration Flags (`ffmpeg -version`)
+------------------------------------------------------
+--prefix=/ffbuild/prefix --pkg-config-flags=--static --pkg-config=pkg-config --cross-prefix=x86_64-w64-mingw32- --arch=x86_64 --target-os=mingw32 --enable-version3 --disable-debug --disable-w32threads --enable-pthreads --enable-iconv --enable-zlib --enable-libxml2 --enable-libvmaf --enable-fontconfig --enable-libharfbuzz --enable-libfreetype --enable-libfribidi --enable-lcms2 --enable-vulkan --enable-libdav1d --enable-libvorbis --enable-librav1e --enable-librsvg --disable-libxcb --disable-xlib --disable-libpulse --enable-gmp --enable-lzma --enable-liblcevc-dec --enable-opencl --enable-amf --enable-libaom --disable-avisynth --enable-chromaprint --disable-libdavs2 --disable-libdvdread --disable-libdvdnav --disable-libfdk-aac --enable-ffnvcodec --enable-cuda-llvm --disable-frei0r --enable-libgme --enable-libkvazaar --enable-libaribb24 --enable-libaribcaption --enable-libass --enable-libbluray --enable-libcurl --enable-libjxl --enable-libmp3lame --enable-libopus --enable-libplacebo --enable-librist --enable-libssh --enable-libtheora --enable-libvpx --enable-libwebp --enable-libzmq --enable-lv2 --enable-libvpl --enable-openal --enable-liboapv --enable-libopencore-amrnb --enable-libopencore-amrwb --enable-libopenh264 --enable-libopenjpeg --enable-libopenmpt --disable-librubberband --enable-schannel --enable-sdl2 --enable-libsnappy --enable-libsoxr --enable-libsrt --enable-libsvtav1 --enable-libtwolame --enable-libuavs3d --disable-libdrm --enable-vaapi --enable-vapoursynth --disable-libvidstab --enable-libvvenc --disable-whisper --disable-libx264 --disable-libx265 --disable-libxavs2 --disable-libxvid --enable-libzimg --disable-libzvbi --extra-cflags=-DLIBTWOLAME_STATIC --extra-cxxflags= --extra-libs=-lgomp --extra-ldflags=-pthread --extra-ldexeflags= --cc=x86_64-w64-mingw32-gcc --cxx=x86_64-w64-mingw32-g++ --ar=x86_64-w64-mingw32-gcc-ar --ranlib=x86_64-w64-mingw32-gcc-ranlib --nm=x86_64-w64-mingw32-gcc-nm --extra-version=20261130
+
+Mandatory Blockers Before External / Public Distribution
+--------------------------------------------------------
+This notice is for internal preview review and does NOT grant public
+distribution clearance. Before any external or public release:
+1. Corresponding Source Hosting (LGPLv3 / GPLv3 Section 6, https://ffmpeg.org/legal.html):
+   Linking solely to third-party GitHub/SourceForge repositories is not
+   sufficient for public binary distribution. The distributor must host or
+   convey the exact matching source archives (FFmpeg, the build scripts, and
+   all statically linked LGPL/copyleft third-party libraries) alongside the
+   binary release or provide a valid written offer/download on the same
+   distribution server.
+2. Complete Transitive Third-Party Notice Inventory:
+   The prebuilt FFmpeg-Builds `win64-lgpl` binary statically compiles many
+   libraries beyond the audio/cover subset used by Noveloud (including
+   libmp3lame, gmp, libiconv, libass, libbluray, libcurl, libopenh264,
+   librsvg, libvpx, libaom, libdav1d, libopus, etc.). Before external release,
+   either collect and verify copyright/license notices and corresponding source
+   for every compiled-in library, or replace this general-purpose build with a
+   minimal custom LGPLv2.1/v3 audio-only build (enabling only libmp3lame,
+   libvorbis/libogg, zlib, and native AAC/FLAC/PCM/JPEG/PNG with network
+   protocols disabled).
+3. Patent, EULA, and UI Disclosure Review:
+   Review codec patent terms, ensure EULA/about text satisfies
+   https://ffmpeg.org/legal.html (correct "FFmpeg" spelling, no prohibition on
+   reverse engineering of LGPL components, prominent source download notice).
+4. Authenticode Signing:
+   Upstream `ffmpeg.exe` and `ffprobe.exe` are unsigned (`NotSigned`). Sign
+   them with the approved publisher Authenticode certificate (and timestamp)
+   before enabling signed portable/installer updates.

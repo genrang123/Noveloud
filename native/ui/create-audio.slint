@@ -1,10 +1,13 @@
 import { ScrollView } from "std-widgets.slint";
 import { Locale } from "locale.slint";
+import { SeriesUi } from "series.slint";
+import { SeriesLibrary, MembershipNote } from "series-library.slint";
 import { Sk, Spring } from "sakuga.slint";
 import { Action } from "action.slint";
 import { ComboBox, CheckBox } from "controls.slint";
 import { Info, Hint } from "info.slint";
 import { ShelfItem } from "shelf.slint";
+import { AudioLog, AudioLogEntry } from "audio-log.slint";
 
 export struct MissingVoiceGroup {
     title: string,
@@ -542,6 +545,9 @@ export component CreateAudio inherits FocusScope {
     in property <[string]> quick-engines;
     in-out property <int> quick-engine-index: 0;
     in property <[string]> quick-labels;
+    in property <bool> remote-voice;
+    in property <[string]> audio-models;
+    in-out property <int> audio-model-index;
     in property <[string]> quick-ids;
     in property <int> quick-voice-index: 0;
     in-out property <string> quick-voice;
@@ -554,6 +560,9 @@ export component CreateAudio inherits FocusScope {
     in property <string> import-title;
     in property <string> import-author;
     in property <int> import-chapters;
+    in property <bool> can-choose-chapters;
+    in property <bool> can-append-epub;
+    in property <int> chapter-count;
     in property <int> import-characters;
     in property <[string]> import-names;
     in property <string> import-path;
@@ -570,6 +579,7 @@ export component CreateAudio inherits FocusScope {
     in-out property <bool> multi;
     in-out property <bool> previewing;
     in-out property <bool> creating;
+    in property <[AudioLogEntry]> audio-log;
 
     in property <bool> busy;
     in property <bool> paused;
@@ -596,9 +606,6 @@ export component CreateAudio inherits FocusScope {
     in-out property <bool> include-intro;
     in-out property <bool> include-author-notes;
     in-out property <int> missing-voice-policy: 0;
-    in property <string> missing-model-detail;
-    in property <bool> installing-model;
-    in property <string> installing-model-name;
     in property <string> preview-sample-text;
     in property <string> preview-time;
     in property <[int]> preview-peaks;
@@ -661,9 +668,10 @@ export component CreateAudio inherits FocusScope {
     private property <bool> batch-mode: root.import-names.length > 1;
     private property <bool> has-missing-voices: root.missing-voice-count > 0 || root.missing-voice-groups.length > 0;
     private property <int> effective-missing-count: root.missing-voice-count > 0 ? root.missing-voice-count : root.missing-voice-groups.length;
+    private property <bool> with-log: root.running-view && root.audio-log.length > 0;
     private property <bool> running-view: root.import-step == 2 && root.creating && (root.busy || root.paused);
     private property <bool> show-a14-error: root.import-step == 0 && root.import-errors.length > 0 && !root.error-dismissed;
-    private property <bool> show-a15-duplicate: root.duplicate-title != "" && !root.duplicate-dismissed && !root.installing-model && !root.running-view;
+    private property <bool> show-a15-duplicate: root.duplicate-title != "" && !root.duplicate-dismissed && !root.running-view;
     private property <bool> has-overlay: root.confirm-cancel || root.confirm-reuse-minor || root.missing-model-open || root.advanced-open || (root.previewing && root.import-step == 2 && !root.running-view) || root.show-a14-error || root.show-a15-duplicate;
 
     private property <[string]> base-formats: [
@@ -718,22 +726,6 @@ export component CreateAudio inherits FocusScope {
         return floor(n / 1000000) + Locale.t(",", ".") + root.pad3(mod(floor(n / 1000), 1000)) + Locale.t(",", ".") + root.pad3(mod(n, 1000));
     }
 
-    public function open-advanced() {
-        if !root.busy && !root.running-view && !root.installing-model {
-            root.advanced-open = true;
-        }
-    }
-    public function request-cancel() {
-        if (root.running-view || root.installing-model) && root.interruptible {
-            root.confirm-cancel = true;
-        }
-    }
-    public function open-chapters() {
-        if root.import-step == 3 && root.result-chapters.length > 0 {
-            root.inspecting-chapters = true;
-        }
-    }
-
     changed import-step => {
         body.content-y = 0px;
         root.advanced-open = false;
@@ -753,6 +745,7 @@ export component CreateAudio inherits FocusScope {
     changed duplicate-title => {
         root.duplicate-dismissed = false;
     }
+    changed running-view => { if root.running-view { body.content-y = 0px; } }
     changed busy => {
         if !root.busy {
             if !root.paused { root.creating = false; }
@@ -798,70 +791,9 @@ export component CreateAudio inherits FocusScope {
                     spacing: root.short ? 12px : root.compact ? 14px : 22px;
 
                     // =========================================================================
-                    // A13 · DOWNLOADING TTS MODEL
-                    // =========================================================================
-                    if root.installing-model: VerticalLayout {
-                        spacing: root.short ? 16px : 22px;
-                        VerticalLayout {
-                            spacing: 6px;
-                            Text {
-                                text: Locale.t("Downloading ", "Đang tải ") + (root.installing-model-name != "" ? root.installing-model-name : "TTS model");
-                                color: Sk.ink; font-size: root.compact ? 25px : 33px; font-weight: 800;
-                                wrap: word-wrap; min-width: 0px;
-                            }
-                            BodyNote {
-                                text: Locale.t("Settings   /   Audio   /   TTS Models", "Cài đặt   /   Audio   /   Model TTS");
-                                font-size: 16px;
-                            }
-                        }
-                        Rectangle {
-                            background: white; border-radius: 10px; border-width: 1px; border-color: #eceaf4;
-                            HorizontalLayout {
-                                padding: root.compact ? 20px : 32px; spacing: root.compact ? 18px : 32px;
-                                if !root.compact: BookCover {
-                                    width: 184px; height: 258px; horizontal-stretch: 0;
-                                    cover: root.import-cover; title: root.display-book;
-                                }
-                                VerticalLayout {
-                                    horizontal-stretch: 1; min-width: 0px; alignment: center; spacing: 14px;
-                                    Text {
-                                        text: root.installing-model-name != "" ? root.installing-model-name : Locale.t("Voice model", "Model giọng đọc");
-                                        color: Sk.ink; font-size: 23px; font-weight: 800; wrap: word-wrap; min-width: 0px;
-                                    }
-                                    HorizontalLayout {
-                                        spacing: 12px;
-                                        BodyNote {
-                                            horizontal-stretch: 1; font-size: 16px;
-                                            text: root.progress-text != "" ? root.progress-text : Locale.t("Downloading compatible voice model…", "Đang tải model đọc phù hợp…");
-                                        }
-                                        Text {
-                                            horizontal-stretch: 0;
-                                            text: round(clamp(root.progress, 0, 1) * 100) + "%";
-                                            color: #5031cb; font-size: 21px; font-weight: 800; vertical-alignment: center;
-                                        }
-                                    }
-                                    AudioProgress { value: root.progress; indeterminate: root.progress <= 0; }
-                                    BodyNote {
-                                        text: Locale.t("After verifying the files, you will return directly to your selected book.", "Sau khi kiểm tra tệp, bạn sẽ trở lại cuốn sách đã chọn.");
-                                    }
-                                    HorizontalLayout {
-                                        padding-top: 8px; spacing: 14px; alignment: start;
-                                        LinkButton {
-                                            danger: true; flush-left: true;
-                                            label: Locale.t("Cancel download", "Hủy tải");
-                                            enabled: root.interruptible;
-                                            clicked => { root.confirm-cancel = true; }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // =========================================================================
                     // A1 · SOURCE SELECTION (EPUB DROPZONE + RECENT PROJECTS)
                     // =========================================================================
-                    if !root.installing-model && root.import-step == 0: VerticalLayout {
+                    if root.import-step == 0: VerticalLayout {
                         spacing: root.short ? 18px : 26px;
                         VerticalLayout {
                             spacing: 6px;
@@ -1006,7 +938,7 @@ export component CreateAudio inherits FocusScope {
                     // =========================================================================
                     // C3 · MISSING VOICES RESOLUTION (MULTI-VOICE)
                     // =========================================================================
-                    if !root.installing-model && root.import-step == 2 && root.has-missing-voices && !root.running-view: VerticalLayout {
+                    if root.import-step == 2 && root.has-missing-voices && !root.running-view: VerticalLayout {
                         spacing: root.short ? 16px : 22px;
                         VerticalLayout {
                             spacing: 6px;
@@ -1096,9 +1028,9 @@ export component CreateAudio inherits FocusScope {
                     // =========================================================================
                     // A8 / A25 · CREATING AUDIO (REVIEW 02 WITH SAVED CHAPTERS CARD)
                     // =========================================================================
-                    if !root.installing-model && root.running-view: VerticalLayout {
+                    if root.running-view: VerticalLayout {
                         spacing: root.short ? 14px : 20px;
-                        VerticalLayout {
+                        if !root.short || !root.with-log: VerticalLayout {
                             spacing: 6px;
                             Text {
                                 text: root.paused ? Locale.t("Paused", "Đã tạm dừng")
@@ -1117,13 +1049,13 @@ export component CreateAudio inherits FocusScope {
                         Rectangle {
                             background: white; border-radius: 10px; border-width: 1px; border-color: #eceaf4;
                             HorizontalLayout {
-                                padding: root.compact ? 20px : 32px; spacing: root.compact ? 18px : 36px;
-                                if !root.compact: BookCover {
-                                    width: 204px; height: 286px; horizontal-stretch: 0;
+                                padding: root.short ? 12px : root.compact ? 20px : 26px; spacing: root.compact ? 18px : 36px;
+                                if !root.compact && !root.short: BookCover {
+                                    width: 148px; height: 208px; horizontal-stretch: 0;
                                     cover: root.import-cover; title: root.display-book;
                                 }
                                 VerticalLayout {
-                                    horizontal-stretch: 1; min-width: 0px; alignment: center; spacing: 14px;
+                                    horizontal-stretch: 1; min-width: 0px; alignment: center; spacing: root.short ? 5px : 14px;
                                     Text {
                                         text: root.display-book;
                                         color: Sk.ink; font-size: root.compact ? 21px : 25px; font-weight: 800;
@@ -1144,11 +1076,13 @@ export component CreateAudio inherits FocusScope {
                                         }
                                     }
                                     AudioProgress { value: root.progress; indeterminate: root.busy && !root.paused && root.progress <= 0; }
-                                    BodyNote {
-                                        text: Locale.t("Pause anytime and resume from the last saved segment.", "Tạm dừng bất cứ lúc nào và tiếp tục từ đoạn đã lưu gần nhất.");
+                                    if !root.short: BodyNote {
+                                        text: root.with-log && root.saved-chapters > 0
+                                            ? Locale.t("Saved ", "Đã lưu ") + root.saved-chapters + " " + Locale.t("chapters", "chương")
+                                            : Locale.t("Pause anytime and resume from the last saved segment.", "Tạm dừng bất cứ lúc nào và tiếp tục từ đoạn đã lưu gần nhất.");
                                     }
                                     HorizontalLayout {
-                                        padding-top: 10px; spacing: 16px; alignment: start;
+                                        padding-top: root.short ? 0px : 10px; spacing: 16px; alignment: start;
                                         Action {
                                             height: 44px; enabled: root.interruptible;
                                             label: root.paused ? Locale.t("Resume", "Tiếp tục") : Locale.t("Pause", "Tạm dừng");
@@ -1167,8 +1101,8 @@ export component CreateAudio inherits FocusScope {
                                 }
                             }
                         }
-                        // Review 02 Saved Chapters Card
-                        Rectangle {
+                        // The log also reports completed chapters.
+                        if !root.with-log: Rectangle {
                             background: white; border-radius: 10px; border-width: 1px; border-color: #eceaf4;
                             HorizontalLayout {
                                 padding-left: 24px; padding-right: 24px; padding-top: 16px; padding-bottom: 16px; spacing: 16px;
@@ -1197,7 +1131,7 @@ export component CreateAudio inherits FocusScope {
                     // =========================================================================
                     // D1 · BATCH QUEUE (MULTIPLE BOOKS / FOLDER)
                     // =========================================================================
-                    if !root.installing-model && (root.import-step == 2 || root.import-step == 1) && !root.running-view && !root.has-missing-voices && root.batch-mode: VerticalLayout {
+                    if (root.import-step == 2 || root.import-step == 1) && !root.running-view && !root.has-missing-voices && root.batch-mode: VerticalLayout {
                         spacing: root.short ? 16px : 22px;
                         VerticalLayout {
                             spacing: 6px;
@@ -1210,6 +1144,11 @@ export component CreateAudio inherits FocusScope {
                                 font-size: 16px;
                                 text: Locale.t("Each book is saved as its own project.", "Mỗi sách sẽ được lưu thành một dự án riêng.");
                             }
+                        }
+                        if root.can-choose-chapters && SeriesLibrary.audio-note!="": MembershipNote {message:SeriesLibrary.audio-note;view=>{root.operation("series-view");}}
+                        if root.can-choose-chapters: HorizontalLayout {height:40px;alignment:start;spacing:10px;
+                            Action {enabled: !root.busy; label: Locale.t("Choose chapters", "Chọn chương") + (root.chapter-count > 0 ? " · " + root.chapter-count : ""); clicked => {root.operation("epub-choose");}}
+                            Action {enabled:!root.busy;label:Locale.t("Book series","Bộ truyện")+SeriesUi.audio-label;clicked=>{root.operation("series-audio");}}
                         }
                         if !root.compact: HorizontalLayout {
                             spacing: 24px;
@@ -1276,9 +1215,18 @@ export component CreateAudio inherits FocusScope {
                                             ChoiceButton {
                                                 label: Locale.t("Multi-voice", "Nhiều giọng");
                                                 selected: root.multi; enabled: !root.busy;
-                                                clicked => { root.multi = true; }
+                                                clicked => { if !root.multi {root.quick-voice="";} root.multi = true; }
                                             }
                                         }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px; height:44px;
+                                        if root.no-voice: FieldLabel { horizontal-stretch:1; text:Locale.t("Voice source","Nguồn giọng đọc"); }
+                                        if root.quick-engines.length > 0: ComboBox { horizontal-stretch:1;
+                                            label:Locale.t("Voice source","Nguồn giọng đọc"); model:root.quick-engines;
+                                            enabled:!root.busy;current-index <=> root.quick-engine-index;selected(v)=>{root.operation("audio-engine");}
+                                        }
+                                        Action {link:true;enabled:!root.busy; label:Locale.t("TTS connections","Kết nối TTS");clicked=>{root.operation("tts-setup");}}
                                     }
                                     if !root.multi: VerticalLayout {
                                         spacing: 8px;
@@ -1356,7 +1304,16 @@ export component CreateAudio inherits FocusScope {
                                     HorizontalLayout {
                                         spacing: 10px;
                                         ChoiceButton { label: Locale.t("Single voice", "Một giọng"); selected: !root.multi; enabled: !root.busy; clicked => { root.multi = false; } }
-                                        ChoiceButton { label: Locale.t("Multi-voice", "Nhiều giọng"); selected: root.multi; enabled: !root.busy; clicked => { root.multi = true; } }
+                                        ChoiceButton { label: Locale.t("Multi-voice", "Nhiều giọng"); selected: root.multi; enabled: !root.busy; clicked => { if !root.multi {root.quick-voice="";} root.multi = true; } }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px; height:44px;
+                                        if root.no-voice: FieldLabel { horizontal-stretch:1; text:Locale.t("Voice source","Nguồn giọng đọc"); }
+                                        if root.quick-engines.length > 0: ComboBox { horizontal-stretch:1;
+                                            label:Locale.t("Voice source","Nguồn giọng đọc"); model:root.quick-engines;
+                                            enabled:!root.busy;current-index <=> root.quick-engine-index;selected(v)=>{root.operation("audio-engine");}
+                                        }
+                                        Action {link:true;enabled:!root.busy; label:Locale.t("TTS connections","Kết nối TTS");clicked=>{root.operation("tts-setup");}}
                                     }
                                     if !root.multi: VerticalLayout {
                                         spacing: 6px;
@@ -1440,7 +1397,7 @@ export component CreateAudio inherits FocusScope {
                     // =========================================================================
                     // A2 / A6 / A12 / A16 / A21 / A22 / C1 · SINGLE BOOK CONFIGURATION
                     // =========================================================================
-                    if !root.installing-model && (root.import-step == 2 || root.import-step == 1) && !root.running-view && !root.has-missing-voices && !root.batch-mode: VerticalLayout {
+                    if (root.import-step == 2 || root.import-step == 1) && !root.running-view && !root.has-missing-voices && !root.batch-mode: VerticalLayout {
                         spacing: root.short ? 12px : root.compact ? 14px : 20px;
                         VerticalLayout {
                             spacing: 5px;
@@ -1457,6 +1414,11 @@ export component CreateAudio inherits FocusScope {
                             }
                         }
 
+                        if root.can-choose-chapters && SeriesLibrary.audio-note!="": MembershipNote {message:SeriesLibrary.audio-note;view=>{root.operation("series-view");}}
+                        if root.can-choose-chapters: HorizontalLayout {height:40px;alignment:start;spacing:10px;
+                            Action {enabled: !root.busy; label: Locale.t("Choose chapters", "Chọn chương") + (root.chapter-count > 0 ? " · " + root.chapter-count + "/" + root.import-chapters : ""); clicked => {root.operation("epub-choose");}}
+                            Action {enabled:!root.busy;label:Locale.t("Book series","Bộ truyện")+SeriesUi.audio-label;clicked=>{root.operation("series-audio");}}
+                        }
                         // Quiet status banner after cancellation or error
                         if root.audio-cancelled && !root.failed: Rectangle {
                             background: #fff3dd; border-radius: 10px;
@@ -1597,7 +1559,7 @@ export component CreateAudio inherits FocusScope {
                                             ChoiceButton {
                                                 label: Locale.t("Multi-voice", "Nhiều giọng");
                                                 selected: root.multi; enabled: !root.busy;
-                                                clicked => { root.multi = true; }
+                                                clicked => { if !root.multi {root.quick-voice="";} root.multi = true; }
                                             }
                                         }
                                     }
@@ -1618,6 +1580,15 @@ export component CreateAudio inherits FocusScope {
                                     }
 
                                     // ---- SINGLE VOICE FIELDS (A2 / A4 / A5 / A6 / A12 / A16 / A21 / A22) ----
+                                    if !root.no-voice || root.multi: HorizontalLayout {
+                                        spacing: 8px; height:44px;
+                                        if root.no-voice: FieldLabel { horizontal-stretch:1; text:Locale.t("Voice source","Nguồn giọng đọc"); }
+                                        if root.quick-engines.length > 0: ComboBox { horizontal-stretch:1;
+                                            label:Locale.t("Voice source","Nguồn giọng đọc"); model:root.quick-engines;
+                                            enabled:!root.busy;current-index <=> root.quick-engine-index;selected(v)=>{root.operation("audio-engine");}
+                                        }
+                                        Action {link:true;enabled:!root.busy; label:Locale.t("TTS connections","Kết nối TTS");clicked=>{root.operation("tts-setup");}}
+                                    }
                                     if !root.multi: VerticalLayout {
                                         spacing: root.compact ? 12px : 18px;
                                         VerticalLayout {
@@ -1632,14 +1603,7 @@ export component CreateAudio inherits FocusScope {
                                                     enabled: !root.busy;
                                                     clicked => { root.missing-model-open = true; }
                                                 }
-                                                if !root.no-voice && root.quick-engines.length > 1 && !root.narrow: ComboBox {
-                                                    horizontal-stretch: 0;
-                                                    preferred-width: root.compact ? 140px : 176px;
-                                                    label: Locale.t("Voice engine", "Bộ đọc");
-                                                    model: root.quick-engines;
-                                                    current-index <=> root.quick-engine-index; selected(v)=>{root.operation("audio-engine");}
-                                                    enabled: !root.busy;
-                                                }
+
                                                 if !root.no-voice && root.quick-labels.length > 0: ComboBox {
                                                     label: Locale.t("Voice", "Giọng đọc");
                                                     model: root.quick-labels;
@@ -1656,7 +1620,8 @@ export component CreateAudio inherits FocusScope {
                                                     enabled: !root.busy;
                                                     clicked => { root.operation("quick-voices"); }
                                                 }
-                                                IconButton {
+                                                if root.no-voice: Action {enabled:!root.busy; label:Locale.t("TTS connections","Kết nối TTS");clicked=>{root.operation("tts-setup");}}
+                                                if !root.no-voice: IconButton {
                                                     icon-kind: root.previewing && root.busy ? "pause" : "play";
                                                     active: root.previewing;
                                                     description: Locale.t("Preview voice", "Nghe thử");
@@ -1764,6 +1729,11 @@ export component CreateAudio inherits FocusScope {
                                         }
                                     }
 
+                                    if root.multi && root.quick-labels.length > 1: ComboBox {
+                                        label:Locale.t("Narrator","Người kể chuyện");model:root.quick-labels;controlled:true;
+                                        current-index:root.quick-voice-index;enabled:!root.busy;
+                                        picked(idx)=>{root.quick-voice=idx>0 && idx<=root.quick-ids.length ? root.quick-ids[idx - 1] : "";}
+                                    }
                                     // ---- MULTI-VOICE FIELDS (C1) ----
                                     if root.multi: VerticalLayout {
                                         spacing: 16px;
@@ -1869,7 +1839,7 @@ export component CreateAudio inherits FocusScope {
                     // =========================================================================
                     // A9 / A11 / A19 / A23 · RESULT READY
                     // =========================================================================
-                    if !root.installing-model && root.import-step == 3 && !root.inspecting-chapters: VerticalLayout {
+                    if root.import-step == 3 && !root.inspecting-chapters: VerticalLayout {
                         spacing: root.short ? 16px : 22px;
                         VerticalLayout {
                             spacing: 6px;
@@ -1955,7 +1925,7 @@ export component CreateAudio inherits FocusScope {
                     // =========================================================================
                     // A10 / A24 · INSPECT & PREVIEW CHAPTERS
                     // =========================================================================
-                    if !root.installing-model && root.import-step == 3 && root.inspecting-chapters: VerticalLayout {
+                    if root.import-step == 3 && root.inspecting-chapters: VerticalLayout {
                         spacing: root.short ? 16px : 22px;
                         VerticalLayout {
                             spacing: 6px;
@@ -2046,6 +2016,10 @@ export component CreateAudio inherits FocusScope {
             }
 
             // =========================================================================
+            // The latest activity stays in view while the book panel scrolls.
+            if root.with-log: AudioLog {
+                entries: root.audio-log; compact: root.height < 630px; inset: root.side-pad;
+            }
             // STICKY FOOTER ACTION BAR
             // =========================================================================
             Rectangle {
@@ -2069,7 +2043,7 @@ export component CreateAudio inherits FocusScope {
 
                     VerticalLayout {
                         horizontal-stretch: 1; min-width: 0px; alignment: center; spacing: 5px;
-                        if root.busy && !root.running-view && !root.installing-model && !root.previewing: AudioProgress {
+                        if root.busy && !root.running-view && !root.previewing: AudioProgress {
                             height: 6px; border-radius: 3px;
                             value: root.progress; indeterminate: root.progress <= 0;
                         }
@@ -2078,7 +2052,6 @@ export component CreateAudio inherits FocusScope {
                             color: root.failed ? #a6223b : Sk.muted;
                             font-size: 14px; font-weight: 600; vertical-alignment: center;
                             text: root.failed && root.progress-text != "" ? root.progress-text
-                                : root.installing-model ? Locale.t("Model files are checked locally before returning to your book.", "Tệp model được kiểm tra trên máy trước khi quay lại sách.")
                                 : root.running-view ? Locale.t("You can switch to another tab while this task runs.", "Bạn có thể chuyển sang mục khác khi tác vụ đang chạy.")
                                 : root.import-step == 0 ? (root.busy && root.progress-text != "" ? root.progress-text : Locale.t("Single voice works offline once a compatible model is installed.", "Một giọng hoạt động ngoại tuyến khi đã có model tương thích."))
                                 : root.import-step == 3 ? (root.inspecting-chapters
@@ -2099,15 +2072,19 @@ export component CreateAudio inherits FocusScope {
                     HorizontalLayout {
                         height: 44px; spacing: 12px; alignment: end; horizontal-stretch: 0;
 
+                        if root.can-append-epub: Action {
+                            label: Locale.t("Add EPUB", "Thêm EPUB");
+                            clicked => {root.operation("epub-append");}
+                        }
                         // A8 / A13 / A25 · View tasks
-                        if root.running-view || root.installing-model: Action {
+                        if root.running-view: Action {
                             primary: true;
                             label: Locale.t("View tasks", "Xem tác vụ");
                             clicked => { root.operation("tasks"); }
                         }
 
                         // C3 · Missing voices actions
-                        if !root.installing-model && !root.running-view && root.import-step == 2 && root.has-missing-voices: HorizontalLayout {
+                        if !root.running-view && root.import-step == 2 && root.has-missing-voices: HorizontalLayout {
                             spacing: 12px;
                             Action {
                                 enabled: !root.busy;
@@ -2128,7 +2105,7 @@ export component CreateAudio inherits FocusScope {
                         }
 
                         // D1 · Batch queue actions
-                        if !root.installing-model && !root.running-view && (root.import-step == 2 || root.import-step == 1) && !root.has-missing-voices && root.batch-mode: HorizontalLayout {
+                        if !root.running-view && (root.import-step == 2 || root.import-step == 1) && !root.has-missing-voices && root.batch-mode: HorizontalLayout {
                             spacing: 12px;
                             Action {
                                 enabled: !root.busy;
@@ -2157,7 +2134,7 @@ export component CreateAudio inherits FocusScope {
                         }
 
                         // A2 / A16 / C1 · Single book config actions
-                        if !root.installing-model && !root.running-view && (root.import-step == 2 || root.import-step == 1) && !root.has-missing-voices && !root.batch-mode: HorizontalLayout {
+                        if !root.running-view && (root.import-step == 2 || root.import-step == 1) && !root.has-missing-voices && !root.batch-mode: HorizontalLayout {
                             spacing: 12px;
                             if !root.compact || root.multi: Action {
                                 enabled: !root.busy;
@@ -2192,7 +2169,7 @@ export component CreateAudio inherits FocusScope {
                         }
 
                         // A9 / A11 / A19 / A23 · Result actions
-                        if !root.installing-model && root.import-step == 3 && !root.inspecting-chapters: HorizontalLayout {
+                        if root.import-step == 3 && !root.inspecting-chapters: HorizontalLayout {
                             spacing: 12px;
                             Action {
                                 enabled: !root.busy;
@@ -2207,7 +2184,7 @@ export component CreateAudio inherits FocusScope {
                         }
 
                         // A10 · Inspect chapters actions
-                        if !root.installing-model && root.import-step == 3 && root.inspecting-chapters: HorizontalLayout {
+                        if root.import-step == 3 && root.inspecting-chapters: HorizontalLayout {
                             spacing: 12px;
                             if root.can-edit-content: Action {
                                 enabled: !root.busy;
@@ -2361,6 +2338,11 @@ export component CreateAudio inherits FocusScope {
                                 }
                             }
 
+                            if root.remote-voice && root.audio-models.length>0: VerticalLayout {
+                                spacing:6px;
+                                FieldLabel {text:Locale.t("Model ID","Mã model");}
+                                ComboBox {label:Locale.t("Model ID","Mã model");enabled:!root.busy;model:root.audio-models;current-index <=> root.audio-model-index;selected(v)=>{root.operation("audio-model");}}
+                            }
                             FlexboxLayout {
                                 spacing: 10px;
                                 Action {
@@ -2368,7 +2350,7 @@ export component CreateAudio inherits FocusScope {
                                     label: Locale.t("Load voices", "Tải danh sách giọng");
                                     clicked => { root.operation("quick-voices"); }
                                 }
-                                Action {
+                                if !root.remote-voice: Action {
                                     height: 42px; enabled: !root.busy;
                                     label: Locale.t("Install models…", "Cài model TTS…");
                                     clicked => { root.advanced-open = false; root.operation("install-models"); }
@@ -2378,8 +2360,8 @@ export component CreateAudio inherits FocusScope {
                                 spacing: 14px; alignment: start;
                                 CheckBox { switch: true; enabled: !root.busy; checked <=> root.stereo; text: "Stereo"; }
                                 Info { subject: "Stereo"; detail: Locale.t("Duplicates narration on both channels.", "Hai kênh phát cùng một lời đọc."); }
-                                CheckBox { switch: true; enabled: !root.busy; checked <=> root.quick-markup; text: Locale.t("Read SML tags", "Dùng thẻ SML"); }
-                                Info { subject: "SML"; detail: Locale.t("[break] adds 0.45 s, [pause] adds 1.3 s. Use [voice:ID]text[/voice] or [emotion:sadness]text[/emotion].", "[break] nghỉ 0,45 giây, [pause] nghỉ 1,3 giây. Dùng [voice:ID]lời đọc[/voice] hoặc [emotion:sadness]lời đọc[/emotion]."); }
+                                if !root.remote-voice: CheckBox { switch: true; enabled: !root.busy; checked <=> root.quick-markup; text: Locale.t("Read SML tags", "Dùng thẻ SML"); }
+                                if !root.remote-voice: Info { subject: "SML"; detail: Locale.t("[break] adds 0.45 s, [pause] adds 1.3 s. Use [voice:ID]text[/voice] or [emotion:sadness]text[/emotion].", "[break] nghỉ 0,45 giây, [pause] nghỉ 1,3 giây. Dùng [voice:ID]lời đọc[/voice] hoặc [emotion:sadness]lời đọc[/emotion]."); }
                             }
                             if root.has-pdf: HorizontalLayout {
                                 spacing: 8px; alignment: start;
@@ -2490,9 +2472,6 @@ export component CreateAudio inherits FocusScope {
                 BodyNote {
                     font-size: 16px;
                     text: Locale.t("Install a compatible local TTS model, then return directly to this book.", "Bạn có thể tải model đọc cục bộ phù hợp ngay rồi tiếp tục với cuốn sách này.");
-                }
-                if root.missing-model-detail != "": BodyNote {
-                    font-size: 14.5px; text: root.missing-model-detail;
                 }
                 HorizontalLayout {
                     padding-top: 10px; spacing: 12px; alignment: end;
@@ -2632,22 +2611,18 @@ export component CreateAudio inherits FocusScope {
                 padding: 28px; spacing: 16px;
                 Text {
                     color: Sk.ink; font-size: 23px; font-weight: 800; wrap: word-wrap; min-width: 0px;
-                    text: root.installing-model
-                        ? Locale.t("Cancel downloading ", "Hủy tải ") + (root.installing-model-name != "" ? root.installing-model-name : "model") + "?"
-                        : root.multi
-                            ? Locale.t("Cancel multi-voice Audio?", "Hủy tạo Audio nhiều giọng?")
-                            : Locale.t("Cancel Audio for this book?", "Hủy tạo Audio cho cuốn này?");
+                    text: root.multi
+                        ? Locale.t("Cancel multi-voice Audio?", "Hủy tạo Audio nhiều giọng?")
+                        : Locale.t("Cancel Audio for this book?", "Hủy tạo Audio cho cuốn này?");
                 }
                 BodyNote {
                     font-size: 16px;
-                    text: root.installing-model
-                        ? Locale.t("Already downloaded files are kept so you can resume installing later. Your book stays in the project.", "Các tệp đã tải xong sẽ được giữ để bạn có thể tiếp tục cài model sau. Sách của bạn vẫn còn trong dự án.")
-                        : root.multi
-                            ? root.display-book + Locale.t(" will stop processing. Saved cast assignments and exported files are kept.", " sẽ dừng xử lý. Những kết quả phân vai đã lưu và các tệp đã xuất vẫn được giữ.")
-                            : (root.saved-chapters > 0 && root.import-chapters > 0
-                                ? Locale.t("Saved ", "Đã lưu ") + root.saved-chapters + "/" + root.import-chapters + Locale.t(" chapters of ", " chương của ") + root.display-book + ". "
-                                : root.display-book + ". ")
-                                + Locale.t("Other books continue. This project and any exported files are kept.", "Các cuốn khác vẫn tiếp tục. Dự án và tệp đã xuất sẽ được giữ lại.");
+                    text: root.multi
+                        ? root.display-book + Locale.t(" will stop processing. Saved cast assignments and exported files are kept.", " sẽ dừng xử lý. Những kết quả phân vai đã lưu và các tệp đã xuất vẫn được giữ.")
+                        : (root.saved-chapters > 0 && root.import-chapters > 0
+                            ? Locale.t("Saved ", "Đã lưu ") + root.saved-chapters + "/" + root.import-chapters + Locale.t(" chapters of ", " chương của ") + root.display-book + ". "
+                            : root.display-book + ". ")
+                            + Locale.t("Other books continue. This project and any exported files are kept.", "Các cuốn khác vẫn tiếp tục. Dự án và tệp đã xuất sẽ được giữ lại.");
                 }
                 HorizontalLayout {
                     padding-top: 12px; spacing: 12px; alignment: end;
@@ -2656,7 +2631,7 @@ export component CreateAudio inherits FocusScope {
                         clicked => { root.confirm-cancel = false; }
                     }
                     DangerButton {
-                        label: root.installing-model ? Locale.t("Cancel download", "Hủy tải") : Locale.t("Cancel task", "Hủy tác vụ");
+                        label: Locale.t("Cancel task", "Hủy tác vụ");
                         clicked => {
                             root.confirm-cancel = false;
                             root.operation("cancel");

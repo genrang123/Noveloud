@@ -3,6 +3,7 @@ param(
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$')][string]$OutputName = 'internal-preview',
     [ValidatePattern('^\d+\.\d+\.\d+\.\d+$')][string]$PackageVersion,
     [string]$InnoCompiler,
+    [string]$FFmpegDir,
     [switch]$SkipInstaller
 )
 . "$PSScriptRoot/Common.ps1"
@@ -11,6 +12,13 @@ $output = Join-Path $nativeRoot "target/packaging/$OutputName"
 if (Test-Path -LiteralPath $output) { throw "Output already exists: $output. Choose a fresh -OutputName." }
 $exe = Join-Path $nativeRoot 'target/release/story-audiobook-native.exe'
 Assert-X64Executable $exe
+$ffmpegPinPath = Join-Path $PSScriptRoot 'ffmpeg-pin.json'
+$ffmpegPin = Get-FFmpegPin $ffmpegPinPath
+if (-not $FFmpegDir) {
+    $FFmpegDir = Join-Path $nativeRoot ".tools/ffmpeg/$($ffmpegPin.id)"
+}
+$ffmpegTools = Assert-FFmpegDirectory -Directory $FFmpegDir -Pin $ffmpegPin
+$ffmpegNotices = Assert-FFmpegNotices -NativeRoot $nativeRoot -Pin $ffmpegPin
 [void](New-Item -ItemType Directory -Path $output)
 $metadataPath = Join-Path $output 'cargo-metadata.private.json'
 Push-Location $nativeRoot
@@ -60,6 +68,18 @@ foreach ($name in @('INTERNAL-PREVIEW.txt', 'LICENSE-REVIEW.md')) {
 foreach ($notice in @('nunito.OFL.txt', 'ibm-plex-mono.OFL.txt')) {
     Copy-Item -LiteralPath (Join-Path $nativeRoot "ui/fonts/$notice") -Destination (Join-Path $payload "licenses/$notice")
 }
+$ffmpegPayloadDir = Join-Path $payload 'ffmpeg'
+[void](New-Item -ItemType Directory -Path $ffmpegPayloadDir)
+Copy-Item -LiteralPath $ffmpegTools.Ffmpeg -Destination (Join-Path $ffmpegPayloadDir 'ffmpeg.exe')
+Copy-Item -LiteralPath $ffmpegTools.Ffprobe -Destination (Join-Path $ffmpegPayloadDir 'ffprobe.exe')
+$ffmpegLicenseDir = Join-Path $payload 'licenses/ffmpeg'
+[void](New-Item -ItemType Directory -Path $ffmpegLicenseDir)
+foreach ($notice in $ffmpegNotices) {
+    $destPath = Join-Path $payload $notice.PayloadPath
+    [void](New-Item -ItemType Directory -Path (Split-Path -Parent $destPath) -Force)
+    Copy-Item -LiteralPath $notice.SourcePath -Destination $destPath
+}
+Copy-Item -LiteralPath $ffmpegPinPath -Destination (Join-Path $ffmpegLicenseDir 'ffmpeg-pin.json')
 $files = @(foreach ($name in Get-RelativeNames $payload) {
     $path = Join-Path $payload $name
     [ordered]@{ path = $name; size = (Get-Item -LiteralPath $path).Length; sha256 = Get-Sha256 $path }
@@ -72,6 +92,16 @@ $manifest = [ordered]@{
     publicReleaseAllowed = $false
     target = 'x86_64-pc-windows-gnu'
     cargoLockSha256 = Get-Sha256 (Join-Path $nativeRoot 'Cargo.lock')
+    audioTools = [ordered]@{
+        id = [string]$ffmpegPin.id
+        version = [string]$ffmpegPin.version
+        license = [string]$ffmpegPin.license
+        ffmpegPath = [string]$ffmpegPin.binaries.ffmpeg.payloadPath
+        ffmpegSha256 = [string]$ffmpegPin.binaries.ffmpeg.sha256
+        ffprobePath = [string]$ffmpegPin.binaries.ffprobe.payloadPath
+        ffprobeSha256 = [string]$ffmpegPin.binaries.ffprobe.sha256
+        pinPath = 'licenses/ffmpeg/ffmpeg-pin.json'
+    }
     files = $files
 }
 Write-Utf8 (Join-Path $payload 'package-manifest.json') (($manifest | ConvertTo-Json -Depth 12) + "`n")

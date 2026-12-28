@@ -230,11 +230,6 @@ impl PlaybackState {
         self.speed
     }
 
-    #[allow(dead_code)]
-    pub fn auto_next(&self) -> bool {
-        self.auto_next
-    }
-
     pub fn set_auto_next(&mut self, enabled: bool) {
         self.auto_next = enabled;
         if !enabled {

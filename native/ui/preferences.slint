@@ -442,7 +442,7 @@ export component Preferences inherits FocusScope {
     // ------------------------------------------------------------------------
     in-out property <int> section: 0;       // 0=General, 1=Audio, 2=API, 3=Translation, 4=Storage, 5=Advanced, 6=About
     in-out property <int> audio-view: 0;    // 0=Overview(F3), 1=Format(F25), 2=Speed/Pause(F26), 4=Device/Casting(F8/F23)
-    in property <bool> has-api-slot;
+    in property <bool> tts-open;
     in property <bool> api-returning;
     in property <bool> api-ready;
     in property <bool> busy;
@@ -451,9 +451,6 @@ export component Preferences inherits FocusScope {
     in property <string> app-version: "0.1.0-alpha.40";
     in property <string> summary;
 
-    // ------------------------------------------------------------------------
-    // Original Studio properties reused directly
-    // ------------------------------------------------------------------------
     in-out property <bool> reduce-motion;
     in property <[string]> language-list;
 
@@ -471,9 +468,6 @@ export component Preferences inherits FocusScope {
     in-out property <bool> allow-controls;
     in-out property <bool> allow-text;
 
-    // ------------------------------------------------------------------------
-    // Noveloud 40 settings properties
-    // ------------------------------------------------------------------------
     // General (F2)
     in-out property <int> motion-mode: 0;       // 0=Follow system, 1=Full, 2=Reduce motion
     in-out property <int> close-behavior: 0;    // 0=Ask, 1=Tray, 2=Pause & quit
@@ -626,7 +620,7 @@ export component Preferences inherits FocusScope {
             return accept;
         }
         if e.modifiers.control && (e.text == "s" || e.text == "S") {
-            if !root.busy && root.section != 6 && !(root.section == 2 && root.has-api-slot) {
+            if !root.busy && root.section != 6 && root.section != 2 {
                 root.operation("save-settings");
                 return accept;
             }
@@ -659,7 +653,6 @@ export component Preferences inherits FocusScope {
                     padding-bottom: root.short ? 16px : 24px;
                     spacing: root.short ? 12px : 18px;
 
-                    // Page Title
                     Text {
                         text: Locale.t("Settings", "Cài đặt");
                         font-size: root.short ? 24px : 30px;
@@ -669,7 +662,6 @@ export component Preferences inherits FocusScope {
                         min-width: 0px;
                     }
 
-                    // Compact section switcher when narrow (< 820px)
                     if root.narrow: ComboBox {
                         height: 44px;
                         label: Locale.t("Settings", "Cài đặt");
@@ -679,12 +671,10 @@ export component Preferences inherits FocusScope {
                         picked(i) => { root.select-section(i); }
                     }
 
-                    // Main Rail + Card Workspace
                     HorizontalLayout {
                         width: min(1020px, root.width - (root.narrow ? 32px : 64px));
                         spacing: 20px;
 
-                            // Left Category Rail (wide >= 820px)
                             if !root.narrow: Rectangle {
                                 width: 224px;
                                 horizontal-stretch: 0;
@@ -706,7 +696,6 @@ export component Preferences inherits FocusScope {
                                 }
                             }
 
-                            // Right Section Card
                             Rectangle {
                                 width: min(1020px,root.width - (root.narrow ? 32px : 64px)) - (root.narrow ? 0px : 244px);
                                 background: white;
@@ -1353,39 +1342,12 @@ export component Preferences inherits FocusScope {
                                     // SECTION 2: API (Owned externally; supports @children slot)
                                     // ========================================================
                                     Rectangle {
-                                        visible: root.section == 2 && root.has-api-slot;
+                                        visible: root.section == 2;
                                         width: min(1020px,root.width - (root.narrow ? 32px : 64px)) - (root.narrow ? 0px : 244px) - (root.tight ? 36px : 48px);
                                         height: self.visible ? api-slot-content.preferred-height : 0px;
                                         clip: !self.visible;
                                         api-slot-content := VerticalLayout {
                                             @children
-                                        }
-                                    }
-
-                                    if root.section == 2 && !root.has-api-slot: VerticalLayout {
-                                        spacing: 16px;
-                                        alignment: start;
-                                        Text {
-                                            text: Locale.t("API connections", "Kết nối API");
-                                            font-size: 21px;
-                                            font-weight: 800;
-                                            color: Sk.ink;
-                                        }
-                                        Divider { }
-                                        HelperText {
-                                            text: Locale.t(
-                                                "API connections and keys are managed in a dedicated module using Windows Credential Manager. No keys are stored in settings-v40.json.",
-                                                "Kết nối và khóa API được quản lý riêng bằng Windows Credential Manager. Không lưu khóa trong settings-v40.json."
-                                            );
-                                        }
-                                        HorizontalLayout {
-                                            alignment: start;
-                                            Action {
-                                                primary: true;
-                                                enabled: !root.busy;
-                                                label: Locale.t("Configure AI…", "Thiết lập API");
-                                                clicked => { root.operation("open-api-settings"); }
-                                            }
                                         }
                                     }
 
@@ -1619,7 +1581,6 @@ export component Preferences inherits FocusScope {
                                             }
                                         }
 
-                                        // Audio Cache header + bar
                                         VerticalLayout {
                                             spacing: 10px;
                                             HorizontalLayout {
@@ -1954,7 +1915,7 @@ export component Preferences inherits FocusScope {
             // ================================================================
             // STICKY FOOTER BAR (F2 / F3 / F12 / F13 / F15 / F16 / F25-27)
             // ================================================================
-            Rectangle {
+            if !(root.section==2 && root.tts-open && !root.api-returning && root.short): Rectangle {
                 height: root.short ? 58px : 74px;
                 background: white;
                 vertical-stretch: 0;
@@ -2008,15 +1969,15 @@ export component Preferences inherits FocusScope {
                             clicked => { root.operation("prefs-back"); }
                         }
 
-                        if root.section==2 && root.has-api-slot && root.api-returning: Action {
+                        if root.section==2 && root.api-returning: Action {
                             label:Locale.t("Return to task","Quay lại tác vụ"); enabled:!root.busy;
                             clicked=>{root.operation("return-api");}
                         }
-                        if root.section==2 && root.has-api-slot: Action {
+                        if root.section==2 && !root.tts-open: Action {
                             primary:true; enabled:!root.busy && root.api-ready;
                             label:Locale.t("Save connection","Lưu kết nối");clicked=>{root.operation("save-connection");}
                         }
-                        if root.section != 6 && !(root.section == 2 && root.has-api-slot): Action {
+                        if root.section != 6 && root.section != 2: Action {
                             height: root.short ? 38px : 44px;
                             primary: true;
                             enabled: !root.busy;

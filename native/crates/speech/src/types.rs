@@ -296,19 +296,12 @@ pub(crate) struct RawVoice {
     pub id: Option<String>,
     pub label: Option<String>,
     pub language: Option<String>,
-    #[serde(default)]
     pub description: Option<String>,
-    #[serde(default)]
     pub sample_text: Option<String>,
-    #[serde(default)]
     pub preview: Option<String>,
-    #[serde(default)]
     pub base_voice_id: Option<String>,
-    #[serde(default)]
     pub emotion: Option<String>,
-    #[serde(default)]
     pub audio_revision: Option<String>,
-    #[serde(default)]
     pub supported_languages: Option<Vec<String>>,
 }
 

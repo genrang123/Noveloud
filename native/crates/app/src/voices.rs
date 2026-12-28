@@ -10,6 +10,7 @@ use reader_speech::{
     PresetMutationOp, PresetStore, UpdateUserPresetRequest, UserPreset, VoiceEmotion,
     validate_preset_name,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -24,16 +25,22 @@ const MAX_TRAITS_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_WAV_PREVIEW_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TONE_LEN: usize = 1024;
 const MAX_GENDER_LEN: usize = 32;
+const MAX_AGE_LEN: usize = 32;
 const MAX_PREVIEW_TEXT_BYTES: usize = 4096;
+
+/// Separate optional JSON file storing v43 per-local-voice metadata (`age`, `favorite`, `ai_enabled`).
+pub const LOCAL_VOICE_META_FILE: &str = "local-voice-meta.json";
 
 /// Canonical gender keys stored in `voice-traits.json` (`casting::Traits.gender`).
 pub const PROFILE_GENDERS: [&str; 4] = ["", "female", "male", "neutral"];
+
+/// Canonical age keys stored in `local-voice-meta.json`.
+pub const PROFILE_AGES: [&str; 5] = ["", "young", "adult", "middle_aged", "older"];
 
 /// Optional voice quality tag descriptor (Q34: age, timbre, manner).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToneTag {
     pub key: &'static str,
-    pub group: &'static str,
     pub en: &'static str,
     pub vi: &'static str,
 }
@@ -43,112 +50,154 @@ pub const TONE_TAGS: [ToneTag; 14] = [
     // Age
     ToneTag {
         key: "young",
-        group: "age",
         en: "Young",
         vi: "Trẻ",
     },
     ToneTag {
         key: "middle_aged",
-        group: "age",
         en: "Middle-aged",
         vi: "Trung niên",
     },
     ToneTag {
         key: "older",
-        group: "age",
         en: "Older",
         vi: "Lớn tuổi",
     },
     // Timbre
     ToneTag {
         key: "clear",
-        group: "timbre",
         en: "Clear",
         vi: "Trong trẻo",
     },
     ToneTag {
         key: "warm",
-        group: "timbre",
         en: "Warm",
         vi: "Ấm",
     },
     ToneTag {
         key: "deep",
-        group: "timbre",
         en: "Deep",
         vi: "Trầm",
     },
     ToneTag {
         key: "full",
-        group: "timbre",
         en: "Full",
         vi: "Dày",
     },
     ToneTag {
         key: "soft",
-        group: "timbre",
         en: "Soft",
         vi: "Nhẹ",
     },
     ToneTag {
         key: "bright",
-        group: "timbre",
         en: "Bright",
         vi: "Sáng",
     },
     // Manner
     ToneTag {
         key: "gentle",
-        group: "manner",
         en: "Gentle",
         vi: "Nhẹ nhàng",
     },
     ToneTag {
         key: "calm",
-        group: "manner",
         en: "Calm",
         vi: "Điềm tĩnh",
     },
     ToneTag {
         key: "cheerful",
-        group: "manner",
         en: "Cheerful",
         vi: "Tươi sáng",
     },
     ToneTag {
         key: "strong",
-        group: "manner",
         en: "Strong",
         vi: "Mạnh mẽ",
     },
     ToneTag {
         key: "storytelling",
-        group: "manner",
         en: "Storytelling",
         vi: "Kể chuyện",
     },
 ];
 
-/// Combined read-only view of one user voice profile (`PresetStore` + `voice-traits.json`).
+fn default_ai_enabled() -> bool {
+    true
+}
+
+/// Optional persisted v43 metadata per local voice ID (`local-voice-meta.json`).
+/// Kept separate from `voice-traits.json` so 42 traits and `casting::Traits` stay unchanged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalVoiceMeta {
+    #[serde(default)]
+    pub age: String,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default = "default_ai_enabled")]
+    pub ai_enabled: bool,
+}
+
+impl Default for LocalVoiceMeta {
+    fn default() -> Self {
+        Self {
+            age: String::new(),
+            favorite: false,
+            ai_enabled: true,
+        }
+    }
+}
+
+impl LocalVoiceMeta {
+    pub fn is_default(&self) -> bool {
+        self.age.is_empty() && !self.favorite && self.ai_enabled
+    }
+}
+
+/// Combined read-only view of one user voice profile (`PresetStore` + `voice-traits.json` + `local-voice-meta.json`).
 #[derive(Debug, Clone)]
 pub struct ProfileRecord {
     pub preset: UserPreset,
     pub traits: Traits,
+    pub meta: LocalVoiceMeta,
 }
 
-/// Editable 5-group voice profile payload (Q11, Q21, Q34).
-#[derive(Debug, Clone, Default)]
+/// Editable voice profile payload (42 Q11/Q21/Q34 + v43 V12 local metadata).
+#[derive(Debug, Clone)]
 pub struct ProfileDraft {
     pub name: String,
     pub gender: String,
+    pub age: String,
     pub tone: String,
     pub language: String,
     pub supported_languages: Vec<String>,
+    pub favorite: bool,
+    pub ai_enabled: bool,
     pub neutral_wav: Option<PathBuf>,
     pub happy_wav: Option<PathBuf>,
     pub sad_wav: Option<PathBuf>,
     pub angry_wav: Option<PathBuf>,
     pub remove_emotions: Vec<VoiceEmotion>,
+}
+
+impl Default for ProfileDraft {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            gender: String::new(),
+            age: String::new(),
+            tone: String::new(),
+            language: String::new(),
+            supported_languages: Vec::new(),
+            favorite: false,
+            ai_enabled: true,
+            neutral_wav: None,
+            happy_wav: None,
+            sad_wav: None,
+            angry_wav: None,
+            remove_emotions: Vec::new(),
+        }
+    }
 }
 
 /// Shared across Native processes. Hold for the whole lifetime of the worker.
@@ -248,6 +297,7 @@ pub fn archive(root: &Path, id: &str, revision: &str, draft: &str) -> Result<Pat
         &References { root, draft },
     )?;
     let _ = remove_traits_if_present_locked(root, id);
+    let _ = remove_local_meta_if_present_locked(root, id);
     Ok(result.archived_to)
 }
 
@@ -288,6 +338,97 @@ pub fn gender_label(code: &str, vi: bool) -> &'static str {
             }
         }
         _ => "",
+    }
+}
+
+pub fn age_to_index(raw: &str) -> i32 {
+    match raw.trim().to_lowercase().as_str() {
+        "young" | "youth" | "trẻ" | "tre" => 1,
+        "adult" | "mature" | "trưởng thành" | "truong thanh" => 2,
+        "middle_aged" | "middle-aged" | "middle aged" | "trung niên" | "trung nien" => 3,
+        "older" | "old" | "senior" | "lớn tuổi" | "lon tuoi" => 4,
+        _ => 0,
+    }
+}
+
+pub fn age_from_index(idx: i32) -> &'static str {
+    PROFILE_AGES.get(idx as usize).copied().unwrap_or("")
+}
+
+pub fn age_label(code: &str, vi: bool) -> &'static str {
+    match age_to_index(code) {
+        1 => {
+            if vi {
+                "Trẻ"
+            } else {
+                "Young"
+            }
+        }
+        2 => {
+            if vi {
+                "Trưởng thành"
+            } else {
+                "Adult"
+            }
+        }
+        3 => {
+            if vi {
+                "Trung niên"
+            } else {
+                "Middle-aged"
+            }
+        }
+        4 => {
+            if vi {
+                "Lớn tuổi"
+            } else {
+                "Older"
+            }
+        }
+        _ => "",
+    }
+}
+
+/// Read-only fallback age from existing 42 tone tags or structured OmniVoice `Labels: age=...`.
+pub fn infer_age(traits: &Traits, description: &str) -> String {
+    let (flags, _) = parse_tone(&traits.tone);
+    if flags.first().copied().unwrap_or(false) {
+        return "young".to_owned();
+    }
+    if flags.get(1).copied().unwrap_or(false) {
+        return "middle_aged".to_owned();
+    }
+    if flags.get(2).copied().unwrap_or(false) {
+        return "older".to_owned();
+    }
+    if let Some((_, after)) = description.split_once("Labels:") {
+        let segment = after.split('.').next().unwrap_or(after);
+        for pair in segment.split(';') {
+            let Some((key, val)) = pair.split_once('=') else {
+                continue;
+            };
+            if key.trim().eq_ignore_ascii_case("age") {
+                let canonical = age_from_index(age_to_index(val));
+                if !canonical.is_empty() {
+                    return canonical.to_owned();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+/// Resolves the effective age for a local voice ID (explicit `local-voice-meta.json` wins over inference).
+pub fn resolved_age(
+    catalog: &BTreeMap<String, LocalVoiceMeta>,
+    voice_id: &str,
+    traits: &Traits,
+    description: &str,
+) -> String {
+    if let Some(meta) = catalog.get(voice_id) {
+        meta.age.clone()
+    } else {
+        infer_age(traits, description)
     }
 }
 
@@ -538,12 +679,128 @@ fn remove_traits_if_present_locked(root: &Path, voice_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn build_record(preset: UserPreset, catalog: &BTreeMap<String, Traits>) -> ProfileRecord {
+fn validate_local_meta(meta: &LocalVoiceMeta) -> Result<LocalVoiceMeta> {
+    let age = meta.age.trim();
+    ensure!(
+        age.len() <= MAX_AGE_LEN && !has_unsafe_control(age),
+        "Invalid age value"
+    );
+    ensure!(
+        age.is_empty() || PROFILE_AGES.contains(&age),
+        "Unsupported age value"
+    );
+    Ok(LocalVoiceMeta {
+        age: age.to_owned(),
+        favorite: meta.favorite,
+        ai_enabled: meta.ai_enabled,
+    })
+}
+
+/// Reads optional per-local-voice metadata from `local-voice-meta.json` without creating the file.
+pub fn local_meta_catalog(root: &Path) -> Result<BTreeMap<String, LocalVoiceMeta>> {
+    let path = root.join(LOCAL_VOICE_META_FILE);
+    ensure!(
+        !is_symlink_or_reparse(&path),
+        "Refusing symlinked {LOCAL_VOICE_META_FILE}"
+    );
+    if !path.try_exists()? {
+        return Ok(BTreeMap::new());
+    }
+    let file = File::open(path)?;
+    ensure!(
+        file.metadata()?.len() < MAX_TRAITS_BYTES,
+        "Local voice metadata catalog too large"
+    );
+    let raw: BTreeMap<String, LocalVoiceMeta> = serde_json::from_reader(file)?;
+    let mut clean = BTreeMap::new();
+    for (id, meta) in raw {
+        clean.insert(id, validate_local_meta(&meta)?);
+    }
+    Ok(clean)
+}
+
+/// Returns whether a local voice ID is opted in for AI casting (defaults to `true` when absent).
+pub fn ai_enabled_in(catalog: &BTreeMap<String, LocalVoiceMeta>, voice_id: &str) -> bool {
+    catalog.get(voice_id).is_none_or(|m| m.ai_enabled)
+}
+
+/// Convenience read-only check for whether a local voice ID is opted in for AI casting.
+#[cfg(test)]
+pub fn is_ai_enabled(root: &Path, voice_id: &str) -> Result<bool> {
+    Ok(ai_enabled_in(&local_meta_catalog(root)?, voice_id))
+}
+
+fn write_local_meta_locked(root: &Path, map: &BTreeMap<String, LocalVoiceMeta>) -> Result<()> {
+    fs::create_dir_all(root)?;
+    let path = root.join(LOCAL_VOICE_META_FILE);
+    ensure!(
+        !is_symlink_or_reparse(&path),
+        "Refusing symlinked {LOCAL_VOICE_META_FILE}"
+    );
+    let mut tmp = tempfile::NamedTempFile::new_in(root)?;
+    serde_json::to_writer_pretty(&mut tmp, map)?;
+    ensure!(
+        tmp.as_file().metadata()?.len() < MAX_TRAITS_BYTES,
+        "Local voice metadata catalog too large"
+    );
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
+fn save_local_meta_locked(
+    root: &Path,
+    voice_id: &str,
+    meta: &LocalVoiceMeta,
+    preserve_explicit_default: bool,
+) -> Result<()> {
+    let path = root.join(LOCAL_VOICE_META_FILE);
+    let mut map = local_meta_catalog(root)?;
+    if meta.is_default() && !preserve_explicit_default {
+        if map.remove(voice_id).is_none() && !path.try_exists()? {
+            return Ok(());
+        }
+        write_local_meta_locked(root, &map)
+    } else {
+        map.insert(voice_id.to_owned(), meta.clone());
+        write_local_meta_locked(root, &map)
+    }
+}
+
+fn remove_local_meta_if_present_locked(root: &Path, voice_id: &str) -> Result<()> {
+    let path = root.join(LOCAL_VOICE_META_FILE);
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let mut map = local_meta_catalog(root)?;
+    if map.remove(voice_id).is_some() {
+        write_local_meta_locked(root, &map)?;
+    }
+    Ok(())
+}
+
+fn build_record(
+    preset: UserPreset,
+    catalog: &BTreeMap<String, Traits>,
+    meta_catalog: &BTreeMap<String, LocalVoiceMeta>,
+) -> ProfileRecord {
     let traits = catalog
         .get(&preset.id)
         .cloned()
         .unwrap_or_else(|| infer_traits_from_description(&preset.description));
-    ProfileRecord { preset, traits }
+    let meta = meta_catalog
+        .get(&preset.id)
+        .cloned()
+        .unwrap_or_else(|| LocalVoiceMeta {
+            age: infer_age(&traits, &preset.description),
+            favorite: false,
+            ai_enabled: true,
+        });
+    ProfileRecord {
+        preset,
+        traits,
+        meta,
+    }
 }
 
 /// Lists all user voice profiles read-only under a shared lease (never mutates dev/user data).
@@ -552,9 +809,10 @@ pub fn list_profiles(root: &Path) -> Result<Vec<ProfileRecord>> {
     let store = PresetStore::new(root.join("voices"))?;
     let presets = store.list_user_presets()?;
     let catalog = read_traits_checked(root)?;
+    let meta_catalog = local_meta_catalog(root)?;
     Ok(presets
         .into_iter()
-        .map(|preset| build_record(preset, &catalog))
+        .map(|preset| build_record(preset, &catalog, &meta_catalog))
         .collect())
 }
 
@@ -564,7 +822,8 @@ pub fn get_profile(root: &Path, id: &str) -> Result<ProfileRecord> {
     let store = PresetStore::new(root.join("voices"))?;
     let preset = store.get_user_preset(id)?;
     let catalog = read_traits_checked(root)?;
-    Ok(build_record(preset, &catalog))
+    let meta_catalog = local_meta_catalog(root)?;
+    Ok(build_record(preset, &catalog, &meta_catalog))
 }
 
 fn normalize_draft_languages(primary: &str, extra: &[String]) -> Result<(String, Vec<String>)> {
@@ -655,12 +914,17 @@ pub fn validate_wav_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Atomically creates a new voice profile and writes its `Traits` to `voice-traits.json` under exclusive lease.
+/// Atomically creates a new voice profile and writes its `Traits` and optional `LocalVoiceMeta` under exclusive lease.
 pub fn create_profile(root: &Path, draft: &ProfileDraft) -> Result<ProfileRecord> {
     let clean_name = validate_preset_name(&draft.name)?;
     let traits = validate_traits(&Traits {
         gender: draft.gender.clone(),
         tone: draft.tone.clone(),
+    })?;
+    let meta = validate_local_meta(&LocalVoiceMeta {
+        age: draft.age.clone(),
+        favorite: draft.favorite,
+        ai_enabled: draft.ai_enabled,
     })?;
     let (primary_lang, supported) =
         normalize_draft_languages(&draft.language, &draft.supported_languages)?;
@@ -676,8 +940,9 @@ pub fn create_profile(root: &Path, draft: &ProfileDraft) -> Result<ProfileRecord
     }
 
     let _lease = lease(root, true)?;
-    // Fail-fast before mutating PresetStore if voice-traits.json is invalid or symlinked.
+    // Fail-fast before mutating PresetStore if metadata files are invalid or symlinked.
     let _ = read_traits_checked(root)?;
+    let _ = local_meta_catalog(root)?;
 
     let store = PresetStore::new(root.join("voices"))?;
     let neutral_slice = [neutral_path];
@@ -693,13 +958,16 @@ pub fn create_profile(root: &Path, draft: &ProfileDraft) -> Result<ProfileRecord
     };
     let created = store.create_user_preset(req)?;
     save_traits_locked(root, &created.id, Some(traits.clone()))?;
+    let preserve_default = !infer_age(&traits, &created.description).is_empty();
+    save_local_meta_locked(root, &created.id, &meta, preserve_default)?;
     Ok(ProfileRecord {
         preset: created,
         traits,
+        meta,
     })
 }
 
-/// Atomically updates an existing voice profile (`PresetStore` + `voice-traits.json`) under exclusive lease.
+/// Atomically updates an existing voice profile (`PresetStore` + `voice-traits.json` + `local-voice-meta.json`) under exclusive lease.
 pub fn update_profile(
     root: &Path,
     id: &str,
@@ -712,6 +980,11 @@ pub fn update_profile(
     let traits = validate_traits(&Traits {
         gender: draft.gender.clone(),
         tone: draft.tone.clone(),
+    })?;
+    let meta = validate_local_meta(&LocalVoiceMeta {
+        age: draft.age.clone(),
+        favorite: draft.favorite,
+        ai_enabled: draft.ai_enabled,
     })?;
     let (_, supported) = normalize_draft_languages(&draft.language, &draft.supported_languages)?;
     for opt in [
@@ -731,6 +1004,7 @@ pub fn update_profile(
 
     let _lease = lease(root, true)?;
     let _ = read_traits_checked(root)?;
+    let _ = local_meta_catalog(root)?;
     let store = PresetStore::new(root.join("voices"))?;
     let current = store.get_user_preset(id)?;
     ensure!(
@@ -782,9 +1056,12 @@ pub fn update_profile(
     };
 
     save_traits_locked(root, &updated.id, Some(traits.clone()))?;
+    let preserve_default = !infer_age(&traits, &updated.description).is_empty();
+    save_local_meta_locked(root, &updated.id, &meta, preserve_default)?;
     Ok(ProfileRecord {
         preset: updated,
         traits,
+        meta,
     })
 }
 
@@ -1056,7 +1333,6 @@ mod tests {
         };
         assert!(create_profile(root, &missing_neutral).is_err());
 
-        // Create complete profile with traits + neutral & happy WAVs + multi-language.
         let mut flags = vec![false; TONE_TAGS.len()];
         flags[0] = true;
         flags[3] = true;
@@ -1105,7 +1381,6 @@ mod tests {
                 .1
         );
 
-        // Update: rename, add sad, remove happy, update traits & language.
         let updated = update_profile(
             root,
             &created.preset.id,
@@ -1127,7 +1402,6 @@ mod tests {
         assert!(updated.preset.samples.sad);
         assert_eq!(updated.preset.supported_languages, vec!["en"]);
 
-        // Stale revision is rejected.
         assert!(
             update_profile(
                 root,
@@ -1274,6 +1548,127 @@ mod tests {
                 .tone,
             "Warm, Storytelling · Đọc truyện chậm rãi"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn age_helpers_and_meta_defaults_round_trip() {
+        assert_eq!(age_to_index(""), 0);
+        assert_eq!(age_to_index("young"), 1);
+        assert_eq!(age_to_index("Trẻ"), 1);
+        assert_eq!(age_to_index("adult"), 2);
+        assert_eq!(age_to_index("Trưởng thành"), 2);
+        assert_eq!(age_to_index("middle_aged"), 3);
+        assert_eq!(age_to_index("Trung niên"), 3);
+        assert_eq!(age_to_index("older"), 4);
+        assert_eq!(age_to_index("Lớn tuổi"), 4);
+        assert_eq!(age_from_index(2), "adult");
+        assert_eq!(age_label("adult", true), "Trưởng thành");
+        assert_eq!(age_label("adult", false), "Adult");
+
+        // Omitting ai_enabled in JSON defaults to true.
+        let parsed: LocalVoiceMeta = serde_json::from_str(r#"{"favorite":true}"#).unwrap();
+        assert_eq!(parsed.age, "");
+        assert!(parsed.favorite);
+        assert!(parsed.ai_enabled);
+        assert!(LocalVoiceMeta::default().ai_enabled);
+        assert!(ProfileDraft::default().ai_enabled);
+
+        // Fallback age inference reads 42 tone tags or structured Labels only.
+        let traits = Traits {
+            gender: "male".into(),
+            tone: "Middle-aged, Calm".into(),
+        };
+        assert_eq!(infer_age(&traits, ""), "middle_aged");
+        assert_eq!(
+            infer_age(&Traits::default(), "Labels: gender=male; age=adult."),
+            "adult"
+        );
+    }
+
+    #[test]
+    fn local_meta_defaults_ai_true_persists_and_prunes_on_archive() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let wav_n = root.join("hai-nam.wav");
+        write_test_wav(&wav_n, 240.0);
+
+        // Missing file defaults to ai_enabled = true and never creates the file on read.
+        assert!(local_meta_catalog(root)?.is_empty());
+        assert!(is_ai_enabled(root, "missing-id")?);
+        assert!(!root.join(LOCAL_VOICE_META_FILE).exists());
+
+        let created = create_profile(
+            root,
+            &ProfileDraft {
+                name: "Hải Nam".into(),
+                gender: "male".into(),
+                tone: "Trầm, chậm rãi".into(),
+                language: "vi".into(),
+                supported_languages: vec!["vi".into()],
+                neutral_wav: Some(wav_n),
+                ..Default::default()
+            },
+        )?;
+        assert!(created.meta.ai_enabled);
+        assert!(!created.meta.favorite);
+        assert_eq!(created.meta.age, "");
+        assert!(is_ai_enabled(root, &created.preset.id)?);
+        assert!(!root.join(LOCAL_VOICE_META_FILE).exists());
+
+        // Updating age, favorite, and ai_enabled persists even while voice is referenced in cast.
+        let draft_cast = format!("Narrator = {}", created.preset.id);
+        let updated = update_profile(
+            root,
+            &created.preset.id,
+            &created.preset.revision,
+            &ProfileDraft {
+                name: "Hải Nam".into(),
+                gender: "male".into(),
+                age: "adult".into(),
+                tone: "Trầm, chậm rãi".into(),
+                language: "vi".into(),
+                supported_languages: vec!["vi".into()],
+                favorite: true,
+                ai_enabled: false,
+                ..Default::default()
+            },
+            &draft_cast,
+        )?;
+        assert_eq!(updated.meta.age, "adult");
+        assert!(updated.meta.favorite);
+        assert!(!updated.meta.ai_enabled);
+        assert!(root.join(LOCAL_VOICE_META_FILE).exists());
+        assert!(!is_ai_enabled(root, &created.preset.id)?);
+
+        let reloaded = get_profile(root, &created.preset.id)?;
+        assert_eq!(reloaded.meta, updated.meta);
+
+        // Explicit empty age overrides inferred age tag from 42 tone.
+        let cleared_age = update_profile(
+            root,
+            &created.preset.id,
+            &updated.preset.revision,
+            &ProfileDraft {
+                name: "Hải Nam".into(),
+                gender: "male".into(),
+                age: String::new(),
+                tone: "Young, Deep".into(),
+                language: "vi".into(),
+                supported_languages: vec!["vi".into()],
+                favorite: false,
+                ai_enabled: true,
+                ..Default::default()
+            },
+            "",
+        )?;
+        assert_eq!(cleared_age.meta.age, "");
+        assert_eq!(get_profile(root, &created.preset.id)?.meta.age, "");
+
+        // Archiving prunes local-voice-meta.json alongside voice-traits.json.
+        let archived = archive(root, &created.preset.id, &cleared_age.preset.revision, "")?;
+        assert!(archived.is_dir());
+        assert!(!local_meta_catalog(root)?.contains_key(&created.preset.id));
         Ok(())
     }
 }

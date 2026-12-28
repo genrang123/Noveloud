@@ -34,7 +34,6 @@ struct LoadResult {
 
 #[derive(Debug, Deserialize)]
 struct SynthReply {
-    #[serde(default)]
     sample_rate: Option<u32>,
 }
 

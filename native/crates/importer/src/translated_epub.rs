@@ -18,7 +18,10 @@
 //! metadata, and table of contents.
 
 use crate::epub::{
-    MAX_COVER_BYTES, MAX_DOC_BYTES, MAX_META_BYTES, MAX_TOTAL_EPUB_BYTES, decode_xml_utf8,
+    MAX_COVER_BYTES, MAX_DOC_BYTES, MAX_META_BYTES, MAX_TOTAL_EPUB_BYTES, ManifestItem,
+    clean_epub_metadata_text, decode_xml_utf8, has_uri_scheme_or_netloc, is_html_extension,
+    is_ignored_language, is_non_reading_type, node_iter_text, parse_optional_display_seq,
+    posix_dirname, resolve_archive_path, select_book_title, title_order,
 };
 use crate::project::validate_language_code;
 use crate::txt::{collapse_whitespace, decode_text_bytes};
@@ -26,7 +29,6 @@ use crate::zip::{ZipArchive, ZipMember, normalize_posix_path};
 use anyhow::{Context, Result, bail, ensure};
 use flate2::Compression;
 use flate2::write::DeflateEncoder;
-use percent_encoding::percent_decode_str;
 use regex::Regex;
 use roxmltree::{Document as XmlDoc, Node, ParsingOptions};
 use std::borrow::Cow;
@@ -52,8 +54,6 @@ const IDPF_OBFUSCATION: &str = "http://www.idpf.org/2008/embedding";
 const ADOBE_OBFUSCATION: &str = "http://ns.adobe.com/pdf/enc#RC";
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 const JPEG_SIGNATURE: &[u8] = b"\xff\xd8\xff";
-const DEFAULT_DISPLAY_SEQ: u64 = 1_000_000_000;
-const MAX_DISPLAY_SEQ_DIGITS: usize = 9;
 const MAX_COVER_WRAPPER_ATTEMPTS: usize = 4;
 const MAX_COVER_IMAGE_ATTEMPTS: usize = 8;
 
@@ -62,9 +62,6 @@ static LANG_TAG_RE: LazyLock<Regex> =
 static HIDDEN_STYLE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b")
         .expect("valid hidden style regex")
-});
-static DISPLAY_NONE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|;)\s*display\s*:\s*none\b").expect("valid display none regex")
 });
 static SAFE_HTML5_DOCTYPE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\A<!DOCTYPE\s+html\s*>").expect("valid html5 doctype regex"));
@@ -432,7 +429,7 @@ pub struct Document {
     nav_raws: HashMap<String, String>,
     ncx_path: Option<String>,
     ncx_raw: Option<String>,
-    manifest_by_href: HashMap<String, ManifestEntry>,
+    manifest_by_href: HashMap<String, ManifestItem>,
     obfuscated_paths: HashSet<String>,
     chapters: Vec<Chapter>,
     issues: Vec<PreservationIssue>,
@@ -441,36 +438,6 @@ pub struct Document {
 // ---------------------------------------------------------------------------
 // Internal supporting structs
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-struct ManifestEntry {
-    href: String,
-    media_type: String,
-    properties: Vec<String>,
-}
-
-impl ManifestEntry {
-    fn has_property(&self, prop: &str) -> bool {
-        self.properties.iter().any(|p| p == prop)
-    }
-
-    fn has_non_reading_property(&self) -> bool {
-        self.properties.iter().any(|p| is_non_reading_type(p))
-    }
-
-    fn is_html(&self) -> bool {
-        if matches!(
-            self.media_type.as_str(),
-            "application/xhtml+xml" | "text/html"
-        ) {
-            return true;
-        }
-        if self.media_type.is_empty() {
-            return is_html_extension(&self.href);
-        }
-        false
-    }
-}
 
 #[derive(Debug, Clone)]
 struct UnitPatchSlot {
@@ -726,7 +693,7 @@ impl Document {
         struct LoadedSpineDoc {
             spine_index: usize,
             idref: String,
-            item: ManifestEntry,
+            item: ManifestItem,
             linear: bool,
             bytes: Vec<u8>,
             prepared: Option<PreparedXml>,
@@ -1059,7 +1026,6 @@ impl Document {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        // Validate every supplied chapter translation and reject duplicate chapter indices.
         let mut resolved_map: BTreeMap<usize, ResolvedChapter> = BTreeMap::new();
         for ch_tr in &request.chapters {
             ensure!(
@@ -1256,7 +1222,6 @@ impl Document {
                 entry_idx
             );
 
-            // Validate action-specific payload rules.
             match edit.action {
                 TranslationAction::Translate => {
                     ensure!(
@@ -1378,7 +1343,6 @@ impl Document {
                 }
             }
 
-            // Record resolved per-unit ops and title derivation.
             match edit.action {
                 TranslationAction::Translate => {
                     let idx = indices[0];
@@ -1526,7 +1490,6 @@ impl Document {
             }
         }
 
-        // Patch translated chapters in-place.
         for (ch_idx, resolved) in resolved_map {
             let chapter = &self.chapters[*ch_idx];
             chapter_titles_by_href.insert(chapter.href.clone(), resolved.resolved_title.clone());
@@ -1560,7 +1523,6 @@ impl Document {
             overrides.insert(chapter.href.clone(), patched.into_bytes());
         }
 
-        // Patch OPF metadata (language, title, author).
         let patched_opf = patch_opf_xml(
             &self.opf_raw,
             target_language,
@@ -1593,7 +1555,6 @@ impl Document {
             }
         }
 
-        // Patch NCX document if present.
         if let (Some(ncx_href), Some(ncx_raw)) = (&self.ncx_path, &self.ncx_raw) {
             let patched_ncx = patch_ncx_xml(
                 ncx_raw,
@@ -1692,7 +1653,6 @@ impl Document {
             kept_chapters
         };
 
-        // Map old chapter archive paths -> new rebuilt chapter archive paths.
         let mut old_to_new_chapter: HashMap<String, String> = HashMap::new();
         let mut new_chapter_paths: Vec<(usize, String)> = Vec::with_capacity(kept_chapters.len());
         for (seq, ch) in kept_chapters.iter().enumerate() {
@@ -1755,7 +1715,6 @@ impl Document {
             }
         }
 
-        // Render each rebuilt chapter XHTML.
         let mut chapter_files: Vec<(String, String, String, bool, Vec<u8>)> = Vec::new(); // (id, href, title, linear, bytes)
         for (seq, (ch, (_, new_ch_href))) in kept_chapters
             .iter()
@@ -1784,7 +1743,6 @@ impl Document {
             ));
         }
 
-        // Build CSS, NAV, NCX, OPF, and container.xml.
         let css = b"body { font-family: serif; line-height: 1.65; margin: 1.2em; }\n\
 h1, h2, h3, h4, h5, h6 { line-height: 1.3; margin-top: 1.2em; }\n\
 figure.noveloud-image { text-align: center; margin: 1em 0; }\n\
@@ -2787,9 +2745,9 @@ fn parse_container_xml(data: &[u8]) -> Result<String> {
 
 struct ParsedOpfFull {
     version: String,
-    manifest: HashMap<String, ManifestEntry>,
-    manifest_items: Vec<ManifestEntry>,
-    manifest_by_href: HashMap<String, ManifestEntry>,
+    manifest: HashMap<String, ManifestItem>,
+    manifest_items: Vec<ManifestItem>,
+    manifest_by_href: HashMap<String, ManifestItem>,
     spine_items: Vec<(String, bool)>,
     ncx_id: Option<String>,
     guide_non_reading: HashSet<String>,
@@ -2818,9 +2776,9 @@ fn parse_opf_full(data: &[u8], opf_dir: &str) -> Result<(String, ParsedOpfFull)>
         .unwrap_or("3.0")
         .to_owned();
 
-    let mut manifest: HashMap<String, ManifestEntry> = HashMap::new();
-    let mut manifest_items: Vec<ManifestEntry> = Vec::new();
-    let mut manifest_by_href: HashMap<String, ManifestEntry> = HashMap::new();
+    let mut manifest: HashMap<String, ManifestItem> = HashMap::new();
+    let mut manifest_items: Vec<ManifestItem> = Vec::new();
+    let mut manifest_by_href: HashMap<String, ManifestItem> = HashMap::new();
     let mut spine_items: Vec<(String, bool)> = Vec::new();
     let mut ncx_id: Option<String> = None;
     let mut guide_non_reading: HashSet<String> = HashSet::new();
@@ -2866,7 +2824,7 @@ fn parse_opf_full(data: &[u8], opf_dir: &str) -> Result<(String, ParsedOpfFull)>
                         .split_whitespace()
                         .map(str::to_ascii_lowercase)
                         .collect();
-                    let entry = ManifestEntry {
+                    let entry = ManifestItem {
                         href: resolved.clone(),
                         media_type: media_type.clone(),
                         properties,
@@ -2962,49 +2920,49 @@ fn parse_opf_full(data: &[u8], opf_dir: &str) -> Result<(String, ParsedOpfFull)>
                             }
                         }
                         "creator" if author.is_none() && is_dc => {
-                            let val = clean_metadata_text(&node_iter_text(child));
+                            let val = clean_epub_metadata_text(&node_iter_text(child));
                             if !val.is_empty() {
                                 author = Some(val.chars().take(256).collect());
                             }
                         }
                         "identifier" if identifier.is_none() && is_dc => {
-                            let val = clean_metadata_text(&node_iter_text(child));
+                            let val = clean_epub_metadata_text(&node_iter_text(child));
                             if !val.is_empty() {
                                 identifier = Some(val);
                             }
                         }
                         "publisher" if publisher.is_none() && is_dc => {
-                            let val = clean_metadata_text(&node_iter_text(child));
+                            let val = clean_epub_metadata_text(&node_iter_text(child));
                             if !val.is_empty() {
                                 publisher = Some(val);
                             }
                         }
                         "description" if description.is_none() && is_dc => {
-                            let val = clean_metadata_text(&node_iter_text(child));
+                            let val = clean_epub_metadata_text(&node_iter_text(child));
                             if !val.is_empty() {
                                 description = Some(val);
                             }
                         }
                         "rights" if rights.is_none() && is_dc => {
-                            let val = clean_metadata_text(&node_iter_text(child));
+                            let val = clean_epub_metadata_text(&node_iter_text(child));
                             if !val.is_empty() {
                                 rights = Some(val);
                             }
                         }
                         "date" if date.is_none() && is_dc => {
-                            let val = clean_metadata_text(&node_iter_text(child));
+                            let val = clean_epub_metadata_text(&node_iter_text(child));
                             if !val.is_empty() {
                                 date = Some(val);
                             }
                         }
                         "subject" if is_dc => {
-                            let val = clean_metadata_text(&node_iter_text(child));
+                            let val = clean_epub_metadata_text(&node_iter_text(child));
                             if !val.is_empty() && !subjects.contains(&val) {
                                 subjects.push(val);
                             }
                         }
                         "title" if is_dc => {
-                            let cleaned = clean_metadata_text(&node_iter_text(child));
+                            let cleaned = clean_epub_metadata_text(&node_iter_text(child));
                             if !cleaned.is_empty() {
                                 let title_id = xml_element_id(child).unwrap_or_default();
                                 let idx = raw_titles.len();
@@ -3038,8 +2996,8 @@ fn parse_opf_full(data: &[u8], opf_dir: &str) -> Result<(String, ParsedOpfFull)>
                                 .unwrap_or("")
                                 .trim()
                                 .to_ascii_lowercase();
-                            let val =
-                                clean_metadata_text(&node_iter_text(child)).to_ascii_lowercase();
+                            let val = clean_epub_metadata_text(&node_iter_text(child))
+                                .to_ascii_lowercase();
                             if prop == "rendition:layout" && val == "pre-paginated" {
                                 is_fixed_layout = true;
                             }
@@ -3540,7 +3498,7 @@ fn discover_cover_ref(
         let is_html = opf
             .manifest_by_href
             .get(href)
-            .map(ManifestEntry::is_html)
+            .map(ManifestItem::is_html)
             .unwrap_or_else(|| is_html_extension(href));
         let found = if is_html {
             try_wrapper(
@@ -3593,7 +3551,7 @@ fn extract_chapter_xml(
     base_dir: &str,
     archive: &BudgetedArchive,
     obfuscated_paths: &HashSet<String>,
-    manifest_by_href: &HashMap<String, ManifestEntry>,
+    manifest_by_href: &HashMap<String, ManifestItem>,
     referenced_fragments: &HashSet<String>,
     issues: &mut Vec<PreservationIssue>,
 ) -> ExtractedChapterData {
@@ -3744,7 +3702,7 @@ struct XmlWalkContext<'a> {
     base_dir: &'a str,
     archive: &'a BudgetedArchive,
     obfuscated_paths: &'a HashSet<String>,
-    manifest_by_href: &'a HashMap<String, ManifestEntry>,
+    manifest_by_href: &'a HashMap<String, ManifestItem>,
     referenced_fragments: &'a HashSet<String>,
     issues: &'a mut Vec<PreservationIssue>,
     units: Vec<TextUnit>,
@@ -4417,7 +4375,7 @@ fn extract_chapter_tolerant(
     base_dir: &str,
     archive: &BudgetedArchive,
     obfuscated_paths: &HashSet<String>,
-    manifest_by_href: &HashMap<String, ManifestEntry>,
+    manifest_by_href: &HashMap<String, ManifestItem>,
 ) -> ExtractedChapterData {
     static SRC_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).expect("src regex")
@@ -4893,7 +4851,7 @@ fn patch_opf_xml(
                     .to_ascii_lowercase();
                 if let Some(rest) = refines.strip_prefix('#') {
                     let ref_id = rest.trim();
-                    let val = clean_metadata_text(&node_iter_text(child)).to_ascii_lowercase();
+                    let val = clean_epub_metadata_text(&node_iter_text(child)).to_ascii_lowercase();
                     if prop == "title-type" && !val.is_empty() {
                         title_types.entry(ref_id.to_owned()).or_insert(val);
                     } else if prop == "display-seq"
@@ -4928,22 +4886,10 @@ fn patch_opf_xml(
 
     if let Some(new_title) = title_override {
         let esc = escape_xml_text(new_title);
-        if let Some((primary_node, _, _)) = title_nodes.iter().min_by_key(|(_, tid, doc_idx)| {
-            let ttype = if tid.is_empty() {
-                ""
-            } else {
-                title_types.get(tid).map(String::as_str).unwrap_or("")
-            };
-            let seq = if tid.is_empty() {
-                DEFAULT_DISPLAY_SEQ
-            } else {
-                display_seqs
-                    .get(tid)
-                    .copied()
-                    .unwrap_or(DEFAULT_DISPLAY_SEQ)
-            };
-            (title_type_priority(ttype), seq, *doc_idx)
-        }) {
+        if let Some((primary_node, _, _)) = title_nodes
+            .iter()
+            .min_by_key(|(_, id, index)| title_order(id, *index, &title_types, &display_seqs))
+        {
             patches.push(replace_element_inner_patch(
                 &prep.normalized,
                 *primary_node,
@@ -5248,7 +5194,6 @@ fn render_rebuilt_chapter_xhtml(
         };
 
     for (idx, unit) in chapter.units.iter().enumerate() {
-        // Emit images placed right before this unit.
         if images_at.contains_key(&idx) {
             close_containers(&mut open_list, &mut open_footnote, &mut body);
             emit_images(idx, &mut body);
@@ -5641,7 +5586,7 @@ fn remap_rebuilt_href(
 fn infer_image_media_type(
     archive_path: &str,
     hint: Option<&str>,
-    manifest: &HashMap<String, ManifestEntry>,
+    manifest: &HashMap<String, ManifestItem>,
     data: &[u8],
 ) -> String {
     if data.starts_with(PNG_SIGNATURE) {
@@ -5734,7 +5679,6 @@ fn collect_semantic_types(node: Node<'_, '_>) -> Vec<String> {
     let mut out = Vec::new();
     for val in [
         node.attribute((EPUB_OPS_NS, "type")),
-        node.attribute("epub:type"),
         node.attribute("type"),
         node.attribute("role"),
     ]
@@ -5805,7 +5749,7 @@ fn is_element_hidden(node: Node<'_, '_>) -> bool {
         return true;
     }
     if let Some(style) = node.attribute("style")
-        && (DISPLAY_NONE_RE.is_match(style) || HIDDEN_STYLE_RE.is_match(style))
+        && HIDDEN_STYLE_RE.is_match(style)
     {
         return true;
     }
@@ -6105,11 +6049,6 @@ fn image_href_attr<'a>(node: Node<'a, '_>) -> &'a str {
     {
         return v.trim();
     }
-    if let Some(v) = node.attribute("xlink:href")
-        && !v.trim().is_empty()
-    {
-        return v.trim();
-    }
     if let Some(v) = node.attribute("href")
         && !v.trim().is_empty()
     {
@@ -6119,7 +6058,7 @@ fn image_href_attr<'a>(node: Node<'a, '_>) -> &'a str {
 }
 
 fn classify_chapter_kind(
-    item: &ManifestEntry,
+    item: &ManifestItem,
     cover_wrappers: &HashSet<String>,
     body_types: &[String],
     linear: bool,
@@ -6182,190 +6121,20 @@ fn classify_chapter_kind(
     }
 }
 
-fn is_non_reading_type(tok: &str) -> bool {
-    matches!(
-        tok,
-        "cover"
-            | "doc-cover"
-            | "toc"
-            | "doc-toc"
-            | "nav"
-            | "landmarks"
-            | "page-list"
-            | "loi"
-            | "lot"
-            | "copyright"
-            | "copyright-page"
-            | "doc-copyright"
-            | "colophon"
-            | "doc-colophon"
-    )
-}
-
-fn is_ignored_language(lang: &str) -> bool {
-    matches!(
-        lang,
-        "und" | "zxx" | "mul" | "mis" | "na" | "nil" | "xx" | "xxx" | "zz"
-    )
-}
-
-fn is_html_extension(href: &str) -> bool {
-    let lower = href.to_ascii_lowercase();
-    lower.ends_with(".xhtml") || lower.ends_with(".html") || lower.ends_with(".htm")
-}
-
 fn resolve_archive_href(
     base_dir: &str,
     raw_href: &str,
     allow_external: bool,
 ) -> Result<Option<(String, Option<String>)>> {
-    let stripped = raw_href.trim();
-    if stripped.is_empty() {
+    let Some(path) = resolve_archive_path(base_dir, raw_href, allow_external)? else {
         return Ok(None);
-    }
-    if has_uri_scheme_or_netloc(stripped) {
-        if allow_external {
-            return Ok(None);
-        }
-        bail!("Remote or external EPUB URI is not allowed: {raw_href:?}");
-    }
-
-    let mut parts = stripped.splitn(2, '#');
-    let before_fragment = parts.next().unwrap_or("");
-    let fragment = parts
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    };
+    let fragment = raw_href
+        .split_once('#')
+        .map(|(_, value)| value.trim())
+        .filter(|value| !value.is_empty())
         .map(str::to_owned);
-    let before_query = before_fragment.split('?').next().unwrap_or("");
-    let decoded = percent_decode_str(before_query)
-        .decode_utf8()
-        .with_context(|| format!("Invalid UTF-8 in EPUB path reference: {raw_href:?}"))?;
-
-    if decoded.is_empty() {
-        return Ok(None);
-    }
-    if decoded.contains('\\') || decoded.contains('\0') || decoded.starts_with('/') {
-        bail!("Unsafe EPUB path reference: {raw_href:?}");
-    }
-
-    let joined = if base_dir.is_empty() {
-        decoded.into_owned()
-    } else {
-        format!("{base_dir}/{decoded}")
-    };
-    let normalized = normalize_posix_path(&joined)
-        .with_context(|| format!("Path escapes EPUB archive root: {raw_href:?}"))?;
-    Ok(Some((normalized, fragment)))
-}
-
-fn has_uri_scheme_or_netloc(s: &str) -> bool {
-    if s.starts_with("//") {
-        return true;
-    }
-    if let Some(colon) = s.find(':') {
-        let prefix = &s[..colon];
-        if !prefix.is_empty()
-            && !prefix.contains('/')
-            && !prefix.contains('?')
-            && !prefix.contains('#')
-            && prefix
-                .bytes()
-                .next()
-                .is_some_and(|b| b.is_ascii_alphabetic())
-            && prefix
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn posix_dirname(path: &str) -> &str {
-    match path.rfind('/') {
-        Some(idx) => &path[..idx],
-        None => "",
-    }
-}
-
-fn clean_metadata_text(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|ch| {
-            let code = ch as u32;
-            if code >= 32 && code != 127 { ch } else { ' ' }
-        })
-        .collect();
-    collapse_whitespace(&cleaned).trim().to_owned()
-}
-
-fn parse_optional_display_seq(raw: &str) -> Option<u64> {
-    if raw.is_empty() || !raw.is_ascii() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let normalized = raw.trim_start_matches('0');
-    let normalized = if normalized.is_empty() {
-        "0"
-    } else {
-        normalized
-    };
-    if normalized.len() > MAX_DISPLAY_SEQ_DIGITS {
-        return None;
-    }
-    normalized.parse::<u64>().ok()
-}
-
-fn title_type_priority(title_type: &str) -> u8 {
-    match title_type {
-        "main" => 0,
-        "" => 1,
-        "extended" => 2,
-        "short" => 3,
-        "edition" => 5,
-        "collection" => 6,
-        "subtitle" => 7,
-        _ => 4,
-    }
-}
-
-fn select_book_title(
-    raw_titles: &[(String, String, usize)],
-    title_types: &HashMap<String, String>,
-    display_seqs: &HashMap<String, u64>,
-) -> Option<String> {
-    raw_titles
-        .iter()
-        .min_by_key(|(title_id, _, doc_idx)| {
-            let ttype = if title_id.is_empty() {
-                ""
-            } else {
-                title_types.get(title_id).map(String::as_str).unwrap_or("")
-            };
-            let seq = if title_id.is_empty() {
-                DEFAULT_DISPLAY_SEQ
-            } else {
-                display_seqs
-                    .get(title_id)
-                    .copied()
-                    .unwrap_or(DEFAULT_DISPLAY_SEQ)
-            };
-            (title_type_priority(ttype), seq, *doc_idx)
-        })
-        .map(|(_, text, _)| text.clone())
-}
-
-fn node_iter_text(node: Node<'_, '_>) -> String {
-    let mut out = String::new();
-    for desc in node.descendants() {
-        if desc.is_text()
-            && let Some(t) = desc.text()
-        {
-            out.push_str(t);
-        }
-    }
-    out
+    Ok(Some((path, fragment)))
 }
 
 fn strip_html_tags(input: &str) -> String {

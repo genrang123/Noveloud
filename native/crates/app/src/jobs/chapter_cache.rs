@@ -188,7 +188,7 @@ pub(super) fn chapter_key(spec: &ChapterKeySpec<'_>) -> String {
     update_str(&mut hash, "noveloud-chapter-cache-v1");
     hash.update(SAMPLE_RATE.to_le_bytes());
     update_str(&mut hash, "flac-mono-s16le");
-    update_str(&mut hash, spec.engine);
+    update_str(&mut hash, super::cache_engine(spec.engine));
     update_str(&mut hash, spec.device);
     update_str(&mut hash, spec.model_stamp);
     update_str(&mut hash, spec.language);
@@ -220,7 +220,7 @@ pub(super) fn job_key(
     update_str(&mut hash, "noveloud-render-job-v1");
     update_str(&mut hash, book_cache_id);
     update_str(&mut hash, edition);
-    update_str(&mut hash, engine);
+    update_str(&mut hash, super::cache_engine(engine));
     hash.update([u8::from(cuda)]);
     hash.update((chapter_ids.len() as u64).to_le_bytes());
     for id in chapter_ids {
@@ -237,16 +237,9 @@ pub(super) struct VoiceCatalog {
 }
 
 impl VoiceCatalog {
-    pub(super) fn load(workspace: &Path, engine: &str, cuda: bool) -> Self {
-        let dir = if engine == super::OMNI_LOCAL {
-            Some(workspace.join("voices"))
-        } else if engine == "omnivoice" {
-            crate::model_install::config("omnivoice", cuda)
-                .ok()
-                .and_then(|cfg| cfg.voice_dir)
-        } else {
-            None
-        };
+    pub(super) fn load(workspace: &Path, engine: &str) -> Self {
+        let dir = (super::canonical_engine(engine) == super::OMNI_LOCAL)
+            .then(|| workspace.join("voices"));
         let presets = dir
             .filter(|p| p.is_dir())
             .and_then(|p| PresetStore::new(p).ok())
@@ -334,11 +327,10 @@ impl VoiceCatalog {
 }
 
 pub(super) fn model_stamp(engine: &str, cuda: bool) -> String {
-    let engine_id = if engine == super::OMNI_LOCAL {
-        "omnivoice"
-    } else {
-        engine
-    };
+    if engine.starts_with("tts:") {
+        return engine.into();
+    }
+    let engine_id = super::canonical_engine(engine);
     let Ok(cfg) = crate::model_install::config(engine_id, cuda) else {
         return String::new();
     };
@@ -999,11 +991,6 @@ fn clean_cache_with_limits(
             }
             return Ok(());
         }
-        if !is_sha256_hex(&row.sha256) {
-            db.execute("DELETE FROM chapters WHERE cache_key=?", [&row.cache_key])?;
-            refcounts.remove(&row.sha256);
-            return Ok(());
-        }
         let path = dir.join(format!("{}.flac", row.sha256));
         if let Some(bytes) = remove_tracked_file(&path)? {
             db.execute("DELETE FROM chapters WHERE cache_key=?", [&row.cache_key])?;
@@ -1286,7 +1273,7 @@ mod tests {
             parts: &[changed_voice],
         });
         let ch2_b = chapter_key(&ChapterKeySpec {
-            engine: "OmniVoice · Native",
+            engine: "omnivoice",
             device: "cpu",
             model_stamp: "m1",
             language: "vi",

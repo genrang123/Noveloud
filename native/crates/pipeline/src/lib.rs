@@ -344,7 +344,7 @@ impl Requests<'_> {
                     .as_ref()
                     .is_none_or(|(ch, unit)| *ch == self.key.chapter && unit == name)
         });
-        let validated = OnceCell::new();
+        let mut validated = OnceCell::new();
         let mut unit = self.key.unit(name);
         let policy = if let Some(p) = &self.pipeline.production
             && let Some(parent) = p.inherited(self.key, phase)?
@@ -353,26 +353,54 @@ impl Requests<'_> {
             reader_ai::RequestPolicy::ReplayOnly
         } else {
             match retry {
+                None if phase == Phase::Prescan => reader_ai::RequestPolicy::ResumePrescan,
                 Some(Retry::Repair { attempt }) => reader_ai::RequestPolicy::Repair { attempt },
                 _ => reader_ai::RequestPolicy::Send {
                     retry: retry.map(Retry::attempt),
                 },
             }
         };
-        let outcome = self.client.complete_with_policy(
-            &self.pipeline.journal,
-            unit,
-            self.consent,
-            prompt,
-            policy,
-            |raw| {
-                let result = validated.get_or_init(|| validate(raw));
-                result
-                    .as_ref()
-                    .map(|_| ())
-                    .map_err(|_| AiError::Invalid("reply violates the chapter production contract"))
-            },
-        );
+        let complete = |policy, checked: &OnceCell<Result<T>>| {
+            self.client.complete_with_policy(
+                &self.pipeline.journal,
+                unit,
+                self.consent,
+                prompt,
+                policy,
+                |raw| {
+                    checked
+                        .get_or_init(|| validate(raw))
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(|_| {
+                            AiError::Invalid("reply violates the chapter production contract")
+                        })
+                },
+            )
+        };
+        // Old Studio versions may already be waiting for approval to fix a
+        // listener. Run today's full validator before spending that approval.
+        let outcome = if phase == Phase::Analysis
+            && matches!(
+                policy,
+                reader_ai::RequestPolicy::Send { retry: None }
+                    | reader_ai::RequestPolicy::Repair { .. }
+            )
+            && let Some(last) = self.pipeline.journal.history(unit)?.pop()
+            && last.state == "invalid"
+        {
+            let recheck = reader_ai::RequestPolicy::RecheckAnalysis { attempt: last.id };
+            match complete(recheck, &validated) {
+                Err(AiError::NeedsRepair(id)) if retry == Some(Retry::Repair { attempt: id }) => {
+                    // The approved patch must be validated independently of the draft.
+                    validated.take();
+                    complete(policy, &validated)
+                }
+                other => other,
+            }
+        } else {
+            complete(policy, &validated)
+        };
         let result = match outcome {
             Ok(result) => result,
             Err(AiError::Invalid(_)) if matches!(validated.get(), Some(Err(_))) => {

@@ -132,6 +132,9 @@ impl ReconcileContext<'_> {
                     && !trim(text).is_empty()
             });
             if wire {
+                for evidence in &mut row.evidence {
+                    crate::analysis::restore_quote(self.source, &mut evidence.quote);
+                }
                 if let Some(id) = row.speaker_id.as_mut() {
                     *id = self
                         .identities

@@ -342,13 +342,6 @@ mod tests {
             paused["job_id"] = json!("job-1");
             paused["confirm"] = json!(false);
         }
-        assert!(
-            !Permissions {
-                allow_text: false,
-                allow_controls: true,
-            }
-            .allow_text
-        );
         let tools = Adapter::new(p)
             .respond(
                 json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),

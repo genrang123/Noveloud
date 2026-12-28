@@ -18,11 +18,8 @@ const GRACEFUL_CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
 #[derive(Debug, Deserialize)]
 struct WorkerReply {
     ok: bool,
-    #[serde(default)]
     result: Option<Value>,
-    #[serde(default)]
     error: Option<String>,
-    #[serde(default)]
     error_type: Option<String>,
 }
 

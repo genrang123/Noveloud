@@ -12,4 +12,6 @@ worker/espeak_spec.py -text
 crates/app/tts/*.toml text eol=lf
 # Upstream notices are SHA-256 pinned to their original Git blob bytes.
 packaging/notices/*.txt -text -whitespace
+packaging/notices/ffmpeg/* -text -whitespace
+packaging/ffmpeg-pin.json text eol=lf
 ui/fonts/*.OFL.txt -text -whitespace

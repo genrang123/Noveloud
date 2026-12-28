@@ -43,6 +43,7 @@ pub struct Prepared {
     _owner: tempfile::TempDir,
     volumes: Vec<Volume>,
     previous: Option<reader_storage::Book>,
+    audio_chapters: Option<Vec<i64>>,
     key: String,
     pub label: String,
     stats: reader_pipeline::estimate::BookStats,
@@ -152,10 +153,19 @@ impl Prepared {
             _owner: owner,
             volumes,
             previous: None,
+            audio_chapters: None,
             key,
             label: labels.join("\n"),
             stats,
         })
+    }
+
+    pub(super) fn for_audio(mut self, ids: Option<&[i64]>) -> Result<Self> {
+        if let Some(ids) = ids {
+            ensure!(!ids.is_empty(), "No selected chapters");
+            self.audio_chapters = Some(ids.to_vec());
+        }
+        Ok(self)
     }
 
     pub(super) fn show(&self, ui: &super::Studio) {
@@ -586,8 +596,35 @@ impl Options {
         };
         let mut db = Connection::open(project.join("project.db"))?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
-        let chapters=db.prepare("SELECT id,CASE WHEN (SELECT count(*) FROM volumes)>1 THEN printf('[%d] %s', volume_id, title) ELSE title END,text FROM active_chapters WHERE included=1 AND trim(text)<>'' ORDER BY volume_id,id")?.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut chapters=db.prepare("SELECT id,CASE WHEN (SELECT count(*) FROM volumes)>1 THEN printf('[%d] %s', volume_id, title) ELSE title END,text FROM active_chapters WHERE included=1 AND trim(text)<>'' ORDER BY volume_id,id")?.query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         ensure!(!chapters.is_empty(), "Empty book");
+        // Keep the imported book intact. Only the selected original IDs enter AI
+        // requests, with a distinct checkpoint identity for each subset.
+        let subset_key;
+        let book = if let Some(ids) = prepared.and_then(|p| p.audio_chapters.as_ref()) {
+            let original_count = chapters.len();
+            let selected = ids
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>();
+            chapters.retain(|(id, _, _)| selected.contains(id));
+            ensure!(
+                chapters.iter().map(|c| c.0).eq(ids.iter().copied()),
+                "Chapter selection changed"
+            );
+            if chapters.len() != original_count {
+                subset_key = reader_ai::fingerprint(&[
+                    serde_json::json!("audio-chapters-v1"),
+                    serde_json::json!(book),
+                    serde_json::json!(ids),
+                ])?;
+                subset_key.as_str()
+            } else {
+                book
+            }
+        } else {
+            book
+        };
         let count = chapters.len();
 
         ensure!(

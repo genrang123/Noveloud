@@ -22,7 +22,7 @@ begin
   Names := ['models\OmniVoice', 'models\Kokoro', 'models\eSpeakNG',
             'models\Supertonic3', 'models\models--pnnbao-ump--VieNeu-TTS-v3-Turbo',
             'models\models--OpenMOSS-Team--MOSS-Audio-Tokenizer-Nano-ONNX',
-            'env-omnivoice', 'env-kokoro', 'env-espeak', 'env-supertonic', 'env-vieneu',
+            'env-omnivoice', 'env-omnivoice-cuda', 'env-kokoro', 'env-espeak', 'env-supertonic', 'env-vieneu',
             'cache', '.dl-cache', '.stg', 'python'];
   for I := 0 to GetArrayLength(Names) - 1 do begin
     Target := Root + '\' + Names[I];

@@ -802,7 +802,6 @@ fn validates_languages_and_refuses_overwrite_without_modifying_existing_books() 
     );
     assert_eq!(fs::read(&sentinel_file).unwrap(), b"keep-me-intact");
 
-    // Failed import (bad language) leaves no staging directories and leaves existing book intact
     let bad_src = dir.path().join("bad.epub");
     fs::write(&bad_src, b"not a zip").unwrap();
     assert!(import_book(&bad_src, &lib, "vi", "en").is_err());
@@ -812,7 +811,6 @@ fn validates_languages_and_refuses_overwrite_without_modifying_existing_books() 
         .collect();
     assert_eq!(entries, ["existing-book"]);
 
-    // Successful import
     let created = import_book(&epub, &lib, "vi-VN", "en-US").unwrap();
     assert!(created.starts_with(&lib));
     assert!(created.join("project.db").is_file());
@@ -831,7 +829,6 @@ fn validates_languages_and_refuses_overwrite_without_modifying_existing_books() 
     }
     assert!(!created.join("project.db-wal").exists());
 
-    // Verify SQLite contents and SHA-256
     let expected_sha = format!("{:x}", Sha256::digest(&epub_bytes));
     let db = Connection::open(created.join("project.db")).unwrap();
     assert_eq!(
@@ -874,7 +871,6 @@ fn validates_languages_and_refuses_overwrite_without_modifying_existing_books() 
     );
     drop(db);
 
-    // Reopen with reader-storage!
     fs::remove_dir_all(&existing).unwrap();
     let loaded = reader_storage::library(&lib).unwrap();
     assert!(loaded.unavailable.is_empty(), "{:?}", loaded.unavailable);
@@ -912,7 +908,6 @@ fn append_volume_and_python_project_reopen_v12_compatibility() {
     // Duplicate source file must be rejected
     assert!(append_volume(&project_root, &epub_path, Some("vi")).is_err());
 
-    // Append second volume (PDF)
     let vol2_id = append_volume(&project_root, &pdf_path, Some("vi")).unwrap();
     assert_eq!(vol2_id, 2);
     assert_eq!(
@@ -920,7 +915,6 @@ fn append_volume_and_python_project_reopen_v12_compatibility() {
         pdf_bytes
     );
 
-    // Reopen with reader-storage
     let loaded = reader_storage::library(&lib).unwrap();
     assert!(loaded.unavailable.is_empty(), "{:?}", loaded.unavailable);
     assert_eq!(loaded.books[0].chapters.len(), 3);
@@ -1009,7 +1003,6 @@ print("PYTHON_REOPEN_OK")
         assert!(append_volume(&project_root, &vol3, Some("en")).is_err());
     }
 
-    // Ensure parse_book works for all supported extensions and rejects unsupported ones
     assert_eq!(parse_book(&epub_path).unwrap().chapters.len(), 2);
     assert_eq!(parse_book(&pdf_path).unwrap().chapters.len(), 1);
     let unknown = dir.path().join("book.mobi");

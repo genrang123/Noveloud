@@ -2,16 +2,6 @@ use super::*;
 use crate::production::Plan;
 
 impl Reader {
-    pub(crate) fn audio_defaults(&self, ui: &Studio) {
-        ui.set_prefs_models_summary(
-            ui.get_engines()
-                .iter()
-                .map(|e| e.to_string())
-                .collect::<Vec<_>>()
-                .join(" · ")
-                .into(),
-        );
-    }
     pub(super) fn apply_audio(&self, ui: &Studio) {
         let a = &self.studio.defaults.audio;
         ui.set_quick_format(a.quick_format);
@@ -41,9 +31,18 @@ impl Reader {
         ui.set_quick_ids(Default::default());
         ui.set_quick_labels(Default::default());
         let code = preferences::language_code(ui.get_source_index());
+        if let Ok(db) = reader_tts_api::store::Store::open(&self.studio.root)
+            && let Ok(Some((engine, voice))) = db.last(code)
+        {
+            ui.set_quick_engine_index(quick::index(ui, ui.get_source_index(), &engine));
+            let _ = tts::audio_models(ui, &self.studio.root, Some(&engine));
+            ui.set_quick_voice(voice.into());
+            return;
+        }
         let selected = a.voice_for_language(code);
         let engine = selected.map_or("", |v| v.engine.as_str());
         ui.set_quick_engine_index(quick::index(ui, ui.get_source_index(), engine));
+        let _ = tts::audio_models(ui, &self.studio.root, None);
         // Let the worker resolve a compatible base voice for the current text.
         ui.set_quick_voice(Default::default());
     }
@@ -54,6 +53,12 @@ impl Reader {
         let selected = matches!(
             result,
             Ok(Outcome::SelectedFiles(_) | Outcome::ModelsUpdated)
+        );
+        self.studio.work.log_result(
+            ui,
+            0,
+            &result,
+            self.studio.control.cancel.load(Ordering::Acquire),
         );
         let job = self.studio.work.running.take();
         if let Some(job) = job
@@ -85,6 +90,12 @@ impl Reader {
                 }
             }
         }
+        if let Err(e) = &result
+            && let Some(retry) = e.downcast_ref::<jobs::api::PreviewRetry>()
+        {
+            self.studio.tts.retry = Some(retry.clone());
+            ui.set_preview_approval(retry.label.as_str().into());
+        }
         ui.set_previewing(false);
         ui.set_creating(false);
         if let Err(e) = &result
@@ -110,8 +121,30 @@ impl Reader {
                 _ => {}
             }
         }
+        if ui.get_tts_open()
+            && let Err(e) = &result
+        {
+            ui.set_tts_failed(true);
+            ui.set_tts_status(e.to_string().into());
+        }
         self.finish(ui, result);
 
+        // Keep the audio worker in its own lane while another volume can start.
+        if !self.studio.work.exit
+            && !followup
+            && self.studio.work.other.as_ref().is_some_and(|(j, c)| {
+                crate::series::job_link(j).is_some()
+                    && !c.pause.load(Ordering::Acquire)
+                    && !c.cancel.load(Ordering::Acquire)
+            })
+            && let Ok(q) = self.studio.work.queue()
+            && let Ok(Some(next)) = q.claim_series_lane(queue::JobLane::Ai)
+        {
+            if let Err(e) = self.start_claimed(ui, next) {
+                self.studio.message(ui, e.to_string().into(), true);
+            }
+            return;
+        }
         if let Some((job, control)) = self.studio.work.other.take() {
             self.studio.control = control;
             ui.set_busy(true);
@@ -150,6 +183,7 @@ impl Reader {
         ui.set_cast_review(false);
         self.studio.work.cast = None;
         self.studio.work.cast_job = None;
+        self.reset_chapters(ui);
         self.studio.imports.clear();
         self.studio.work.project = None;
         self.studio.work.last = None;
@@ -173,13 +207,27 @@ impl Reader {
             return Ok(true);
         }
         match action {
-            "audio-language" | "audio-engine" => {
+            "audio-language" | "audio-engine" | "audio-model" => {
+                if action == "audio-engine" {
+                    tts::audio_models(ui, &root, None)?;
+                }
                 if action == "audio-language" {
                     self.restore_audio_voice(ui)
                 } else {
                     ui.set_quick_labels(Default::default());
                     ui.set_quick_ids(Default::default());
                     ui.set_quick_voice(Default::default());
+                }
+                if matches!(action, "audio-engine" | "audio-model")
+                    && let Ok(engine) = quick::engine(ui)
+                {
+                    let db = reader_tts_api::store::Store::open(&root)?;
+                    let lang = preferences::language_code(ui.get_source_index());
+                    let voice = db.remembered_voice(&engine, lang)?;
+                    if !ui.get_multi() {
+                        ui.set_quick_voice(voice.as_str().into());
+                    }
+                    db.remember(&engine, lang, &voice)?;
                 }
                 if ui.get_quick_engines().row_count() > 0 {
                     self.operation(ui, "quick-voices")?;
@@ -235,7 +283,12 @@ impl Reader {
                     task.preview = true;
                     self.run_job(ui, true, move |ctx| task.run(ctx));
                 } else {
-                    let plan = Plan::build(old.recipe, &task.book, &old.edition, Some(index), &[])?;
+                    let book = production::open_project(&old.project)?;
+                    let plan = Plan::build(old.recipe, &book, &old.edition, Some(index), &[])?;
+                    ensure!(
+                        plan.revision == old.revision,
+                        "Project changed. Create a new task."
+                    );
                     self.studio
                         .work
                         .queue()?
@@ -247,9 +300,9 @@ impl Reader {
             "quick-preview" if self.studio.work.project.is_some() => {
                 let (path, edition) = self.studio.work.project.as_ref().unwrap();
                 let book = production::open_project(path)?;
-                let mut task =
-                    Plan::build(production::Recipe::capture(ui)?, &book, edition, None, &[])?
-                        .task()?;
+                let mut recipe = production::Recipe::capture(ui)?;
+                recipe.select_chapters(path, &self.studio.epub.selected)?;
+                let mut task = Plan::build(recipe, &book, edition, None, &[])?.task()?;
                 task.preview = true;
                 task.scope = 0;
                 task.format = 0;
@@ -262,7 +315,6 @@ impl Reader {
                 preferences::save(&root, &current)?;
                 settings(ui, &root)?;
                 self.studio.defaults = current;
-                self.audio_defaults(ui);
                 if ui.get_import_step() == 0 {
                     self.apply_audio(ui);
                     ui.set_source_index(ui.get_default_source());
@@ -278,13 +330,14 @@ impl Reader {
                     format: 0,
                     stereo: false,
                     engine: engine.into(),
+                    cuda: model_install::choose_cuda(engine, ui.get_prefs_device_mode()),
                     voice: String::new(),
                     markup: false,
                 };
                 let text = ui.get_pasted_text().to_string();
                 ensure!(!text.trim().is_empty(), "Enter sample text");
                 self.run_job(ui, true, move |ctx| {
-                    incoming::preview(ctx, vec![], Some(text), lang, opts, false)
+                    incoming::preview(ctx, vec![], Some(text), lang, opts, false, None)
                 });
             }
             "cache-clean" | "cache-info" => {

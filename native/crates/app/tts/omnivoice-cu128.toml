@@ -1,0 +1,10 @@
+# CUDA replacements for the two Windows CPython 3.12 packages in pylock.omnivoice.toml.
+[[packages]]
+name = "torch"
+version = "2.8.0+cu128"
+wheels = [{ url = "https://download-r2.pytorch.org/whl/cu128/torch-2.8.0%2Bcu128-cp312-cp312-win_amd64.whl", size = 3461384651, hashes = { sha256 = "0ad925202387f4e7314302a1b4f8860fa824357f9b1466d7992bf276370ebcff" } }]
+
+[[packages]]
+name = "torchaudio"
+version = "2.8.0+cu128"
+wheels = [{ url = "https://download-r2.pytorch.org/whl/cu128/torchaudio-2.8.0%2Bcu128-cp312-cp312-win_amd64.whl", size = 4673203, hashes = { sha256 = "cce3a60cd9a97f7360c8f95504ac349311fb7d6b9b826135936764f4de5f782d" } }]

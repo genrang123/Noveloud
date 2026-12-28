@@ -181,6 +181,14 @@ impl HostAllowlist {
         }
     }
 
+    /// CUDA wheels are pinned separately from model files and the Python bootstrap.
+    pub fn pytorch_wheel() -> Self {
+        Self {
+            initial_hosts: vec!["download-r2.pytorch.org".into()],
+            ..Self::python_wheel()
+        }
+    }
+
     /// Test-only allowlist permitting local HTTP (`127.0.0.1` / `localhost`) for offline integration tests.
     pub fn loopback_for_tests(port: Option<u16>) -> Self {
         let mut policy = Self::official();

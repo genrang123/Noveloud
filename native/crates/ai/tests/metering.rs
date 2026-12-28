@@ -159,8 +159,17 @@ fn persisted_failures_preserve_status_usage_and_no_resend_after_reopen() {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
-        assert_eq!(raw.0, None);
-        assert!(!format!("{raw:?}").contains("marker"));
+        let should_retain_response = state == "invalid" && !streaming;
+        assert_eq!(raw.0.is_some(), should_retain_response);
+        assert_eq!(
+            journal.response_text(id).unwrap().is_some(),
+            should_retain_response
+        );
+        if should_retain_response {
+            assert!(format!("{raw:?}").contains("private-provider-marker"));
+        } else {
+            assert!(!format!("{raw:?}").contains("marker"));
+        }
     }
 }
 

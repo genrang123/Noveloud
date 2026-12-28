@@ -100,6 +100,7 @@ begin
     end;
   end;
   if not SafeParents(ExpandConstant('{app}\Maintenance')) then exit;
+  if not SafeParents(ExpandConstant('{app}\ffmpeg')) then exit;
   if not SeparateData(DataFolder) then exit;
   { For new installations both locations must derive from the same root.
     A legacy repair may only reuse the previous or historical data path. }

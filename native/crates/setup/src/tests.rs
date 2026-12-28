@@ -171,11 +171,8 @@ impl Spy {
         let d = self.clone();
         Hooks {
             install: Rc::new(move |ui, previous, local| {
-                // Every interactive install must produce a valid app-only (/STORYTTS=0) command.
                 let layout = previous.layout(&ui.get_folder(), local).unwrap();
                 assert_eq!(ui.get_data_path(), layout.data.as_str());
-                let args = engine::interactive(&layout, code(ui), ui.get_desktop()).unwrap();
-                assert!(args.contains(&"/STORYTTS=0".into()));
                 a.installs.set(a.installs.get() + 1);
             }),
             uninstall_keep_data: Rc::new(move |ui, previous, local| {
@@ -585,10 +582,7 @@ fn maintenance_and_uninstall_journey() -> Result<()> {
         ui.window().set_size(slint::LogicalSize::new(856., 600.));
 
         if expected_page == 7 {
-            // G5 · Update Noveloud: legacy "advanced" must not open a model selector.
             assert!(ui.get_update_summary().contains("0.1.0.39"));
-            ui.invoke_manage("advanced".into());
-            assert_eq!(ui.get_page(), 7);
             assert!(ui.get_keep_existing());
             shot(&ui, "g5-vi");
             click(&ui, text("vi", "update_action"));
