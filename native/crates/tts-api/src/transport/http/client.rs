@@ -21,7 +21,18 @@ const CANCEL_POLL: Duration = Duration::from_millis(25);
 
 pub(crate) struct HttpClient {
     pub(super) inner: reqwest::Client,
-    runtime: Runtime,
+    runtime: Option<Runtime>,
+}
+
+impl Drop for HttpClient {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            // The request and response borrow this client and are already gone.
+            // Hyper's blocking getaddrinfo may still be running. Shut down all
+            // HTTP tasks, but give that lookup only one poll interval to exit.
+            runtime.shutdown_timeout(CANCEL_POLL);
+        }
+    }
 }
 
 impl HttpClient {
@@ -41,7 +52,10 @@ impl HttpClient {
             .enable_all()
             .build()
             .map_err(|_| Failure::Unsupported)?;
-        Ok(Self { inner, runtime })
+        Ok(Self {
+            inner,
+            runtime: Some(runtime),
+        })
     }
 
     pub(crate) fn download<'a>(
@@ -61,7 +75,11 @@ impl HttpClient {
         cancel: Option<&'a AtomicBool>,
     ) -> Result<Response<'a>, Failure> {
         // Construct the request future inside the runtime, after checking cancellation.
-        let inner = wait(&self.runtime, cancel, async {
+        let runtime = self
+            .runtime
+            .as_ref()
+            .expect("runtime is present until drop");
+        let inner = wait(runtime, cancel, async {
             req.send().await.map_err(|err| {
                 if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                     Failure::Cancelled
@@ -74,7 +92,7 @@ impl HttpClient {
         })?;
         Ok(Response {
             inner,
-            runtime: &self.runtime,
+            runtime,
             cancel,
             pending: Bytes::new(),
         })
@@ -145,5 +163,98 @@ impl Read for Response<'_> {
         let n = self.pending.len().min(buf.len());
         self.pending.copy_to_slice(&mut buf[..n]);
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+    use std::{
+        net::TcpListener,
+        sync::{Arc, mpsc},
+    };
+
+    struct StalledResolver {
+        cancel: Option<Arc<AtomicBool>>,
+        started: mpsc::Sender<mpsc::Sender<()>>,
+        finished: mpsc::Sender<()>,
+    }
+
+    impl Resolve for StalledResolver {
+        fn resolve(&self, _: Name) -> Resolving {
+            let cancel = self.cancel.clone();
+            let started = self.started.clone();
+            let finished = self.finished.clone();
+            Box::pin(async move {
+                // Like hyper's getaddrinfo, a running blocking task cannot be
+                // stopped by dropping its future. Only return a loopback address.
+                let addr = tokio::task::spawn_blocking(move || {
+                    let (release, gate) = mpsc::channel();
+                    started.send(release).unwrap();
+                    if let Some(flag) = cancel {
+                        flag.store(true, Ordering::Release);
+                    }
+                    let released = gate.recv_timeout(Duration::from_secs(3));
+                    finished.send(()).unwrap();
+                    released.map(|_| SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                })
+                .await??;
+                Ok(Box::new(std::iter::once(addr)) as Addrs)
+            })
+        }
+    }
+
+    #[test]
+    fn cancellation_and_timeout_drop_the_post_before_the_lookup_finishes() {
+        for cancel_during_lookup in [true, false] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let url = Url::parse(&format!(
+                "http://localhost:{}/speech",
+                listener.local_addr().unwrap().port()
+            ))
+            .unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (started, start) = mpsc::channel();
+            let (finished, done) = mpsc::channel();
+            let resolver = Arc::new(StalledResolver {
+                cancel: cancel_during_lookup.then(|| cancel.clone()),
+                started,
+                finished,
+            });
+            let retained = Arc::downgrade(&resolver);
+            let timeout = Duration::from_millis(250);
+            let mut client = HttpClient::new(&url, timeout).unwrap();
+            client.inner = reqwest::Client::builder()
+                .no_proxy()
+                .retry(reqwest::retry::never())
+                .read_timeout(timeout)
+                .dns_resolver(resolver)
+                .build()
+                .unwrap();
+            let req = client.inner.post(url).body("synthetic");
+            let failure = client.send(req, Some(&cancel)).err().unwrap();
+            drop(client);
+
+            // The session must be gone while the lookup is still waiting. A late
+            // answer must have no live HTTP client to continue the cancelled POST.
+            let release = start.recv_timeout(Duration::from_secs(1)).unwrap();
+            release.send(()).expect("session shutdown waited for DNS");
+            done.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(retained.upgrade().is_none());
+            assert_eq!(
+                failure,
+                if cancel_during_lookup {
+                    Failure::Cancelled
+                } else {
+                    Failure::Uncertain
+                }
+            );
+            listener.set_nonblocking(true).unwrap();
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
     }
 }
