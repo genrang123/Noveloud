@@ -26,7 +26,8 @@ fn library_path(root: &Path, id: &str) -> Result<(PathBuf, String)> {
         books.is_dir() && report.metadata()?.len() < 4 * 1024 * 1024,
         "Invalid migration"
     );
-    let info: serde_json::Value = serde_json::from_reader(fs::File::open(report)?)?;
+    let file = fs::File::open(report)?;
+    let info: serde_json::Value = serde_json::from_reader(std::io::BufReader::new(file))?;
     ensure!(
         info["schema"] == 1 && info["library"] == id,
         "Library identity changed"
@@ -100,4 +101,36 @@ pub fn reopen(root: &Path, ids: &[String], index: i32) -> Result<PathBuf> {
         .get(usize::try_from(index)?)
         .context("Select a library")?;
     Ok(library_path(root, id)?.0)
+}
+
+#[test]
+fn library_path_rechecks_the_entire_report() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let id = "0123456789abcdef01234567";
+    let base = root.join("Migrations").join(id);
+    let books = base.join("Books");
+    fs::create_dir_all(&books)?;
+    let path = base.join("migration.json");
+    let mut report = serde_json::to_vec(&serde_json::json!({
+        "schema": 1, "library": id, "projects": ["Biển", "雪".repeat(4096)]
+    }))?;
+    fs::write(&path, &report)?;
+    assert_eq!(library_path(root, id)?, (books, "012345 · 2 · Biển".into()));
+
+    report.push(b'!');
+    fs::write(&path, &report)?;
+    assert!(
+        library_path(root, id)
+            .unwrap_err()
+            .is::<serde_json::Error>()
+    );
+    report.pop();
+    report.resize(4 * 1024 * 1024, b' ');
+    fs::write(path, report)?;
+    assert_eq!(
+        library_path(root, id).unwrap_err().to_string(),
+        "Invalid migration"
+    );
+    Ok(())
 }

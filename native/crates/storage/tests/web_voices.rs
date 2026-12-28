@@ -27,6 +27,27 @@ fn migrated(sql: &str) -> Result<(TempDir, Book, PathBuf)> {
 }
 
 #[test]
+fn migrated_book_rechecks_the_report_within_the_read_limit() -> Result<()> {
+    let (ws, book, _) = migrated("")?;
+    let path = book
+        .managed_workspace(ws.path())
+        .unwrap()
+        .join("migration.json");
+    let mut report = fs::read(&path)?;
+    assert_eq!(report.pop(), Some(b'}'));
+    report.resize(4 * 1024 * 1024 - 1, b' ');
+    report.push(b'}');
+    fs::write(&path, &report)?;
+    assert_eq!(book.native_id(ws.path()), Some("test"));
+
+    // Moving the closing brace one byte beyond the limit leaves a truncated object.
+    report.insert(report.len() - 1, b' ');
+    fs::write(path, report)?;
+    assert_eq!(book.native_id(ws.path()), None);
+    Ok(())
+}
+
+#[test]
 fn ordered_roles_keep_legacy_names_ids_and_system_voices_distinct() -> Result<()> {
     let (ws, book, path) = migrated(
         "INSERT INTO characters(id,name,public_id) VALUES
