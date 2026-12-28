@@ -5,19 +5,53 @@ use crate::Failure;
 use bytes::{Buf, Bytes};
 use reqwest::{
     RequestBuilder, StatusCode,
+    dns::{Addrs, Name, Resolve, Resolving},
     header::{ACCEPT, HeaderMap},
 };
 use std::{
     io::{self, Read},
-    net::{Ipv4Addr, SocketAddr},
-    sync::atomic::{AtomicBool, Ordering},
+    net::{Ipv4Addr, SocketAddr, ToSocketAddrs},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
-use tokio::runtime::Runtime;
+use tokio::{runtime::Runtime, sync::Semaphore};
 use url::Url;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const CANCEL_POLL: Duration = Duration::from_millis(25);
+
+// Sessions have independent runtimes. Bound outstanding system lookups across
+// all of them, including those still running after their session shut down.
+static DNS_SLOTS: Semaphore = Semaphore::const_new(8);
+
+struct SystemDns;
+
+impl Resolve for SystemDns {
+    fn resolve(&self, name: Name) -> Resolving {
+        resolve_with(&DNS_SLOTS, move || {
+            // Match Hyper's getaddrinfo path, including address order and port handling.
+            Ok(Box::new((name.as_str(), 0).to_socket_addrs()?) as Addrs)
+        })
+    }
+}
+
+fn resolve_with(
+    slots: &'static Semaphore,
+    lookup: impl FnOnce() -> io::Result<Addrs> + Send + 'static,
+) -> Resolving {
+    Box::pin(async move {
+        let permit = slots.acquire().await?;
+        Ok(tokio::task::spawn_blocking(move || {
+            // Cancellation drops the awaiting future but cannot stop getaddrinfo.
+            let _permit = permit;
+            lookup()
+        })
+        .await??)
+    })
+}
 
 pub(crate) struct HttpClient {
     pub(super) inner: reqwest::Client,
@@ -41,6 +75,7 @@ impl HttpClient {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .no_proxy()
+            .dns_resolver(Arc::new(SystemDns))
             .connect_timeout(timeout.min(CONNECT_TIMEOUT))
             // Like blocking reqwest, time out headers and each body read separately.
             .read_timeout(timeout);
@@ -111,12 +146,19 @@ fn wait<T>(
             return operation.await;
         };
         let mut operation = std::pin::pin!(operation);
-        while !flag.load(Ordering::Acquire) {
-            if let Ok(result) = tokio::time::timeout(CANCEL_POLL, &mut operation).await {
+        // An I/O wakeup (notably DNS completion) can beat the timer. Check before
+        // every poll so a cancelled request cannot advance on that wakeup.
+        let mut checked = std::future::poll_fn(|cx| {
+            if flag.load(Ordering::Acquire) {
+                return std::task::Poll::Ready(Err(Failure::Cancelled));
+            }
+            operation.as_mut().poll(cx)
+        });
+        loop {
+            if let Ok(result) = tokio::time::timeout(CANCEL_POLL, &mut checked).await {
                 return result;
             }
         }
-        Err(Failure::Cancelled)
     })
 }
 
@@ -169,11 +211,52 @@ impl Read for Response<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-    use std::{
-        net::TcpListener,
-        sync::{Arc, mpsc},
-    };
+    use std::{net::TcpListener, sync::mpsc};
+
+    struct CancelBeforeAnswer(Arc<AtomicBool>);
+
+    impl Resolve for CancelBeforeAnswer {
+        fn resolve(&self, _: Name) -> Resolving {
+            let cancel = self.0.clone();
+            Box::pin(async move {
+                // Simulate a DNS result waking the request before the next timer tick.
+                cancel.store(true, Ordering::Release);
+                tokio::task::yield_now().await;
+                let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+                Ok(Box::new(std::iter::once(addr)) as Addrs)
+            })
+        }
+    }
+
+    #[test]
+    fn dns_wakeup_after_cancellation_cannot_start_a_connection() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = Url::parse(&format!(
+            "http://localhost:{}/speech",
+            listener.local_addr().unwrap().port()
+        ))
+        .unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut client = HttpClient::new(&url, Duration::from_secs(3)).unwrap();
+        client.inner = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(CancelBeforeAnswer(cancel.clone())))
+            .build()
+            .unwrap();
+        let req = client.inner.post(url).body("synthetic");
+        assert!(matches!(
+            client.send(req, Some(&cancel)),
+            Err(Failure::Cancelled)
+        ));
+        drop(client);
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    static TEST_SLOTS: Semaphore = Semaphore::const_new(1);
 
     struct StalledResolver {
         cancel: Option<Arc<AtomicBool>>,
@@ -186,20 +269,16 @@ mod tests {
             let cancel = self.cancel.clone();
             let started = self.started.clone();
             let finished = self.finished.clone();
-            Box::pin(async move {
-                // Like hyper's getaddrinfo, a running blocking task cannot be
-                // stopped by dropping its future. Only return a loopback address.
-                let addr = tokio::task::spawn_blocking(move || {
-                    let (release, gate) = mpsc::channel();
-                    started.send(release).unwrap();
-                    if let Some(flag) = cancel {
-                        flag.store(true, Ordering::Release);
-                    }
-                    let released = gate.recv_timeout(Duration::from_secs(3));
-                    finished.send(()).unwrap();
-                    released.map(|_| SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-                })
-                .await??;
+            resolve_with(&TEST_SLOTS, move || {
+                let (release, gate) = mpsc::channel();
+                started.send(release).unwrap();
+                if let Some(flag) = cancel {
+                    flag.store(true, Ordering::Release);
+                }
+                let released = gate.recv_timeout(Duration::from_secs(3));
+                finished.send(()).unwrap();
+                released.map_err(io::Error::other)?;
+                let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
                 Ok(Box::new(std::iter::once(addr)) as Addrs)
             })
         }
@@ -239,8 +318,25 @@ mod tests {
             // The session must be gone while the lookup is still waiting. A late
             // answer must have no live HTTP client to continue the cancelled POST.
             let release = start.recv_timeout(Duration::from_secs(1)).unwrap();
+            // A second session must wait for the blocking lookup, even though
+            // the first session is gone. Cancelling that wait must not queue work.
+            assert_eq!(TEST_SLOTS.available_permits(), 0);
+            let mut queued = resolve_with(&TEST_SLOTS, || panic!("cancelled lookup ran"));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(queued.as_mut().poll(&mut cx).is_pending());
+            drop(queued);
             release.send(()).expect("session shutdown waited for DNS");
             done.recv_timeout(Duration::from_secs(1)).unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let _available = tokio::time::timeout(Duration::from_secs(1), TEST_SLOTS.acquire())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            });
             assert!(retained.upgrade().is_none());
             assert_eq!(
                 failure,
