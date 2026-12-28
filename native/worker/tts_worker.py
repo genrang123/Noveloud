@@ -679,24 +679,32 @@ def _write_mono_pcm16_wav(output: Path, pcm_bytes: bytes, sample_rate: int) -> N
     samples.frombytes(pcm_bytes)
     if sys.byteorder != "little":
         samples.byteswap()
-    count = len(samples)
-    peak_pcm = max(abs(int(val)) for val in samples)
-    rms_pcm = math.sqrt(sum(int(val) * int(val) for val in samples) / count)
-    if peak_pcm < _MIN_AUDIBLE_PEAK_PCM or (
-        peak_pcm < _MIN_LOW_PEAK_PCM and rms_pcm < _MIN_LOW_PEAK_RMS_PCM
-    ):
-        error = ValueError("TTS engine returned silent or near-silent audio samples")
-        setattr(error, "_tts_diagnostics", {
-            "problem": "silent",
-            "shape": [count],
-            "samples": count,
-            "sample_rate": int(sample_rate),
-            "peak_pcm": peak_pcm,
-            "rms_pcm": round(rms_pcm, 4),
-            "nan_samples": 0,
-            "inf_samples": 0,
-        })
-        raise error
+    peak_pcm = 0
+    sum_squares = 0
+    # A peak outside the low range guarantees audibility regardless of RMS.
+    for sample in samples:
+        magnitude = abs(sample)
+        if magnitude > peak_pcm:
+            peak_pcm = magnitude
+            if peak_pcm >= _MIN_LOW_PEAK_PCM:
+                break
+        sum_squares += sample * sample
+    else:
+        count = len(samples)
+        rms_pcm = math.sqrt(sum_squares / count)
+        if peak_pcm < _MIN_AUDIBLE_PEAK_PCM or rms_pcm < _MIN_LOW_PEAK_RMS_PCM:
+            error = ValueError("TTS engine returned silent or near-silent audio samples")
+            setattr(error, "_tts_diagnostics", {
+                "problem": "silent",
+                "shape": [count],
+                "samples": count,
+                "sample_rate": int(sample_rate),
+                "peak_pcm": peak_pcm,
+                "rms_pcm": round(rms_pcm, 4),
+                "nan_samples": 0,
+                "inf_samples": 0,
+            })
+            raise error
 
     output.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".tts-", suffix=".wav.tmp", dir=str(output.parent))

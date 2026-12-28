@@ -74,6 +74,95 @@ class StandaloneWorkerTests(unittest.TestCase):
                 raise AssertionError(f'{loader} loaded a missing helper')
         ''')
 
+    def test_pcm16_audibility_matches_full_scan(self):
+        self.check_helpers('''
+            import math, struct, wave
+
+            path = bundle / 'clip.wav'
+            rate = 22050
+            cases = [[0], [31] * 8, [-32], [32] + [0] * 15, [32] + [0] * 16,
+                     [0] * 61 + [-63], [0] * 62 + [63], [-3, 7, -31, 1],
+                     [0] * 4096 + [-64], [64] + [0] * 4096, [-32768, 32767]]
+            for samples in cases:
+                count = len(samples)
+                pcm = struct.pack(f'<{count}h', *samples)
+                peak = max(abs(x) for x in samples)
+                rms = math.sqrt(sum(x * x for x in samples) / count)
+                silent = peak < 32 or (peak < 64 and rms < 8.0)
+                path.write_bytes(b'original')
+                try:
+                    worker['_write_mono_pcm16_wav'](path, pcm, rate)
+                except ValueError as exc:
+                    assert silent, (peak, rms)
+                    assert str(exc) == 'TTS engine returned silent or near-silent audio samples'
+                    assert exc._tts_diagnostics == {
+                        'problem': 'silent', 'shape': [count], 'samples': count, 'sample_rate': rate,
+                        'peak_pcm': peak, 'rms_pcm': round(rms, 4), 'nan_samples': 0, 'inf_samples': 0,
+                    }
+                    assert path.read_bytes() == b'original'
+                else:
+                    assert not silent, (peak, rms)
+                    with wave.open(str(path), 'rb') as wav:
+                        assert wav.getparams()[:4] == (1, 2, rate, count)
+                        assert wav.readframes(count) == pcm
+                assert not list(bundle.glob('.tts-*.wav.tmp'))
+        ''')
+
+    def test_pcm16_stops_scanning_at_decisive_peak(self):
+        self.check_helpers('''
+            import array, struct
+
+            class GuardedSamples(array.array):
+                def __iter__(self):
+                    yield self[0]
+                    raise AssertionError('scanned past a decisive peak')
+
+            array.array = GuardedSamples
+            path = bundle / 'clip.wav'
+            pcm = struct.pack('<3h', -64, 0, 32767)
+            worker['_write_mono_pcm16_wav'](path, pcm, 22050)
+            assert path.read_bytes().endswith(pcm)
+        ''')
+
+    def test_pcm16_rejects_invalid_input_even_with_loud_prefix(self):
+        self.check_helpers('''
+            import io, struct, wave
+
+            path = bundle / 'clip.wav'
+            path.write_bytes(b'original')
+            loud = struct.pack('<h', 32767)
+            for pcm, rate, problem in [(loud, 0, None), (loud, -1, None), (b'', 8000, 'empty'),
+                                       (b'x', 8000, 'shape'), (loud + b'x', 8000, 'shape')]:
+                try:
+                    worker['_write_mono_pcm16_wav'](path, pcm, rate)
+                except ValueError as exc:
+                    if problem is None:
+                        assert str(exc) == 'TTS engine returned invalid sample_rate'
+                        assert not hasattr(exc, '_tts_diagnostics')
+                    else:
+                        count = len(pcm) // 2
+                        assert str(exc) == 'TTS engine returned invalid mono audio samples'
+                        assert exc._tts_diagnostics == {
+                            'problem': problem, 'shape': [count], 'samples': count,
+                            'sample_rate': rate, 'nan_samples': 0, 'inf_samples': 0,
+                        }
+                else:
+                    raise AssertionError((pcm, rate))
+                assert path.read_bytes() == b'original'
+                assert not list(bundle.glob('.tts-*.wav.tmp'))
+
+            stereo = io.BytesIO()
+            with wave.open(stereo, 'wb') as wav:
+                wav.setparams((2, 2, 22050, 0, 'NONE', 'not compressed'))
+                wav.writeframes(loud * 2)
+            try:
+                worker['_parse_espeak_wav_stdout'](stereo.getvalue())
+            except RuntimeError as exc:
+                assert 'Unsupported eSpeak NG WAV format (fmt=1, ch=2, bits=16, sr=22050)' == str(exc)
+            else:
+                raise AssertionError('accepted stereo audio')
+        ''')
+
     def test_json_lines_without_a_model(self):
         commands = [{'command': 'voices'}, {'command': 'unknown'}, {'command': 'close'}]
         output = self.run_python('-u', self.bundle / 'tts_worker.py',
