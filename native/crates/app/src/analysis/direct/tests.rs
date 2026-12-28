@@ -1492,6 +1492,49 @@ fn http_errors_invalid_json_and_local_json_repair() -> Result<()> {
 }
 
 #[test]
+fn glossary_overrides_replace_all_matching_sources_and_preserve_order() -> Result<()> {
+    let first = GlossaryEntry::unlocked("A  B", "two spaces", TermKind::Term).with_note("keep");
+    let last = GlossaryEntry::locked("山", "mountain", TermKind::Place);
+    let mut inherited = vec![
+        GlossaryEntry::locked(" İ ", "old", TermKind::Title),
+        first.clone(),
+        GlossaryEntry::unlocked("i\u{307}", "also old", TermKind::Other),
+        last.clone(),
+        GlossaryEntry::locked("A B", "old", TermKind::Term),
+    ];
+    let plan = [
+        GlossaryEntry::locked("i\u{307}", "new", TermKind::ProperNoun),
+        GlossaryEntry::unlocked(" a b ", "one space", TermKind::Term),
+        GlossaryEntry::locked(" i\u{307} ", "NEW", TermKind::Title).with_note("duplicate"),
+    ];
+
+    apply_glossary_overrides(&mut inherited, &plan)?;
+    let mut expected = vec![first, last];
+    expected.extend(plan);
+    assert_eq!(inherited, expected);
+    Ok(())
+}
+
+#[test]
+fn glossary_overrides_validate_the_combined_entries_even_with_an_empty_side() {
+    let conflict = [
+        GlossaryEntry::locked("Élan", "first", TermKind::Term),
+        GlossaryEntry::locked(" élan ", "second", TermKind::Term),
+    ];
+    let error = apply_glossary_overrides(&mut vec![], &conflict).unwrap_err();
+    assert_eq!(error.to_string(), "Conflicting locked glossary term: élan");
+
+    let mut inherited = vec![GlossaryEntry::unlocked("bad", "", TermKind::Term)];
+    let error = apply_glossary_overrides(&mut inherited, &[]).unwrap_err();
+    assert_eq!(error.to_string(), "Empty term");
+
+    let mut inherited = vec![conflict[0].clone(); MAX_GLOSSARY_ENTRIES];
+    let plan = [GlossaryEntry::locked("other", "extra", TermKind::Term)];
+    let error = apply_glossary_overrides(&mut inherited, &plan).unwrap_err();
+    assert_eq!(error.to_string(), "Too many glossary entries");
+}
+
+#[test]
 fn locked_glossary_restores_first_matches_and_reuses_appended_entries() {
     let duplicate = GlossaryEntry::unlocked("élan", "second", TermKind::Other);
     let mut context = TranslationContext {
