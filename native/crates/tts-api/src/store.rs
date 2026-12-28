@@ -7,6 +7,9 @@ use sha2::{Digest, Sha256};
 use std::{path::Path, time::Duration};
 use zeroize::Zeroizing;
 
+#[cfg(test)]
+mod tests;
+
 pub const PROVIDERS: [Provider; 5] = [
     Provider::ElevenLabs,
     Provider::MiniMax,
@@ -261,8 +264,14 @@ impl Store {
         }
         Ok(out)
     }
+
+    // SQLite preserves CROSS JOIN order. Filter slots first, then look up
+    // each (slot, model) prefix in the grants primary key.
+    const COMPATIBLE_GRANTS: &str = "SELECT DISTINCT g.voice FROM slots k CROSS JOIN grants g
+        WHERE k.source=? AND g.slot=k.id AND g.model=? AND (? IS NULL OR k.id=?)";
+
     pub fn compatible(&self, s: &Source, language: &str, ai: bool) -> Result<Vec<Voice>> {
-        let mut st=self.0.prepare("SELECT DISTINCT voice FROM grants g JOIN slots k ON k.id=g.slot WHERE k.source=? AND g.model=? AND (? IS NULL OR k.id=?)")?;
+        let mut st = self.0.prepare(Self::COMPATIBLE_GRANTS)?;
         let allowed = st
             .query_map(params![s.id, s.model, s.manual, s.manual], |r| {
                 r.get::<_, String>(0)
