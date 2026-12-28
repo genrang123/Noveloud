@@ -774,6 +774,8 @@ fn preset_update_aborts_if_samples_change_after_validation() -> Result<()> {
     for change in [
         ChangeSample(&extra, &changed),
         ChangeSample(&input, b"invalid replacement"),
+        // A different, well-formed WAV can pass the same structural validation.
+        ChangeSample(&input, &changed),
     ] {
         assert!(
             store
@@ -786,6 +788,67 @@ fn preset_update_aborts_if_samples_change_after_validation() -> Result<()> {
         write_test_wav(change.0, 1000);
         assert_eq!(store.get_user_preset(&original.id)?, original);
     }
+    Ok(())
+}
+
+#[test]
+fn preset_promotion_rejects_conflicting_shared_filename_after_recovery() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let store = PresetStore::new(tmp.path())?;
+    let folder = store.root().join("Voice");
+    let first = folder.join("neutral.wav");
+    let second = folder.join("neutral-2.wav");
+    write_test_wav(&first, 1000);
+    write_test_wav(&second, 2000);
+    let manifest = serde_json::json!({
+        "format": "grouped", "version": 1, "id": "voice", "label": "Voice", "language": "vi",
+        "samples": {
+            "neutral": {"extra_files": ["neutral-2.wav"]},
+            "happy": {"file": "neutral.wav", "id": "shared"}
+        }
+    });
+    fs::write(folder.join("voice.json"), manifest.to_string())?;
+    let original = store.get_user_preset("voice")?;
+    // Simulate an interrupted swap followed by a promotion that would overwrite happy.
+    fs::rename(&folder, store.root().join(".swap-old"))?;
+    write_test_wav(&store.root().join(".editing-old/neutral.wav"), 3000);
+    let journal = serde_json::json!({
+        "op": "update", "old_folder": "Voice", "final_target": "Moved",
+        "backup_swap": ".swap-old", "staged": ".editing-old"
+    });
+    fs::write(store.root().join(".omni-journal.json"), journal.to_string())?;
+    let promote = UpdateUserPresetRequest {
+        primary_neutral: Some(2),
+        expected_revision: Some(&original.revision),
+        ..Default::default()
+    };
+    let err = store
+        .update_user_preset("voice", promote.clone(), &NoExternalLocks)
+        .unwrap_err();
+    assert!(err.to_string().contains("Conflicting preset samples"));
+    assert_eq!(fs::read_dir(store.root())?.count(), 1);
+    assert_eq!(store.get_user_preset("voice")?, original);
+    assert_eq!(
+        fs::read_to_string(folder.join("voice.json"))?,
+        manifest.to_string()
+    );
+
+    // Reuse both original files as inputs while their neutral positions are exchanged.
+    let updated = store.update_user_preset(
+        "voice",
+        UpdateUserPresetRequest {
+            happy_wav: Some(&first),
+            sad_wav: Some(&second),
+            ..promote
+        },
+        &NoExternalLocks,
+    )?;
+    assert_eq!(fs::read(&first)?, build_pcm16_wav(&[2000; 240], 24_000));
+    assert_eq!(fs::read(&second)?, build_pcm16_wav(&[1000; 240], 24_000));
+    assert_eq!(fs::read(folder.join("happy.wav"))?, fs::read(&second)?);
+    assert_eq!(fs::read(folder.join("sad.wav"))?, fs::read(&first)?);
+    assert!(updated.variants.iter().any(|v| v.id == "shared"));
+    assert_eq!(store.get_user_preset("voice")?, updated);
     Ok(())
 }
 

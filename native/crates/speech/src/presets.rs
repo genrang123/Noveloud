@@ -656,6 +656,19 @@ impl PresetStore {
             remove_set.insert(emo);
         }
 
+        // The preset revision does not cover external inputs. Pin their bytes before
+        // waiting for the write lock, even if another valid WAV replaces the file.
+        let mut replacement_hashes = HashMap::new();
+        let mut replacement_source = |path: &Path| -> Result<PathBuf> {
+            let abs = clean_absolute(path)?;
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                replacement_hashes.entry(abs.clone())
+            {
+                validate_wav_source(&abs)?;
+                entry.insert(sha256_file_hex(&abs)?);
+            }
+            Ok(abs)
+        };
         let mut replacement_samples: HashMap<VoiceEmotion, Vec<PathBuf>> = HashMap::new();
         if let Some(neutrals) = req.neutral_wavs {
             ensure!(
@@ -668,9 +681,7 @@ impl PresetStore {
             );
             let mut paths = Vec::with_capacity(neutrals.len());
             for &p in neutrals {
-                let abs = clean_absolute(p)?;
-                validate_wav_source(&abs)?;
-                paths.push(abs);
+                paths.push(replacement_source(p)?);
             }
             replacement_samples.insert(VoiceEmotion::Neutral, paths);
         }
@@ -684,9 +695,7 @@ impl PresetStore {
                     !remove_set.contains(&emo),
                     "Cannot simultaneously update and remove emotion {emo}"
                 );
-                let abs = clean_absolute(p)?;
-                validate_wav_source(&abs)?;
-                replacement_samples.insert(emo, vec![abs]);
+                replacement_samples.insert(emo, vec![replacement_source(p)?]);
             }
         }
         if let Some(primary) = req.primary_neutral {
@@ -812,24 +821,21 @@ impl PresetStore {
         fs::create_dir(&staged)?;
         let mut staged_guard = TempDirCleanup::new(staged.clone());
         let mut managed_skip_lower = HashSet::new();
-        let replacements: HashSet<&Path> = replacement_samples
-            .values()
-            .flatten()
-            .map(PathBuf::as_path)
-            .collect();
         let mut stage = |name: &str, source: &Path| -> Result<String> {
             let target = staged.join(name);
             let expected = old_hashes.get(source);
             // Several voices can share one grouped file. Never overwrite staged audio.
-            if !managed_skip_lower.insert(name.to_ascii_lowercase()) && target.try_exists()? {
-                let hash = sha256_file_hex(&target)?;
-                ensure!(
-                    Some(&hash) == expected,
-                    "Conflicting preset samples for {name}"
-                );
-                return Ok(hash);
-            }
-            let hash = copy_and_hash_sample(source, &target)?;
+            let hash =
+                if !managed_skip_lower.insert(name.to_ascii_lowercase()) && target.try_exists()? {
+                    let hash = sha256_file_hex(&target)?;
+                    ensure!(
+                        Some(&hash) == expected,
+                        "Conflicting preset samples for {name}"
+                    );
+                    hash
+                } else {
+                    copy_and_hash_sample(source, &target)?
+                };
             if let Some(old) = expected {
                 ensure!(
                     &hash == old,
@@ -837,8 +843,12 @@ impl PresetStore {
                     source.display()
                 );
             }
-            if replacements.contains(source) {
-                // The external path may have changed while we waited for the lock.
+            if let Some(selected) = replacement_hashes.get(source) {
+                ensure!(
+                    &hash == selected,
+                    "Replacement WAV changed during update: {}",
+                    source.display()
+                );
                 validate_wav_source(&target)?;
             }
             Ok(hash)
