@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use reader_ai::direct::{GlossaryEntry, TranslationContext};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -245,13 +245,34 @@ pub(super) fn apply_manual_edits(chapter: &mut Chapter, edits: &BTreeMap<EditKey
 
 /// Ensure every user-locked glossary entry remains present and `locked: true` in `context`.
 pub(super) fn ensure_locked_glossary(context: &mut TranslationContext, locked: &[GlossaryEntry]) {
-    for entry in locked.iter().filter(|g| g.locked) {
+    if locked.is_empty() {
+        return;
+    }
+    let mut positions = HashMap::new();
+    let mut indexed = 0;
+    for (n, entry) in locked.iter().filter(|g| g.locked).enumerate() {
         let key = super::normalize_term_key(&entry.source);
-        if let Some(existing) = context
-            .glossary
-            .iter_mut()
-            .find(|g| super::normalize_term_key(&g.source) == key)
-        {
+        let index = if n < 4 {
+            // Avoid allocating a map for just a few locks.
+            context
+                .glossary
+                .iter()
+                .position(|g| super::normalize_term_key(&g.source) == key)
+        } else {
+            // Extend the index only up to the first match, including earlier appends.
+            // Updates keep the same normalized key, so indexed positions stay valid.
+            positions.get(&key).copied().or_else(|| {
+                (indexed..context.glossary.len()).find(|&i| {
+                    let source = super::normalize_term_key(&context.glossary[i].source);
+                    let matches = source == key;
+                    positions.entry(source).or_insert(i);
+                    indexed = i + 1;
+                    matches
+                })
+            })
+        };
+        if let Some(i) = index {
+            let existing = &mut context.glossary[i];
             existing.source = entry.source.clone();
             existing.target = entry.target.clone();
             existing.kind = entry.kind;
