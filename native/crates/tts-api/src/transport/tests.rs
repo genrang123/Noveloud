@@ -370,6 +370,48 @@ fn minimax_probe_synthesizes_filters_emotion_and_maps_json_errors() {
 }
 
 #[test]
+fn minimax_chunked_stream_requires_completion_without_replaying_the_post() {
+    // Cross both an HTTP chunk boundary inside a hex pair and the SSE reader's buffer.
+    let audio = vec![0x31; 8192];
+    for complete in [true, false] {
+        let event = format!(
+            "data: {{\"data\":{{\"audio\":\"{}\",\"status\":1}}}}\n\n",
+            encode_hex(&audio)
+        );
+        let server = MockServer::start(move |req, socket| {
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.target, "/v1/t2a_v2");
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+            let (first, rest) = event.split_at(event.find("3131").unwrap() + 1);
+            let mut chunk = |data: &str| write!(socket, "{:x}\r\n{data}\r\n", data.len()).unwrap();
+            chunk(first);
+            chunk(rest);
+            if complete {
+                chunk("data: {\"data\":{\"status\":2}}\n\n");
+            }
+            chunk("");
+        });
+        let access = Access {
+            provider: Provider::MiniMax,
+            base: &server.base(""),
+            key: "synthetic",
+            model: "speech-2.8-hd",
+        };
+        let result = synthesize(
+            &access,
+            &speech("test", "hello", "en", ""),
+            &AtomicBool::new(false),
+        );
+        if complete {
+            assert_eq!(result.unwrap().bytes, audio);
+        } else {
+            assert_eq!(result.unwrap_err(), Failure::Uncertain);
+        }
+        assert_eq!(server.count(), 1);
+    }
+}
+
+#[test]
 fn openai_probe_and_speech_synthesize() {
     let wav = sample_wav(24_000);
     let server = MockServer::start(move |req, sock| {
