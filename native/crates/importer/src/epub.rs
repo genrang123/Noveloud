@@ -1499,7 +1499,7 @@ fn extract_html_content(html_text: &str, mobi: bool) -> ExtractedHtml {
         } else {
             collapse_whitespace(&raw_line).trim().to_owned()
         };
-        if !line.is_empty() || preserve_empty {
+        if !line.is_empty() || (preserve_empty && !current_lines.is_empty()) {
             current_lines.push(line);
         }
     };
@@ -1509,9 +1509,6 @@ fn extract_html_content(html_text: &str, mobi: bool) -> ExtractedHtml {
                        blocks: &mut Vec<String>,
                        pre_depth: usize| {
         flush_line(current_line_parts, current_lines, false, false, pre_depth);
-        while current_lines.first().is_some_and(String::is_empty) {
-            current_lines.remove(0);
-        }
         while current_lines.last().is_some_and(String::is_empty) {
             current_lines.pop();
         }
@@ -1709,6 +1706,37 @@ fn extract_html_content(html_text: &str, mobi: bool) -> ExtractedHtml {
         head_title,
         is_non_reading,
     }
+}
+
+#[test]
+fn trims_breaks_at_block_edges_but_keeps_internal_blank_lines() {
+    let html = format!(
+        "<h2><br/><em>Chapter</em>  1<br/></h2>\
+         <p>{}First  <b>line</b><br/><br/><br/>Last<br/><br/></p><p>Next</p>",
+        "<br/>".repeat(4096),
+    );
+    let page = extract_html_content(&html, false);
+    assert_eq!(page.first_heading.as_deref(), Some("Chapter 1"));
+    assert_eq!(page.text, "Chapter 1\n\nFirst line\n\n\nLast\n\nNext");
+}
+
+#[test]
+fn trims_preformatted_blank_edges_but_keeps_indentation_and_inner_spacing() {
+    let page = extract_html_content(
+        "<p>Before</p><pre>\r\n  \n  One  two \r\n\t\r    Three\n\n</pre><p>After</p>",
+        false,
+    );
+    assert_eq!(page.text, "Before\n\n  One  two\n\n    Three\n\nAfter");
+}
+
+#[test]
+fn blank_blocks_do_not_create_chapter_text() {
+    let page = extract_html_content(
+        "<h1><br/></h1><p> \t<br/><br/></p><pre>\n  \r\n\t</pre>",
+        false,
+    );
+    assert!(page.text.is_empty());
+    assert_eq!(page.first_heading, None);
 }
 
 fn extract_wrapper_cover_images(html_text: &str, base_dir: &str) -> Vec<String> {
