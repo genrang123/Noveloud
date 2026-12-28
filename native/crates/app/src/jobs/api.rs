@@ -56,6 +56,7 @@ pub(crate) struct Remote<'a> {
     engine: String,
     voices: Vec<String>,
     job: String,
+    planning_store: Option<Store>,
 }
 impl<'a> Remote<'a> {
     pub(super) fn new(task: &Render, ctx: &'a ContextJob) -> Result<Self> {
@@ -78,7 +79,18 @@ impl<'a> Remote<'a> {
             engine: task.engine.clone(),
             voices,
             job,
+            planning_store: None,
         })
+    }
+    fn planning_source(&mut self) -> Result<Source> {
+        // Reuse only the connection after a successful read. Dispatch resolves again on a fresh Store.
+        let store = match self.planning_store.take() {
+            Some(store) => store,
+            None => Store::open(&self.ctx.workspace)?,
+        };
+        let source = store.resolve(&self.engine)?;
+        self.planning_store = Some(store);
+        Ok(source)
     }
     fn request(
         &self,
@@ -220,7 +232,7 @@ impl PartSynth for Remote<'_> {
     ) -> Result<PathBuf> {
         ensure!(!voice.is_empty(), Failure::MissingVoice);
         let emotion = tag_emotion.unwrap_or(row_emotion);
-        let source = Store::open(&self.ctx.workspace)?.resolve(&self.engine)?;
+        let source = self.planning_source()?;
         let bytes = match source.provider {
             reader_tts_api::Provider::OpenAI if source.model.starts_with("gpt-realtime") => 1200,
             reader_tts_api::Provider::OpenAI if source.model.starts_with("tts-1") => 4000,
@@ -440,6 +452,7 @@ fn play_sample(
         engine: s.engine(),
         voices: vec![voice.into()],
         job: String::new(),
+        planning_store: None,
     };
     let clip = synth.synthesize_part(
         lang,
@@ -466,4 +479,75 @@ pub(crate) fn sample(ctx: &ContextJob, url: &str) -> Result<Outcome> {
     })?;
     listen(&clip, ctx)?;
     Ok(Outcome::Preview)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn planning_rechecks_the_source_even_on_hits_and_recovers_after_errors() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let ctx = ContextJob {
+            control: Default::default(),
+            tx: None,
+            language: "en",
+            workspace: tmp.path().to_owned(),
+        };
+        let mut remote = Remote {
+            ctx: &ctx,
+            tools: reader_export::AudioTools::default(),
+            _guards: (None, None),
+            engine: "tts:1:story".into(),
+            voices: vec![],
+            job: "test".into(),
+            planning_store: None,
+        };
+        let db = tmp.path().join("tts.sqlite3");
+        fs::create_dir(&db)?;
+        assert!(remote.planning_source().is_err());
+        assert!(remote.planning_store.is_none());
+        fs::remove_dir(&db)?;
+
+        drop(Store::open(tmp.path())?);
+        let writer = Connection::open(db)?;
+        writer.execute(
+            "INSERT INTO sources(id,provider,name,base,model) VALUES(1,?,'Test','https://example.invalid','story')",
+            [reader_tts_api::Provider::Compatible as u8],
+        )?;
+        let clips = Clips::open(tmp.path())?;
+        let path = clips.render(&["tts-v1", &remote.engine, "en", "v", "", "hello"], |out| {
+            write_silence_wav(out, 100)?;
+            let mut wav = fs::read(out)?;
+            // Give the PCM after the fixed WAV header enough amplitude to pass clip validation.
+            wav[44..].fill(4);
+            fs::write(out, wav)?;
+            Ok(())
+        })?;
+        let hit = |remote: &mut Remote<'_>| {
+            remote.synthesize_part(
+                "en",
+                "v",
+                false,
+                "",
+                None,
+                "hello",
+                &clips,
+                None,
+                false,
+                &ctx.control.cancel,
+            )
+        };
+        assert_eq!(hit(&mut remote)?, path);
+        assert!(remote.planning_store.is_some());
+        writer.execute("UPDATE sources SET base='https://changed.invalid'", [])?;
+        assert_eq!(remote.planning_source()?.base, "https://changed.invalid");
+        writer.execute("UPDATE sources SET active=0", [])?;
+        assert!(hit(&mut remote).is_err());
+        assert!(remote.planning_store.is_none());
+        writer.execute("UPDATE sources SET active=1", [])?;
+        assert_eq!(hit(&mut remote)?, path);
+        assert!(remote.planning_store.is_some());
+        Ok(())
+    }
 }
