@@ -198,15 +198,24 @@ pub fn batch_payload(
             .map(String::as_str),
         true,
     );
-    let mut result = base.clone();
-    result.extend([
-        ("sentences".into(), json!(sentences)),
-        ("segments".into(), json!(segments)),
-        ("protected_boundaries".into(), json!(protected)),
-        ("previous_context".into(), json!(before)),
+    let mut replacements = Payload::from_iter([
+        ("sentences".into(), Value::Array(sentences)),
+        ("segments".into(), Value::Array(segments)),
+        ("protected_boundaries".into(), Value::Array(protected)),
+        ("previous_context".into(), Value::String(before)),
         ("preceding_translations".into(), json!(preceding)),
         ("following_context".into(), json!(following)),
     ]);
+    // Keep existing keys in wire order without cloning chapter-wide arrays.
+    // shift_remove preserves the order of any new fields appended below.
+    let mut result = Payload::with_capacity(base.len() + replacements.len());
+    for (key, value) in base {
+        let value = replacements
+            .shift_remove(key)
+            .unwrap_or_else(|| value.clone());
+        result.insert(key.clone(), value);
+    }
+    result.extend(replacements);
     Ok(result)
 }
 

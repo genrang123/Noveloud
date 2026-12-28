@@ -413,6 +413,58 @@ fn translation_validates_exhaustive_ids_and_keeps_metadata_immutable() {
 }
 
 #[test]
+fn batch_payload_matches_clone_and_extend_in_wire_order() {
+    let passages = ["Left. ", "One. ", "Two. ", "Right."].map(|text| Passage {
+        text,
+        segment_type: SegmentType::Narration,
+    });
+    let number: Value = serde_json::from_str("123456789012345678901234567890.0123").unwrap();
+    let segments = json!([
+        {"first":1},
+        {"id":9,"first":4,"custom":number,"last":5},
+        {"first":6,"speaker_id":"n"},
+        {"first":7}
+    ]);
+    for base in [
+        json!({"chapter":"A", "protected_boundaries":[1,6], "segments":segments}),
+        json!({
+            "sentences":[{"id":9,"text":"old"}], "registry":[], "previous_context":"old",
+            "protected_boundaries":[1,6], "segments":segments, "chapter_context":{"facts":[]}
+        }),
+        json!({
+            "following_context":["old"], "segments":segments, "custom":{"weight":number},
+            "preceding_translations":null, "protected_boundaries":[1,6], "registry":[],
+            "sentences":[], "previous_context":"old", "target_locale":"vi-VN"
+        }),
+    ] {
+        let base = base.as_object().unwrap();
+        let mut expected = base.clone();
+        expected.extend([
+            (
+                "sentences".into(),
+                json!([{"id":1,"text":"One. "},{"id":2,"text":"Two. "}]),
+            ),
+            (
+                "segments".into(),
+                json!([
+                    {"id":1,"first":1,"custom":number,"last":1},
+                    {"first":2,"speaker_id":"n","id":2,"last":2}
+                ]),
+            ),
+            ("protected_boundaries".into(), json!([2])),
+            ("previous_context".into(), json!("Left. ")),
+            ("preceding_translations".into(), json!(["Sửa tay."])),
+            ("following_context".into(), json!(["Right."])),
+        ]);
+        let actual = batch_payload(base, &passages, 1..3, &["Sửa tay.".into()]).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&actual).unwrap(),
+            serde_json::to_vec(&expected).unwrap(),
+        );
+    }
+}
+
+#[test]
 fn batches_keep_whole_passages_with_context_and_detect_sustained_offset() {
     let source = (0..73)
         .map(|i| {
