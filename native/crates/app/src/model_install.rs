@@ -871,6 +871,47 @@ mod tests {
     }
 
     #[test]
+    fn legacy_cpu_worker_upgrade_reuses_packages_and_verifies_before_activation() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let id = EngineId::Espeak;
+        let cancel = AtomicBool::new(false);
+        seed_valid_env(root, id, &["pykakasi"])?;
+        seed_valid_espeak_model(root)?;
+        let env = environment(root, id);
+        fs::write(env.join("tts_worker.py"), b"# old worker")?;
+        let mut legacy = Sha256::new();
+        legacy.update(PYTHON);
+        legacy.update(wheels(id));
+        for (name, _) in WORKER {
+            legacy.update(fs::read(env.join(name))?);
+        }
+        let proof = env.join(".native-ready");
+        fs::write(&proof, format!("{:x}", legacy.finalize()))?;
+
+        let before = inspect(root, id, &cancel)?;
+        assert_eq!(before.health, InstallHealth::NeedsRepair);
+        assert!(before.model.healthy && !before.env.needs_rebuild());
+        assert!(!before.env.worker_scripts_ok && ready(root, id).is_err());
+        let mut verified = false;
+        install_one_with(
+            root,
+            id,
+            &cancel,
+            &mut |step| assert_eq!(step, Step::Worker),
+            &mut |cfg, _| {
+                assert_eq!(fs::read(cfg.worker_script)?, WORKER[0].1);
+                assert!(!env.join(paths::ready_marker_name()).exists());
+                verified = true;
+                Ok(())
+            },
+        )?;
+        assert!(verified && ready(root, id).is_ok());
+        assert_eq!(fs::read_to_string(proof)?, stamp(id));
+        Ok(())
+    }
+
+    #[test]
     fn repair_explicit_selection_safely_keeps_valid_installs() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("runtime");
