@@ -2402,6 +2402,134 @@ mod tests {
     use super::*;
 
     #[test]
+    fn claim_index_upgrade_rolls_back_and_recovers_inflight_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let q = Queue::open(dir.path())?;
+        q.enqueue(NewJob::new(
+            "book",
+            JobLane::Ai,
+            "First",
+            r#"{"series":{"id":7,"number":1}}"#,
+        ))?;
+        let running = q.claim_next()?.unwrap();
+        let AiStepDecision::Proceed { checkpoint_id, .. } = q.begin_ai_step(
+            running.id,
+            running.generation,
+            AiStepInput {
+                phase: "translate",
+                chapter_id: 1,
+                unit_id: "unit",
+                input_hash: "hash",
+                receipt_ref: "journal:1",
+                detail_json: None,
+            },
+        )?
+        else {
+            panic!("expected a new AI checkpoint");
+        };
+        let checkpoint = q.latest_checkpoint(running.id)?.unwrap();
+        let db = open_conn(q.db_path())?;
+        drop(q);
+
+        // Restore the pre-index v1 layout and force the second CREATE INDEX to fail.
+        db.execute_batch(
+            "DROP INDEX idx_queue_jobs_ai_series;
+             DROP INDEX idx_queue_jobs_invalid_ai;
+             CREATE TABLE idx_queue_jobs_invalid_ai(x);",
+        )?;
+        let schema_version = || db.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0));
+        let before = schema_version()?;
+        let error = Queue::open(dir.path()).err().expect("index name collision");
+        assert!(error.to_string().contains("idx_queue_jobs_invalid_ai"));
+        assert_eq!(schema_version()?, before);
+        assert_eq!(fetch_job(&db, running.id)?.unwrap(), running);
+        assert_eq!(fetch_checkpoint(&db, checkpoint_id)?, Some(checkpoint));
+
+        db.execute_batch("DROP TABLE idx_queue_jobs_invalid_ai")?;
+        let q = Queue::open(dir.path())?;
+        let upgraded = schema_version()?;
+        let indexes: i64 = db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='index' AND tbl_name='queue_jobs'
+             AND name IN ('idx_queue_jobs_ai_series','idx_queue_jobs_invalid_ai')",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(indexes, 2);
+        let recovered = q.get(running.id)?.unwrap();
+        let uncertain = q.latest_checkpoint(running.id)?.unwrap();
+        assert_eq!(recovered.attention_kind, Some(AttentionKind::AiUncertain));
+        assert_eq!(uncertain.id, checkpoint_id);
+        assert_eq!(uncertain.state, CheckpointState::Uncertain);
+        drop(q);
+
+        let q = Queue::open(dir.path())?;
+        assert_eq!(schema_version()?, upgraded);
+        assert_eq!(q.get(running.id)?, Some(recovered));
+        assert_eq!(q.checkpoints(running.id)?, vec![uncertain]);
+        assert!(q.resume(running.id).is_err());
+        q.enqueue(NewJob::new(
+            "book",
+            JobLane::Ai,
+            "Next",
+            r#"{"series":{"id":7,"number":2}}"#,
+        ))?;
+        assert!(q.claim_next()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn claim_index_tracks_repaired_and_edited_series_payloads() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let q = Queue::open(dir.path())?;
+        let first = q.enqueue(NewJob::new("book", JobLane::Ai, "First", "{}"))?;
+        assert!(q.pause(first.id)?);
+        let next = q.enqueue(NewJob::new(
+            "book",
+            JobLane::Ai,
+            "Next",
+            r#"{"recipe":{"series":{"id":7,"number":2}}}"#,
+        ))?;
+        let db = open_conn(q.db_path())?;
+        db.execute(
+            "UPDATE queue_jobs SET payload_json='{' WHERE id=?1",
+            [first.id],
+        )?;
+        assert!(
+            q.claim_next()
+                .unwrap_err()
+                .to_string()
+                .contains("malformed JSON")
+        );
+
+        // SQLite compares numbers by value, keeps strings distinct and treats a
+        // missing number as NULL. Nested id and number fall back independently.
+        for (payload, blocked) in [
+            (r#"{"series":{"id":7.0,"number":1}}"#, true),
+            (r#"{"series":{"id":"7","number":1}}"#, false),
+            (
+                r#"{"recipe":{"series":{"id":7}},"series":{"id":8,"number":1}}"#,
+                true,
+            ),
+            (r#"{"series":{"id":7,"number":3}}"#, false),
+            (r#"{"series":{"id":7}}"#, false),
+            ("null", false),
+        ] {
+            let generation = q.get(first.id)?.unwrap().generation;
+            assert!(q.update_payload(first.id, generation, payload)?);
+            let mut stmt = prepare_claim_candidate(&db)?;
+            let candidate = stmt
+                .query_row(params![None::<String>, false], |r| r.get::<_, i64>(0))
+                .optional()?;
+            assert_eq!(candidate, (!blocked).then_some(next.id), "{payload}");
+            assert_eq!(stmt.get_status(rusqlite::StatementStatus::FullscanStep), 0);
+        }
+        assert_eq!(q.claim_next()?.unwrap().id, next.id);
+        let integrity: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        assert_eq!(integrity, "ok");
+        Ok(())
+    }
+
+    #[test]
     fn claim_skips_unrelated_jobs_on_new_and_reopened_v1_queues() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let queue = Queue::open(dir.path())?;
