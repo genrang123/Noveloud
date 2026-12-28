@@ -21,7 +21,7 @@ use crate::epub::{
     MAX_COVER_BYTES, MAX_DOC_BYTES, MAX_META_BYTES, MAX_TOTAL_EPUB_BYTES, ManifestItem,
     clean_epub_metadata_text, decode_xml_utf8, has_uri_scheme_or_netloc, is_html_extension,
     is_ignored_language, is_non_reading_type, node_iter_text, parse_optional_display_seq,
-    posix_dirname, resolve_archive_path, select_book_title, title_order,
+    posix_dirname, raw_text_end, resolve_archive_path, select_book_title, title_order,
 };
 use crate::project::validate_language_code;
 use crate::txt::{collapse_whitespace, decode_text_bytes};
@@ -4395,7 +4395,6 @@ fn extract_chapter_tolerant(
     let mut in_head = false;
     let mut in_title = false;
     let mut title_buf = String::new();
-    let mut skip_end_tag: Option<&'static str> = None;
     let mut current_kind = UnitKind::Paragraph;
     let mut current_tag = String::from("p");
     let mut buf = String::new();
@@ -4454,19 +4453,6 @@ fn extract_chapter_tolerant(
     let mut i = 0usize;
 
     while i < len {
-        if let Some(end_tag) = skip_end_tag {
-            let pat = format!("</{end_tag}");
-            if let Some(rel) = html[i..].to_ascii_lowercase().find(&pat) {
-                let after = i + rel + pat.len();
-                if let Some(gt) = html[after..].find('>') {
-                    i = after + gt + 1;
-                    skip_end_tag = None;
-                    continue;
-                }
-            }
-            break;
-        }
-
         if bytes[i] != b'<' {
             let start = i;
             while i < len && bytes[i] != b'<' {
@@ -4536,12 +4522,10 @@ fn extract_chapter_tolerant(
                 }
             }
             "script" | "style" | "noscript" | "template" if !is_closing && !self_closing => {
-                skip_end_tag = Some(match tag_name.as_str() {
-                    "script" => "script",
-                    "style" => "style",
-                    "noscript" => "noscript",
-                    _ => "template",
-                });
+                let Some(end) = raw_text_end(&html[i..], &tag_name) else {
+                    break;
+                };
+                i += end;
             }
             "img" if !is_closing && !in_head => {
                 flush_buf(
@@ -4664,6 +4648,35 @@ fn extract_chapter_tolerant(
         is_non_reading: false,
         body_types: Vec::new(),
     }
+}
+
+#[test]
+fn tolerant_chapter_skips_raw_blocks_without_losing_adjacent_text() {
+    // An empty ZIP consists of just the end-of-central-directory record.
+    let mut zip = tempfile::NamedTempFile::new().unwrap();
+    zip.write_all(b"PK\x05\x06").unwrap();
+    zip.write_all(&[0; 18]).unwrap();
+    let archive = BudgetedArchive::open(zip.path()).unwrap();
+    let html = concat!(
+        "<p>Xin <ScRiPt>隠す</scri🙂</ script>hidden</SCRIPTmore>chào</p>",
+        "<!--<script>--><![CDATA[hidden]]><STYLE>hidden</style \t>",
+        "<NoScript><img src='missing.png'>hidden</nOsCrIpT>",
+        "<p>世<template>hidden</TEMPLATE>界</p><script/>",
+        "Fin<noscript>hidden<p>hidden</p></NOSCRIPT",
+    );
+    let chapter = extract_chapter_tolerant(
+        html,
+        0,
+        0,
+        "ch.xhtml",
+        "",
+        &archive,
+        &HashSet::new(),
+        &HashMap::new(),
+    );
+    let texts: Vec<_> = chapter.units.iter().map(|u| u.text.as_str()).collect();
+    assert_eq!(texts, ["Xin chào", "世界", "Fin"]);
+    assert!(chapter.images.is_empty());
 }
 
 // ---------------------------------------------------------------------------
