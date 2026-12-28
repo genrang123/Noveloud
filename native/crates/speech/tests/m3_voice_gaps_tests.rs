@@ -739,6 +739,194 @@ fn preset_store_crud_respects_in_use_locks_and_preserves_builtin_and_custom_data
 }
 
 #[test]
+fn preset_update_aborts_if_samples_change_after_validation() -> Result<()> {
+    struct ChangeSample<'a>(&'a Path, &'a [u8]);
+    impl PresetLockCheck for ChangeSample<'_> {
+        fn check_preset_mutation(
+            &self,
+            _: &str,
+            _: &[String],
+            _: PresetMutationOp,
+        ) -> Result<PresetLockStatus> {
+            // This runs after input validation and the optimistic revision check.
+            fs::write(self.0, self.1)?;
+            Ok(PresetLockStatus::Available)
+        }
+    }
+
+    let tmp = TempDir::new()?;
+    let input = tmp.path().join("input.wav");
+    write_test_wav(&input, 1000);
+    let store = PresetStore::new(tmp.path().join("voices"))?;
+    let original = store.create_user_preset(CreateUserPresetRequest::new(
+        "Voice",
+        "vi",
+        &[&input, &input],
+    ))?;
+    let extra = store.root().join("Voice/neutral-2.wav");
+    let changed = build_pcm16_wav(&[2000; 240], 24_000);
+    let request = UpdateUserPresetRequest {
+        name: Some("Renamed"),
+        expected_revision: Some(&original.revision),
+        sad_wav: Some(&input),
+        ..Default::default()
+    };
+    for change in [
+        ChangeSample(&extra, &changed),
+        ChangeSample(&input, b"invalid replacement"),
+    ] {
+        assert!(
+            store
+                .update_user_preset(&original.id, request.clone(), &change)
+                .is_err()
+        );
+        // Only the external edit survives. No staging directory, journal or swap remains.
+        assert_eq!(fs::read(change.0)?, change.1);
+        assert_eq!(fs::read_dir(store.root())?.count(), 1);
+        write_test_wav(change.0, 1000);
+        assert_eq!(store.get_user_preset(&original.id)?, original);
+    }
+    Ok(())
+}
+
+#[test]
+fn preset_update_preserves_custom_audio_and_revisions() -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let tmp = TempDir::new()?;
+    let store = PresetStore::new(tmp.path().join("voices"))?;
+    let folder = store.root().join("Voice");
+    fs::create_dir_all(&folder)?;
+    let wav = |amp| build_pcm16_wav(&vec![amp; 70_001], 24_000);
+    for (name, amp) in [
+        ("original.wav", 1),
+        ("neutral.wav", 2),
+        ("neutral-2.wav", 3),
+        ("joy.wav", 4),
+    ] {
+        fs::write(folder.join(name), wav(amp))?;
+    }
+    let manifest = serde_json::json!({
+        "format": "grouped", "version": 1, "id": "voice", "label": "Voice", "language": "vi",
+        "base_audio": "original.wav", "sample_text": "original", "audio_revision": "base-rev",
+        "samples": {
+            "neutral": {
+                "id": "plain", "sample_text": "first",
+                "extra_files": ["neutral-2.wav"], "extra_sample_texts": ["second"]
+            },
+            "happy": {
+                "id": "joy", "file": "joy.wav", "sample_text": "happy", "audio_revision": "happy-rev"
+            },
+            "sad": {"id": "shared", "file": "original.wav"}
+        }
+    });
+    fs::write(folder.join("voice.json"), manifest.to_string())?;
+    let rename = store.update_user_preset(
+        "voice",
+        UpdateUserPresetRequest {
+            name: Some("Moved"),
+            ..Default::default()
+        },
+        &NoExternalLocks,
+    )?;
+    let moved = store.root().join("Moved");
+    assert_eq!(rename.preview, moved.join("original.wav"));
+    assert_eq!(rename.audio_revision, "base-rev");
+    assert_eq!(fs::read(moved.join("joy.wav"))?, wav(4));
+    let promoted = store.update_user_preset(
+        "voice",
+        UpdateUserPresetRequest {
+            primary_neutral: Some(2),
+            expected_revision: Some(&rename.revision),
+            ..Default::default()
+        },
+        &NoExternalLocks,
+    )?;
+    assert_eq!(fs::read(&promoted.preview)?, wav(3));
+    assert_eq!(fs::read(moved.join("neutral-2.wav"))?, wav(2));
+    assert_eq!(fs::read(moved.join("original.wav"))?, wav(1));
+    let shared = promoted.variants.iter().find(|v| v.id == "shared").unwrap();
+    assert_eq!(shared.preview, Some(moved.join("original.wav")));
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(moved.join("voice.json"))?)?;
+    assert_eq!(
+        manifest["samples"]["neutral"]["extra_sample_texts"][0],
+        "first"
+    );
+    assert_eq!(promoted.sample_text, "second");
+    let revision = |amp, text: &str| {
+        let hash = Sha256::digest(wav(amp));
+        let rev = Sha256::digest(format!("omni-cond-v1\0{hash:x}\0{text}"));
+        format!("{rev:x}")[..16].to_string()
+    };
+    assert_eq!(promoted.audio_revision, revision(3, "second"));
+    let happy = promoted.variants.iter().find(|v| v.id == "joy").unwrap();
+    assert_eq!(happy.sample_text, "happy");
+    assert_eq!(happy.audio_revision, "happy-rev");
+
+    // The replacement is inside the folder being swapped out.
+    let replacement = moved.join("neutral-2.wav");
+    let replaced = store.update_user_preset(
+        "voice",
+        UpdateUserPresetRequest {
+            neutral_wavs: Some(&[&promoted.preview]),
+            happy_wav: Some(&replacement),
+            expected_revision: Some(&promoted.revision),
+            ..Default::default()
+        },
+        &NoExternalLocks,
+    )?;
+    assert_eq!(replaced, store.get_user_preset("voice")?);
+    assert_eq!(replaced.samples.neutral, 1);
+    assert!(!replacement.exists());
+    assert_eq!(replaced.audio_revision, promoted.audio_revision);
+    let neutral = replaced.variants.iter().find(|v| v.id == "plain").unwrap();
+    assert_eq!(neutral.sample_text, "second");
+    assert_eq!(neutral.audio_revision, promoted.audio_revision);
+    let happy = replaced.variants.iter().find(|v| v.id == "joy").unwrap();
+    assert_eq!(fs::read(happy.preview.as_ref().unwrap())?, wav(2));
+    assert_eq!(happy.sample_text, "");
+    assert_eq!(happy.audio_revision, revision(2, ""));
+    Ok(())
+}
+
+#[test]
+fn preset_update_stages_legacy_references_before_archiving() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let store = PresetStore::new(tmp.path())?;
+    let base = "1234567890abcdef1234567890abcdef";
+    let variant = "abcdef1234567890abcdef1234567890";
+    for (id, amp) in [(base, 1000), (variant, 2000)] {
+        let folder = store.root().join(id);
+        write_test_wav(&folder.join("reference.wav"), amp);
+        let mut meta = serde_json::json!({"label": "Old", "language": "vi", "text": id});
+        if id == variant {
+            meta["base_voice_id"] = base.into();
+            meta["emotion"] = "happy".into();
+        }
+        fs::write(folder.join("voice.json"), meta.to_string())?;
+    }
+    let migrated = store.update_user_preset(
+        base,
+        UpdateUserPresetRequest {
+            name: Some("Moved"),
+            ..Default::default()
+        },
+        &NoExternalLocks,
+    )?;
+    assert_eq!(migrated.kind, PresetKind::Grouped);
+    assert_eq!(migrated.id, base);
+    assert_eq!(migrated.variants[0].id, variant);
+    assert_eq!(migrated.variants[0].sample_text, variant);
+    for (id, name, amp) in [(base, "base.wav", 1000), (variant, "happy.wav", 2000)] {
+        let backup = store.root().join(".legacy-backup").join(id);
+        let bytes = fs::read(backup.join("reference.wav"))?;
+        assert_eq!(bytes, build_pcm16_wav(&[amp; 240], 24_000));
+        assert_eq!(fs::read(store.root().join("Moved").join(name))?, bytes);
+    }
+    Ok(())
+}
+
+#[test]
 fn japanese_kana_fake_pykakasi_and_espeak_worker_integration() {
     let tmp = TempDir::new().unwrap();
     let python = find_test_python();
