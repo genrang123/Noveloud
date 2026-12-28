@@ -312,6 +312,37 @@ fn indexed_scan_uses_current_edits_and_verifies_local_and_project_recordings() -
 }
 
 #[test]
+fn shelf_checks_the_active_run_for_changes_between_batches() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let book = imported(root)?;
+    let project = book.project_root()?;
+    let runs = project.join(".project-runs");
+    let second = runs.join("run-000002");
+    fs::create_dir_all(&second)?;
+    let db = Connection::open(runs.join("catalog.sqlite3"))?;
+    db.execute_batch(include_str!("../../../importer/src/catalog.sql"))?;
+    db.execute_batch(
+        "UPDATE runs SET active=0; INSERT INTO runs(number,active,main) VALUES(2,1,0)",
+    )?;
+    drop(db);
+    let file = second.join("project.db");
+    fs::copy(project.join("project.db"), &file)?;
+    let book = load_book(root)?;
+    assert_eq!(book.run, 2);
+    let mut revision = None;
+    check_project_revision(&book, &mut revision)?;
+    check_project_revision(&book, &mut revision)?;
+    // Force a distinct timestamp even on filesystems with coarse resolution.
+    fs::File::options()
+        .write(true)
+        .open(&file)?
+        .set_modified(file.metadata()?.modified()? - Duration::from_secs(10))?;
+    assert!(check_project_revision(&book, &mut revision).is_err());
+    Ok(())
+}
+
+#[test]
 fn inaccessible_recording_index_is_not_a_cache_miss() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

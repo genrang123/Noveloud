@@ -640,7 +640,7 @@ impl Book {
                 || self.chapters.iter().any(|c| {
                     c.id == chapter && c.source_language.split('-').next() == Some(language)
                 });
-            reader.read(chapter, original)
+            reader.read(chapter, original, || false)
         })
     }
 
@@ -668,7 +668,8 @@ impl Book {
                 ensure!(!cancelled(), "Cancelled");
                 let original = language == "original"
                     || chapter.source_language.split('-').next() == Some(language);
-                let (rows, pending) = reader.read(chapter.id, original)?;
+                let (rows, pending) = reader.read(chapter.id, original, &cancelled)?;
+                ensure!(!cancelled(), "Cancelled");
                 row_count += rows.len();
                 for row in &rows {
                     bytes += row.source.len() + row.translation.as_ref().map_or(0, String::len);
@@ -729,7 +730,12 @@ struct ChapterReader<'a> {
 }
 
 impl ChapterReader<'_> {
-    fn read(&mut self, chapter: i64, original_edition: bool) -> Result<(Vec<Row>, PendingAudio)> {
+    fn read(
+        &mut self,
+        chapter: i64,
+        original_edition: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(Vec<Row>, PendingAudio)> {
         let language = self.language;
         let text: String = self.text.query_row([chapter], |r| r.get(0))?;
         let source = Source::new(&text);
@@ -745,6 +751,7 @@ impl ChapterReader<'_> {
                 }
             ])?;
             while let Some(h) = found.next()? {
+                ensure!(!cancelled(), "Cancelled");
                 let unit = h.get::<_, i64>(0)?;
                 let offset = usize::try_from(h.get::<_, i64>(1)?)?;
                 let level = h.get::<_, String>(2)?;
@@ -762,6 +769,8 @@ impl ChapterReader<'_> {
         let mut rows = Vec::new();
         let mut cursor = 0;
         while let Some(s) = spans.next()? {
+            // A single dense chapter can exceed the entire batch budget.
+            ensure!(!cancelled(), "Cancelled");
             let start = usize::try_from(s.get::<_, i64>(1)?)?;
             let end = usize::try_from(s.get::<_, i64>(2)?)?;
             if start < cursor || end <= start || end > source.characters() {

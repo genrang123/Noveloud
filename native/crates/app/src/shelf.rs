@@ -444,10 +444,16 @@ fn measure(
     {
         return Ok((0, 0, Duration::ZERO));
     }
+    let mut revision = None;
     let mut start = 0;
     while start < book.chapters.len() {
         anyhow::ensure!(!cancelled(), "Cancelled");
+        let mut check = None;
         let mut batch = book.read_batch(start, lang, cancelled, |ch, rows| {
+            // Sample once while storage holds this batch's guarded snapshot.
+            if book.chapters.len() > 1 {
+                check.get_or_insert_with(|| check_project_revision(book, &mut revision));
+            }
             if lang != "original"
                 && ch.source_language.split('-').next() != Some(lang)
                 && !rows.is_empty()
@@ -464,6 +470,9 @@ fn measure(
                 .as_ref()
                 .map(|_| renders::key(&book.cache_id(ch.id), lang, rows))
         })?;
+        if let Some(result) = check {
+            result?;
+        }
         start += batch.len();
         if let Some(index) = &mut local
             && batch.len() > 1
@@ -487,6 +496,26 @@ fn measure(
         }
     }
     Ok((translated, recorded, duration))
+}
+
+// Detect ordinary edits between snapshots without keeping writers out while
+// verifying audio. File metadata is a change signal, not an integrity check.
+fn check_project_revision(
+    book: &Book,
+    initial: &mut Option<(u64, std::time::SystemTime)>,
+) -> Result<()> {
+    let mut output = book.project_root()?.to_owned();
+    if book.run > 1 {
+        output.push(".project-runs");
+        output.push(format!("run-{:06}", book.run));
+    }
+    let meta = std::fs::symlink_metadata(output.join("project.db"))?;
+    let current = (meta.len(), meta.modified()?);
+    anyhow::ensure!(
+        *initial.get_or_insert(current) == current,
+        "Project changed during scan"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
