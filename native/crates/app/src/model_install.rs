@@ -450,8 +450,10 @@ fn sync_workers(env: &Path, package_stamp: &str, cancel: &AtomicBool) -> Result<
     if paths::extended_fs_path(&marker).try_exists()? {
         fs::remove_file(paths::extended_fs_path(&marker))?;
     }
-    write_file(&env.join(".native-ready"), package_stamp.as_bytes())?;
-    for (name, data) in WORKER {
+    // Migrate legacy receipts before changing scripts. An identical receipt may
+    // still be open by a reader that prevents replacement on Windows.
+    let receipt = (".native-ready", package_stamp.as_bytes());
+    for (name, data) in std::iter::once(receipt).chain(WORKER) {
         let file = env.join(name);
         paths::check_no_reparse_point(&file)?;
         let path = paths::extended_fs_path(&file);
@@ -867,6 +869,32 @@ mod tests {
         assert!(!r.env.python_ok);
         assert!(ready(&root, EngineId::Espeak).is_err());
 
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn worker_sync_preserves_only_byte_identical_receipts_held_by_a_reader() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let tmp = tempfile::tempdir()?;
+        let id = EngineId::Espeak;
+        let cancel = AtomicBool::new(false);
+        seed_valid_env(tmp.path(), id, &["pykakasi"])?;
+        let env = environment(tmp.path(), id);
+        let script = env.join("tts_worker.py");
+        fs::write(&script, b"# old worker")?;
+        let _reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ, no replacement
+            .open(env.join(".native-ready"))?;
+
+        // A different receipt of the same length must be written before any script.
+        assert!(sync_workers(&env, &stamp(EngineId::Kokoro), &cancel).is_err());
+        assert_eq!(fs::read(&script)?, b"# old worker");
+        sync_workers(&env, &stamp(id), &cancel)?;
+        assert_eq!(fs::read(&script)?, WORKER[0].1);
+        assert!(!env.join(paths::ready_marker_name()).exists());
         Ok(())
     }
 
