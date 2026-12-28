@@ -128,6 +128,83 @@ fn cast_edit_survives_restart_and_rejects_stale_ui() -> Result<()> {
 }
 
 #[test]
+fn series_claims_respect_volume_order_and_only_block_ai_siblings() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let q = Queue::open(dir.path())?;
+    let later = r#"{"recipe":{"series":{"id":7,"number":2}},"series":{"id":9,"number":1}}"#;
+    let earlier = r#"{"series":{"id":7,"number":1}}"#;
+    let jobs = q.enqueue_batch(&[
+        NewJob::new("book", JobLane::Ai, "Second", later),
+        NewJob::new("book", JobLane::Ai, "First", earlier),
+        NewJob::new("book", JobLane::Ai, "Same number", earlier),
+        NewJob::new("book", JobLane::Ai, "Independent", "{}"),
+        NewJob::new("book", JobLane::Audio, "Render", later),
+    ])?;
+    assert!(q.pause(jobs[1].id)?);
+    assert!(q.claim_series_lane(JobLane::Ai)?.is_none());
+    let render = q.claim_series_lane(JobLane::Audio)?.unwrap();
+    assert_eq!(render.id, jobs[4].id);
+    assert!(q.done(render.id, render.generation, None)?);
+    let independent = q.claim_next()?.unwrap();
+    assert_eq!(independent.id, jobs[3].id);
+    assert!(q.done(independent.id, independent.generation, None)?);
+    assert!(q.resume(jobs[1].id)?);
+    let first = q.claim_next()?.unwrap();
+    assert_eq!(first.id, jobs[1].id);
+    assert!(q.claim_next_with(&ClaimPolicy::parallel(2))?.is_none());
+    assert!(q.done(first.id, first.generation, None)?);
+    let tied = q.claim_series_lane(JobLane::Ai)?.unwrap();
+    assert_eq!(tied.id, jobs[2].id);
+    assert!(q.fail(tied.id, tied.generation, JobFailure::fatal("Review"))?);
+    assert!(q.claim_next()?.is_none());
+    assert!(q.delete_terminal(tied.id)?);
+    assert_eq!(q.claim_next()?.unwrap().id, jobs[0].id);
+    Ok(())
+}
+
+#[test]
+fn malformed_legacy_payloads_still_fail_only_when_examined() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let q = Queue::open(dir.path())?;
+    let first = q.enqueue(NewJob::new(
+        "book",
+        JobLane::Ai,
+        "First",
+        r#"{"series":{"id":2,"number":1}}"#,
+    ))?;
+    let bad = q.enqueue(NewJob::new("book", JobLane::Ai, "Damaged", "{}"))?;
+    drop(q);
+    let db = Connection::open(dir.path().join(DB_FILE))?;
+    db.execute_batch(
+        "DROP INDEX IF EXISTS idx_queue_jobs_ai_series;
+         DROP INDEX IF EXISTS idx_queue_jobs_invalid_ai;",
+    )?;
+    db.execute(
+        "UPDATE queue_jobs SET payload_json='{' WHERE id=?1",
+        [bad.id],
+    )?;
+    let q = Queue::open(dir.path())?;
+    let next = q.enqueue(NewJob::new(
+        "book",
+        JobLane::Ai,
+        "Next",
+        r#"{"series":{"id":2,"number":2}}"#,
+    ))?;
+    // The first volume blocks this job before SQLite reaches the damaged row.
+    assert!(q.claim_next()?.is_none());
+    assert!(q.cancel(first.id)?);
+    assert!(
+        q.claim_next()
+            .unwrap_err()
+            .to_string()
+            .contains("malformed JSON")
+    );
+    assert!(q.cancel(bad.id)?);
+    assert_eq!(q.claim_next()?.unwrap().id, next.id);
+    Ok(())
+}
+
+#[test]
 fn q14_sequential_batch_reorder_and_failure_isolation() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let q = Queue::open(dir.path())?;
