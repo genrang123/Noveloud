@@ -1,0 +1,100 @@
+use anyhow::Result;
+use reader_storage::{Row, open_project};
+use rusqlite::Connection;
+use std::path::Path;
+
+fn project(root: &Path) -> Result<Connection> {
+    let book = root.join("book");
+    std::fs::create_dir(&book)?;
+    let db = Connection::open(book.join("project.db"))?;
+    db.execute_batch(include_str!("../../importer/src/project-v12.sql"))?;
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         INSERT INTO settings VALUES('native_workspace','analysis-v1'),
+            ('target_language','vi'),('source_language','en');
+         INSERT INTO volumes(id,title) VALUES(1,'Book')",
+    )?;
+    Ok(db)
+}
+
+#[test]
+fn batch_yields_after_large_edits_and_dense_spans_without_splitting_chapters() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = project(dir.path())?;
+    db.execute_batch(
+        "INSERT INTO chapters(title,text,included) VALUES
+            ('One','a',1),('Two','b',1),('Dense',printf('%04096d',0),1),('Last','end',1);
+         INSERT INTO spans(chapter,start,end,role) VALUES(1,0,1,'narrator'),(2,0,1,'narrator');
+         WITH RECURSIVE offsets(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM offsets WHERE n<4095)
+         INSERT INTO spans(chapter,start,end,role) SELECT 3,n,n+1,'narrator' FROM offsets",
+    )?;
+    db.execute(
+        "INSERT INTO translations(span,language,edited) SELECT id,'vi',? FROM spans WHERE chapter<=2",
+        ["ế".repeat(175_000)],
+    )?;
+    drop(db);
+    let book = open_project(&dir.path().join("book"))?;
+    let read = |start| -> Result<Vec<_>> {
+        let batch = book.read_batch(start, "vi", || false, |ch, rows| (ch.id, rows.len()))?;
+        Ok(batch.into_iter().map(|(summary, _)| summary).collect())
+    };
+    assert_eq!(read(0)?, [(1, 1), (2, 1)]);
+    assert_eq!(read(2)?, [(3, 4096)]);
+    assert_eq!(read(3)?, [(4, 1)]);
+    Ok(())
+}
+
+#[test]
+fn next_batch_reopens_the_project_and_matches_individual_reads_after_edits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = project(dir.path())?;
+    db.execute_batch(
+        "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<131)
+         INSERT INTO chapters(id,title,text,included) SELECT n,n,'Chào',n!=129 FROM ids;
+         INSERT INTO spans(id,chapter,start,end,role) VALUES(1,130,0,4,'narrator');
+         INSERT INTO translations(span,language,generated) VALUES(1,'vi','Old')",
+    )?;
+    drop(db);
+    let book = open_project(&dir.path().join("book"))?;
+    let path = dir.path().join("book/project.db");
+    let batch = book.read_batch(0, "vi", || false, |ch, _| ch.id)?;
+    assert!(batch.iter().map(|(id, _)| *id).eq(1..=128));
+    // A writer must be able to commit while we still own the batch summaries.
+    Connection::open(&path)?.execute_batch(
+        "UPDATE translations SET edited='New',stale=1;
+         INSERT INTO reading_pauses VALUES(130,'vi',1,2,'longer');
+         INSERT INTO audio VALUES(130,'vi','old',1)",
+    )?;
+    let summary = |rows: &[Row]| {
+        let row = &rows[0];
+        (row.translation.clone(), row.stale, row.pauses.clone())
+    };
+    let (rows, audio) = book.read_parts(130, "vi")?;
+    assert_eq!(
+        summary(&rows),
+        (Some("New".into()), true, vec![(2, "longer".into())])
+    );
+    assert!(audio.verify(|| false).is_err());
+    let next = book.read_batch(
+        batch.len(),
+        "vi",
+        || false,
+        |ch, rows| (ch.id, summary(rows)),
+    )?;
+    assert_eq!(next.len(), 1);
+    let start = batch.len() + next.len();
+    let (entry, pending) = next.into_iter().next().unwrap();
+    assert_eq!(entry, (130, summary(&rows)));
+    assert!(pending.verify(|| false).is_err());
+    assert_eq!(
+        book.read_batch(start, "vi", || false, |ch, _| ch.id)?[0].0,
+        131
+    );
+    Connection::open(&path)?.execute_batch("UPDATE chapters SET included=0 WHERE id=130")?;
+    assert!(book.read_parts(130, "vi").is_err());
+    assert!(
+        book.read_batch(batch.len(), "vi", || false, |_, _| ())
+            .is_err()
+    );
+    Ok(())
+}
