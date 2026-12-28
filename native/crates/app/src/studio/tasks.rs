@@ -5,6 +5,8 @@ use crate::{
 };
 
 mod activity;
+#[cfg(test)]
+mod tests;
 
 #[test]
 fn old_identity_pause_offers_normal_resume_and_no_review() -> Result<()> {
@@ -90,6 +92,19 @@ impl Work {
         self.queue.as_ref().context("Task database unavailable")
     }
     pub fn refresh(&self, ui: &Studio) -> Result<()> {
+        // Open lazily for speech jobs, and retry a failed open on the next refresh.
+        let mut store = None;
+        self.refresh_with_services(ui, |root, engine| {
+            let db = store.get_or_insert_with(|| reader_tts_api::store::Store::open(root));
+            Some(db.as_ref().ok()?.resolve(engine).ok()?.label())
+        })
+    }
+
+    fn refresh_with_services(
+        &self,
+        ui: &Studio,
+        mut resolve: impl FnMut(&Path, &str) -> Option<String>,
+    ) -> Result<()> {
         ui.set_can_append_epub(
             !self.exit
                 && self.running.as_ref().is_some_and(|j| {
@@ -114,6 +129,7 @@ impl Work {
         }
         let mut states =
             std::collections::HashMap::<String, (SharedString, bool, bool, bool, bool)>::new();
+        let mut services = std::collections::HashMap::new();
         for job in snapshot.jobs {
             let link = crate::series::job_link(&job);
             let current = job.state == JobState::Running
@@ -147,27 +163,27 @@ impl Work {
             let tts_id = tts_key(&job);
             let speech = job.subtitle.starts_with("tts:")
                 && matches!(job.kind.as_str(), "audio" | "ensemble");
-            let service = if speech {
+            let replace =
+                job.kind == "audio" && speech && attention == Some(AttentionKind::MissingVoices);
+            let extra = if speech {
                 let root = self
                     .queue()?
                     .db_path()
                     .parent()
                     .context("Missing workspace")?;
-                reader_tts_api::store::Store::open(root)
-                    .and_then(|db| db.resolve(&job.subtitle))
-                    .map(|s| s.label())
-                    .unwrap_or_else(|_| {
-                        tr(ui, "Mất kết nối · Liên kết lại", "Disconnected · Reconnect").to_string()
-                    })
-            } else {
-                String::new()
-            };
-            let replace =
-                job.kind == "audio" && speech && attention == Some(AttentionKind::MissingVoices);
-            let extra = if cancelled || legacy_match {
-                service
-            } else if speech {
-                format!("{service} · {}", job.progress_message)
+                let service = services
+                    .entry(job.subtitle.clone())
+                    .or_insert_with_key(|engine| {
+                        resolve(root, engine).unwrap_or_else(|| {
+                            tr(ui, "Mất kết nối · Liên kết lại", "Disconnected · Reconnect")
+                                .to_string()
+                        })
+                    });
+                if cancelled || legacy_match {
+                    service.clone()
+                } else {
+                    format!("{service} · {}", job.progress_message)
+                }
             } else {
                 String::new()
             };
