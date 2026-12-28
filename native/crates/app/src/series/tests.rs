@@ -45,6 +45,125 @@ fn add(s: &mut Series, n: u32, role: &str, item: Identity) -> Result<()> {
     s.match_people(n, std::iter::once((&role.to_string(), item)))
 }
 #[test]
+fn series_prepared_labels_match_the_original_similarity_rules() {
+    fn original(a: &str, b: &str) -> bool {
+        let a = norm(a);
+        let b = norm(b);
+        a.split_whitespace().any(|x| {
+            b.split_whitespace()
+                .any(|y| x == y && x.chars().count() >= 3)
+        }) || {
+            let clean = |s: &str| {
+                s.chars()
+                    .filter(|c| c.is_alphanumeric())
+                    .collect::<String>()
+            };
+            let a = clean(&a);
+            let b = clean(&b);
+            a == b
+                || (a.chars().count() >= 5
+                    && a.chars().count() == b.chars().count()
+                    && a.chars().zip(b.chars()).filter(|(x, y)| x != y).count() <= 1)
+        }
+    }
+
+    let labels = [
+        "",
+        " ",
+        "?!",
+        "--",
+        "Li An",
+        "Li Bo",
+        "Đỗ An",
+        "Đỗ Hà",
+        "Bạch   Thu",
+        "Thu\tLý",
+        "abc",
+        "a-b.c",
+        "ABCD",
+        "ABCE",
+        "ĐỗHàA",
+        "ĐỗHàB",
+        "ĐỗXaC",
+        "ĐỗHàAB",
+        "ßETA",
+        "Sseta",
+        "Hải",
+        "Ha\u{309}i",
+        "İpek",
+        "Ipek",
+        "白月光",
+        "花 白月光",
+        "𐐀百千四五",
+        "𐐨百千四八",
+    ];
+    for a in labels {
+        for b in labels {
+            let incoming = norm(b);
+            assert_eq!(
+                MatchLabel::new(a).similar(&MatchLabel::new(&incoming)),
+                original(a, &incoming),
+                "{a:?} vs {b:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn series_identity_matching_preserves_batch_snapshot_and_candidate_order() -> Result<()> {
+    let mut s = Series::default();
+    s.people.insert(
+        0,
+        Person {
+            name: "Narrator".into(),
+            ..Default::default()
+        },
+    );
+    s.add(&person("Juno Park", "", &[]));
+    s.add(&person("Umi", "", &[" PARK ", "Park Jae"]));
+    s.add(&person("Harper", "", &["Other Park"]));
+    s.add(&person("Park", "", &[]));
+    s.add(&person("Straße", "female", &[]));
+    s.add(&person("Ami", "", &[]));
+    s.add(&person("Lola", "male", &[]));
+    let mut volume = Volume::default();
+    volume.roles.insert("explicit".into(), 6);
+    let mut pending = person("Prior", "", &[]);
+    pending.candidates = vec![4, 1];
+    volume.review.insert("pending".into(), pending);
+    s.volumes.insert(1, volume);
+
+    let batch: [(String, Identity); 10] = [
+        ("explicit".into(), person("Lola", "male", &[])),
+        ("pending".into(), person("Ami", "", &[])),
+        ("tie".into(), person("park", "", &["\tPark\n", ""])),
+        ("exact".into(), person(" STRASSE ", "unknown", &["銀河系"])),
+        ("occupied".into(), person("Straße", "female", &[])),
+        ("conflict".into(), person("Lola", "female", &[])),
+        ("fresh".into(), person("銀河系", "", &[])),
+        ("another".into(), person("銀河系", "", &[])),
+        ("narrator-name".into(), person("Narrator", "", &[])),
+        ("tie".into(), person("Lola", "male", &[])),
+    ];
+    s.match_people(1, batch.iter().map(|(r, item)| (r, item.clone())))?;
+    let v = &s.volumes[&1];
+    assert_eq!(v.roles["explicit"], 6);
+    assert_eq!(v.review["pending"].candidates, [4, 1]);
+    assert_eq!(v.review["tie"].candidates, [2, 4, 1, 3]);
+    assert_eq!(v.roles["exact"], 5);
+    assert_eq!(v.review["occupied"].candidates, [5]);
+    assert_eq!(v.review["conflict"].candidates, [7]);
+    assert!(s.people[&5].aliases.contains("銀河系"));
+    // Neither aliases learned nor people created in this batch participate yet.
+    assert_eq!(v.roles["fresh"], 8);
+    assert_eq!(v.roles["another"], 9);
+    assert_eq!(v.roles["narrator-name"], 10);
+    add(&mut s, 1, "later", person("銀河系", "", &[]))?;
+    assert_eq!(s.volumes[&1].review["later"].candidates, [5, 8, 9]);
+    Ok(())
+}
+
+#[test]
 fn series_identity_and_voice_survive_reopen_and_require_unambiguous_aliases() -> Result<()> {
     let (dir, s) = setup()?;
     edit(dir.path(), s.id, Some(s.revision), |s| {
