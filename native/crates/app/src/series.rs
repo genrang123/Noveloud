@@ -435,30 +435,43 @@ impl Series {
         if !self.volumes[&n].options.people {
             return Ok(());
         }
-        let known = self.people.clone();
+        let mut known = None;
         for (role, mut item) in profiles {
             if self.volumes[&n].roles.contains_key(role)
                 || self.volumes[&n].review.contains_key(role)
             {
                 continue;
             }
-            let names: BTreeSet<_> = std::iter::once(&item.name)
-                .chain(&item.aliases)
-                .map(|x| norm(x))
-                .filter(|x| !x.is_empty())
-                .collect();
+            // Snapshot only once, before resolving the first new role. Aliases and people
+            // added by resolve must not influence later matches in the same batch.
+            let known = known.get_or_insert_with(|| {
+                self.people
+                    .range(1..)
+                    .map(|(&id, person)| (id, MatchPerson::new(person)))
+                    .collect::<BTreeMap<_, _>>()
+            });
             let mut exact = vec![];
-            for (&id, p) in &known {
-                if id == 0 {
-                    continue;
-                }
-                if p.labels().any(|s| names.contains(&norm(s))) {
-                    exact.push(id);
-                } else if p
-                    .labels()
-                    .any(|name| names.iter().any(|other| similar(name, other)))
-                {
-                    item.candidates.push(id);
+            if !known.is_empty() {
+                let names: BTreeSet<_> = std::iter::once(&item.name)
+                    .chain(&item.aliases)
+                    .map(|x| norm(x))
+                    .filter(|x| !x.is_empty())
+                    .collect();
+                let incoming: Vec<_> = names.iter().map(|s| MatchLabel::new(s)).collect();
+                for (&id, person) in known.iter() {
+                    if person
+                        .labels
+                        .iter()
+                        .any(|label| names.contains(&label.text))
+                    {
+                        exact.push(id);
+                    } else if person
+                        .labels
+                        .iter()
+                        .any(|label| incoming.iter().any(|other| label.similar(other)))
+                    {
+                        item.candidates.push(id);
+                    }
                 }
             }
             let matched = match exact.as_slice() {
@@ -569,23 +582,51 @@ fn compatible(a: &str, b: &str) -> bool {
             .iter()
             .any(|v| matches!(*v, "" | "unknown" | "unspecified"))
 }
-fn similar(a: &str, b: &str) -> bool {
-    let a = norm(a);
-    let b = norm(b);
-    a.split_whitespace().any(|x| {
-        b.split_whitespace()
-            .any(|y| x == y && x.chars().count() >= 3)
-    }) || {
-        let clean = |s: &str| {
-            s.chars()
-                .filter(|c| c.is_alphanumeric())
-                .collect::<String>()
-        };
-        let a = clean(&a);
-        let b = clean(&b);
-        a == b
-            || (a.chars().count() >= 5
-                && a.chars().count() == b.chars().count()
-                && a.chars().zip(b.chars()).filter(|(x, y)| x != y).count() <= 1)
+
+struct MatchPerson {
+    gender: String,
+    labels: Vec<MatchLabel>,
+}
+impl MatchPerson {
+    fn new(person: &Person) -> Self {
+        Self {
+            gender: person.gender.clone(),
+            labels: person.labels().map(MatchLabel::new).collect(),
+        }
+    }
+}
+
+struct MatchLabel {
+    text: String,
+    words: Vec<String>,
+    letters: Vec<char>,
+}
+impl MatchLabel {
+    fn new(label: &str) -> Self {
+        let text = norm(label);
+        Self {
+            words: text
+                .split_whitespace()
+                .filter(|word| word.chars().count() >= 3)
+                .map(str::to_owned)
+                .collect(),
+            letters: text.chars().filter(|c| c.is_alphanumeric()).collect(),
+            text,
+        }
+    }
+
+    fn similar(&self, other: &Self) -> bool {
+        self.words.iter().any(|word| other.words.contains(word))
+            || self.letters == other.letters
+            || (self.letters.len() >= 5
+                && self.letters.len() == other.letters.len()
+                && self
+                    .letters
+                    .iter()
+                    .zip(&other.letters)
+                    .filter(|(x, y)| x != y)
+                    .take(2)
+                    .count()
+                    <= 1)
     }
 }
