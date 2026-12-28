@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{Cursor, Read, Seek, SeekFrom},
+    io::{BufReader, Cursor, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::atomic::Ordering,
     thread,
@@ -280,7 +280,8 @@ impl PresetLockCheck for References<'_> {
                     entry.file_type()?.is_file() && entry.metadata()?.len() < 1024 * 1024,
                     "Invalid saved cast"
                 );
-                let cast: Casting = serde_json::from_reader(File::open(entry.path())?)?;
+                let file = File::open(entry.path())?;
+                let cast: Casting = serde_json::from_reader(BufReader::new(file))?;
                 if ids.iter().any(|v| v == cast.voice.trim()) || assigned(&cast.speakers)? {
                     return Ok(busy());
                 }
@@ -719,7 +720,7 @@ pub fn local_meta_catalog(root: &Path) -> Result<BTreeMap<String, LocalVoiceMeta
         file.metadata()?.len() < MAX_TRAITS_BYTES,
         "Local voice metadata catalog too large"
     );
-    let raw: BTreeMap<String, LocalVoiceMeta> = serde_json::from_reader(file)?;
+    let raw: BTreeMap<String, LocalVoiceMeta> = serde_json::from_reader(BufReader::new(file))?;
     let mut clean = BTreeMap::new();
     for (id, meta) in raw {
         clean.insert(id, validate_local_meta(&meta)?);
@@ -1262,6 +1263,61 @@ mod tests {
             out.extend_from_slice(&s.to_le_bytes());
         }
         fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn voice_catalogs_report_json_errors_past_the_first_buffer() -> Result<()> {
+        use serde_json::error::Category::{Eof, Syntax};
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let padding = " ".repeat(9 * 1024);
+        for (json, category) in [
+            (format!("{{{padding}"), Eof),
+            (format!("{{}}{padding}!"), Syntax),
+        ] {
+            fs::write(root.join("voice-traits.json"), &json)?;
+            fs::write(root.join(LOCAL_VOICE_META_FILE), &json)?;
+            for err in [
+                read_traits_checked(root).unwrap_err(),
+                local_meta_catalog(root).unwrap_err(),
+            ] {
+                let err = err.downcast::<serde_json::Error>()?;
+                assert_eq!(err.classify(), category);
+                assert_eq!(err.column(), json.len());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn saved_cast_json_must_be_complete_for_loading_and_lock_checks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let source = root.join("source.txt");
+        fs::write(&source, "A bright afternoon.")?;
+        let books = root.join("Books");
+        reader_importer::import_book(&source, &books, "en", "vi")?;
+        let book = reader_storage::library(&books)?.books.remove(0);
+        let folder = root.join("casting");
+        fs::create_dir(&folder)?;
+        let path = folder.join(crate::local::cast_name(&book, 0, OMNI_LOCAL)?);
+        let refs = References { root, draft: "" };
+        let check = || refs.check_preset_mutation("Alice", &[], PresetMutationOp::Delete);
+        let load = || crate::local::optional_cast(root, &book, 0, OMNI_LOCAL);
+        let cast = r#"{"voice":"Tom","speakers":"Bình = Alice","locked":true}"#;
+        let json = format!("{cast}{}", " ".repeat(9 * 1024));
+        fs::write(&path, &json)?;
+        assert!(load()?.unwrap().locked);
+        assert!(matches!(check()?, PresetLockStatus::InUse { .. }));
+
+        fs::write(path, format!("{json}!"))?;
+        for err in [load().unwrap_err(), check().unwrap_err()] {
+            let err = err.downcast::<serde_json::Error>()?;
+            assert!(err.is_syntax());
+            assert_eq!(err.column(), json.len() + 1);
+        }
+        Ok(())
     }
 
     #[test]

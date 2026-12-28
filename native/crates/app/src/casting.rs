@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::BufReader,
     path::{Path, PathBuf},
 };
 
@@ -30,7 +31,7 @@ pub fn catalog(root: &Path) -> Result<BTreeMap<String, Traits>> {
         file.metadata()?.len() < 4 * 1024 * 1024,
         "Catalog too large"
     );
-    Ok(serde_json::from_reader(file)?)
+    Ok(serde_json::from_reader(BufReader::new(file))?)
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Choice {
