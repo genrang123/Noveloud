@@ -31,7 +31,7 @@ A `synchronous=FULL` SQLite commit records the intent as `uncertain` before the 
 
 ### One optional resend after a lost response
 
-`ChatConfig::resend_interrupted` defaults to `None`. When the user opts in, set it to a callback that waits interruptibly and returns `true` to authorize one potentially billable repeat of the same POST. Return `false` on pause or cancellation to keep the original error. This setting does not change the request fingerprint.
+`ChatConfig::resend_interrupted` defaults to `None`. When the user opts in, set it to a callback that waits interruptibly and returns `true` to authorize one potentially billable repeat of the same POST. Studio waits while paused. Return `false` on cancellation to keep the original error. This setting does not change the request fingerprint.
 
 The callback is eligible only during a fresh first send, including a fresh prescan, after a lost connection, response timeout, premature SSE EOF or HTTP 504. Probes, manual retries, repairs, saved attempts, local rechecks, invalid responses and other provider errors cannot trigger it. A saved `disconnected` code alone never authorizes a resend.
 

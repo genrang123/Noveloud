@@ -505,12 +505,14 @@ fn response_loss(error: &(dyn std::error::Error + 'static)) -> Option<FailureCod
                 .get_ref()
                 .map(|e| e as &(dyn std::error::Error + 'static));
         } else {
-            cause = e.source();
-            // reqwest exposes no typed check for hyper's IncompleteMessage
-            // before headers. Match only its precise leaf error and fail closed.
-            if cause.is_none() && e.to_string() == "connection closed before message completed" {
+            // A closed HTTP/1 connection can lose the response before the
+            // headers arrive. Never authorize a paid retry from error text.
+            if e.downcast_ref::<hyper::Error>()
+                .is_some_and(hyper::Error::is_incomplete_message)
+            {
                 return Some(FailureCode::Disconnected);
             }
+            cause = e.source();
         }
     }
     None
@@ -547,18 +549,20 @@ fn stream(
             metadata.failure_code = Some(FailureCode::Disconnected);
             return Err(AiError::Uncertain("stream ended before completion"));
         }
-        total += n;
-        if n > MAX_CONTENT || total > 128 * 1024 * 1024 {
-            return Err(AiError::Invalid("stream size limit"));
-        }
-        let Some(data) = line.strip_prefix(b"data:").map(<[u8]>::trim_ascii) else {
-            // Keep tolerating extensions, but do not pay to repeat an
-            // unrecognized response (including a non-SSE error page).
+        // Keep tolerating extensions, but do not pay to repeat an
+        // unrecognized response (including a non-SSE error page).
+        if !line.starts_with(b"data:") {
             let field = line.trim_ascii();
             metadata.stream_resend_blocked |= !(field.is_empty()
                 || field.starts_with(b":")
                 || field.starts_with(b"id:")
                 || field == b"event: message");
+        }
+        total += n;
+        if n > MAX_CONTENT || total > 128 * 1024 * 1024 {
+            return Err(AiError::Invalid("stream size limit"));
+        }
+        let Some(data) = line.strip_prefix(b"data:").map(<[u8]>::trim_ascii) else {
             continue;
         };
         if data.is_empty() {
