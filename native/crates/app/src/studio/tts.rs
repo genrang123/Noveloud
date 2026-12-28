@@ -206,11 +206,16 @@ impl State {
                     }
                     continue;
                 }
-                for p in db.profiles(s.id)? {
+                let profiles = if page == 4 {
+                    db.saved_profiles(s.id)?
+                } else {
+                    db.profiles(s.id)?
+                };
+                for p in profiles {
                     if page == 4 && ui.get_tts_favorites() && !p.favorite {
                         continue;
                     }
-                    if page == 4 && !p.saved || !lang.is_empty() && !p.supports(lang.as_str()) {
+                    if !lang.is_empty() && !p.supports(lang.as_str()) {
                         continue;
                     }
                     let v = p.voice;

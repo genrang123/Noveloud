@@ -241,9 +241,21 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
     pub fn profiles(&self, id: i64) -> Result<Vec<Profile>> {
-        let mut st=self.0.prepare("SELECT data,saved,ai,favorite,alias,languages FROM voices LEFT JOIN profile_languages USING(source,voice) WHERE source=? ORDER BY favorite DESC,voices.rowid")?;
+        self.load_profiles(id, false)
+    }
+    pub fn saved_profiles(&self, id: i64) -> Result<Vec<Profile>> {
+        self.load_profiles(id, true)
+    }
+    fn load_profiles(&self, id: i64, saved_only: bool) -> Result<Vec<Profile>> {
+        // Skip only explicit zeroes so malformed saved flags still reach the decoder.
+        let mut st = self.0.prepare(
+            "SELECT data,saved,ai,favorite,alias,languages FROM voices
+             LEFT JOIN profile_languages USING(source,voice)
+             WHERE source=?1 AND (NOT ?2 OR saved IS NOT 0)
+             ORDER BY favorite DESC,voices.rowid",
+        )?;
         let mut out = vec![];
-        let mut rows = st.query([id])?;
+        let mut rows = st.query(params![id, saved_only])?;
         while let Some(r) = rows.next()? {
             let mut v: Voice = serde_json::from_str(&r.get::<_, String>(0)?)?;
             if let Some(alias) = r.get::<_, Option<String>>(4)? {
