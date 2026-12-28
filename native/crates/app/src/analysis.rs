@@ -778,6 +778,7 @@ impl Options {
         }
         let tx = db.transaction()?;
         tx.execute("INSERT INTO settings(name,value) VALUES('native_workspace','analysis-v1'),('native_production',?)",[production_id(book,self.target,&run)])?;
+        let mut published = BTreeMap::new();
         for (input, chapter) in inputs.iter().zip(output) {
             for r in &chapter.receipts {
                 if r.reused {
@@ -794,6 +795,7 @@ impl Options {
             }
             store_chapter(
                 &tx,
+                &mut published,
                 input.key.chapter,
                 &input.source,
                 language,
@@ -801,6 +803,7 @@ impl Options {
                 &chapter,
             )?;
         }
+        drop(published);
         let copied = if let Some(edits) = edits {
             let count = edits.wording.len();
             let mut update = tx.prepare(
@@ -875,6 +878,7 @@ impl Options {
 
 fn store_chapter(
     tx: &rusqlite::Transaction<'_>,
+    published: &mut BTreeMap<String, (reader_script::identities::Character, i64)>,
     id: i64,
     original: &str,
     source_language: &str,
@@ -883,34 +887,54 @@ fn store_chapter(
 ) -> Result<()> {
     ensure!(!chapter.passages.is_empty(), "Empty analysis");
     let chars = reader_core::Source::new(original);
+    // Only this chapter's registry may resolve speakers and listeners. Within this
+    // transaction an unchanged character and all its aliases are already stored.
     let mut identities = BTreeMap::new();
     for character in &chapter.registry {
-        tx.execute(
-            "INSERT INTO characters(name,public_id,novel_id,gender,traits) SELECT ?,?,value,?,? FROM settings WHERE name='novel_id' ON CONFLICT(public_id) DO UPDATE SET name=excluded.name,gender=excluded.gender,traits=excluded.traits",
-            params![character.canonical_name,character.id,character.gender,character.traits],
-        )?;
-        let character_id: i64 = tx.query_row(
-            "SELECT id FROM characters WHERE public_id=?",
-            [&character.id],
-            |r| r.get(0),
-        )?;
+        if let Some((previous, character_id)) = published.get(&character.id)
+            && previous == character
+        {
+            identities.insert(&character.id, *character_id);
+            continue;
+        }
+        tx.prepare_cached(
+            "INSERT INTO characters(name,public_id,novel_id,gender,traits)
+             SELECT ?,?,value,?,? FROM settings WHERE name='novel_id'
+             ON CONFLICT(public_id) DO UPDATE SET
+             name=excluded.name,gender=excluded.gender,traits=excluded.traits",
+        )?
+        .execute(params![
+            character.canonical_name,
+            character.id,
+            character.gender,
+            character.traits
+        ])?;
+        let character_id: i64 = tx
+            .prepare_cached("SELECT id FROM characters WHERE public_id=?")?
+            .query_row([&character.id], |r| r.get(0))?;
         for name in std::iter::once(&character.canonical_name).chain(&character.aliases) {
             let clean = name.trim();
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT OR IGNORE INTO aliases(name,folded,character) VALUES(?,?,?)",
-                params![clean, reader_script::casefold(clean), character_id],
-            )?;
+            )?
+            .execute(params![clean, reader_script::casefold(clean), character_id])?;
         }
+        published.insert(character.id.clone(), (character.clone(), character_id));
         identities.insert(&character.id, character_id);
     }
     let pov = &chapter.passages[0].pov;
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO chapter_povs(chapter,pov_type,pov_character_id) VALUES (?,?,?)",
-        params![
-            id,
-            serde_json::to_value(pov.pov_type)?.as_str(),
-            pov.pov_character_id
-        ],
+    )?
+    .execute(params![
+        id,
+        serde_json::to_value(pov.pov_type)?.as_str(),
+        pov.pov_character_id
+    ])?;
+    let mut insert_span = tx.prepare_cached(
+        "INSERT INTO spans(chapter,start,end,role,character,addressee_kind,addressee,
+                           segment_type,speaker_id,emotion,pov_type,pov_character_id)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
     )?;
     let mut next = 0;
     for row in &chapter.passages {
@@ -935,28 +959,35 @@ fn store_chapter(
         let listener_kind = serde_json::to_value(row.addressee_kind)?;
         let pov = serde_json::to_value(row.pov.pov_type)?;
         let segment = serde_json::to_value(row.segment_type)?;
-        tx.execute(
-            "INSERT INTO spans(chapter,start,end,role,character,addressee_kind,addressee,segment_type,speaker_id,emotion,pov_type,pov_character_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            params![
-                id,
-                i64::try_from(row.start)?,
-                i64::try_from(row.end)?,
-                role,
-                character,listener_kind.as_str(),listener,segment.as_str(),row.speaker_id,row.emotion,pov.as_str(),row.pov.pov_character_id
-            ],
-        )?;
+        insert_span.execute(params![
+            id,
+            i64::try_from(row.start)?,
+            i64::try_from(row.end)?,
+            role,
+            character,
+            listener_kind.as_str(),
+            listener,
+            segment.as_str(),
+            row.speaker_id,
+            row.emotion,
+            pov.as_str(),
+            row.pov.pov_character_id
+        ])?;
         if target != source_language {
             let span_id = tx.last_insert_rowid();
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO translation_origins(span,language,origin) VALUES (?,?,'generated')",
-                params![span_id, target],
-            )?;
-            tx.execute(
+            )?
+            .execute(params![span_id, target])?;
+            tx.prepare_cached(
                 "INSERT INTO translations(span,language,generated,stale) VALUES (?,?,?,?)",
-                params![span_id, target, row.translation, row.needs_review],
-            )?;
+            )?
+            .execute(params![span_id, target, row.translation, row.needs_review])?;
         }
     }
     ensure!(next == original.chars().count(), "Incomplete analysis");
     Ok(())
 }
+
+#[cfg(test)]
+mod publication_tests;
