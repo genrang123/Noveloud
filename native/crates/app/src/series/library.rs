@@ -1,7 +1,7 @@
 //! Readable sources for saved volumes. Legacy rows only had a title and a digest.
 use super::*;
 use crate::queue::JobRecord;
-use std::fs;
+use std::{collections::HashMap, fs};
 
 #[derive(Clone)]
 pub struct Entry {
@@ -94,21 +94,37 @@ fn locate(root: &Path, v: &Volume, folders: &BTreeSet<PathBuf>) -> Option<PathBu
         .find(|p| matches(p, &v.key))
 }
 
+fn legacy_volumes(s: &Series) -> (HashMap<&Path, u32>, HashMap<&str, u32>) {
+    let mut projects = HashMap::new();
+    let mut identities = HashMap::new();
+    // Volumes are ordered by number. Keep the first match for each legacy key.
+    for (&n, v) in &s.volumes {
+        identities.entry(v.key.as_str()).or_insert(n);
+        for project in &v.projects {
+            projects.entry(project.as_path()).or_insert(n);
+        }
+    }
+    (projects, identities)
+}
+
 pub fn scan(root: &Path, s: &Series, jobs: &[JobRecord]) -> Vec<Entry> {
     let mut folders = BTreeSet::new();
     let mut states = BTreeMap::new();
+    let mut legacy = None;
     for j in jobs {
         let payload =
             serde_json::from_str::<serde_json::Value>(&j.payload_json).unwrap_or_default();
-        let link = job_link(j);
-        let prior = s.volumes.iter().find(|(_, v)| {
-            v.projects.contains(Path::new(&j.project_id))
-                || payload["identity"].as_str() == Some(&v.key)
-        });
-        let number = link
+        let number = job_link(j)
             .filter(|l| s.volume(l).is_ok())
             .map(|l| l.number)
-            .or_else(|| prior.map(|(&n, _)| n));
+            .or_else(|| {
+                let (projects, identities) = legacy.get_or_insert_with(|| legacy_volumes(s));
+                let project = projects.get(Path::new(&j.project_id));
+                let identity = payload["identity"]
+                    .as_str()
+                    .and_then(|key| identities.get(key));
+                project.into_iter().chain(identity).min().copied()
+            });
         if let Some(n) = number {
             if let Some(parent) = payload["source"]
                 .as_str()
@@ -190,4 +206,101 @@ pub fn rename(root: &Path, id: i64, revision: u64, name: &str) -> Result<()> {
     save(&tx, &mut s)?;
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::queue::{JobLane, JobState, NewJob, Queue};
+    use serde_json::json;
+
+    fn job(root: &Path) -> Result<JobRecord> {
+        Queue::open(root)?.enqueue(NewJob::new("audio", JobLane::Audio, "Volume", "{}"))
+    }
+
+    #[test]
+    fn scan_prefers_valid_links_then_the_lowest_project_or_identity_match() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let volume = |key: &str, project: &str| Volume {
+            key: key.into(),
+            projects: BTreeSet::from([root.join(project)]),
+            ..Volume::default()
+        };
+        let series = Series {
+            id: 1,
+            volumes: BTreeMap::from([
+                (2, volume("a", "first")),
+                (5, volume("b", "shared")),
+                (7, volume("a", "shared")),
+                (9, volume("c", "last")),
+            ]),
+            ..Series::default()
+        };
+        let mut j = job(root)?;
+        j.project_id = root.join("./shared").display().to_string();
+        let mut matched = |payload: &str| {
+            j.payload_json = payload.into();
+            scan(root, &series, std::slice::from_ref(&j))
+                .into_iter()
+                .filter(|e| e.status.is_some())
+                .map(|e| e.link.number)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            matched(r#"{"recipe":{"series":{"id":1,"number":7,"key":"a"}},"identity":"a"}"#),
+            [7]
+        );
+        assert_eq!(matched(r#"{"series":{"id":1,"number":9,"key":"c"}}"#), [9]);
+        assert_eq!(
+            matched(r#"{"series":{"id":1,"number":7,"key":"stale"},"identity":"a"}"#),
+            [2]
+        );
+        assert_eq!(
+            matched(r#"{"series":{"id":2,"number":7,"key":"a"},"identity":"c"}"#),
+            [5]
+        );
+        assert_eq!(matched("malformed"), [5]);
+        Ok(())
+    }
+
+    #[test]
+    fn scan_keeps_all_matched_folders_and_the_last_state_at_the_latest_time() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        for name in ["a", "b", "c"] {
+            fs::create_dir(root.join(name))?;
+            fs::write(root.join(name).join("Book.epub"), b"sample")?;
+        }
+        let expected = root.join("b/Book.epub");
+        let key = analysis::fingerprint(&expected)?;
+        let volume = Volume {
+            key: key.clone(),
+            title: "Book".into(),
+            ..Volume::default()
+        };
+        let series = Series {
+            volumes: BTreeMap::from([(1, volume)]),
+            ..Series::default()
+        };
+        let base = job(root)?;
+        let make = |folder: &str, identity: &str, updated_at_ms, state| JobRecord {
+            payload_json:
+                json!({"identity":identity, "source":root.join(folder).join("Book.epub")})
+                    .to_string(),
+            updated_at_ms,
+            state,
+            ..base.clone()
+        };
+        let jobs = [
+            make("c", &key, 5, JobState::Running),
+            make("c", &key, 5, JobState::Completed),
+            make("b", &key, 2, JobState::Failed),
+            make("a", "unrelated", 9, JobState::Paused),
+        ];
+        let entries = scan(root, &series, &jobs);
+        assert_eq!(entries[0].status, Some(JobState::Completed));
+        assert_eq!(entries[0].path.as_ref(), Some(&expected));
+        Ok(())
+    }
 }
