@@ -322,6 +322,7 @@ impl Book {
         })
     }
     pub fn managed_workspace(&self, workspace: &Path) -> Option<PathBuf> {
+        use std::io::{BufReader, Read};
         let books = self.project_root().ok()?.parent()?;
         if !self.migrated {
             return (books == workspace.join("Books")).then(|| workspace.to_owned());
@@ -338,11 +339,11 @@ impl Book {
         for dir in library.ancestors() {
             check_path(dir).ok()?;
         }
-        let data: serde_json::Value = serde_json::from_reader(std::io::Read::take(
-            held_file(&library.join("migration.json")).ok()?,
-            4 * 1024 * 1024,
-        ))
-        .ok()?;
+        // Limit the file before buffering so read-ahead also respects the cap.
+        let report = held_file(&library.join("migration.json"))
+            .ok()?
+            .take(4 * 1024 * 1024);
+        let data: serde_json::Value = serde_json::from_reader(BufReader::new(report)).ok()?;
         (data["schema"] == 1 && data["library"] == id).then(|| library.to_owned())
     }
     pub fn native_id(&self, workspace: &Path) -> Option<&str> {
