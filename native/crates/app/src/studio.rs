@@ -220,7 +220,8 @@ struct Preferences {
     target: i32,
 }
 fn preferences(root: &Path) -> Option<Preferences> {
-    serde_json::from_reader(fs::File::open(root.join("preferences.json")).ok()?).ok()
+    let file = fs::File::open(root.join("preferences.json")).ok()?;
+    serde_json::from_reader(std::io::BufReader::new(file)).ok()
 }
 
 fn preferred_language(prefs: Option<&Preferences>, installed: Option<&str>) -> &'static str {
