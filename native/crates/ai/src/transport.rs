@@ -461,7 +461,7 @@ fn ordinary(
     if bytes.len() > MAX_CONTENT {
         return Err(AiError::Invalid("response size limit"));
     }
-    let env: Value = serde_json::from_slice(&bytes)
+    let mut env: Value = serde_json::from_slice(&bytes)
         .map_err(|_| AiError::Uncertain("malformed HTTP envelope"))?;
     *usage = Usage::parse(&env["usage"]);
     let c = &env["choices"][0];
@@ -471,14 +471,19 @@ fn ordinary(
     {
         return Err(AiError::Invalid("provider error or refusal"));
     }
-    let content = c["message"]["content"]
-        .as_str()
-        .ok_or(AiError::Invalid("missing message content"))?;
+    let Some(Value::String(content)) = env
+        .get_mut("choices")
+        .and_then(|choices| choices.get_mut(0))
+        .and_then(|choice| choice.get_mut("message"))
+        .and_then(|message| message.get_mut("content"))
+    else {
+        return Err(AiError::Invalid("missing message content"));
+    };
     if !content.is_empty() {
         // Nonstreaming only exposes content once the envelope has arrived.
         metadata.timings.first_token = Some(elapsed_ms(started));
     }
-    Ok(content.to_owned())
+    Ok(std::mem::take(content))
 }
 // Only classify known transport interruptions here. The journal also reports
 // other uncertain replies as disconnected, including malformed envelopes.
