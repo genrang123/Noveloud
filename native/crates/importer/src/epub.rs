@@ -1385,6 +1385,22 @@ fn parse_nav_document(data: &[u8], base_dir: &str, skip_invalid_refs: bool) -> R
     })
 }
 
+#[test]
+fn stray_void_closers_leave_paragraphs_open() {
+    let parse = |s| {
+        standalone_html(s)
+            .unwrap()
+            .chapters
+            .into_iter()
+            .map(|ch| ch.text)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        parse("<p>One</br> two</img><p>Three</input>"),
+        parse("<p>One two<p>Three")
+    );
+}
+
 fn is_void_tag(tag: &str) -> bool {
     matches!(
         tag,
@@ -1658,6 +1674,10 @@ fn extract_html_content(html_text: &str, mobi: bool) -> ExtractedHtml {
                     }
                 }
 
+                // Void elements are never pushed. A stray </br> cannot close a frame.
+                if is_void_tag(&name) {
+                    continue;
+                }
                 let Some(match_idx) = stack.iter().rposition(|(t, _, _)| t == &name) else {
                     continue;
                 };
