@@ -558,7 +558,7 @@ impl Reader {
             }
             "open-disconnect" => {
                 let s = db.source(t.current)?;
-                let count = db.profiles(s.id)?.iter().filter(|p| p.saved).count();
+                let count = db.saved_voice_count(s.id)?;
                 let affected = self
                     .studio
                     .work
