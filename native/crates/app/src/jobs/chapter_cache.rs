@@ -1543,16 +1543,6 @@ mod tests {
         Ok(())
     }
 
-    fn seed_ephemeral(clips: &Clips, digest: &str) -> Result<PathBuf> {
-        let path = clips.dir.join(format!("{digest}.wav"));
-        fs::write(&path, b"wav")?;
-        clips.db.execute(
-            "INSERT INTO clips(key,digest,ephemeral) VALUES(?1,?1,1)",
-            [digest],
-        )?;
-        Ok(path)
-    }
-
     #[test]
     fn clip_schema_upgrades_legacy_receipts_before_indexing_ephemeral_digests() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -1621,6 +1611,16 @@ mod tests {
         assert_eq!(candidate, digest);
         assert_eq!(fs::read(wav)?, b"wav");
         Ok(())
+    }
+
+    fn seed_ephemeral(clips: &Clips, digest: &str) -> Result<PathBuf> {
+        let path = clips.dir.join(format!("{digest}.wav"));
+        fs::write(&path, b"wav")?;
+        clips.db.execute(
+            "INSERT INTO clips(key,digest,ephemeral) VALUES(?1,?1,1)",
+            [digest],
+        )?;
+        Ok(path)
     }
 
     #[test]
