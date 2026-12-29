@@ -118,15 +118,7 @@ impl Work {
         ui.set_pending_count(snapshot.counts.badge_count() as i32);
         let mut tasks = Vec::new();
         let mut predecessors = std::collections::BTreeMap::new();
-        for job in &snapshot.jobs {
-            if job.lane == queue::JobLane::Ai
-                && !matches!(job.state, JobState::Cancelled | JobState::Completed)
-                && let Some(l) = crate::series::job_link(job)
-            {
-                let first = predecessors.entry(l.id).or_insert(l.number);
-                *first = (*first).min(l.number);
-            }
-        }
+        let mut queued_volumes = Vec::new();
         let mut states =
             std::collections::HashMap::<String, (SharedString, bool, bool, bool, bool)>::new();
         let mut services = std::collections::HashMap::new();
@@ -136,6 +128,17 @@ impl Work {
                 && self.running.as_ref().is_some_and(|r| r.id == job.id);
             // Old queue rows retain the last error for diagnostics after cancellation.
             let cancelled = job.state == JobState::Cancelled;
+            if job.lane == queue::JobLane::Ai
+                && !cancelled
+                && job.state != JobState::Completed
+                && let Some(l) = &link
+            {
+                let first = predecessors.entry(l.id).or_insert(l.number);
+                *first = (*first).min(l.number);
+                if job.state == JobState::Queued {
+                    queued_volumes.push((tasks.len(), l.id, l.number));
+                }
+            }
             let attention = (job.state == JobState::NeedsAttention)
                 .then_some(job.attention_kind)
                 .flatten();
@@ -250,16 +253,7 @@ impl Work {
                 } else {
                     job.title.into()
                 },
-                detail: if job.lane == queue::JobLane::Ai
-                    && job.state == JobState::Queued
-                    && let Some(l) = &link
-                    && let Some(before) = predecessors.get(&l.id)
-                    && *before < l.number
-                {
-                    format!("{} {before}", tr(ui, "Chờ tập", "Waiting for volume")).into()
-                } else {
-                    detail.into()
-                },
+                detail: detail.into(),
                 status,
                 state: if cast_only {
                     "cast_done".into()
@@ -276,6 +270,14 @@ impl Work {
                 current,
                 held,
             });
+        }
+        // An earlier volume can appear later in the snapshot. Apply waits before sorting rows.
+        for (index, id, number) in queued_volumes {
+            let before = predecessors[&id];
+            if before < number {
+                tasks[index].detail =
+                    format!("{} {before}", tr(ui, "Chờ tập", "Waiting for volume")).into();
+            }
         }
         let cards = ui.get_shelf_items();
         for (i, mut card) in cards.iter().enumerate() {
