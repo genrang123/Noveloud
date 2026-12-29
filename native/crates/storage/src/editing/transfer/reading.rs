@@ -3,6 +3,9 @@ use super::{hash_text, setting};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Debug, PartialEq, Eq, Clone)]
 struct Passage {
     chapter: i64,
@@ -67,12 +70,14 @@ impl ReadingEdits {
         }
         // Native stores original units as Unicode source offsets, and
         // translation units as old span IDs. The two domains can overlap.
+        // Resolve the active ID per pause so SQLite needn't materialize every
+        // chapter's text. Keep unmatched pauses for validation below.
         let mut stmt = db.prepare(
             "SELECT s.chapter,s.start,s.end,s.segment_type,p.version,p.offset,p.level,
                     CASE WHEN p.version='original' THEN substr(c.text,s.start+1,s.end-s.start)
                          ELSE coalesce(t.edited,t.generated) END
              FROM reading_pauses p
-             LEFT JOIN active_chapters c ON c.id=p.chapter AND c.included=1
+             LEFT JOIN chapters c ON c.id=(SELECT id FROM active_chapters WHERE id=p.chapter AND included=1)
              LEFT JOIN spans original ON p.version='original' AND original.chapter=c.id AND original.start=p.unit
              LEFT JOIN spans s ON s.chapter=c.id AND s.id=CASE WHEN p.version='original' THEN original.id ELSE p.unit END
              LEFT JOIN translations t ON t.span=s.id AND t.language=p.version
