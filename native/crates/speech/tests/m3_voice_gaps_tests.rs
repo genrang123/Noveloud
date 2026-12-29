@@ -93,7 +93,8 @@ fn write_fake_omni_worker(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
 import json, os, struct, subprocess, sys, time, wave
 from pathlib import Path
 
-VOICES = []
+CATALOG = json.loads(os.environ.get("TEST_CATALOG", "{}"))
+VOICES = CATALOG.get("initial", [])
 VOICE_DIR = None
 COUNTER = 0
 
@@ -127,7 +128,11 @@ for line in sys.stdin:
             },
         })
     elif cmd == "voices":
-        reply({"ok": True, "result": VOICES})
+        if "refresh" in CATALOG:
+            # Scripted tests reject any unexpected extra refresh.
+            reply(CATALOG["refresh"].pop(0))
+        else:
+            reply({"ok": True, "result": VOICES})
     elif cmd == "create_voice":
         create_log = os.environ.get("TEST_CREATE_LOG", "")
         if create_log:
@@ -202,6 +207,78 @@ for line in sys.stdin:
     )
     .unwrap();
     (script, model_dir, voice_dir)
+}
+
+#[test]
+fn explicit_voice_lookup_tracks_refreshes_and_preserves_the_last_valid_catalog() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let (script, model, voices) = write_fake_omni_worker(tmp.path());
+    let cancel = AtomicBool::new(false);
+    let mut cfg = WorkerConfig::new(Engine::OmniVoice, find_test_python(), script, model);
+    cfg.voice_dir = Some(voices);
+    let catalog = serde_json::json!({
+        "initial": [
+            {"id": "old", "label": "Old", "language": "en"},
+            {"id": "same", "label": "First", "language": "vi", "supported_languages": ["vi", "fr"]},
+            {"id": "same", "label": "Second", "language": "en"}
+        ],
+        "refresh": [
+            {"ok": false, "error": "refresh failed"},
+            {"ok": true, "result": [{"id": "new", "label": "New", "language": "en"}, {}]},
+            {"ok": true, "result": [
+                {"id": "same", "label": "Changed", "language": "en"},
+                {"id": "new", "label": "New", "language": "en"}
+            ]},
+            {"ok": true, "result": []}
+        ]
+    });
+    cfg.env.push(("TEST_CATALOG".into(), catalog.to_string()));
+    let mut worker = TtsWorker::spawn(cfg, &cancel)?;
+    let initial = worker.voices().to_vec();
+    assert_eq!(worker.resolve_voice(" same ", " fr ", &cancel)?, initial[1]);
+    let err = worker.resolve_voice("same", "en", &cancel).unwrap_err();
+    assert!(err.to_string().contains("does not support language"));
+    assert_eq!(worker.resolve_voice("", "en", &cancel)?, initial[0]);
+
+    // A miss retries once. Neither a worker error nor an invalid row publishes a partial catalog.
+    for message in ["refresh failed", "missing id"] {
+        let err = worker.resolve_voice("new", "en", &cancel).unwrap_err();
+        assert!(err.to_string().contains(message), "{err}");
+        assert_eq!(worker.voices(), initial);
+        assert_eq!(worker.resolve_voice("same", "vi", &cancel)?, initial[1]);
+    }
+    assert_eq!(worker.resolve_voice("new", "en", &cancel)?.label, "New");
+    assert_eq!(
+        worker.resolve_voice("same", "en", &cancel)?.label,
+        "Changed"
+    );
+    let err = worker.resolve_voice("old", "en", &cancel).unwrap_err();
+    assert!(err.to_string().contains("Unknown voice"));
+    assert!(worker.voices().is_empty());
+    worker.close()
+}
+
+#[test]
+fn explicit_voice_lookup_sees_replaced_and_appended_voices_without_refresh() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let (script, model, voices) = write_fake_omni_worker(tmp.path());
+    let cancel = AtomicBool::new(false);
+    let mut cfg = WorkerConfig::new(Engine::OmniVoice, find_test_python(), script, model);
+    cfg.voice_dir = Some(voices);
+    let catalog = serde_json::json!({
+        "initial": [{"id": "voice_1", "label": "Old", "language": "vi"}],
+        "refresh": []
+    });
+    cfg.env.push(("TEST_CATALOG".into(), catalog.to_string()));
+    let mut worker = TtsWorker::spawn(cfg, &cancel)?;
+    assert_eq!(worker.resolve_voice("voice_1", "vi", &cancel)?.label, "Old");
+    for label in ["Replacement", "Addition"] {
+        let request = CreateVoiceRequest::from_instruct(label, "en", "Hello", "Warm");
+        let created = worker.create_voice(request, &cancel)?.voice;
+        assert_eq!(worker.resolve_voice(&created.id, "en", &cancel)?, created);
+    }
+    assert_eq!(worker.voices().len(), 2);
+    worker.close()
 }
 
 #[test]
