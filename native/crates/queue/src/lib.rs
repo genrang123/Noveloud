@@ -637,11 +637,6 @@ impl Queue {
         self.with_tx(|tx|Ok(tx.execute("UPDATE queue_jobs SET project_id=?1,updated_at_ms=?2 WHERE id=?3 AND generation=?4 AND state='running'",params![project.display().to_string(),now_ms(),id,generation])?==1))
     }
 
-    pub fn get(&self, id: i64) -> Result<Option<JobRecord>> {
-        let db = open_conn(&self.db_path)?;
-        fetch_job(&db, id)
-    }
-
     /// Count paused jobs awaiting startup confirmation without decoding the task list.
     /// This matches `QueueCounts::interrupted_pending`, excluding uncertain AI requests.
     pub fn interrupted_pending_count(&self) -> Result<usize> {
@@ -652,6 +647,11 @@ impl Queue {
             |row| row.get(0),
         )?;
         Ok(usize::try_from(count)?)
+    }
+
+    pub fn get(&self, id: i64) -> Result<Option<JobRecord>> {
+        let db = open_conn(&self.db_path)?;
+        fetch_job(&db, id)
     }
 
     pub fn snapshot(&self) -> Result<QueueSnapshot> {
