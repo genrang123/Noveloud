@@ -104,6 +104,17 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
             code TEXT, message TEXT, UNIQUE(chapter,start,end,code)
         );",
     )?;
+    // Retirement looks up aliases once per character. Build the v12 index now
+    // unless an existing index already supplies the lookup and archive order.
+    let indexed = db
+        .prepare(
+            "SELECT 1 FROM pragma_index_list('aliases') AS i, pragma_index_info(i.name) AS c
+             WHERE c.seqno=0 AND c.name='character' COLLATE NOCASE",
+        )?
+        .exists([])?;
+    if !indexed {
+        db.execute_batch("CREATE INDEX IF NOT EXISTS aliases_by_character ON aliases(character);")?;
+    }
     retire_system_characters(db)?;
     db.execute_batch(
         "UPDATE spans SET
