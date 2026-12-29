@@ -193,7 +193,7 @@ impl Journal {
                     .transpose()
                     .map_err(|_| AiError::Invalid("corrupt saved request timings"))?
                     .unwrap_or_default(),
-                assistant_text: None,
+                ..AttemptMetadata::default()
             })
         })
         .transpose()
@@ -392,6 +392,11 @@ impl ChatClient {
             [&key],
             |row| Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,Option<String>>(3)?,row.get::<_,String>(4)?)),
         ).optional()?;
+        let fresh = prior.is_none()
+            && !matches!(
+                prompt.kind.as_str(),
+                "probe" | "field_repair" | "boundary_choice"
+            );
         let mut repair = None;
         if let Some((id, prior_fp, state, raw, meter)) = prior {
             if prior_fp != fp {
@@ -505,26 +510,34 @@ impl ChatClient {
         ) {
             return Err(AiError::Input("unknown retry attempt"));
         }
-        // In autocommit mode each statement is a durable transaction. Until the result
-        // commits, a crash anywhere from here onward is indistinguishable from a lost reply.
-        journal.db.execute(
-            "INSERT INTO ai_attempts(unit,fingerprint,book,language,run,chapter,name,state,repair_of) VALUES(?,?,?,?,?,?,?,'uncertain',?)",
-            params![key, fp,unit.book,unit.language,unit.run,unit.chapter,unit.name,repair.as_ref().map(|(id,_)| *id)],
-        )?;
-        let id = journal.db.last_insert_rowid();
-        let started = Instant::now();
-        let mut usage = Usage::default();
-        let mut metadata = AttemptMetadata::default();
-        let mut draft = None;
-        let mut response_text = None;
-        let mut received = None;
-        let wire = repair.as_ref().map_or(prompt, |(_, plan)| &plan.prompt);
-        let result = self
-            .send(body, wire, &mut usage, &mut metadata, started)
-            .and_then(|reply| {
+        let request = self.request(body);
+        let mut validate = Some(validate);
+        let mut resent = false;
+        loop {
+            // In autocommit mode each statement is a durable transaction. Until the result
+            // commits, a crash anywhere from here onward is indistinguishable from a lost reply.
+            let inserted = journal.db.execute(
+                "INSERT INTO ai_attempts(unit,fingerprint,book,language,run,chapter,name,state,repair_of) VALUES(?,?,?,?,?,?,?,'uncertain',?)",
+                params![key, fp,unit.book,unit.language,unit.run,unit.chapter,unit.name,repair.as_ref().map(|(id,_)| *id)],
+            )?;
+            if inserted != 1 {
+                return Err(AiError::Changed);
+            }
+            let id = journal.db.last_insert_rowid();
+            let started = Instant::now();
+            let mut usage = Usage::default();
+            let mut metadata = AttemptMetadata::default();
+            let mut draft = None;
+            let mut response_text = None;
+            let mut received = None;
+            let wire = repair.as_ref().map_or(prompt, |(_, plan)| &plan.prompt);
+            let reply = self.send(&request, wire, &mut usage, &mut metadata, started);
+            let interrupted =
+                matches!(reply, Err(AiError::Uncertain(_))) && metadata.response_interrupted();
+            let result = reply.and_then(|reply| {
                 response_text = Some(reply.text);
                 let is_repair = repair.is_some();
-                let value = match repair {
+                let value = match repair.take() {
                     Some((_, plan)) => plan.apply(&reply.value)?,
                     None => {
                         let mut value = reply.value;
@@ -534,6 +547,7 @@ impl ChatClient {
                 };
                 received = Some(value.clone());
                 let checked = schema::validate(&value, &prompt.schema).and_then(|()| {
+                    let validate = validate.take().expect("only a lost response can be resent");
                     validate(&value)
                         .inspect_err(|_| metadata.failure_code = Some(FailureCode::Validation))
                 });
@@ -548,51 +562,70 @@ impl ChatClient {
                 }
                 Ok(value)
             });
-        response_text = response_text.or(metadata.assistant_text.take());
-        metadata.timings.total = Some(elapsed_ms(started));
-        if let Err(error) = &result
-            && metadata.failure_code.is_none()
-        {
-            metadata.failure_code = Some(match error {
-                AiError::Invalid(_) => FailureCode::Schema,
-                AiError::Uncertain(_) => FailureCode::Disconnected,
-                _ => FailureCode::Validation,
+            response_text = response_text.or(metadata.assistant_text.take());
+            metadata.timings.total = Some(elapsed_ms(started));
+            if let Err(error) = &result
+                && metadata.failure_code.is_none()
+            {
+                metadata.failure_code = Some(match error {
+                    AiError::Invalid(_) => FailureCode::Schema,
+                    AiError::Uncertain(_) => FailureCode::Disconnected,
+                    _ => FailureCode::Validation,
+                });
+            }
+            let state = match &result {
+                Ok(_) => "done",
+                Err(AiError::Http(_)) => "http_error",
+                Err(AiError::Invalid(_)) => "invalid",
+                Err(_) => "uncertain",
+            };
+            let updated = journal.db.execute(
+                "UPDATE ai_attempts SET state=?,result=?,usage=?,sent=?,http_status=?,failure_code=?,timings=?,repair_draft=?,repair_digest=?,response_text=? WHERE id=?",
+                params![
+                    state,
+                    result
+                        .as_ref()
+                        .ok()
+                        .or(received.as_ref())
+                        .map(Value::to_string),
+                    json!(usage).to_string(),
+                    metadata.sent,
+                    metadata.http_status,
+                    metadata.failure_code.and_then(|code| json!(code).as_str().map(str::to_owned)),
+                    json!(metadata.timings).to_string(),
+                    draft.as_ref().map(|(raw,_)|raw),
+                    draft.as_ref().map(|(_,digest)|digest),
+                    response_text,
+                    id
+                ],
+            )?;
+            if updated != 1 {
+                return Err(AiError::Changed);
+            }
+            if interrupted {
+                if resent {
+                    return Err(AiError::NeedsConfirmation(id));
+                }
+                if fresh
+                    && self
+                        .config
+                        .resend_interrupted
+                        .as_ref()
+                        .is_some_and(|wait| wait())
+                {
+                    resent = true;
+                    continue;
+                }
+            }
+            if draft.is_some() {
+                return Err(AiError::NeedsRepair(id));
+            }
+            return result.map(|value| Completion {
+                value,
+                usage,
+                attempt: id,
+                reused: false,
             });
         }
-        let state = match &result {
-            Ok(_) => "done",
-            Err(AiError::Http(_)) => "http_error",
-            Err(AiError::Invalid(_)) => "invalid",
-            Err(_) => "uncertain",
-        };
-        journal.db.execute(
-            "UPDATE ai_attempts SET state=?,result=?,usage=?,sent=?,http_status=?,failure_code=?,timings=?,repair_draft=?,repair_digest=?,response_text=? WHERE id=?",
-            params![
-                state,
-                result
-                    .as_ref()
-                    .ok()
-                    .or(received.as_ref())
-                    .map(Value::to_string),
-                json!(usage).to_string(),
-                metadata.sent,
-                metadata.http_status,
-                metadata.failure_code.and_then(|code| json!(code).as_str().map(str::to_owned)),
-                json!(metadata.timings).to_string(),
-                draft.as_ref().map(|(raw,_)|raw),
-                draft.as_ref().map(|(_,digest)|digest),
-                response_text,
-                id
-            ],
-        )?;
-        if draft.is_some() {
-            return Err(AiError::NeedsRepair(id));
-        }
-        result.map(|value| Completion {
-            value,
-            usage,
-            attempt: id,
-            reused: false,
-        })
     }
 }

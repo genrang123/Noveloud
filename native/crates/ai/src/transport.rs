@@ -1,6 +1,6 @@
 use crate::{Prompt, prepare_prompt, schema};
 use reqwest::{
-    blocking::{Client, Response},
+    blocking::{Client, RequestBuilder, Response},
     header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue},
 };
 use serde::{Deserialize, Serialize};
@@ -126,6 +126,9 @@ pub struct ChatConfig {
     /// Called after a definite pre-send failure, before another connect attempt.
     /// The owner decides whether to wait, pause or cancel. None disables retries.
     pub reconnect: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    /// After saving a lost response to a fresh request, let the owner wait
+    /// interruptibly and authorize one potentially billable resend. Off by default.
+    pub resend_interrupted: Option<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 impl ChatConfig {
     pub fn new(endpoint: Endpoint, model: impl Into<String>) -> Self {
@@ -138,6 +141,7 @@ impl ChatConfig {
             reasoning_effort: ReasoningEffort::Medium,
             timeout: Duration::from_secs(300),
             reconnect: None,
+            resend_interrupted: None,
         }
     }
 }
@@ -208,6 +212,25 @@ pub struct AttemptMetadata {
     pub timings: Timings,
     #[serde(skip)]
     pub(crate) assistant_text: Option<String>,
+    // A trailing read error after stop, or an unrecognized SSE response,
+    // must never authorize another POST. Only relevant to the live request.
+    #[serde(skip)]
+    pub(crate) stream_resend_blocked: bool,
+}
+
+impl AttemptMetadata {
+    /// Only use the transport's own signal, before journal error categorization.
+    pub(crate) fn response_interrupted(&self) -> bool {
+        !self.stream_resend_blocked
+            && matches!(
+                self.failure_code,
+                Some(
+                    FailureCode::ResponseTimeout
+                        | FailureCode::Disconnected
+                        | FailureCode::GatewayTimeout
+                )
+            )
+    }
 }
 
 pub(crate) fn elapsed_ms(start: Instant) -> f64 {
@@ -285,14 +308,7 @@ impl ChatClient {
         }
         compact(&body)
     }
-    pub(crate) fn send(
-        &self,
-        body: String,
-        prompt: &Prompt,
-        usage: &mut Usage,
-        metadata: &mut AttemptMetadata,
-        started: Instant,
-    ) -> Result<ReceivedResponse> {
+    pub(crate) fn request(&self, body: String) -> RequestBuilder {
         let mut req = self
             .http
             .post(self.config.endpoint.0.clone())
@@ -309,6 +325,16 @@ impl ChatClient {
         if let Some(auth) = &self.auth {
             req = req.header(AUTHORIZATION, auth);
         }
+        req
+    }
+    pub(crate) fn send(
+        &self,
+        req: &RequestBuilder,
+        prompt: &Prompt,
+        usage: &mut Usage,
+        metadata: &mut AttemptMetadata,
+        started: Instant,
+    ) -> Result<ReceivedResponse> {
         // Keep the same durable intent. Only DNS/TCP/TLS failures before a
         // request was sent qualify. A timeout reading headers is ambiguous.
         let mut attempt = 1;
@@ -333,12 +359,15 @@ impl ChatClient {
             // A response proves a send. A connect error proves no request reached
             // the server; other transport errors cannot establish that fact.
             metadata.sent = e.is_connect().then_some(false);
-            metadata.failure_code = Some(match (e.is_connect(), e.is_timeout()) {
-                (true, true) => FailureCode::ConnectTimeout,
-                (true, false) => FailureCode::Connect,
-                (false, true) => FailureCode::ResponseTimeout,
-                (false, false) => FailureCode::Disconnected,
-            });
+            metadata.failure_code = if e.is_connect() {
+                Some(if e.is_timeout() {
+                    FailureCode::ConnectTimeout
+                } else {
+                    FailureCode::Connect
+                })
+            } else {
+                response_loss(&e)
+            };
             AiError::Uncertain("transport interrupted")
         })?;
         metadata.sent = Some(true);
@@ -451,32 +480,49 @@ fn ordinary(
     }
     Ok(content.to_owned())
 }
+// Only classify known transport interruptions here. The journal also reports
+// other uncertain replies as disconnected, including malformed envelopes.
+fn response_loss(error: &(dyn std::error::Error + 'static)) -> Option<FailureCode> {
+    use std::io::ErrorKind;
+    let mut cause = Some(error);
+    while let Some(e) = cause {
+        if e.downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| e.is_timeout())
+        {
+            return Some(FailureCode::ResponseTimeout);
+        }
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                ErrorKind::TimedOut => return Some(FailureCode::ResponseTimeout),
+                ErrorKind::UnexpectedEof
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe => return Some(FailureCode::Disconnected),
+                _ => {}
+            }
+            // io::Error::source can skip the boxed reqwest timeout.
+            cause = io
+                .get_ref()
+                .map(|e| e as &(dyn std::error::Error + 'static));
+        } else {
+            // A closed HTTP/1 connection can lose the response before the
+            // headers arrive. Never authorize a paid retry from error text.
+            if e.downcast_ref::<hyper::Error>()
+                .is_some_and(hyper::Error::is_incomplete_message)
+            {
+                return Some(FailureCode::Disconnected);
+            }
+            cause = e.source();
+        }
+    }
+    None
+}
 fn receive_error(
     error: &std::io::Error,
     metadata: &mut AttemptMetadata,
     message: &'static str,
 ) -> AiError {
-    use std::error::Error;
-    // io::Error::source can skip its boxed reqwest error. Inspect get_ref
-    // explicitly so reqwest's blocking body timeout retains its category.
-    let mut cause = error.get_ref().map(|e| e as &(dyn Error + 'static));
-    let mut timeout = error.kind() == std::io::ErrorKind::TimedOut;
-    while let Some(e) = cause {
-        timeout |= e
-            .downcast_ref::<reqwest::Error>()
-            .is_some_and(|e| e.is_timeout());
-        if let Some(io) = e.downcast_ref::<std::io::Error>() {
-            timeout |= io.kind() == std::io::ErrorKind::TimedOut;
-            cause = io.get_ref().map(|e| e as &(dyn Error + 'static));
-        } else {
-            cause = e.source();
-        }
-    }
-    metadata.failure_code = Some(if timeout {
-        FailureCode::ResponseTimeout
-    } else {
-        FailureCode::Disconnected
-    });
+    metadata.failure_code = response_loss(error);
     AiError::Uncertain(message)
 }
 fn stream(
@@ -508,7 +554,17 @@ fn stream(
             if finished {
                 break;
             }
+            metadata.failure_code = Some(FailureCode::Disconnected);
             return Err(AiError::Uncertain("stream ended before completion"));
+        }
+        // Keep tolerating extensions, but do not pay to repeat an
+        // unrecognized response (including a non-SSE error page).
+        if !line.starts_with(b"data:") {
+            let field = line.trim_ascii();
+            metadata.stream_resend_blocked |= !(field.is_empty()
+                || field.starts_with(b":")
+                || field.starts_with(b"id:")
+                || field == b"event: message");
         }
         total += n;
         if n > MAX_CONTENT || total > 128 * 1024 * 1024 {
@@ -542,11 +598,14 @@ fn stream(
             recoverable &= chunk["usage"].is_object();
         }
         if !chunk["usage"].is_null() {
+            metadata.stream_resend_blocked |= !chunk["usage"].is_object();
             *usage = Usage::parse(&chunk["usage"]);
         }
-        let Some(choices) = chunk.get("choices").filter(|c| !c.is_null()) else {
+        let choices = &chunk["choices"];
+        if choices.is_null() || choices.as_array().is_some_and(Vec::is_empty) {
+            metadata.stream_resend_blocked |= !chunk["usage"].is_object();
             continue;
-        };
+        }
         for c in choices
             .as_array()
             .ok_or(AiError::Uncertain("invalid choices"))?
@@ -556,9 +615,11 @@ fn stream(
                 return Err(AiError::Uncertain("invalid stream choice"));
             }
             if c.get("index").is_some_and(|i| i.as_u64() != Some(0)) {
+                metadata.stream_resend_blocked = true;
                 continue;
             }
             let d = &c["delta"];
+            metadata.stream_resend_blocked |= !d.is_object() && c["finish_reason"].is_null();
             if !d.is_null() && !d.is_object() {
                 return Err(AiError::Uncertain("invalid delta"));
             }
@@ -567,6 +628,7 @@ fn stream(
             }
             check_finish(&c["finish_reason"])?;
             finished |= c["finish_reason"] == "stop";
+            metadata.stream_resend_blocked |= finished;
             if let Some(v) = d.get("content").filter(|v| !v.is_null()) {
                 let s = v
                     .as_str()

@@ -788,9 +788,10 @@ impl<'a> DirectChapter<'a> {
 
     /// Run sequential part-by-part direct translation using `ChatClient` + `Journal` + `Consent`.
     ///
-    /// Completed parts replay from `Journal` without resending. Any `uncertain`, `http_error`,
-    /// or `invalid` part stops and returns `DirectError::Part` without auto-resending; resuming
-    /// without exact `DirectPolicy::retry(part, attempt)` returns `NeedsConfirmation`.
+    /// Completed parts replay from `Journal`. For a new part only, the client's
+    /// optional `resend_interrupted` callback may authorize one additional send
+    /// after a lost response. A saved failure requires `DirectPolicy::retry`
+    /// with the exact part and latest attempt ID.
     pub fn run_with_client(
         &self,
         journal: &Journal,
@@ -3429,6 +3430,7 @@ mod tests {
         let consent = Consent::confirmed(ep.clone(), "book-n40", "vi").unwrap();
         let mut cfg = ChatConfig::new(ep, "fixture-direct-model");
         cfg.reconnect = Some(Box::new(|| true));
+        cfg.resend_interrupted = Some(Box::new(|| panic!("definite pre-send failure")));
         let client = ChatClient::new(cfg, None).unwrap();
         let dir = scratch();
         let journal = Journal::open(dir.path().join("reconnect.db")).unwrap();

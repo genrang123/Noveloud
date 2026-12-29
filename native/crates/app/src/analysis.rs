@@ -541,15 +541,20 @@ impl Options {
     pub(super) fn client(&self, ctx: &ContextJob) -> Result<(ChatClient, Endpoint)> {
         let mut config = self.config()?;
         let control = ctx.control.clone();
-        config.reconnect = Some(Box::new(move || {
-            for _ in 0..20 {
-                if control.checkpoint().is_err() {
+        config.reconnect = Some(Box::new(move || control.wait_for_ai_retry()));
+        let control = ctx.control.clone();
+        if control.can_resend_ai() {
+            let tx = ctx.tx.clone();
+            config.resend_interrupted = Some(Box::new(move || {
+                if !control.reserve_ai_resend() {
                     return false;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            control.checkpoint().is_ok()
-        }));
+                if let Some(tx) = &tx {
+                    tx.send(crate::Event::AiResending);
+                }
+                control.wait_for_ai_retry()
+            }));
+        }
         let endpoint = config.endpoint.clone();
         let key = self.secret()?;
         let client = ChatClient::new(config, Some(&key))?;
@@ -753,7 +758,7 @@ impl Options {
             };
             remember_forecast();
             let sent = receipts.iter().filter(|r| !r.reused).count();
-            return Ok(Outcome::Inspection(ctx.local("Đã lưu kịch bản · {sent} yêu cầu mới. Bỏ chọn Chỉ phân tích rồi tiếp tục để hoàn tất sách.", "Script saved · {sent} new requests. Clear Analysis only and continue to finish the book.").replace("{sent}",&sent.to_string())));
+            return Ok(Outcome::Inspection(ctx.local("Đã lưu kịch bản · {sent} phản hồi mới. Bỏ chọn Chỉ phân tích rồi tiếp tục để hoàn tất sách.", "Script saved · {sent} new replies. Clear Analysis only and continue to finish the book.").replace("{sent}",&sent.to_string())));
         }
         let output = if self.parallel {
             pipeline.run_parallel(&inputs, &client, &consent, retry, progress)?
@@ -849,8 +854,8 @@ impl Options {
         pipeline.mark_published()?;
         remember_forecast();
         let mut summary = ctx.local(
-            "AI · {incoming} vào / {outgoing} ra · cache {cached} · reasoning {reasoning} · thiếu {missing} · dùng lại {reused}",
-            "AI · {incoming} in / {outgoing} out · cache {cached} · reasoning {reasoning} · {missing} missing · {reused} reused",
+            "Phản hồi hợp lệ · {incoming} vào / {outgoing} ra · cache {cached} · reasoning {reasoning} · thiếu {missing} · dùng lại {reused}",
+            "Accepted replies · {incoming} in / {outgoing} out · cache {cached} · reasoning {reasoning} · {missing} missing · {reused} reused",
         ).replace("{incoming}",&incoming.to_string()).replace("{outgoing}",&outgoing.to_string())
             .replace("{cached}",&cached.to_string()).replace("{reasoning}",&reasoning.to_string())
             .replace("{missing}",&missing.to_string()).replace("{reused}",&reused.to_string());

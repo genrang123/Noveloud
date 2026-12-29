@@ -201,6 +201,15 @@ fn translation_picker_falls_back_to_all_readable_chapters() -> Result<()> {
 
 #[test]
 fn start_translation_job_validates_claim_and_completes_queued_epub_job() -> Result<()> {
+    run_queued_translation(false)
+}
+
+#[test]
+fn session_opt_in_recovers_an_interrupted_response_in_the_same_job() -> Result<()> {
+    run_queued_translation(true)
+}
+
+fn run_queued_translation(interrupted: bool) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let workspace = tmp.path().join("workspace");
     let out_dir = tmp.path().join("out");
@@ -227,7 +236,11 @@ fn start_translation_job_validates_claim_and_completes_queued_epub_job() -> Resu
         .map(|u| u.id.clone())
         .collect();
 
-    let server = FakeServer::spawn(vec![FakeReply::Json(
+    let mut replies = Vec::new();
+    if interrupted {
+        replies.push(FakeReply::InterruptedStream);
+    }
+    replies.push(FakeReply::Json(
         json!({
             "items": [
                 {"source_ids": [u0[0]], "action": "translate", "text": "Chương 1", "reason": null},
@@ -238,7 +251,8 @@ fn start_translation_job_validates_claim_and_completes_queued_epub_job() -> Resu
             "summary_update": "Mở đầu"
         }),
         Some((40, 20)),
-    )])?;
+    ));
+    let server = FakeServer::spawn(replies)?;
 
     let (ui, mut reader, rx) = make_test_reader(&workspace)?;
     let queue = reader.studio.work.queue()?.clone();
@@ -271,7 +285,9 @@ fn start_translation_job_validates_claim_and_completes_queued_epub_job() -> Resu
     // Reject unclaimed (Queued) translation job.
     assert!(reader.start_translation_job(&ui, &queued).is_err());
 
-    // Claim and run via Reader::start_translation_job.
+    // Snapshot the session preference on claim, independent of the saved job.
+    assert!(!ui.get_ai_resend_interrupted());
+    ui.set_ai_resend_interrupted(interrupted);
     let claimed = queue.claim_next()?.expect("claim translation job");
     assert_eq!(claimed.id, queued.id);
     reader.start_translation_job(&ui, &claimed)?;
@@ -304,7 +320,12 @@ fn start_translation_job_validates_claim_and_completes_queued_epub_job() -> Resu
             .text()
             .contains("Một bến cảng yên tĩnh.")
     );
-    assert_eq!(server.call_count(), 1);
+    assert_eq!(server.call_count(), if interrupted { 2 } else { 1 });
+    assert_eq!(done.payload_json, queued.payload_json);
+    if interrupted {
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests[0], requests[1]);
+    }
     assert!(
         !server.requests.lock().unwrap()[0]
             .to_string()
@@ -415,6 +436,8 @@ fn routing_missing_api_and_uncertain_no_replay_through_translation_action() -> R
         Some(AttentionKind::AiUncertain)
     );
 
+    // Opting in later never grants permission for the pending attempt on disk.
+    ui.set_ai_resend_interrupted(true);
     // Reloading the book recovers pending RetryNeeded, custom style, and locked glossary directly from queue.sqlite3!
     ui.set_glossary("Stale = Cũ".into());
     reader.studio.translation.root = Some(workspace.clone());

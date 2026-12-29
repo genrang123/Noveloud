@@ -345,6 +345,7 @@ export component Studio inherits Window {
     in-out property <bool> upgrade-copy;
     in-out property <bool> ai-schema;
     in-out property <bool> ai-stream;
+    in-out property <bool> ai-resend-interrupted;
     in-out property <bool> ai-credential;
     in-out property <string> key-input;
     in-out property <bool> confirm-key;
@@ -1786,6 +1787,7 @@ export component Studio inherits Window {
         if root.settings-section==2 && !root.tts-open: Connections {
             api-name <=> root.api-name; url <=> root.ai-url; model-name <=> root.ai-model; secret <=> root.key-input;
             stored <=> root.ai-credential; streaming <=> root.ai-stream; schema <=> root.ai-schema;
+            resend-interrupted <=> root.ai-resend-interrupted;
             usage <=> root.api-usage; profiles:root.api-profiles;index <=> root.api-index;
             status:root.progress-text; failed: root.failed; busy:root.busy; history: root.history;
             operation(name)=>{if name=="probe-ai" {root.confirm-probe=true;} if name=="delete-key" {root.key-input="";root.confirm-key=true;}root.operation(name);}

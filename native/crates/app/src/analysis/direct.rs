@@ -4,7 +4,7 @@
 //! never to transient UI selection. Queued translation jobs store a secret-free
 //! configuration snapshot (`TranslationPlan`), checkpoint every completed chapter
 //! in both `queue.sqlite3` and `editions.sqlite3`, auto-save the complete edition
-//! before EPUB export, and never auto-resend `uncertain` AI requests.
+//! before EPUB export, and never auto-resend an interrupted request found on disk.
 
 use super::*;
 use crate::{
@@ -728,7 +728,7 @@ impl TranslationPlan {
     /// - Replays already-checkpointed chapters with zero HTTP requests.
     /// - Records per-chapter AI checkpoints (`begin_ai_step` / `finish_ai_step`) and durable
     ///   chapter translation checkpoints in `editions.sqlite3`.
-    /// - Never auto-resends `uncertain` (or unapproved failed) AI attempts; returns `RetryNeeded`.
+    /// - A pending failed attempt from an earlier call still requires the usual retry approval.
     /// - Preserves existing manual edits and user-locked glossary entries.
     /// - Auto-saves the complete `Edition` before exporting the translated EPUB.
     pub fn run_queued(
@@ -1017,12 +1017,22 @@ impl TranslationPlan {
                                         && r.part == *part
                                         && r.attempt == *attempt
                                 });
-                            let approved_via_queue = queue_approved_retry(
-                                queue,
-                                job_id,
-                                checkpoint_id,
-                                prev_ckpt.as_ref(),
-                            )?;
+                            // A chapter-level approval must not override a stale exact
+                            // decision if another worker has since lost a newer response.
+                            let approved_via_queue = self.retry.is_none()
+                                && queue_approved_retry(
+                                    queue,
+                                    job_id,
+                                    checkpoint_id,
+                                    prev_ckpt.as_ref(),
+                                    RetryNeeded(
+                                        c.index,
+                                        RetryPart {
+                                            part: *part,
+                                            attempt: *attempt,
+                                        },
+                                    ),
+                                )?;
                             let approved_via_safe_resume =
                                 prev_ckpt.as_ref().is_some_and(|p| {
                                     p.state == CheckpointState::NeedsAttention
@@ -1970,11 +1980,18 @@ fn queue_approved_retry(
     job_id: i64,
     current_checkpoint_id: i64,
     prev_ckpt: Option<&CheckpointRecord>,
+    pending: RetryNeeded,
 ) -> Result<bool> {
     let Some(prev) = prev_ckpt else {
         return Ok(false);
     };
     if prev.state != CheckpointState::RetryApproved {
+        return Ok(false);
+    }
+    if let Ok(detail) = serde_json::from_str::<ChapterStepDetail>(&prev.detail_json)
+        && let Some(expected) = detail.retry_needed()
+        && pending != expected
+    {
         return Ok(false);
     }
     let current = queue

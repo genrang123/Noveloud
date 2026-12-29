@@ -8,7 +8,7 @@ From `native/` with the workspace toolchain active, run `cargo run --release -p 
 
 ## Rust entry points
 
-- Parse the configured provider base URL with `Endpoint::parse`. The base normally ends in `/v1`. Display `Endpoint::as_str()` to show the full destination. After the user confirms the book, edition and destination, construct `Consent::confirmed(endpoint, book_id, language)`. Create `ChatClient` with that endpoint and its credential from the calling app. Ordinary HTTP is supported for loopback. Remote destinations require HTTPS. The client disables redirects, proxy discovery and implicit transport retries. Studio supplies `ChatConfig::reconnect` to permit three extra connection attempts one second apart only for definite pre-send connection errors. Cancellation stops the wait. `Timings::connection_attempts` counts these attempts under one durable intent. Any HTTP status or ambiguous transport failure ends the operation.
+- Parse the configured provider base URL with `Endpoint::parse`. The base normally ends in `/v1`. Display `Endpoint::as_str()` to show the full destination. After the user confirms the book, edition and destination, construct `Consent::confirmed(endpoint, book_id, language)`. Create `ChatClient` with that endpoint and its credential from the calling app. Ordinary HTTP is supported for loopback. Remote destinations require HTTPS. The client disables redirects, proxy discovery and implicit transport retries. Studio supplies `ChatConfig::reconnect` to permit three extra connection attempts one second apart only for definite pre-send connection errors. Cancellation stops the wait. `Timings::connection_attempts` counts these attempts under one durable intent. An HTTP status or ambiguous transport failure ends the connection retry loop.
 - Open `Journal::open(path)` on a dedicated local journal for the sample library. Keep a stable path across restarts. The journal stores validated model output and token counts. Keep it with the book's private data. A separate connection per worker and OS lock per logical unit allow independent chapters to progress concurrently.
 - `ChatClient::probe` sends the fixed Python connectivity payload, uses the same 131072 output-token limit and requires `ok` to be true. Give each newly requested probe a distinct unit ID.
 - `ChatClient::complete` checks the supported structured-response schema. `complete_validated` additionally calls a supplied validator before success can commit. For script analysis, pass `reader_script::analysis::AnalysisContext::validate_wire` through the callback. The integration test in `tests/script_validation.rs` connects the real analysis schema, identity map, source-range validation, fake provider and checkpoint.
@@ -28,6 +28,14 @@ Read-only viewers must inspect `PRAGMA table_info(ai_attempts)` before selecting
 ## Recovery
 
 A `synchronous=FULL` SQLite commit records the intent as `uncertain` before the HTTP POST. A second transaction commits the validated result and meter together. Connect failures, lost responses, process termination and interrupted writes can leave `uncertain`. HTTP rejections and invalid replies retain their own states. Continue returns `NeedsConfirmation(attempt_id)` when a full resend needs approval. A repairable analysis returns `NeedsRepair(attempt_id)`. An explicit approval targets that exact attempt. After a resend starts, the old ID cannot authorize another send. A changed fingerprint produces `Changed`. A live request for the same unit produces `Busy`.
+
+### One optional resend after a lost response
+
+`ChatConfig::resend_interrupted` defaults to `None`. When the user opts in, set it to a callback that waits interruptibly and returns `true` to authorize one potentially billable repeat of the same POST. Studio waits while paused. Return `false` on cancellation to keep the original error. This setting does not change the request fingerprint.
+
+The callback is eligible only during a fresh first send, including a fresh prescan, after a lost connection, response timeout, premature SSE EOF or HTTP 504. Probes, manual retries, repairs, saved attempts, local rechecks, invalid responses and other provider errors cannot trigger it. A saved `disconnected` code alone never authorizes a resend.
+
+The unit stays locked while the journal commits the first failure with its timings and any reported usage, calls the callback and commits a new intent before dispatch. Both attempts remain in history. A successful receipt reports the successful attempt's usage. If both responses are lost, the call returns `NeedsConfirmation` with the second ID. Only that ID can authorize a manual retry.
 
 ### Recovering malformed script output
 

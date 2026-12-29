@@ -35,11 +35,42 @@ pub struct Control {
     pub pause: AtomicBool,
     pub waiting: AtomicBool,
     pub parallel_id: i64,
+    // Shared by all language-model clients for this job, including parallel chapters.
+    pub ai_resends_left: std::sync::atomic::AtomicUsize,
     pub tts_job: std::sync::OnceLock<String>,
     pub preserved_voices: std::sync::OnceLock<BTreeMap<usize, String>>,
     pub chapter_number: std::sync::atomic::AtomicUsize,
 }
 impl Control {
+    pub(super) fn for_job(resend_interrupted: bool) -> Self {
+        Self {
+            ai_resends_left: (if resend_interrupted { 3 } else { 0 }).into(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn can_resend_ai(&self) -> bool {
+        self.ai_resends_left.load(Ordering::Relaxed) > 0
+    }
+
+    pub(super) fn reserve_ai_resend(&self) -> bool {
+        self.checkpoint().is_ok()
+            && self
+                .ai_resends_left
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_ok()
+    }
+
+    pub(super) fn wait_for_ai_retry(&self) -> bool {
+        for _ in 0..20 {
+            if self.checkpoint().is_err() {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        self.checkpoint().is_ok()
+    }
+
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
     }
