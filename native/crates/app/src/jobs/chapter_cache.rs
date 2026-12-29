@@ -883,10 +883,68 @@ fn clean_clips_dir(root: &Path) -> Result<(u64, u64)> {
 
 #[derive(Clone)]
 struct ChapterRow {
+    rowid: i64,
     cache_key: String,
     sha256: String,
     completed_at: Option<i64>,
     last_used_at: i64,
+}
+
+const MISSING_CHAPTER_BATCH_SIZE: usize = 128;
+
+fn chapter_data_version(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_row("PRAGMA data_version", [], |row| row.get(0))
+}
+
+fn clean_missing_chapters(
+    dir: &Path,
+    db: &mut Connection,
+    version: i64,
+    missing: &[ChapterRow],
+) -> Result<()> {
+    for batch in missing.chunks(MISSING_CHAPTER_BATCH_SIZE) {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // This sweep owns the connection. Under the writer lock an unchanged
+        // data_version certifies that no other connection changed the receipts
+        // or unfinished runs since the protection scan. Defer stale work instead
+        // of scanning run_chapters (no cache_key index) for every candidate.
+        if chapter_data_version(&tx)? != version {
+            break;
+        }
+        checked_dir(dir)?;
+        let mut expected_changes = tx.total_changes();
+        let mut delete = tx.prepare(
+            "DELETE FROM chapters WHERE rowid=? AND cache_key=? AND sha256=?
+             AND completed_at=? AND last_used_at=?",
+        )?;
+        for entry in batch {
+            // Never form a path from a malformed digest. Keep restored files,
+            // reparse points and ambiguous metadata failures for a later sweep.
+            if is_sha256_hex(&entry.sha256) {
+                let path = dir.join(format!("{}.flac", entry.sha256));
+                if !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+                {
+                    continue;
+                }
+            }
+            expected_changes += delete.execute(params![
+                entry.rowid,
+                entry.cache_key,
+                entry.sha256,
+                entry.completed_at,
+                entry.last_used_at,
+            ])? as u64;
+        }
+        drop(delete);
+        // data_version excludes this connection's writes. Roll back if a
+        // trigger changed anything beyond the matched receipts in this batch.
+        ensure!(
+            tx.total_changes() == expected_changes,
+            "Unexpected chapter cache changes during cleanup"
+        );
+        tx.commit()?;
+    }
+    Ok(())
 }
 
 /// Clean eligible audio cache files under `root` and return total bytes removed.
@@ -919,9 +977,10 @@ fn clean_cache_with_limits(
     }
     checked_dir(&dir)?;
     check_regular_file(&db_path)?;
-    let db = open_index(&db_path)?;
+    let mut db = open_index(&db_path)?;
     db.execute("DELETE FROM active_runs WHERE completed_at IS NOT NULL", [])?;
 
+    let version = chapter_data_version(&db)?;
     let mut protected_keys = HashSet::<String>::new();
     let mut protected_shas = HashSet::<String>::new();
     {
@@ -940,14 +999,15 @@ fn clean_cache_with_limits(
     let mut entries = Vec::<ChapterRow>::new();
     {
         let mut stmt =
-            db.prepare("SELECT cache_key,sha256,completed_at,last_used_at FROM chapters")?;
+            db.prepare("SELECT rowid,cache_key,sha256,completed_at,last_used_at FROM chapters")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             entries.push(ChapterRow {
-                cache_key: row.get(0)?,
-                sha256: row.get(1)?,
-                completed_at: row.get(2)?,
-                last_used_at: row.get(3)?,
+                rowid: row.get(0)?,
+                cache_key: row.get(1)?,
+                sha256: row.get(2)?,
+                completed_at: row.get(3)?,
+                last_used_at: row.get(4)?,
             });
         }
     }
@@ -983,19 +1043,19 @@ fn clean_cache_with_limits(
     let mut freed_chapters = 0u64;
 
     let mut evictable = Vec::<ChapterRow>::new();
+    let mut missing = Vec::new();
     for entry in entries {
         if protected_keys.contains(&entry.cache_key) {
             continue;
         }
         if missing_shas.contains(&entry.sha256) {
-            db.execute("DELETE FROM chapters WHERE cache_key=?", [&entry.cache_key])?;
-            if let Some(c) = refcounts.get_mut(&entry.sha256) {
-                *c = c.saturating_sub(1);
-            }
-            continue;
+            missing.push(entry);
+        } else {
+            evictable.push(entry);
         }
-        evictable.push(entry);
     }
+    // Missing digests never participate in physical eviction or byte accounting.
+    clean_missing_chapters(&dir, &mut db, version, &missing)?;
 
     let evict = |row: &ChapterRow,
                  refcounts: &mut HashMap<String, usize>,
@@ -1820,6 +1880,120 @@ mod tests {
         assert_eq!(freed_tight, saved[2].1);
         assert!(!saved[2].0.path.exists());
         assert!(saved[3].0.path.is_file());
+        Ok(())
+    }
+
+    fn seed_missing_chapter(db: &Connection, key: &str, sha: &str) -> Result<ChapterRow> {
+        db.execute(
+            "INSERT INTO chapters VALUES(?,?,10,24000,1,'[]',1,2,3)",
+            params![key, sha],
+        )?;
+        Ok(ChapterRow {
+            rowid: db.last_insert_rowid(),
+            cache_key: key.into(),
+            sha256: sha.into(),
+            completed_at: Some(2),
+            last_used_at: 3,
+        })
+    }
+
+    fn chapter_keys(db: &Connection) -> Result<Vec<String>> {
+        Ok(db
+            .prepare("SELECT cache_key FROM chapters ORDER BY cache_key")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    #[test]
+    fn missing_chapter_batch_rechecks_identity_completion_and_file_absence() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut cache = ChapterCache::open(tmp.path())?;
+        let db = &mut cache.db;
+        let rows = [
+            seed_missing_chapter(db, "restored", &"a".repeat(64))?,
+            seed_missing_chapter(db, "unsafe", &"b".repeat(64))?,
+            seed_missing_chapter(db, "replaced", &"c".repeat(64))?,
+            seed_missing_chapter(db, "unfinished", &"d".repeat(64))?,
+            seed_missing_chapter(db, "missing", &"e".repeat(64))?,
+            seed_missing_chapter(db, "malformed", "../outside")?,
+        ];
+        let restored = cache.dir.join(format!("{}.flac", rows[0].sha256));
+        fs::write(&restored, b"restored")?;
+        fs::create_dir(cache.dir.join(format!("{}.flac", rows[1].sha256)))?;
+        fs::write(tmp.path().join("outside.flac"), b"keep")?;
+        // A fresh receipt can have the same digest and second-resolution times.
+        db.execute_batch(
+            "INSERT OR REPLACE INTO chapters SELECT * FROM chapters WHERE cache_key='replaced';
+             UPDATE chapters SET completed_at=NULL WHERE cache_key='unfinished';",
+        )?;
+        let version = chapter_data_version(db)?;
+        clean_missing_chapters(&cache.dir, db, version, &rows)?;
+        assert_eq!(
+            chapter_keys(db)?,
+            ["replaced", "restored", "unfinished", "unsafe"]
+        );
+        assert_eq!(fs::read(restored)?, b"restored");
+        assert_eq!(fs::read(tmp.path().join("outside.flac"))?, b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn missing_chapters_defer_after_another_writer_protects_the_key() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut cache = ChapterCache::open(tmp.path())?;
+        let other = ChapterCache::open(tmp.path())?;
+        let live = RunGuard::begin();
+        other.begin_run(live.id(), "job")?;
+        let row = seed_missing_chapter(&cache.db, "live", &"a".repeat(64))?;
+        let version = chapter_data_version(&cache.db)?;
+        // A run can still reference an earlier digest for the same cache key.
+        other.db.execute(
+            "INSERT INTO run_chapters VALUES(?, 'live', ?)",
+            params![live.id(), "b".repeat(64)],
+        )?;
+        clean_missing_chapters(&cache.dir, &mut cache.db, version, &[row])?;
+        assert_eq!(chapter_keys(&cache.db)?, ["live"]);
+        assert_eq!(public_clean_cache(tmp.path(), 0, 0, true)?, 0);
+        assert_eq!(chapter_keys(&cache.db)?, ["live"]);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_chapters_roll_back_only_the_failed_batch_and_retry() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = ChapterCache::open(tmp.path())?;
+        let tx = cache.db.unchecked_transaction()?;
+        for i in 0..MISSING_CHAPTER_BATCH_SIZE + 2 {
+            seed_missing_chapter(&tx, &format!("k{i}"), &format!("{i:064x}"))?;
+        }
+        tx.execute_batch(
+            "CREATE TRIGGER fail_last BEFORE DELETE ON chapters
+             WHEN (SELECT count(*) FROM chapters)=1
+             BEGIN SELECT RAISE(ABORT, 'cleanup aborted'); END;",
+        )?;
+        tx.commit()?;
+        let err = public_clean_cache(tmp.path(), 0, 30, false).unwrap_err();
+        assert!(err.to_string().contains("cleanup aborted"));
+        assert_eq!(chapter_keys(&cache.db)?.len(), 2);
+        cache.db.execute_batch("DROP TRIGGER fail_last")?;
+        assert_eq!(public_clean_cache(tmp.path(), 0, 30, false)?, 0);
+        assert!(chapter_keys(&cache.db)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_chapter_batch_rolls_back_unexpected_trigger_changes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = ChapterCache::open(tmp.path())?;
+        seed_missing_chapter(&cache.db, "only", &"a".repeat(64))?;
+        cache.begin_run("run", "job")?;
+        cache.db.execute_batch(
+            "CREATE TRIGGER new_ref BEFORE DELETE ON chapters BEGIN
+             INSERT INTO run_chapters VALUES('run', OLD.cache_key, OLD.sha256); END;",
+        )?;
+        let err = public_clean_cache(tmp.path(), 0, 0, true).unwrap_err();
+        assert!(err.to_string().contains("Unexpected chapter cache changes"));
+        assert_eq!(chapter_keys(&cache.db)?, ["only"]);
         Ok(())
     }
 
