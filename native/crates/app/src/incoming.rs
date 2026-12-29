@@ -12,8 +12,15 @@ use std::{
 };
 
 pub fn sources(folder: &Path, ctx: &ContextJob) -> Result<Vec<PathBuf>> {
+    collect_sources(fs::read_dir(folder)?, ctx)
+}
+
+fn collect_sources(
+    entries: impl Iterator<Item = std::io::Result<fs::DirEntry>>,
+    ctx: &ContextJob,
+) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
-    for item in fs::read_dir(folder)? {
+    for item in entries {
         ctx.control.checkpoint()?;
         let entry = item?;
         let name = entry.file_name();
@@ -33,22 +40,26 @@ pub fn sources(folder: &Path, ctx: &ContextJob) -> Result<Vec<PathBuf>> {
         {
             continue;
         }
-        let meta = fs::symlink_metadata(&path)?;
-        if !meta.is_file() || meta.is_symlink() {
-            continue;
-        }
+        // Windows already returned non-following metadata with the directory entry.
         #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            if meta.file_attributes() & (0x400 | 0x02 | 0x04) != 0 {
-                continue;
-            }
+        let meta = entry.metadata()?;
+        #[cfg(not(windows))]
+        let meta = fs::symlink_metadata(&path)?;
+        if !is_source_file(&meta) {
+            continue;
         }
         files.push(path);
         ensure!(
             files.len() <= 1000,
             "Select up to 1000 files / Chọn tối đa 1000 tệp"
         );
+    }
+    // Selection::inspect may read a single book before import rechecks the source.
+    #[cfg(windows)]
+    if let [only] = files.as_slice()
+        && !is_source_file(&fs::symlink_metadata(only)?)
+    {
+        files.clear();
     }
     ensure!(
         !files.is_empty(),
@@ -61,6 +72,18 @@ pub fn sources(folder: &Path, ctx: &ContextJob) -> Result<Vec<PathBuf>> {
         )
     });
     Ok(files)
+}
+
+fn is_source_file(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Skip reparse points, hidden files and system files.
+        if meta.file_attributes() & (0x400 | 0x02 | 0x04) != 0 {
+            return false;
+        }
+    }
+    meta.is_file() && !meta.is_symlink()
 }
 
 pub struct Selection {
@@ -394,4 +417,148 @@ pub fn run(
         report.remaining.clear();
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io, sync::atomic::Ordering};
+
+    fn context(root: &Path) -> ContextJob {
+        ContextJob {
+            control: Arc::default(),
+            tx: None,
+            language: "en",
+            workspace: root.to_owned(),
+        }
+    }
+
+    #[test]
+    fn folder_scan_limits_only_eligible_files() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let ctx = context(root);
+        fs::create_dir(root.join("skip.txt"))?;
+        fs::write(root.join("skip.txt/nested.txt"), "ignored")?;
+        fs::write(root.join("~$draft.docx"), "ignored")?;
+        for n in 1..=1000 {
+            fs::File::create(root.join(format!("{n}.txt")))?;
+        }
+        let files = sources(root, &ctx)?;
+        assert_eq!(files.len(), 1000);
+        assert_eq!(files[999], root.join("1000.txt"));
+        fs::File::create(root.join("1001.JPG"))?;
+        let error = sources(root, &ctx).unwrap_err();
+        assert!(error.to_string().contains("Select up to 1000 files"));
+        Ok(())
+    }
+
+    #[test]
+    fn folder_scan_aborts_on_late_error_or_cancellation() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let ctx = context(root);
+        fs::write(root.join("one.txt"), "one")?;
+        fs::write(root.join("two.txt"), "two")?;
+        let denied = Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        let entries = fs::read_dir(root)?.chain(std::iter::once(denied));
+        let error = collect_sources(entries, &ctx).unwrap_err();
+        let kind = error.downcast::<io::Error>()?.kind();
+        assert_eq!(kind, io::ErrorKind::PermissionDenied);
+
+        let entries = fs::read_dir(root)?.enumerate().map(|(i, entry)| {
+            if i == 1 {
+                ctx.control.cancel.store(true, Ordering::Release);
+            }
+            entry
+        });
+        let error = collect_sources(entries, &ctx).unwrap_err();
+        assert_eq!(error.to_string(), "Cancelled");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn folder_scan_skips_hidden_and_system_files() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        for (name, attributes) in [("hidden.txt", 0x02), ("system.pdf", 0x04)] {
+            fs::File::options()
+                .create_new(true)
+                .write(true)
+                .attributes(attributes)
+                .open(root.join(name))?;
+        }
+        fs::write(root.join("one.txt"), "one")?;
+        fs::write(root.join("two.txt"), "two")?;
+        assert_eq!(
+            sources(root, &context(root))?,
+            [root.join("one.txt"), root.join("two.txt")]
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn folder_scan_rechecks_single_source_after_enumeration() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let ctx = context(root);
+        let path = root.join("only.epub");
+        fs::write(&path, "book")?;
+        let deleted = fs::read_dir(root)?.next().unwrap()?;
+        let replaced = fs::read_dir(root)?.next().unwrap()?;
+        fs::remove_file(&path)?;
+        let error = collect_sources(std::iter::once(Ok(deleted)), &ctx).unwrap_err();
+        assert_eq!(
+            error.downcast::<io::Error>()?.kind(),
+            io::ErrorKind::NotFound
+        );
+        fs::create_dir(&path)?;
+        let error = collect_sources(std::iter::once(Ok(replaced)), &ctx).unwrap_err();
+        assert!(error.to_string().contains("No supported files"));
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn folder_scan_skips_links_and_import_rejects_a_swapped_source() -> Result<()> {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_file;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file;
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let ctx = context(root);
+        let target = root.join("target.bin");
+        fs::write(&target, "other book")?;
+        let linked = symlink_file(&target, root.join("link.txt"));
+        #[cfg(windows)]
+        if matches!(&linked, Err(e) if e.raw_os_error() == Some(1314)) {
+            eprintln!("Skipping link test because Windows denied symlink creation");
+            return Ok(());
+        }
+        linked?;
+        symlink_file(root.join("missing"), root.join("dangling.txt"))?;
+        let books = [root.join("1.txt"), root.join("2.txt")];
+        for path in &books {
+            fs::write(path, "book")?;
+        }
+        let files = sources(root, &ctx)?;
+        assert_eq!(files, books);
+
+        fs::remove_file(&books[0])?;
+        symlink_file(&target, &books[0])?;
+        fs::remove_file(&books[1])?;
+        let report = run(&ctx, files, None, "en", "vi", None, false)?;
+        assert_eq!(report.completed, 0);
+        assert_eq!(report.remaining, books);
+        assert_eq!(report.errors.len(), 2);
+        for error in report.errors {
+            assert!(error.contains("Invalid source path"));
+        }
+        Ok(())
+    }
 }
