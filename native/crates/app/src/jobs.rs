@@ -1340,7 +1340,11 @@ impl Render {
         type ChapterCues = (u64, Vec<(i64, u64, u64)>);
         let mut single_chapter_cues: Option<ChapterCues> = None;
         for (index, chapter) in chapters.iter().enumerate() {
-            ctx.control.checkpoint()?;
+            if let Some((_, text)) = &mut text {
+                text.checkpoint(ctx)?;
+            } else {
+                ctx.control.checkpoint()?;
+            }
             let chapter_no = if self.scope == 0 { self.chapter } else { index };
             ctx.control
                 .chapter_number

@@ -1,5 +1,5 @@
 use super::{Book, ContextJob, Render, Row, text_for};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use reader_storage::Chapter;
 use std::{borrow::Cow, cell::Cell, collections::VecDeque, io::Write, sync::atomic::Ordering};
 
@@ -30,6 +30,16 @@ impl<'a> Chapters<'a> {
         }
     }
 
+    // The project can change while paused. Discard both prefetched text and
+    // deferred errors before waiting, including at the caller's progress boundary.
+    pub(super) fn checkpoint(&mut self, ctx: &ContextJob) -> Result<()> {
+        if ctx.control.pause.load(Ordering::Acquire) || ctx.control.cancelled() {
+            self.ready.clear();
+            ctx.control.checkpoint()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn write_next(
         &mut self,
         index: usize,
@@ -50,7 +60,12 @@ impl<'a> Chapters<'a> {
             )?;
             return Ok(());
         }
-        if self.ready.is_empty() {
+        loop {
+            self.checkpoint(ctx)?;
+            if let Some(text) = self.ready.pop_front() {
+                file.write_all(&text?)?;
+                return Ok(());
+            }
             // Keep the completed prefix even if a later read fails. The caller reports
             // progress and observes errors in chapter order, outside the read guard.
             let stop = Cell::new(false);
@@ -89,10 +104,8 @@ impl<'a> Chapters<'a> {
             {
                 self.ready.push_back(Err(error));
             }
+            ensure!(!self.ready.is_empty(), "Missing chapter");
         }
-        ctx.control.checkpoint()?;
-        file.write_all(&self.ready.pop_front().context("Missing chapter")??)?;
-        Ok(())
     }
 }
 
@@ -310,19 +323,18 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn txt_pause_releases_project_guard_and_allows_cancellation() -> Result<()> {
+    fn while_paused(
+        ctx: &ContextJob,
+        read: impl FnOnce() -> Result<()> + Send,
+        change: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         use std::{
             thread,
             time::{Duration, Instant},
         };
-        let dir = tempfile::tempdir()?;
-        let (render, ctx) = fixture(dir.path())?;
-        let mut text = Chapters::new(&render, &render.chapters()?, "vi");
         ctx.control.pause.store(true, Ordering::Release);
         thread::scope(|scope| {
-            let reader = scope.spawn(|| text.write_next(0, &mut std::io::sink(), &ctx));
+            let reader = scope.spawn(read);
             let start = Instant::now();
             while !ctx.control.waiting.load(Ordering::Acquire)
                 && start.elapsed() < Duration::from_secs(5)
@@ -330,14 +342,69 @@ mod tests {
                 thread::sleep(Duration::from_millis(5));
             }
             let waiting = ctx.control.waiting.load(Ordering::Acquire);
-            let writer = fs::File::options()
-                .write(true)
-                .open(dir.path().join("book/project.db"));
-            ctx.control.cancel.store(true, Ordering::Release);
+            let result = change();
+            ctx.control.pause.store(false, Ordering::Release);
             assert!(waiting);
-            writer?;
-            assert_eq!(reader.join().unwrap().unwrap_err().to_string(), "Cancelled");
-            Ok(())
+            result?;
+            reader.join().unwrap()
         })
+    }
+
+    #[test]
+    fn txt_resume_refreshes_prefetched_text_and_deferred_read_errors() -> Result<()> {
+        for (initial, update, expected) in [
+            (
+                "",
+                "UPDATE translations SET edited='New' WHERE span=3",
+                "New",
+            ),
+            (
+                "UPDATE spans SET end=99 WHERE id=3",
+                "UPDATE spans SET end=1 WHERE id=3",
+                "Ba",
+            ),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let (render, ctx) = fixture(dir.path())?;
+            let db = dir.path().join("book/project.db");
+            Connection::open(&db)?.execute_batch(initial)?;
+            let mut text = Chapters::new(&render, &render.chapters()?, "vi");
+            text.write_next(0, &mut std::io::sink(), &ctx)?;
+            assert_eq!(text.ready.len(), 1);
+            let mut output = Vec::new();
+            while_paused(
+                &ctx,
+                || text.write_next(1, &mut output, &ctx),
+                || {
+                    Connection::open(&db)?.execute_batch(update)?;
+                    Ok(())
+                },
+            )?;
+            assert_eq!(String::from_utf8(output)?, format!("Two\n\n{expected}\n\n"));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn txt_pause_releases_project_guard_and_allows_cancellation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (render, ctx) = fixture(dir.path())?;
+        let mut text = Chapters::new(&render, &render.chapters()?, "vi");
+        text.write_next(0, &mut std::io::sink(), &ctx)?;
+        let result = while_paused(
+            &ctx,
+            || text.write_next(1, &mut std::io::sink(), &ctx),
+            || {
+                fs::File::options()
+                    .write(true)
+                    .open(dir.path().join("book/project.db"))?;
+                ctx.control.cancel.store(true, Ordering::Release);
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap_err().to_string(), "Cancelled");
+        assert!(text.ready.is_empty());
+        Ok(())
     }
 }
