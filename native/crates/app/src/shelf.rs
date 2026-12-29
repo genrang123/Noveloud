@@ -498,24 +498,82 @@ fn measure(
     Ok((translated, recorded, duration))
 }
 
-// Detect ordinary edits between snapshots without keeping writers out while
-// verifying audio. File metadata is a change signal, not an integrity check.
-fn check_project_revision(
-    book: &Book,
-    initial: &mut Option<(u64, std::time::SystemTime)>,
-) -> Result<()> {
+// Checkpointed WAL edits can preserve the SQLite header, file size and mtime.
+// Sample the filesystem change time under the same guard as the chapter rows.
+#[derive(PartialEq)]
+struct ProjectRevision {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(windows)]
+    changed: Option<i64>,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+fn check_project_revision(book: &Book, initial: &mut Option<ProjectRevision>) -> Result<()> {
     let mut output = book.project_root()?.to_owned();
     if book.run > 1 {
         output.push(".project-runs");
         output.push(format!("run-{:06}", book.run));
     }
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(windows)]
+    let file = std::fs::File::open(output.join("project.db"))?;
+    #[cfg(windows)]
+    let meta = file.metadata()?;
+    #[cfg(not(windows))]
     let meta = std::fs::symlink_metadata(output.join("project.db"))?;
-    let current = (meta.len(), meta.modified()?);
-    anyhow::ensure!(
-        *initial.get_or_insert(current) == current,
-        "Project changed during scan"
-    );
+    let current = ProjectRevision {
+        len: meta.len(),
+        modified: meta.modified()?,
+        #[cfg(windows)]
+        changed: windows_change_time(&file),
+        #[cfg(unix)]
+        changed: (meta.ctime(), meta.ctime_nsec()),
+    };
+    if let Some(previous) = initial {
+        anyhow::ensure!(*previous == current, "Project changed during scan");
+    } else {
+        *initial = Some(current);
+    }
     Ok(())
+}
+
+#[cfg(windows)]
+fn windows_change_time(file: &std::fs::File) -> Option<i64> {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileBasicInfo {
+        creation: i64,
+        access: i64,
+        write: i64,
+        change: i64,
+        attributes: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: RawHandle,
+            class: i32,
+            info: *mut FileBasicInfo,
+            size: u32,
+        ) -> i32;
+    }
+    let mut info = FileBasicInfo::default();
+    // SAFETY: The open handle outlives the call. Class 0 requests FILE_BASIC_INFO,
+    // whose C layout and size match the writable buffer above.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            0,
+            &mut info,
+            size_of::<FileBasicInfo>() as u32,
+        )
+    };
+    (ok != 0).then_some(info.change)
 }
 
 #[cfg(test)]

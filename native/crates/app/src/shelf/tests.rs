@@ -342,6 +342,29 @@ fn shelf_checks_the_active_run_for_changes_between_batches() -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(windows, unix))]
+#[test]
+fn shelf_detects_a_checkpointed_edit_with_restored_mtime() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let book = imported(dir.path())?;
+    let path = book.project_root()?.join("project.db");
+    Connection::open(&path)?
+        .execute_batch("PRAGMA journal_mode=WAL; UPDATE chapters SET text='First' WHERE id=1")?;
+    let before = path.metadata()?;
+    let mut initial = None;
+    check_project_revision(&book, &mut initial)?;
+    Connection::open(&path)?.execute_batch("UPDATE chapters SET text='Other' WHERE id=1")?;
+    fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(before.modified()?)?;
+    let after = path.metadata()?;
+    assert_eq!(before.len(), after.len());
+    assert_eq!(before.modified()?, after.modified()?);
+    assert!(check_project_revision(&book, &mut initial).is_err());
+    Ok(())
+}
+
 #[test]
 fn inaccessible_recording_index_is_not_a_cache_miss() -> Result<()> {
     let dir = tempfile::tempdir()?;
