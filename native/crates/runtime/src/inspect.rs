@@ -1200,9 +1200,22 @@ pub(crate) fn uses_native_kokoro(model_path: &str) -> bool {
         .is_some_and(|entries| {
             entries.flatten().any(|e| {
                 let p = e.path();
-                p.is_file() && p.extension().is_some_and(|ext| ext == "pth")
+                p.extension().is_some_and(|ext| ext == "pth") && p.is_file()
             })
         })
+}
+
+#[test]
+fn native_kokoro_requires_a_lowercase_pth_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(path.join("config.json"), b"{}").unwrap();
+    fs::create_dir(path.join("voices")).unwrap();
+    fs::create_dir(path.join("empty.pth")).unwrap();
+    fs::write(path.join("upper.PTH"), []).unwrap();
+    assert!(!uses_native_kokoro(path.to_str().unwrap()));
+    fs::write(path.join("model.pth"), []).unwrap();
+    assert!(uses_native_kokoro(path.to_str().unwrap()));
 }
 
 fn inspect_kokoro_fs(model_str: &str, plan: &EngineDevicePlan) -> ModelFsInspection {
