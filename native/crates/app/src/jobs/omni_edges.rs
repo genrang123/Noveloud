@@ -61,17 +61,26 @@ fn compact(wav: &mut Vec<u8>) -> bool {
         return false;
     }
     let quiet = |block: &&[u8]| power(block) < threshold;
+    // The energy gate estimates the desired gap. Only remove exact zero
+    // samples, even when a breath or a soft syllable falls below that gate.
+    let zero = |block: &&[u8]| block.iter().all(|&byte| byte == 0);
+    let leading = blocks.clone().take(MAX_TRIM).take_while(zero).count();
+    let trailing = pcm
+        .rchunks_exact(STEP * 2)
+        .take(MAX_TRIM)
+        .take_while(zero)
+        .count();
     let head = blocks
         .take_while(quiet)
         .count()
         .saturating_sub(KEEP)
-        .min(MAX_TRIM);
+        .min(leading);
     let tail = pcm
         .rchunks_exact(STEP * 2)
         .take_while(quiet)
         .count()
         .saturating_sub(KEEP)
-        .min(MAX_TRIM);
+        .min(trailing);
     if head + tail == 0 {
         return false;
     }
@@ -79,15 +88,6 @@ fn compact(wav: &mut Vec<u8>) -> bool {
     let end = wav.len() - tail * STEP * 2;
     if end <= start + 2 * KEEP * STEP * 2 {
         return false;
-    }
-    // A cut may land in low-level room tone. Taper only the outer 5 ms.
-    const FADE: usize = STEP / 2;
-    for i in 0..FADE {
-        for at in [start + 2 * i, end - 2 * (i + 1)] {
-            let s = i32::from(i16::from_le_bytes([wav[at], wav[at + 1]]));
-            let faded = (s * i as i32 / (FADE - 1) as i32) as i16;
-            wav[at..at + 2].copy_from_slice(&faded.to_le_bytes());
-        }
     }
     let len = (end - start) as u32;
     wav.copy_within(start..end, HEADER);
@@ -145,6 +145,18 @@ mod tests {
         let len = long.len();
         assert!(compact(&mut long));
         assert_eq!(len - long.len(), (MAX_TRIM + 20) * STEP * 2);
+    }
+
+    #[test]
+    fn preserves_even_one_bit_at_both_edges_of_loud_speech() {
+        let mut wav = sample(12_000);
+        let start = HEADER + 10 * STEP * 2;
+        let end = wav.len() - 10 * STEP * 2;
+        wav[start] = 1;
+        wav[end - 2..end].copy_from_slice(&(-1i16).to_le_bytes());
+        let before = wav.clone();
+        assert!(compact(&mut wav));
+        assert_eq!(&wav[HEADER..], &before[start..end]);
     }
 
     #[test]
