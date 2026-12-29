@@ -311,11 +311,16 @@ impl Work {
         w.activity.bind(ui);
         match Queue::open(root) {
             Ok(queue) => {
-                if let Ok(s) = queue.snapshot() {
-                    ui.set_recover_count(s.counts.interrupted_pending as i32)
-                }
+                let interrupted = queue.interrupted_pending_count();
                 w.queue = Some(queue);
-                let _ = w.refresh(ui);
+                let refreshed = w.refresh(ui);
+                // A failed refresh may be a ledger error after a valid snapshot.
+                // Only recheck on failure, so unreadable jobs still suppress the prompt.
+                if let Ok(count) = interrupted
+                    && (refreshed.is_ok() || w.queue().and_then(Queue::snapshot).is_ok())
+                {
+                    ui.set_recover_count(count as i32);
+                }
             }
             Err(e) => ui.set_warning(e.to_string().into()),
         }

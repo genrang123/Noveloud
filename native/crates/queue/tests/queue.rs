@@ -527,6 +527,35 @@ fn concurrent_claim_never_double_claims_and_second_window_does_not_clobber() -> 
 }
 
 #[test]
+fn interrupted_count_matches_nonzero_flags_without_decoding_unrelated_rows() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let q = Queue::open(dir.path())?;
+    assert_eq!(q.interrupted_pending_count()?, 0);
+    let paused = q.enqueue(sample_job("p1", "Paused", JobLane::Audio))?;
+    let stopped = q.enqueue(sample_job("p2", "Stopped", JobLane::Export))?;
+    assert!(q.pause(paused.id)?);
+    assert!(q.cancel(stopped.id)?);
+    assert_eq!(q.interrupted_pending_count()?, 0);
+
+    // A damaged database may contain a noncanonical SQLite true value.
+    let db = Connection::open(q.db_path())?;
+    db.execute_batch(
+        "PRAGMA ignore_check_constraints = ON;
+         UPDATE queue_jobs SET needs_user_resume = -1;
+         PRAGMA ignore_check_constraints = OFF;",
+    )?;
+    assert_eq!(q.snapshot()?.counts.interrupted_pending, 1);
+    assert_eq!(q.interrupted_pending_count()?, 1);
+    db.execute(
+        "UPDATE queue_jobs SET title = x'FF', needs_user_resume = 0 WHERE id = ?",
+        [stopped.id],
+    )?;
+    assert!(q.snapshot().is_err());
+    assert_eq!(q.interrupted_pending_count()?, 1);
+    Ok(())
+}
+
+#[test]
 fn q15_restart_requires_user_resume_preserves_checkpoints_and_user_pause() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (id_running, id_queued, id_user_paused, id_done) = {
@@ -597,6 +626,10 @@ fn q15_restart_requires_user_resume_preserves_checkpoints_and_user_pause() -> Re
     assert_eq!(snap.counts.paused, 3);
     assert_eq!(snap.counts.completed, 1);
     assert_eq!(snap.counts.interrupted_pending, 2);
+    assert_eq!(
+        q2.interrupted_pending_count()?,
+        snap.counts.interrupted_pending
+    );
     assert!(snap.counts.has_recovery_prompt());
     assert_eq!(snap.recovery_pending_ids, vec![id_running, id_queued]);
 
@@ -625,6 +658,7 @@ fn q15_restart_requires_user_resume_preserves_checkpoints_and_user_pause() -> Re
     // Defer ("Để sau") clears prompt flags while keeping jobs safely paused.
     assert_eq!(q3.defer_interrupted()?, 2);
     let after_defer = q3.snapshot()?;
+    assert_eq!(q3.interrupted_pending_count()?, 0);
     assert!(!after_defer.counts.has_recovery_prompt());
     assert_eq!(after_defer.counts.paused, 3);
     assert!(q3.claim_next()?.is_none());
@@ -637,7 +671,9 @@ fn q15_restart_requires_user_resume_preserves_checkpoints_and_user_pause() -> Re
     // Simulate a second crash and test batch resume_interrupted skips UserPaused.
     drop(q3);
     let q4 = Queue::open(dir.path())?;
+    assert_eq!(q4.interrupted_pending_count()?, 1);
     let resumed_ids = q4.resume_interrupted()?;
+    assert_eq!(q4.interrupted_pending_count()?, 0);
     assert_eq!(resumed_ids, vec![id_running]);
     assert_eq!(q4.get(id_user_paused)?.unwrap().state, JobState::Paused);
     assert_eq!(q4.get(id_queued)?.unwrap().state, JobState::Paused);
@@ -1066,6 +1102,7 @@ fn q42_close_decision_and_pause_for_exit() -> Result<()> {
     assert_eq!(report.paused_running_ids, vec![j_run.id]);
     assert_eq!(report.paused_queued_ids, vec![j_wait.id]);
     assert_eq!(report.uncertain_ai_ids, vec![j_ai.id]);
+    assert_eq!(q.interrupted_pending_count()?, 2);
 
     assert_eq!(
         q.get(j_run.id)?.unwrap().pause_reason,

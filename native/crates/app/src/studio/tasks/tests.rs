@@ -8,6 +8,50 @@ fn enqueue(work: &Work, kind: &str, engine: &str) -> Result<()> {
 }
 
 #[test]
+fn open_requires_a_readable_queue_but_not_a_working_ledger_for_recovery() -> Result<()> {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = Studio::new()?;
+    let tmp = tempfile::tempdir()?;
+    let q = Queue::open(tmp.path())?;
+    q.enqueue(queue::NewJob::new(
+        "audio",
+        queue::JobLane::Audio,
+        "Review",
+        r#"{"engine":"tts:test"}"#,
+    ))?;
+    let job = q.claim_next()?.unwrap();
+    q.fail(
+        job.id,
+        job.generation,
+        queue::JobFailure::needs_attention(AttentionKind::Other, "Review"),
+    )?;
+    q.enqueue(queue::NewJob::new(
+        "audio",
+        queue::JobLane::Audio,
+        "Wait",
+        "{}",
+    ))?;
+    drop(q);
+
+    // The queue snapshot succeeds before the approval lookup fails.
+    let db = tmp.path().join("tts.sqlite3");
+    fs::create_dir(db)?;
+    let work = Work::open(tmp.path(), &ui);
+    assert!(work.refresh(&ui).is_err());
+    assert_eq!(ui.get_recover_count(), 1);
+
+    // A readable resume flag alone must not prompt for an unreadable queue.
+    rusqlite::Connection::open(work.queue()?.db_path())?
+        .execute("UPDATE queue_jobs SET title = x'FF' WHERE id = ?", [job.id])?;
+    drop(work);
+    ui.set_recover_count(0);
+    let work = Work::open(tmp.path(), &ui);
+    assert!(work.queue()?.snapshot().is_err());
+    assert_eq!(ui.get_recover_count(), 0);
+    Ok(())
+}
+
+#[test]
 fn refresh_resolves_each_speech_engine_once_including_missing_sources() -> Result<()> {
     i_slint_backend_testing::init_no_event_loop();
     let ui = Studio::new()?;
