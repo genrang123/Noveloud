@@ -723,6 +723,10 @@ pub(super) fn init_clips_schema(db: &Connection) -> Result<()> {
             [],
         )?;
     }
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_clips_ephemeral_digest ON clips(digest) WHERE ephemeral=1",
+        [],
+    )?;
     Ok(())
 }
 
@@ -1547,6 +1551,76 @@ mod tests {
             [digest],
         )?;
         Ok(path)
+    }
+
+    #[test]
+    fn clip_schema_upgrades_legacy_receipts_before_indexing_ephemeral_digests() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join(CLIPS_DIR);
+        fs::create_dir(&dir)?;
+        let db = Connection::open(dir.join("receipts.sqlite3"))?;
+        db.execute_batch(
+            "CREATE TABLE clips(key TEXT PRIMARY KEY, digest TEXT NOT NULL,
+                                created TEXT DEFAULT CURRENT_TIMESTAMP);",
+        )?;
+        let digest = "a".repeat(64);
+        let wav = dir.join(format!("{digest}.wav"));
+        fs::write(&wav, b"preview")?;
+        db.execute("INSERT INTO clips(key,digest) VALUES('old',?)", [&digest])?;
+        drop(db);
+
+        let clips = Clips::open(tmp.path())?;
+        let temporary = seed_ephemeral(&clips, &"b".repeat(64))?;
+        drop(clips);
+        let clips = Clips::open(tmp.path())?;
+        let indexed: bool = clips.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_index_list('clips') i
+             JOIN pragma_index_info(i.name) c WHERE i.name='idx_clips_ephemeral_digest'
+             AND i.partial=1 AND c.name='digest')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(indexed);
+        assert_eq!(cleanup_ephemeral_clips(&clips.dir, &clips.db)?, (3, 0));
+        assert!(!temporary.exists());
+        assert_eq!(fs::read(wav)?, b"preview");
+        let old: (String, i64) = clips.db.query_row(
+            "SELECT digest, ephemeral FROM clips WHERE key='old'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(old, (digest, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_clip_index_upgrade_stops_cleanup_before_unlinking_wavs() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        let digest = "a".repeat(64);
+        let wav = seed_ephemeral(&clips, &digest)?;
+        // A table with the same name prevents even CREATE INDEX IF NOT EXISTS.
+        clips.db.execute_batch(
+            "DROP INDEX IF EXISTS idx_clips_ephemeral_digest;
+             CREATE TABLE idx_clips_ephemeral_digest(dummy);",
+        )?;
+        assert!(clean_cache(tmp.path(), 30, 30, false).is_err());
+        assert_eq!(fs::read(&wav)?, b"wav");
+        clips
+            .db
+            .execute_batch("DROP TABLE idx_clips_ephemeral_digest")?;
+        drop(clips);
+
+        let clips = Clips::open(tmp.path())?;
+        let candidate: String = clips.db.query_row(
+            "SELECT digest FROM clips INDEXED BY idx_clips_ephemeral_digest
+             WHERE key=? AND ephemeral=1",
+            [&digest],
+            |row| row.get(0),
+        )?;
+        assert_eq!(candidate, digest);
+        assert_eq!(fs::read(wav)?, b"wav");
+        Ok(())
     }
 
     #[test]
