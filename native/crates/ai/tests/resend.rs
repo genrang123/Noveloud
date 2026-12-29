@@ -263,6 +263,70 @@ fn forbidden(cfg: &mut ChatConfig) {
 }
 
 #[test]
+fn disconnect_with_buffered_final_or_ambiguous_bytes_requires_manual_confirmation() {
+    for (mime, body) in [
+        (
+            "text/event-stream",
+            r#"data: {"error":{"message":"blocked"}}"#,
+        ),
+        (
+            "text/event-stream",
+            r#"data: {"choices":[{"delta":{"refusal":"no"}}]}"#,
+        ),
+        (
+            "text/event-stream",
+            r#"data: {"choices":[{"finish_reason":"stop"}]}"#,
+        ),
+        ("text/event-stream", "data: [DONE]"),
+        ("text/event-stream", "event: error"),
+        ("text/event-stream", r#"data: {"error":"#),
+        ("application/json", r#"{"error":{"message":"blocked"}}"#),
+        (
+            "application/json",
+            r#"{"choices":[{"message":{"refusal":"no"}}]}"#,
+        ),
+        (
+            "application/json",
+            r#"{"choices":[{"message":{"content":"{\"ok\":true}"},"finish_reason":"stop"}]}"#,
+        ),
+    ] {
+        let prefix = if mime == "text/event-stream" {
+            "data: {\"choices\":[{\"delta\":{\"content\":\"{\"}}],\"usage\":{\"prompt_tokens\":7}}\n\n"
+        } else {
+            ""
+        };
+        // The socket closes one byte short. The final SSE line has no newline.
+        let mut response = http(mime, &format!("{prefix}{body} "));
+        response.pop();
+        let fake = Fake::start(move |_| response.clone());
+        let (sender, auth) = client(&fake, forbidden);
+        let dir = scratch();
+        let path = dir.path().join("journal.db");
+        let run = || {
+            sender.complete(
+                &Journal::open(&path).unwrap(),
+                unit(),
+                &auth,
+                &prompt(),
+                None,
+            )
+        };
+        assert!(matches!(run(), Err(AiError::Uncertain(_))));
+        assert!(matches!(run(), Err(AiError::NeedsConfirmation(1))));
+        let journal = Journal::open(&path).unwrap();
+        let history = journal.history(unit()).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].state, "uncertain");
+        assert_eq!(history[0].usage.input, (!prefix.is_empty()).then_some(7));
+        assert_eq!(
+            journal.metadata(1).unwrap().unwrap().failure_code,
+            Some(FailureCode::Disconnected)
+        );
+        assert_eq!(fake.received.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
 fn unknown_or_rejected_responses_do_not_offer_a_resend() {
     let sse = |line: &str| http("text/event-stream", &format!("{line}\n\n"));
     for reply in [
