@@ -51,6 +51,66 @@ fn translation_and_audio_are_committed_together_once() -> Result<()> {
     assert_eq!(q.claim_next()?.unwrap().title, "Audio");
     Ok(())
 }
+
+#[test]
+fn project_jobs_match_filtered_snapshot_including_position_ties() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let q = Queue::open(temp.path())?;
+    let project = "Books/Sách_%'";
+    let jobs = q.enqueue_batch(&[
+        sample_job(project, "First", JobLane::Audio),
+        sample_job("Books/sách_%'", "Case", JobLane::Ai),
+        sample_job(project, "Second", JobLane::Ai),
+        sample_job("Books/Sách_1'", "Pattern", JobLane::Export),
+        sample_job(project, "Third", JobLane::Export),
+        sample_job("", "Unassigned", JobLane::Audio),
+    ])?;
+    let db = Connection::open(q.db_path())?;
+    db.execute(
+        "UPDATE queue_jobs SET position = 0, state = 'needs_attention',
+         attention_kind = 'missing_voices' WHERE id = ?1",
+        [jobs[2].id],
+    )?;
+    db.execute(
+        "UPDATE queue_jobs SET position = 0, state = 'completed', result_json = '{}' WHERE id = ?1",
+        [jobs[4].id],
+    )?;
+    let snapshot = q.snapshot()?;
+    for id in [project, "Books/sách_%'", "", "missing"] {
+        let expected: Vec<_> = snapshot
+            .jobs
+            .iter()
+            .filter(|job| job.project_id == id)
+            .cloned()
+            .collect();
+        assert_eq!(q.jobs_for_project(id)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn project_jobs_propagate_decode_errors_only_for_matching_rows() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let q = Queue::open(temp.path())?;
+    let good = q.enqueue(sample_job("good", "Good", JobLane::Audio))?;
+    q.enqueue(sample_job("bad", "Valid sibling", JobLane::Audio))?;
+    let bad = q.enqueue(sample_job("bad", "Invalid", JobLane::Ai))?;
+    let db = Connection::open(q.db_path())?;
+    db.execute(
+        "UPDATE queue_jobs SET retry_after_secs = -1 WHERE id = ?1",
+        [bad.id],
+    )?;
+    assert!(q.snapshot().is_err());
+    assert_eq!(q.jobs_for_project("good")?, vec![good]);
+    assert!(q.jobs_for_project("bad").is_err());
+    db.execute(
+        "UPDATE queue_jobs SET retry_after_secs = NULL, title = x'ff' WHERE id = ?1",
+        [bad.id],
+    )?;
+    assert!(q.jobs_for_project("bad").is_err());
+    Ok(())
+}
+
 #[test]
 fn project_removal_is_scoped_and_rejects_running_or_unsafe_books() -> Result<()> {
     let temp = tempfile::tempdir()?;

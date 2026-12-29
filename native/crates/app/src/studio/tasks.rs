@@ -853,22 +853,17 @@ impl Reader {
         let project = book.project_root()?.to_owned();
         match action {
             "project-cast" => {
-                if let Some(j) = self
+                let jobs = self
                     .studio
                     .work
                     .queue()?
-                    .snapshot()?
-                    .jobs
-                    .iter()
-                    .rev()
-                    .find(|j| {
-                        j.kind == "ensemble"
-                            && j.project_id == project.display().to_string()
-                            && (j.state == JobState::Completed
-                                || (j.state == JobState::NeedsAttention
-                                    && j.attention_kind == Some(AttentionKind::MissingVoices)))
-                    })
-                {
+                    .jobs_for_project(&project.display().to_string())?;
+                if let Some(j) = jobs.iter().rev().find(|j| {
+                    j.kind == "ensemble"
+                        && (j.state == JobState::Completed
+                            || (j.state == JobState::NeedsAttention
+                                && j.attention_kind == Some(AttentionKind::MissingVoices)))
+                }) {
                     return self.reopen_ensemble(ui, j.id);
                 }
                 ensure!(
@@ -879,12 +874,15 @@ impl Reader {
                 return Ok(());
             }
             "project-add-voices" => {
-                let jobs = self.studio.work.queue()?.snapshot()?.jobs;
+                let jobs = self
+                    .studio
+                    .work
+                    .queue()?
+                    .jobs_for_project(&project.display().to_string())?;
                 let id = jobs
                     .iter()
                     .find(|j| {
-                        j.project_id == project.display().to_string()
-                            && j.state == JobState::NeedsAttention
+                        j.state == JobState::NeedsAttention
                             && j.attention_kind == Some(AttentionKind::MissingVoices)
                     })
                     .context("No pending cast")?
@@ -892,13 +890,16 @@ impl Reader {
                 return self.reopen_ensemble(ui, id);
             }
             "project-results" => {
-                let jobs = self.studio.work.queue()?.snapshot()?.jobs;
+                let jobs = self
+                    .studio
+                    .work
+                    .queue()?
+                    .jobs_for_project(&project.display().to_string())?;
                 let job = jobs
                     .iter()
                     .rev()
                     .find(|j| {
-                        j.project_id == project.display().to_string()
-                            && j.state == JobState::Completed
+                        j.state == JobState::Completed
                             && j.result_json.is_some()
                             && matches!(j.kind.as_str(), "audio" | "ensemble")
                     })
