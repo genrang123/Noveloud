@@ -75,6 +75,11 @@ fn voice_count(data: &Path, stop: &AtomicBool) -> i32 {
     dirs.flatten()
         .take_while(|_| !stop.load(Ordering::Acquire))
         .filter(|dir| {
+            // Avoid checking every path component for loose files. Keep the
+            // guarded path check for directories, links and unknown entry types.
+            if dir.file_type().is_ok_and(|kind| kind.is_file()) {
+                return false;
+            }
             let file = dir.path().join("voice.json");
             reader_runtime::paths::ensure_safe_root_ancestors(&file).is_ok() && file.is_file()
         })
