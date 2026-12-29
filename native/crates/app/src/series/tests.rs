@@ -333,6 +333,59 @@ fn series_scoped_overrides_do_not_mutate_prior_volumes() {
     assert_eq!(p.voice(2, "omnivoice", "vi").unwrap().voice, "all");
 }
 #[test]
+fn series_terms_keep_last_occurrences_in_volume_and_entry_order() -> Result<()> {
+    let (dir, s) = setup()?;
+    let root = dir.path();
+    let link = linked(root, "hash3", None)?.unwrap();
+    let river = GlossaryEntry::locked("River", "sông", TermKind::Term);
+    let street = GlossaryEntry::unlocked("  STRASSE  Nord ", "phố Bắc", TermKind::Place)
+        .with_note("updated");
+    let hill = GlossaryEntry::locked("Hill", "đồi", TermKind::Term);
+    let other_speaker = AddressRule::locked("mira", "May", "tớ", "cậu");
+    let other_listener = AddressRule::locked("Mira", "may", "tôi", "bạn");
+    let forward = AddressRule::unlocked("Mira", "May", "chị", "em").with_note("updated");
+    let reverse = AddressRule::locked("May", "Mira", "em", "chị");
+    edit(root, s.id, None, |s| {
+        let first = TranslationContext {
+            glossary: vec![
+                GlossaryEntry::locked("Straße Nord", "old", TermKind::Term),
+                river.clone(),
+            ],
+            address_rules: vec![
+                AddressRule::locked("Mira", "May", "old", "old"),
+                other_speaker.clone(),
+                other_listener.clone(),
+            ],
+            ..Default::default()
+        };
+        let second = TranslationContext {
+            glossary: vec![
+                GlossaryEntry::unlocked("hill", "old", TermKind::Term),
+                street.clone(),
+                hill.clone(),
+            ],
+            address_rules: vec![
+                AddressRule::unlocked("May", "Mira", "old", "old"),
+                forward.clone(),
+                reverse.clone(),
+            ],
+            ..Default::default()
+        };
+        for (number, context) in [(1, first), (2, second)] {
+            let volume = s.volumes.get_mut(&number).unwrap();
+            volume.context.insert("vi".into(), context);
+        }
+        Ok(())
+    })?;
+    let seed = translation_seed(root, &link, 10, "vi")?;
+    assert_eq!(seed.glossary, [river, street, hill]);
+    assert_eq!(
+        seed.address_rules,
+        [other_speaker, other_listener, forward, reverse]
+    );
+    Ok(())
+}
+#[test]
 fn series_terms_frozen_for_retry_and_exclude_story_context() -> Result<()> {
     let (dir, s) = setup()?;
     let root = dir.path();

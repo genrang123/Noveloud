@@ -1,6 +1,7 @@
 use super::*;
 use crate::analysis::direct::Edition;
 use rusqlite::OptionalExtension;
+use std::collections::HashSet;
 
 pub const LEGACY_REVIEW: &str = "Bộ truyện · Cần đối chiếu nhân vật";
 
@@ -274,20 +275,25 @@ pub fn translation_seed(
     }
     let mut seed = TranslationContext::default();
     if v.options.terms {
-        for (_, prior) in s.volumes.range(..l.number) {
+        // Scan backwards to keep the last occurrence of each key, then restore their order.
+        let mut seen_terms = HashSet::new();
+        let mut seen_rules = HashSet::new();
+        for (_, prior) in s.volumes.range(..l.number).rev() {
             if let Some(c) = prior.context.get(target) {
-                for term in &c.glossary {
-                    seed.glossary
-                        .retain(|t| norm(&t.source) != norm(&term.source));
-                    seed.glossary.push(term.clone());
+                for term in c.glossary.iter().rev() {
+                    if seen_terms.insert(norm(&term.source)) {
+                        seed.glossary.push(term.clone());
+                    }
                 }
-                for rule in &c.address_rules {
-                    seed.address_rules
-                        .retain(|t| t.speaker != rule.speaker || t.listener != rule.listener);
-                    seed.address_rules.push(rule.clone());
+                for rule in c.address_rules.iter().rev() {
+                    if seen_rules.insert((&rule.speaker, &rule.listener)) {
+                        seed.address_rules.push(rule.clone());
+                    }
                 }
             }
         }
+        seed.glossary.reverse();
+        seed.address_rules.reverse();
     }
     tx.execute(
         "INSERT INTO translation_seeds VALUES(?,?,?,?,?)",
