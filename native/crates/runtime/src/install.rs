@@ -759,6 +759,10 @@ impl<'a> RuntimeManager<'a> {
             archive.size_bytes,
             Some(total_bytes.max(archive.size_bytes)),
         );
+        // The progress callback can cancel before the decoder reads its first block.
+        if cancel.load(Ordering::Relaxed) {
+            return Err(RuntimeError::Cancelled);
+        }
         safe_extract_archive(
             &staged_archive,
             archive.archive_format,
