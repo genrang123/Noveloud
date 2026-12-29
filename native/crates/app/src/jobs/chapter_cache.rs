@@ -1107,6 +1107,35 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn only_fresh_omnivoice_clips_trim_edges_before_hashing() -> Result<()> {
+        use crate::jobs::{LEGACY_OMNI, OMNI_LOCAL, clip_version};
+        let temp = tempfile::tempdir()?;
+        let clips = Clips::open(temp.path())?;
+        let make = |file: &Path| -> Result<()> {
+            write_tone_wav(file, 300.0, SAMPLE_RATE)?;
+            let mut wav = fs::read(file)?;
+            let pad = SAMPLE_RATE as usize / 4 * 2;
+            wav[44..44 + pad].fill(0);
+            let end = wav.len() - pad;
+            wav[end..].fill(0);
+            fs::write(file, wav)?;
+            Ok(())
+        };
+        let old = clips.render(&["v1", "same"], make)?;
+        let fresh = clips.render(&[clip_version(OMNI_LOCAL), "same"], make)?;
+        assert_ne!(old, fresh);
+        let hit = clips.render(&[clip_version(LEGACY_OMNI), "same"], |_| {
+            panic!("lost cache hit")
+        })?;
+        assert_eq!(fresh, hit);
+        assert_eq!(reader_speech::validate_wav(&hit)?.frame_count, 16_800);
+        assert_eq!(reader_speech::validate_wav(&old)?.frame_count, 24_000);
+        assert_eq!(clip_version("espeak"), "v1");
+        assert_eq!(clips.render(&["tts-v1", "same"], make)?, old);
+        Ok(())
+    }
+
     fn build_flac(
         cache: &ChapterCache,
         wavs: &[PathBuf],

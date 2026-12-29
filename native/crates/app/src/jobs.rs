@@ -17,9 +17,11 @@ use std::{
     time::Duration,
 };
 
+// Local audio processing runs before the clip is validated and published.
+mod omni_edges;
+
 pub(super) mod api;
 mod chapter_cache;
-mod omni_edges;
 mod text_export;
 
 pub(super) fn cache_usage(root: &Path) -> Result<(u64, u64)> {
@@ -146,9 +148,11 @@ fn cache_engine(engine: &str) -> &str {
     }
 }
 
+const OMNI_CLIP_VERSION: &str = "v2-omni-edges";
+
 fn clip_version(engine: &str) -> &'static str {
     if canonical_engine(engine) == OMNI_LOCAL {
-        "v2-omni-edges"
+        OMNI_CLIP_VERSION
     } else {
         "v1"
     }
@@ -408,6 +412,11 @@ impl Clips {
         let tmp = stage.path().join("clip.wav");
         make(&tmp)?;
         chapter_cache::check_regular_file(&tmp)?;
+        // Both the preview and export paths use the clip version as the
+        // first key field. Never trim a cache hit or another engine's WAV.
+        if spec.first().copied() == Some(OMNI_CLIP_VERSION) {
+            omni_edges::trim_staged(&tmp)?;
+        }
         reader_speech::validate_wav(&tmp)?;
         let hash = digest(&tmp)?;
         let path = self.dir.join(format!("{hash}.wav"));
@@ -1025,9 +1034,6 @@ impl DraftPreview {
                         path,
                         &ctx.control.cancel,
                     )?;
-                    if canonical_engine(&self.engine) == OMNI_LOCAL {
-                        omni_edges::trim_staged(path)?;
-                    }
                     Ok(())
                 },
             )?;
@@ -1136,8 +1142,6 @@ impl PartSynth for LazyWorkerSynth<'_> {
         cancel: &AtomicBool,
     ) -> Result<PathBuf> {
         let engine = cache_engine(self.engine);
-        let version = clip_version(self.engine);
-        let omni = canonical_engine(self.engine) == OMNI_LOCAL;
         let worker = self.ensure_worker(cancel)?;
         let selected = resolve_voice_for_part(
             worker,
@@ -1149,7 +1153,7 @@ impl PartSynth for LazyWorkerSynth<'_> {
             cancel,
         )?;
         let spec = [
-            version,
+            clip_version(engine),
             worker.device().as_str(),
             engine,
             language,
@@ -1159,9 +1163,6 @@ impl PartSynth for LazyWorkerSynth<'_> {
         ];
         let make = |path: &Path| {
             worker.synthesize(language, &selected.id, text, path, cancel)?;
-            if omni {
-                omni_edges::trim_staged(path)?;
-            }
             Ok(())
         };
         match run_id {
