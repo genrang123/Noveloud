@@ -1,4 +1,5 @@
 use super::*;
+use std::io::BufReader;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,7 +22,7 @@ impl Profiles {
         let result = fs::File::open(root.join("connections.json"))
             .ok()
             .filter(|f| f.metadata().is_ok_and(|m| m.len() <= 256 * 1024))
-            .and_then(|f| serde_json::from_reader::<_, Self>(f).ok())
+            .and_then(|f| serde_json::from_reader::<_, Self>(BufReader::new(f)).ok())
             .unwrap_or_default();
         result.bind(ui);
         if let Some(i) = result.routes[0] {
@@ -173,4 +174,39 @@ impl Reader {
         }
         Ok(true)
     }
+}
+
+#[test]
+fn restore_connections_checks_the_size_limit_and_trailing_data() -> Result<()> {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = Studio::new()?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("connections.json");
+    let mut bytes = serde_json::to_vec(&json!({
+        "list": [
+            {"name": "B", "url": "http://127.0.0.1", "model": "one",
+             "stream": true, "schema": false, "stored": false},
+            {"name": "Ánh", "url": "http://127.0.0.1", "model": "two",
+             "stream": false, "schema": true, "stored": true}
+        ],
+        "routes": [1, 0, null, 1]
+    }))?;
+    bytes.resize(256 * 1024, b' ');
+    fs::write(&path, &bytes)?;
+    let profiles = Profiles::load(&ui, dir.path());
+    assert_eq!(profiles.routes, [Some(1), Some(0), None, Some(1)]);
+    assert_eq!(ui.get_api_profiles().row_data(0).unwrap(), "B");
+    assert_eq!(ui.get_api_name(), "Ánh");
+    assert!(ui.get_ai_credential());
+
+    bytes.push(b' ');
+    fs::write(&path, &bytes)?;
+    assert!(Profiles::load(&ui, dir.path()).list.is_empty());
+
+    bytes.pop();
+    *bytes.last_mut().unwrap() = b'!';
+    fs::write(&path, &bytes)?;
+    assert!(Profiles::load(&ui, dir.path()).list.is_empty());
+    assert_eq!(ui.get_api_profiles().row_count(), 0);
+    Ok(())
 }
