@@ -36,7 +36,16 @@ fn batch_yields_after_large_edits_and_dense_spans_without_splitting_chapters() -
     let book = open_project(&dir.path().join("book"))?;
     let read = |start| -> Result<Vec<_>> {
         let batch = book.read_batch(start, "vi", || false, |ch, rows| (ch.id, rows.len()))?;
-        Ok(batch.into_iter().map(|(summary, _)| summary).collect())
+        let mut text = Vec::new();
+        book.read_rows_batch(
+            start,
+            "vi",
+            || false,
+            |ch, rows| text.push((ch.id, rows.len())),
+        )?;
+        let summaries: Vec<_> = batch.into_iter().map(|(summary, _)| summary).collect();
+        assert_eq!(text, summaries);
+        Ok(text)
     };
     assert_eq!(read(0)?, [(1, 1), (2, 1)]);
     assert_eq!(read(2)?, [(3, 4096)]);
@@ -58,16 +67,19 @@ fn cancellation_inside_a_chapter_releases_the_guard_before_summarizing() -> Resu
     let project = dir.path().join("book");
     let book = open_project(&project)?;
     let checks = Cell::new(0);
-    let result = book.read_batch(
-        0,
-        "original",
-        || {
-            checks.set(checks.get() + 1);
-            checks.get() >= 4
-        },
-        |_, _| panic!("a cancelled chapter reached the summary"),
-    );
+    let cancelled = || {
+        checks.set(checks.get() + 1);
+        checks.get() >= 4
+    };
+    let result = book.read_batch(0, "original", cancelled, |_, _| {
+        panic!("a cancelled chapter reached the summary")
+    });
     assert_eq!(result.err().unwrap().to_string(), "Cancelled");
+    checks.set(0);
+    let result = book.read_rows_batch(0, "original", cancelled, |_, _| {
+        panic!("a cancelled chapter reached the text callback")
+    });
+    assert_eq!(result.unwrap_err().to_string(), "Cancelled");
     Connection::open(project.join("project.db"))?
         .execute_batch("UPDATE chapters SET title='New'")?;
     assert_eq!(book.read_parts(1, "original")?.0.len(), 1024);
@@ -105,6 +117,15 @@ fn next_batch_reopens_the_project_and_matches_individual_reads_after_edits() -> 
         (Some("New".into()), true, vec![(2, "longer".into())])
     );
     assert!(audio.verify(|| false).is_err());
+    assert_eq!(summary(&book.read_rows(130, "vi")?), summary(&rows));
+    let mut text = Vec::new();
+    book.read_rows_batch(
+        batch.len(),
+        "vi",
+        || false,
+        |ch, rows| text.push((ch.id, summary(rows))),
+    )?;
+    assert_eq!(text, [(130, summary(&rows)), (131, (None, false, vec![]))]);
     let next = book.read_batch(
         batch.len(),
         "vi",
@@ -122,6 +143,11 @@ fn next_batch_reopens_the_project_and_matches_individual_reads_after_edits() -> 
     );
     Connection::open(&path)?.execute_batch("UPDATE chapters SET included=0 WHERE id=130")?;
     assert!(book.read_parts(130, "vi").is_err());
+    assert!(book.read_rows(130, "vi").is_err());
+    assert!(
+        book.read_rows_batch(batch.len(), "vi", || false, |_, _| ())
+            .is_err()
+    );
     assert!(
         book.read_batch(batch.len(), "vi", || false, |_, _| ())
             .is_err()
