@@ -23,7 +23,11 @@ use reader_importer::translated_epub::{
 };
 use rusqlite::{OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, sync::atomic::Ordering, time::Duration};
+use std::{
+    collections::{BTreeSet, HashSet},
+    sync::atomic::Ordering,
+    time::Duration,
+};
 
 mod storage;
 #[cfg(test)]
@@ -769,14 +773,7 @@ impl TranslationPlan {
         let run_key = self.checkpoint_key();
         let mut context = if let Some(l) = &self.series {
             let mut seed = crate::series::translation_seed(root, l, job_id, target_lang)?;
-            seed.glossary.retain(|old| {
-                !self
-                    .glossary
-                    .iter()
-                    .any(|new| normalize_term_key(&new.source) == normalize_term_key(&old.source))
-            });
-            seed.glossary.extend(self.glossary.clone());
-            validate_glossary(&seed.glossary)?;
+            apply_glossary_overrides(&mut seed.glossary, &self.glossary)?;
             seed
         } else {
             TranslationContext {
@@ -1626,6 +1623,22 @@ pub(crate) fn format_glossary_entries(entries: &[GlossaryEntry]) -> String {
         .map(|g| format!("{} = {}", g.source.trim(), g.target.trim()))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn apply_glossary_overrides(
+    inherited: &mut Vec<GlossaryEntry>,
+    plan: &[GlossaryEntry],
+) -> Result<()> {
+    if !inherited.is_empty() && !plan.is_empty() {
+        let overrides: HashSet<_> = plan
+            .iter()
+            .map(|entry| normalize_term_key(&entry.source))
+            .collect();
+        inherited.retain(|entry| !overrides.contains(&normalize_term_key(&entry.source)));
+    }
+    // Keep plan order and duplicates so validation still sees conflicting locks.
+    inherited.extend_from_slice(plan);
+    validate_glossary(inherited)
 }
 
 pub(crate) fn validate_glossary(entries: &[GlossaryEntry]) -> Result<()> {
