@@ -957,15 +957,15 @@ impl DirectionEdits {
         };
         let mut rules = Vec::new();
         for (key, terms) in &self.rules {
-            let origin = key.chapter.and_then(position);
             let start = key.start.unwrap_or(0);
             let rank = match key.scope.as_str() {
                 "scene" if key.chapter == Some(chapter) => {
                     (0, key.end.unwrap_or(start) - start, 0, -start)
                 }
-                "from_marker" if origin.is_some_and(|from| from <= here) => {
-                    (1, 0, usize::MAX - origin.unwrap(), -start)
-                }
+                "from_marker" => match key.chapter.and_then(position) {
+                    Some(origin) if origin <= here => (1, 0, usize::MAX - origin, -start),
+                    _ => continue,
+                },
                 "default" => (2, 0, 0, 0),
                 _ => continue,
             };
