@@ -15,9 +15,9 @@ pub fn rebuilds(
         if !rule.covers(n) {
             continue;
         }
-        let Some(mut recipe) = v
+        let Some(recipe) = v
             .recipe
-            .clone()
+            .as_ref()
             .filter(|r| r.engine == rule.engine && r.language == rule.language)
         else {
             continue;
@@ -39,6 +39,7 @@ pub fn rebuilds(
         if id != 0 && !recipe.roles.contains_key(&role) {
             continue;
         }
+        let mut recipe = recipe.clone();
         let book = crate::production::open_project(project)?;
         let edition = book
             .languages
