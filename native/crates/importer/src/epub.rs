@@ -8,6 +8,7 @@ use encoding_rs::Encoding;
 use percent_encoding::percent_decode_str;
 use regex::Regex;
 use roxmltree::{Document, Node, ParsingOptions};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
@@ -145,10 +146,11 @@ pub fn parse_epub_with_spine(path: &Path) -> Result<(ParsedBook, Vec<usize>)> {
 
     let mut nav_titles: HashMap<String, String> = HashMap::new();
     let mut nav_non_reading: HashSet<String> = HashSet::new();
-    let mut seen_nav: HashSet<String> = HashSet::new();
+    let mut nav_covers = NavCoverCache::new();
+    let mut cache_remaining = MAX_META_BYTES;
 
     for item in &parsed.manifest_items {
-        if !item.has_property("nav") || !seen_nav.insert(item.href.clone()) {
+        if !item.has_property("nav") || nav_covers.contains_key(item.href.as_str()) {
             continue;
         }
         if obfuscated_paths.contains(&item.href) || !reader.contains(&item.href) {
@@ -159,6 +161,10 @@ pub fn parse_epub_with_spine(path: &Path) -> Result<(ParsedBook, Vec<usize>)> {
         }
         let nav_bytes = reader.read(&item.href, MAX_META_BYTES)?;
         let nav_doc = parse_nav_document(&nav_bytes, posix_dirname(&item.href), false)?;
+        nav_covers.insert(
+            item.href.as_str(),
+            CachedNavCover::retain_if_fits(nav_bytes, nav_doc.cover_paths, &mut cache_remaining),
+        );
         for (href, title) in nav_doc.titles {
             nav_titles.entry(href).or_insert(title);
         }
@@ -239,7 +245,13 @@ pub fn parse_epub_with_spine(path: &Path) -> Result<(ParsedBook, Vec<usize>)> {
         }
     }
 
-    let cover = discover_epub_cover(&mut reader, &obfuscated_paths, opf_dir, &parsed);
+    let cover = discover_epub_cover(
+        &mut reader,
+        &obfuscated_paths,
+        opf_dir,
+        &parsed,
+        &nav_covers,
+    );
 
     Ok((
         ParsedBook {
@@ -268,7 +280,13 @@ pub fn read_epub_metadata(path: &Path, include_cover: bool) -> Result<EpubMetada
     let opf_dir = posix_dirname(&opf_path);
     let parsed = parse_opf_document(&opf_bytes, opf_dir, false)?;
     let cover = if include_cover {
-        discover_epub_cover(&mut reader, &obfuscated_paths, opf_dir, &parsed)
+        discover_epub_cover(
+            &mut reader,
+            &obfuscated_paths,
+            opf_dir,
+            &parsed,
+            &NavCoverCache::new(),
+        )
     } else {
         None
     };
@@ -1260,6 +1278,46 @@ struct NavDocument {
     cover_paths: Vec<String>,
 }
 
+// A missing value still marks this normalized href as strictly parsed. Limit retained
+// buffers across all navigation documents independently of the ZIP read budget.
+type NavCoverCache<'a> = HashMap<&'a str, Option<CachedNavCover>>;
+
+struct CachedNavCover {
+    bytes: Vec<u8>,
+    paths: Vec<String>,
+}
+
+impl CachedNavCover {
+    fn retain_if_fits(bytes: Vec<u8>, paths: Vec<String>, remaining: &mut usize) -> Option<Self> {
+        let size = bytes.capacity()
+            + paths.capacity() * size_of::<String>()
+            + paths.iter().map(String::capacity).sum::<usize>();
+        *remaining = remaining.checked_sub(size)?;
+        Some(Self { bytes, paths })
+    }
+}
+
+fn nav_cover_paths<'a>(
+    href: &str,
+    bytes: &[u8],
+    cache: &'a NavCoverCache<'_>,
+) -> Option<Cow<'a, [String]>> {
+    // A successful strict pass resolves the same links as the optional pass. A different
+    // path changes the base directory, and changed bytes require a fresh optional parse.
+    let cached = cache
+        .get(href)
+        .and_then(Option::as_ref)
+        .filter(|nav| nav.bytes == bytes);
+    if cached.is_some_and(|nav| nav.paths.is_empty()) || has_entity_declaration(bytes) {
+        return None;
+    }
+    if let Some(nav) = cached {
+        return Some(Cow::Borrowed(&nav.paths));
+    }
+    let nav = parse_nav_document(bytes, posix_dirname(href), true).ok()?;
+    Some(Cow::Owned(nav.cover_paths))
+}
+
 fn parse_nav_document(data: &[u8], base_dir: &str, skip_invalid_refs: bool) -> Result<NavDocument> {
     let text = decode_text_bytes(data, None)?;
     let tokens = tokenize_html(&text);
@@ -1860,6 +1918,7 @@ fn discover_epub_cover(
     obfuscated_paths: &HashSet<String>,
     opf_dir: &str,
     parsed: &ParsedOpf,
+    nav_covers: &NavCoverCache<'_>,
 ) -> Option<CoverImage> {
     struct State<'a> {
         reader: &'a mut BudgetedZipReader,
@@ -1991,22 +2050,93 @@ fn discover_epub_cover(
         if obfuscated_paths.contains(&nav_item.href) || !state.reader.contains(&nav_item.href) {
             continue;
         }
+        // Recheck size and CRC and charge the original read even for an empty cached list.
         let Ok(nav_bytes) = state.reader.read(&nav_item.href, MAX_META_BYTES) else {
             continue;
         };
-        if has_entity_declaration(&nav_bytes) {
-            continue;
-        }
-        let Ok(nav_doc) = parse_nav_document(&nav_bytes, posix_dirname(&nav_item.href), true)
-        else {
+        let Some(paths) = nav_cover_paths(&nav_item.href, &nav_bytes, nav_covers) else {
             continue;
         };
-        for landmark_href in nav_doc.cover_paths {
-            if let Some(cover) = state.try_target(&landmark_href, None) {
+        for landmark_href in paths.iter() {
+            if let Some(cover) = state.try_target(landmark_href, None) {
                 return Some(cover);
             }
         }
     }
 
     None
+}
+
+#[cfg(test)]
+mod nav_cover_tests {
+    use super::*;
+
+    const HREF: &str = "OPS/nav.xhtml";
+    const LANDMARKS: &str = r#"<nav epub:type="toc landmarks">
+        <a role="doc-cover" href="wrong.jpg">Contents</a></nav>
+        <nav epub:type="Landm&#97;rks">
+        <a role="doc-cover" href="front.xhtml#top">Front</a>
+        <a epub:type="cover" href="./front.xhtml">Duplicate</a>
+        <a epub:type="cover" href="next.png">Alternative</a></nav>"#;
+
+    fn strict_cache(bytes: &[u8], mut limit: usize) -> NavCoverCache<'static> {
+        let nav = parse_nav_document(bytes, posix_dirname(HREF), false).unwrap();
+        let cached = CachedNavCover::retain_if_fits(bytes.to_vec(), nav.cover_paths, &mut limit);
+        HashMap::from([(HREF, cached)])
+    }
+
+    #[test]
+    fn reuses_ordered_landmarks_only_for_identical_path_and_bytes() {
+        let bytes = LANDMARKS.as_bytes();
+        let cache = strict_cache(bytes, MAX_META_BYTES);
+        let paths = nav_cover_paths(HREF, bytes, &cache).unwrap();
+        assert!(matches!(paths, Cow::Borrowed(_)));
+        assert_eq!(paths.as_ref(), ["OPS/front.xhtml", "OPS/next.png"]);
+
+        let other = nav_cover_paths("alt/nav.xhtml", bytes, &cache).unwrap();
+        assert_eq!(other.as_ref(), ["alt/front.xhtml", "alt/next.png"]);
+        let changed = LANDMARKS.replace("next.png", "last.png");
+        let paths = nav_cover_paths(HREF, changed.as_bytes(), &cache).unwrap();
+        assert_eq!(paths.as_ref(), ["OPS/front.xhtml", "OPS/last.png"]);
+    }
+
+    #[test]
+    fn empty_and_over_budget_entries_preserve_fallback() {
+        let empty = b"<nav><a href='text.xhtml'>Chapter</a></nav>";
+        let cache = strict_cache(empty, MAX_META_BYTES);
+        assert!(nav_cover_paths(HREF, empty, &cache).is_none());
+        let bytes = LANDMARKS.as_bytes();
+        assert_eq!(nav_cover_paths(HREF, bytes, &cache).unwrap().len(), 2);
+
+        let cache = strict_cache(bytes, bytes.len());
+        assert!(cache[HREF].is_none());
+        let paths = nav_cover_paths(HREF, bytes, &cache).unwrap();
+        assert!(matches!(paths, Cow::Owned(_)));
+        assert_eq!(paths.as_ref(), ["OPS/front.xhtml", "OPS/next.png"]);
+    }
+
+    #[test]
+    fn entity_declarations_disqualify_even_cached_landmarks() {
+        let text = format!("<!ENTITY unsafe 'test'>{LANDMARKS}");
+        let utf16: Vec<u8> = format!("\u{feff}{text}")
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for bytes in [text.as_bytes(), utf16.as_slice()] {
+            let cache = strict_cache(bytes, MAX_META_BYTES);
+            assert_eq!(cache[HREF].as_ref().unwrap().paths.len(), 2);
+            assert!(nav_cover_paths(HREF, bytes, &cache).is_none());
+            assert!(nav_cover_paths(HREF, bytes, &NavCoverCache::new()).is_none());
+        }
+    }
+
+    #[test]
+    fn metadata_skips_invalid_references_that_fail_strict_import() {
+        let bytes = br#"<nav type="landmarks"><a role="cover" href="../../bad.png">Bad</a>
+            <a role="cover" href="ok.png">Good</a></nav>"#;
+        assert!(parse_nav_document(bytes, "OPS", false).is_err());
+        let cache = NavCoverCache::new();
+        let paths = nav_cover_paths(HREF, bytes, &cache).unwrap();
+        assert_eq!(paths.as_ref(), ["OPS/ok.png"]);
+    }
 }
