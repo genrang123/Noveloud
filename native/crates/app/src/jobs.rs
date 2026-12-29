@@ -19,6 +19,7 @@ use std::{
 
 pub(super) mod api;
 mod chapter_cache;
+mod omni_edges;
 mod text_export;
 
 pub(super) fn cache_usage(root: &Path) -> Result<(u64, u64)> {
@@ -142,6 +143,14 @@ fn cache_engine(engine: &str) -> &str {
         LEGACY_OMNI
     } else {
         engine
+    }
+}
+
+fn clip_version(engine: &str) -> &'static str {
+    if canonical_engine(engine) == OMNI_LOCAL {
+        "v2-omni-edges"
+    } else {
+        "v1"
     }
 }
 
@@ -921,8 +930,13 @@ impl DraftPreview {
             }
             ends.push(script.len());
         }
-        let parts =
-            super::narration::parts_for_rows(&script, &ends, &view, self.markup, self.pause_ms)?;
+        let parts = super::narration::parts_for_rows(
+            &script,
+            &ends,
+            &view,
+            self.markup,
+            super::narration::Pauses::Minimum(self.pause_ms),
+        )?;
         let segments: Vec<PreviewSegment> = parts
             .into_iter()
             .filter(|phrase| phrase.row == target_idx)
@@ -995,7 +1009,7 @@ impl DraftPreview {
             )?;
             let clip = cache.render(
                 &[
-                    "v1",
+                    clip_version(&self.engine),
                     synth.device().as_str(),
                     cache_engine(&self.engine),
                     language,
@@ -1011,6 +1025,9 @@ impl DraftPreview {
                         path,
                         &ctx.control.cancel,
                     )?;
+                    if canonical_engine(&self.engine) == OMNI_LOCAL {
+                        omni_edges::trim_staged(path)?;
+                    }
                     Ok(())
                 },
             )?;
@@ -1040,6 +1057,7 @@ impl DraftPreview {
 
 #[derive(Clone, Copy)]
 struct RenderConfig {
+    paragraph_pause_ms: Option<u32>,
     speed: f32,
     bitrate: u32,
     force_chapter: Option<usize>,
@@ -1047,6 +1065,7 @@ struct RenderConfig {
 impl Default for RenderConfig {
     fn default() -> Self {
         Self {
+            paragraph_pause_ms: None,
             speed: 1.0,
             bitrate: 0,
             force_chapter: None,
@@ -1117,6 +1136,8 @@ impl PartSynth for LazyWorkerSynth<'_> {
         cancel: &AtomicBool,
     ) -> Result<PathBuf> {
         let engine = cache_engine(self.engine);
+        let version = clip_version(self.engine);
+        let omni = canonical_engine(self.engine) == OMNI_LOCAL;
         let worker = self.ensure_worker(cancel)?;
         let selected = resolve_voice_for_part(
             worker,
@@ -1128,7 +1149,7 @@ impl PartSynth for LazyWorkerSynth<'_> {
             cancel,
         )?;
         let spec = [
-            "v1",
+            version,
             worker.device().as_str(),
             engine,
             language,
@@ -1138,6 +1159,9 @@ impl PartSynth for LazyWorkerSynth<'_> {
         ];
         let make = |path: &Path| {
             worker.synthesize(language, &selected.id, text, path, cancel)?;
+            if omni {
+                omni_edges::trim_staged(path)?;
+            }
             Ok(())
         };
         match run_id {
@@ -1183,6 +1207,9 @@ impl Render {
             ctx,
             None,
             RenderConfig {
+                // Preserve remote chapter receipts. A timing change must not
+                // silently turn a cache hit into a paid TTS request.
+                paragraph_pause_ms: (!self.engine.starts_with("tts:")).then_some(self.pause_ms),
                 speed,
                 bitrate,
                 force_chapter,
@@ -1404,8 +1431,11 @@ impl Render {
                     }
                     ends.push(script.len());
                 }
-                let parts =
-                    super::narration::parts(&script, &ends, &rows, self.markup, self.pause_ms)?;
+                let pauses = match config.paragraph_pause_ms {
+                    Some(ms) => super::narration::Pauses::Paragraph(ms),
+                    None => super::narration::Pauses::Minimum(self.pause_ms),
+                };
+                let parts = super::narration::parts(&script, &ends, &rows, self.markup, pauses)?;
                 if self.preview {
                     for phrase in parts {
                         let i = phrase.row;

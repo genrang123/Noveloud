@@ -189,6 +189,9 @@ pub(super) fn chapter_key(spec: &ChapterKeySpec<'_>) -> String {
     hash.update(SAMPLE_RATE.to_le_bytes());
     update_str(&mut hash, "flac-mono-s16le");
     update_str(&mut hash, super::cache_engine(spec.engine));
+    if super::canonical_engine(spec.engine) == super::OMNI_LOCAL {
+        update_str(&mut hash, super::clip_version(spec.engine));
+    }
     update_str(&mut hash, spec.device);
     update_str(&mut hash, spec.model_stamp);
     update_str(&mut hash, spec.language);
@@ -1920,6 +1923,7 @@ mod tests {
                     &ctx,
                     None,
                     RenderConfig {
+                        paragraph_pause_ms: None,
                         speed: 0.2,
                         bitrate: 96,
                         force_chapter: None,
@@ -1938,6 +1942,7 @@ mod tests {
                     &ctx,
                     None,
                     RenderConfig {
+                        paragraph_pause_ms: None,
                         speed: 1.0,
                         bitrate: 16,
                         force_chapter: None,
@@ -1956,6 +1961,7 @@ mod tests {
                     &ctx,
                     None,
                     RenderConfig {
+                        paragraph_pause_ms: None,
                         speed: 1.0,
                         bitrate: 96,
                         force_chapter: Some(9),
@@ -1994,6 +2000,7 @@ mod tests {
             &ctx,
             None,
             RenderConfig {
+                paragraph_pause_ms: None,
                 speed: 1.0,
                 bitrate: 96,
                 force_chapter: None,
@@ -2020,6 +2027,7 @@ mod tests {
             &ctx,
             None,
             RenderConfig {
+                paragraph_pause_ms: None,
                 speed: 1.5,
                 bitrate: 64,
                 force_chapter: None,
@@ -2039,6 +2047,7 @@ mod tests {
             &ctx,
             None,
             RenderConfig {
+                paragraph_pause_ms: None,
                 speed: 1.0,
                 bitrate: 128,
                 force_chapter: Some(1),
@@ -2060,6 +2069,7 @@ mod tests {
             &ctx,
             None,
             RenderConfig {
+                paragraph_pause_ms: None,
                 speed: 1.0,
                 bitrate: 128,
                 force_chapter: Some(0),

@@ -140,6 +140,10 @@ Chọn **Cảnh**, **Từ đây trở đi** hoặc **Mặc định**. Với **C�
 
 **Nghỉ sau đoạn** và **Nghỉ trong đoạn** chỉ tác động đến bản đọc đang chọn. Dấu ▸ cho biết vị trí có thể chỉnh nhịp giữa hai cụm lời đọc. Studio hiển thị cả vị trí đang để tự động và khoảng nghỉ đã lưu. Chọn **Tự động** để bỏ tùy chỉnh tại đó. Studio tự tính nhịp giữa các câu, khi đổi người nói và khi xuống đoạn. **Ngắn hơn** giảm 180 ms, **Dài hơn** tăng 250 ms. Mức tối thiểu trong Sản xuất vẫn áp dụng. Khi tạo audio mới, OmniVoice dùng mẫu cảm xúc tương ứng cho lời thoại, sau đó thử mẫu trung tính hoặc giọng nền nếu thiếu. Thẻ SML chỉ định cảm xúc vẫn được ưu tiên. Không tự tạo giọng mới hay phát sinh yêu cầu AI khi lưu.
 
+Khi **Tạo Audio** bằng giọng cục bộ, **Nghỉ giữa đoạn** đặt thời gian nghỉ tại dòng trống giữa hai đoạn văn. Trong đoạn, Studio dùng mốc 280 ms giữa câu, 320 ms khi đổi người nói và 160 ms ở chỗ ngắt mệnh đề. Chỗ chia kỹ thuật giữa câu không tự thêm thời gian nghỉ. Khoảng lặng có sẵn trong giọng cũng được tính vào các mốc này. Thẻ nghỉ SML không cộng thêm mức nghỉ giữa đoạn. Mục **Nghỉ tối thiểu** của trình biên tập và nhịp của dịch vụ TTS trực tuyến vẫn giữ cách tính cũ.
+
+Với OmniVoice cục bộ, Studio rút gọn phần đệm im lặng dư ở hai đầu đoạn mới tạo và giữ lại 100 ms mỗi phía nếu có đủ khoảng lặng. Phần ngắt bên trong một lượt đọc được giữ nguyên. Lần đầu xuất lại sau cập nhật có thể phải tạo lại âm thanh OmniVoice vì bộ nhớ đệm dùng phiên bản mới. Tốc độ phát vẫn theo giá trị bạn chọn.
+
 Trên thẻ có mốc thời gian, bấm **▶** để nghe riêng đoạn đó từ bản ghi MP3 của chương. Bấm mốc thời gian để nghe tiếp từ đầu đoạn. Một đoạn có thể gồm nhiều phần âm thanh liên tiếp.
 
 ### Chọn bộ đọc TTS
