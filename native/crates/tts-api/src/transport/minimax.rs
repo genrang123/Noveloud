@@ -144,6 +144,8 @@ pub(super) fn synthesize(
 
     let raw = read_body(resp, MAX_ENVELOPE_BYTES, Failure::InvalidAudio)?;
     let envelope: Value = serde_json::from_slice(&raw).map_err(|_| Failure::InvalidAudio)?;
+    // The Value owns the hex string, so release the response before allocating audio.
+    drop(raw);
     check_base_resp(&envelope, retry)?;
     if let Some(status) = envelope.pointer("/data/status").and_then(Value::as_i64)
         && status != 2
