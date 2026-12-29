@@ -658,7 +658,7 @@ impl Book {
             .chapters
             .get(start..)
             .context("Invalid chapter index")?;
-        self.with_reader(language, |reader| {
+        let batch = self.with_reader(language, |reader| {
             let mut batch = Vec::new();
             // Dense spans and long edits can keep writers out even with little
             // source text. Yield between whole chapters on either limit.
@@ -682,7 +682,11 @@ impl Book {
                 }
             }
             Ok(batch)
-        })
+        })?;
+        // The final summary can trigger cancellation even when no next chapter
+        // will be read. Check after releasing the project guard.
+        ensure!(!cancelled(), "Cancelled");
+        Ok(batch)
     }
 
     fn with_reader<T>(

@@ -103,6 +103,37 @@ fn cancellation_interrupts_plain_text_splitting_before_the_summary() -> Result<(
 }
 
 #[test]
+fn cancellation_during_the_last_summary_discards_the_batch() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    project(dir.path())?
+        .execute_batch("INSERT INTO chapters(title,text,included) VALUES('Only','First',1)")?;
+    let project = dir.path().join("book");
+    let book = open_project(&project)?;
+    let path = project.join("project.db");
+    let cancelled = std::cell::Cell::new(false);
+    let result = book.read_batch(
+        0,
+        "original",
+        || {
+            #[cfg(windows)]
+            if cancelled.get() {
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .expect("final cancellation check still holds the read guard");
+            }
+            cancelled.get()
+        },
+        |_, _| cancelled.set(true),
+    );
+    assert!(cancelled.get());
+    assert_eq!(result.err().unwrap().to_string(), "Cancelled");
+    Connection::open(path)?.execute_batch("UPDATE chapters SET text='Second'")?;
+    assert_eq!(book.read_parts(1, "original")?.0[0].source, "Second");
+    Ok(())
+}
+
+#[test]
 fn next_batch_reopens_the_project_and_matches_individual_reads_after_edits() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db = project(dir.path())?;

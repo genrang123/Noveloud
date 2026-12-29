@@ -351,6 +351,8 @@ fn shelf_detects_a_checkpointed_edit_with_restored_mtime() -> Result<()> {
     Connection::open(&path)?
         .execute_batch("PRAGMA journal_mode=WAL; UPDATE chapters SET text='First' WHERE id=1")?;
     let before = path.metadata()?;
+    #[cfg(windows)]
+    let before_change = windows_change_time(&fs::File::open(&path)?);
     let mut initial = None;
     check_project_revision(&book, &mut initial)?;
     Connection::open(&path)?.execute_batch("UPDATE chapters SET text='Other' WHERE id=1")?;
@@ -361,7 +363,46 @@ fn shelf_detects_a_checkpointed_edit_with_restored_mtime() -> Result<()> {
     let after = path.metadata()?;
     assert_eq!(before.len(), after.len());
     assert_eq!(before.modified()?, after.modified()?);
-    assert!(check_project_revision(&book, &mut initial).is_err());
+    // A checkpoint and timestamp restoration can fit in a single filesystem
+    // clock tick. Windows can also report no change time at all.
+    #[cfg(windows)]
+    let changed = before_change != windows_change_time(&fs::File::open(&path)?);
+    #[cfg(unix)]
+    let changed = {
+        use std::os::unix::fs::MetadataExt;
+        (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec())
+    };
+    let result = check_project_revision(&book, &mut initial);
+    if changed {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Project changed during scan"
+        );
+    } else {
+        result?;
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn shelf_rejects_a_change_time_difference_alone() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let book = imported(dir.path())?;
+    let mut initial = None;
+    check_project_revision(&book, &mut initial)?;
+    let previous = initial.as_mut().unwrap();
+    // Vary only the saved sample, independent of the host clock's resolution.
+    #[cfg(windows)]
+    {
+        previous.changed = Some(previous.changed.unwrap_or_default() ^ 1);
+    }
+    #[cfg(unix)]
+    {
+        previous.changed.1 ^= 1;
+    }
+    let error = check_project_revision(&book, &mut initial).unwrap_err();
+    assert_eq!(error.to_string(), "Project changed during scan");
     Ok(())
 }
 
