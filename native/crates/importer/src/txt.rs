@@ -4,6 +4,7 @@ use crate::DraftChapter;
 use anyhow::{Context, Result, bail};
 use encoding_rs::Encoding;
 use regex::Regex;
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 const MAX_HEADING_LENGTH: usize = 100;
@@ -196,8 +197,46 @@ pub fn decode_utf32(bytes: &[u8], little_endian: bool) -> Result<String> {
     Ok(out)
 }
 
-pub fn collapse_whitespace(input: &str) -> String {
-    WHITESPACE_RE.replace_all(input, " ").into_owned()
+pub fn collapse_whitespace(input: &str) -> Cow<'_, str> {
+    if matches!(input, "\n" | "\r" | "\t") {
+        return Cow::Borrowed(" ");
+    }
+
+    // A single ASCII space is already normalized. Keep the checks in sync with WHITESPACE_RE.
+    let bytes = input.as_bytes();
+    if input.contains("  ")
+        || bytes.contains(&b'\n')
+        || bytes.contains(&b'\r')
+        || bytes.contains(&b'\t')
+    {
+        WHITESPACE_RE.replace_all(input, " ")
+    } else {
+        Cow::Borrowed(input)
+    }
+}
+
+#[test]
+fn collapse_whitespace_borrows_normalized_text_and_single_separators() {
+    for input in ["", " ", " Một hai 三 ", "a\u{a0} \u{3000}b\x0b\x0c"] {
+        assert!(matches!(collapse_whitespace(input), Cow::Borrowed(s) if s == input));
+    }
+    for input in ["\n", "\r", "\t"] {
+        assert!(matches!(collapse_whitespace(input), Cow::Borrowed(" ")));
+    }
+}
+
+#[test]
+fn collapse_whitespace_only_replaces_ascii_space_tab_cr_and_lf_runs() {
+    for (input, expected) in [
+        ("  ", " "),
+        ("a\tb", "a b"),
+        ("a\rb", "a b"),
+        ("a\nb", "a b"),
+        ("\t Một  hai \r\n三 \t", " Một hai 三 "),
+        ("\u{a0}  \u{3000}\t\x0b\x0c", "\u{a0} \u{3000} \x0b\x0c"),
+    ] {
+        assert_eq!(collapse_whitespace(input), expected, "{input:?}");
+    }
 }
 
 pub fn split_txt(text: &str) -> Result<Vec<DraftChapter>> {
