@@ -25,8 +25,9 @@ fn pcm_thresholds_peaks_extremes_and_quiet_edges() {
     assert_eq!(stats.frames, 1200);
     assert_eq!(stats.peaks, [0, 0, 255, 255, 0]);
     assert!(stats.audible);
-    assert_eq!(pcm::quiet_edge(&path, 720, false, &cancel).unwrap(), 480);
-    assert_eq!(pcm::quiet_edge(&path, 720, true, &cancel).unwrap(), 240);
+    let segment = pcm::Segment::File(&path);
+    assert_eq!(segment.quiet_edge(720, false, &cancel).unwrap(), 480);
+    assert_eq!(segment.quiet_edge(720, true, &cancel).unwrap(), 240);
     for (samples, expected) in [
         (vec![31i16; 480], false),
         (vec![32; 480], true),
@@ -194,8 +195,10 @@ fn worker_wav_matches_ffmpeg_and_only_bypasses_unfiltered_segment_decode() {
         ..Default::default()
     };
     write_tone_wav(&wav, 48_001); // More than one copy buffer, with a partial last block.
-    decode(&missing, &wav, Some("wav"), &pcm, None, &cancel).unwrap();
-    let samples = fs::read(&pcm).unwrap();
+    let segment = decode(&missing, &wav, Some("wav"), &pcm, None, &cancel).unwrap();
+    assert!(!pcm.exists());
+    let mut samples = Vec::new();
+    segment.copy_to(&mut samples, &cancel).unwrap();
     assert_eq!(samples, &fs::read(&wav).unwrap()[44..]);
 
     // An unspecified format is the full verification path, even for a canonical WAV.
@@ -243,8 +246,10 @@ fn api_wav_copies_all_samples_only_for_unfiltered_segments() {
     assert!(err.to_string().contains("cancelled"));
     assert!(!pcm.exists());
     cancel.store(false, Ordering::Release);
-    decode(&missing, &wav, Some("wav"), &pcm, None, &cancel).unwrap();
-    let samples = fs::read(&pcm).unwrap();
+    let segment = decode(&missing, &wav, Some("wav"), &pcm, None, &cancel).unwrap();
+    assert!(!pcm.exists());
+    let mut samples = Vec::new();
+    segment.copy_to(&mut samples, &cancel).unwrap();
     assert_eq!(samples, &bytes[78..]);
     assert!(decode(&missing, &wav, None, &pcm, None, &cancel).is_err());
     assert!(decode(&missing, &wav, Some("wav"), &pcm, Some("anull"), &cancel).is_err());
@@ -271,7 +276,11 @@ fn direct_wav_requires_exact_header_and_complete_nonempty_frames() {
     let api = api_wav(worker.clone());
     let check_fallback = |bytes: &[u8]| {
         fs::write(&wav, bytes).unwrap();
-        assert!(!pcm::try_copy_pcm_wav(&wav, &output, &cancel).unwrap());
+        assert!(
+            pcm::try_read_pcm_wav(&wav, &output, &cancel)
+                .unwrap()
+                .is_none()
+        );
         assert!(!output.exists());
     };
     for (valid, header) in [(worker, 44), (api, 78)] {
@@ -296,6 +305,84 @@ fn direct_wav_requires_exact_header_and_complete_nonempty_frames() {
             check_fallback(&changed);
         }
     }
+}
+
+#[test]
+fn wav_payload_limit_keeps_long_clips_on_disk_and_preserves_quiet_edges() {
+    let tmp = sandbox();
+    let wav = tmp.path().join("input.wav");
+    let scratch = tmp.path().join("segment.pcm");
+    let cancel = AtomicBool::new(false);
+    // The cap is on PCM bytes, excluding both supported headers.
+    for frames in [524_288, 524_289] {
+        write_tone_wav(&wav, frames);
+        let mut worker = fs::read(&wav).unwrap();
+        worker[44..44 + 480].fill(0);
+        let end = worker.len();
+        worker[end - 960..].fill(0);
+        let api = api_wav(worker.clone());
+        for input in [&worker, &api] {
+            fs::write(&wav, input).unwrap();
+            let segment = pcm::try_read_pcm_wav(&wav, &scratch, &cancel)
+                .unwrap()
+                .unwrap();
+            assert_eq!(scratch.exists(), frames > 524_288);
+            let stats = segment.scan(&cancel).unwrap();
+            assert!(stats.audible);
+            assert_eq!(stats.frames, u64::from(frames));
+            assert_eq!(segment.quiet_edge(720, false, &cancel).unwrap(), 240);
+            assert_eq!(segment.quiet_edge(720, true, &cancel).unwrap(), 480);
+            let mut copied = Vec::new();
+            segment.copy_to(&mut copied, &cancel).unwrap();
+            assert_eq!(copied, &worker[44..]);
+            if scratch.exists() {
+                fs::remove_file(&scratch).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn flac_join_switches_between_buffered_and_file_segments_without_shifting_cues() {
+    let tmp = sandbox();
+    let short = tmp.path().join("short.wav");
+    let long = tmp.path().join("long.wav");
+    let dest = tmp.path().join("book.flac");
+    let raw = tmp.path().join("decoded.pcm");
+    let cancel = AtomicBool::new(false);
+    write_tone_wav(&short, 4800);
+    write_tone_wav(&long, 528_000); // 22 s, over the buffer limit.
+    let mut a = api_wav(fs::read(&short).unwrap());
+    let tail = a.len() - 960;
+    a[tail..].fill(0); // 20 ms quiet tail
+    let mut b = fs::read(&long).unwrap();
+    b[44..44 + 480].fill(0); // 10 ms quiet head
+    fs::write(&short, &a).unwrap();
+    fs::write(&long, &b).unwrap();
+    let chapters = [
+        ("A".into(), vec![short.clone(), long]),
+        ("B".into(), vec![short]),
+    ];
+    let options = ExportOptions {
+        pauses_ms: vec![vec![100], vec![]],
+        silence_ms: vec![vec![10, 30], vec![0]],
+        ..Default::default()
+    };
+    let idx = export_audio_with_options(&chapters, "Book", None, &dest, &cancel, &options).unwrap();
+    // 100 ms target minus both natural edges leaves 70 ms, including 10 ms explicit.
+    assert_eq!(idx.cues[1].start_frame, 6480);
+    assert_eq!(idx.cues[1].end_frame, 534_480);
+    assert_eq!(idx.chapters[0].end_frame, 535_200);
+    assert_eq!(idx.chapters[1].start_frame, 535_200);
+    assert_eq!(idx.cues[2].start_frame, 535_200);
+    assert_eq!(idx.frame_count, 540_000);
+    decode(&options.tools, &dest, None, &raw, None, &cancel).unwrap();
+    let mut expected = a[78..].to_vec();
+    expected.resize(6480 * 2, 0);
+    expected.extend_from_slice(&b[44..]);
+    expected.resize(535_200 * 2, 0);
+    expected.extend_from_slice(&a[78..]);
+    assert!(fs::read(raw).unwrap() == expected);
 }
 
 #[test]
@@ -740,7 +827,10 @@ fn pinned_lgpl_binaries_verify_and_export_required_formats_when_present() {
         .args(["-c:a", "pcm_s16le", "-f", "wav"])
         .arg(&api);
     run(&mut command, tools.command_timeout, &cancel).unwrap();
-    assert!(pcm::try_copy_pcm_wav(&api, &book_dir.join("api.pcm"), &cancel).unwrap());
+    assert!(matches!(
+        pcm::try_read_pcm_wav(&api, &book_dir.join("api.pcm"), &cancel).unwrap(),
+        Some(pcm::Segment::Buffered(_))
+    ));
 
     let chapters = vec![("Chapter 1".into(), vec![wav])];
     for ext in ["mp3", "m4b", "flac", "ogg", "webm", "wav"] {
