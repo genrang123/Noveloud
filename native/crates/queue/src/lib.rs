@@ -1922,13 +1922,16 @@ fn init_db(path: &Path, recover_interrupted: bool) -> Result<()> {
     // Install on new and existing v1 queues. Match the claim expressions exactly:
     // SQLite orders each series by volume and then by rowid (job id). Failed AI
     // jobs still block their successors. Exclude malformed JSON before extraction.
+    // The last index serves ON DELETE SET NULL when removing checkpoint history.
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_queue_jobs_ai_series ON queue_jobs(
              coalesce(json_extract(payload_json,'$.recipe.series.id'),json_extract(payload_json,'$.series.id')),
              coalesce(json_extract(payload_json,'$.recipe.series.number'),json_extract(payload_json,'$.series.number'))
          ) WHERE lane='ai' AND state NOT IN ('completed','cancelled') AND json_valid(payload_json);
          CREATE INDEX IF NOT EXISTS idx_queue_jobs_invalid_ai ON queue_jobs(id)
-         WHERE lane='ai' AND state NOT IN ('completed','cancelled') AND NOT json_valid(payload_json);",
+         WHERE lane='ai' AND state NOT IN ('completed','cancelled') AND NOT json_valid(payload_json);
+         CREATE INDEX IF NOT EXISTS idx_queue_checkpoints_approved_from
+             ON queue_checkpoints(approved_from) WHERE approved_from IS NOT NULL;",
     )?;
     tx.commit()?;
     Ok(())
@@ -2436,6 +2439,7 @@ mod tests {
         db.execute_batch(
             "DROP INDEX idx_queue_jobs_ai_series;
              DROP INDEX idx_queue_jobs_invalid_ai;
+             DROP INDEX idx_queue_checkpoints_approved_from;
              CREATE TABLE idx_queue_jobs_invalid_ai(x);",
         )?;
         let schema_version = || db.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0));
@@ -2470,6 +2474,13 @@ mod tests {
             |r| r.get(0),
         )?;
         assert_eq!(indexes, 2);
+        assert!(
+            db.prepare(
+                "SELECT 1 FROM pragma_index_list('queue_checkpoints')
+                     WHERE name='idx_queue_checkpoints_approved_from' AND partial=1"
+            )?
+            .exists([])?
+        );
         let recovered = q.get(running.id)?.unwrap();
         let uncertain = q.latest_checkpoint(running.id)?.unwrap();
         assert_eq!(recovered.attention_kind, Some(AttentionKind::AiUncertain));
