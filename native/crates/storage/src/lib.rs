@@ -294,6 +294,47 @@ fn targeted_scan_skips_unavailable_siblings() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn book_open_only_reads_novel_id_for_known_workspaces() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let update = |sql: &str| Connection::open(root.join("project.db"))?.execute_batch(sql);
+    update(include_str!("../../importer/src/project-v12.sql"))?;
+    update("INSERT INTO settings VALUES ('novel_id',x'ff')")?;
+    assert!(Book::open(root)?.native_id.is_none());
+    update("INSERT INTO settings VALUES ('native_workspace','unknown')")?;
+    assert!(Book::open(root)?.native_id.is_none());
+    update("UPDATE settings SET value='import-v1' WHERE name='native_workspace'")?;
+    assert!(Book::open(root).is_err()); // Malformed novel_id now matters.
+    Ok(())
+}
+
+#[test]
+fn book_open_rechecks_workspace_and_web_production_on_each_open() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let update = |sql: &str| Connection::open(root.join("project.db"))?.execute_batch(sql);
+    update(include_str!("../../importer/src/project-v12.sql"))?;
+    update("INSERT INTO settings VALUES ('novel_id','id'),('native_workspace','import-v1')")?;
+    let imported = Book::open(root)?;
+    assert_eq!(imported.native_id.as_deref(), Some("id"));
+    assert!(!imported.analyzed && !imported.migrated);
+    update("UPDATE settings SET value='web-copy-v1' WHERE name='native_workspace'")?;
+    let web = Book::open(root)?;
+    assert!(!web.analyzed && web.migrated);
+    update("INSERT INTO settings VALUES ('native_production','')")?;
+    assert!(Book::open(root)?.analyzed);
+    update("UPDATE settings SET value=x'ff' WHERE name='native_production'")?;
+    assert!(Book::open(root).is_err());
+    update("UPDATE settings SET value='analysis-v1' WHERE name='native_workspace'")?;
+    let analyzed = Book::open(root)?;
+    assert!(analyzed.analyzed && !analyzed.migrated);
+    assert!(imported.validate_active().is_err());
+    update("UPDATE settings SET value=x'ff' WHERE name='native_workspace'")?;
+    assert!(Book::open(root).is_err());
+    Ok(())
+}
+
 impl Book {
     pub fn can_direct(&self, workspace: &Path) -> bool {
         self.analyzed && (self.run == 1 || self.migrated) && self.native_id(workspace).is_some()
@@ -446,8 +487,14 @@ impl Book {
                 matches!(version, 8 | 11 | 12),
                 "Unsupported project schema v{version}"
             );
+            let mut settings = db.prepare("SELECT value FROM settings WHERE name=?")?;
+            let mut setting = |key: &str| {
+                settings
+                    .query_row([key], |r| r.get::<_, String>(0))
+                    .optional()
+            };
             let title = catalog_title
-                .or(setting(db, "project_title")?)
+                .or(setting("project_title")?)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| {
                     root.file_name()
@@ -473,7 +520,7 @@ impl Book {
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let default = setting(db, "target_language")?.unwrap_or_default();
+            let default = setting("target_language")?.unwrap_or_default();
             let mut languages = db
                 .prepare(
                     "SELECT DISTINCT language FROM translations UNION SELECT version FROM audio",
@@ -511,27 +558,27 @@ impl Book {
             }) {
                 languages.push("original".into());
             }
+            let author = setting("author")?.or(setting("project_author")?);
+            let has_characters = db.prepare("SELECT 1 FROM characters LIMIT 1")?.exists([])?;
+            let workspace = setting("native_workspace")?;
+            let workspace = workspace.as_deref();
             Ok(Book {
-                author: setting(db, "author")?.or(setting(db, "project_author")?),
+                author,
                 title,
                 run,
                 chapters,
                 languages,
                 output,
-                has_characters: db.prepare("SELECT 1 FROM characters LIMIT 1")?.exists([])?,
-                analyzed: match setting(db, "native_workspace")?.as_deref() {
+                has_characters,
+                analyzed: match workspace {
                     Some("analysis-v1") => true,
-                    Some("web-copy-v1") => setting(db, "native_production")?.is_some(),
+                    Some("web-copy-v1") => setting("native_production")?.is_some(),
                     _ => false,
                 },
-                migrated: setting(db, "native_workspace")?.as_deref() == Some("web-copy-v1"),
-                native_id: if matches!(
-                    setting(db, "native_workspace")?.as_deref(),
-                    Some("analysis-v1" | "import-v1" | "web-copy-v1")
-                ) {
-                    setting(db, "novel_id")?
-                } else {
-                    None
+                migrated: workspace == Some("web-copy-v1"),
+                native_id: match workspace {
+                    Some("analysis-v1" | "import-v1" | "web-copy-v1") => setting("novel_id")?,
+                    _ => None,
                 },
             })
         })
