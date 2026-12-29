@@ -457,6 +457,13 @@ fn check_worker_sharing(env: &Path) -> Result<()> {
     Ok(())
 }
 
+fn worker_file_matches(file: &Path, data: &[u8]) -> Result<bool> {
+    paths::check_no_reparse_point(file)?;
+    let path = paths::extended_fs_path(file);
+    let same_size = fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == data.len() as u64);
+    Ok(same_size && fs::read(path).is_ok_and(|raw| raw == data))
+}
+
 // The package stamp survives a cancelled worker update. Only publish the ready
 // marker after the replacement scripts pass the device-specific smoke test.
 fn sync_workers(env: &Path, package_stamp: &str, cancel: &AtomicBool) -> Result<()> {
@@ -464,19 +471,32 @@ fn sync_workers(env: &Path, package_stamp: &str, cancel: &AtomicBool) -> Result<
     paths::ensure_safe_root_ancestors(env)?;
     let marker = env.join(paths::ready_marker_name());
     paths::check_no_reparse_point(&marker)?;
+    let receipt = (".native-ready", package_stamp.as_bytes());
+    let files = std::iter::once(receipt).chain(WORKER);
     if paths::extended_fs_path(&marker).try_exists()? {
+        #[cfg(windows)]
+        for (name, data) in files.clone() {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            // A reader may allow reads but deny replacement. Request DELETE access
+            // without deleting anything, and only for files that need updating.
+            const DELETE: u32 = 0x0001_0000;
+            let file = env.join(name);
+            if !worker_file_matches(&file, data)?
+                && let Err(err) = fs::File::options()
+                    .access_mode(DELETE)
+                    .open(paths::extended_fs_path(&file))
+                && matches!(err.raw_os_error(), Some(32 | 33))
+            {
+                return Err(err).context("TTS");
+            }
+        }
         fs::remove_file(paths::extended_fs_path(&marker))?;
     }
-    // Migrate legacy receipts before changing scripts. An identical receipt may
-    // still be open by a reader that prevents replacement on Windows.
-    let receipt = (".native-ready", package_stamp.as_bytes());
-    for (name, data) in std::iter::once(receipt).chain(WORKER) {
+    // Recheck paths and bytes at write time. Migrate legacy receipts first.
+    for (name, data) in files {
         let file = env.join(name);
-        paths::check_no_reparse_point(&file)?;
-        let path = paths::extended_fs_path(&file);
-        if !fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == data.len() as u64)
-            || !fs::read(&path).is_ok_and(|raw| raw == data)
-        {
+        if !worker_file_matches(&file, data)? {
             write_file(&file, data)?;
         }
     }
@@ -911,11 +931,46 @@ mod tests {
             .open(env.join(".native-ready"))?;
 
         // A different receipt of the same length must be written before any script.
+        let marker = env.join(paths::ready_marker_name());
+        let original = fs::read(&marker)?;
         assert!(sync_workers(&env, &stamp(EngineId::Kokoro), &cancel).is_err());
+        assert_eq!(fs::read(&marker)?, original);
         assert_eq!(fs::read(&script)?, b"# old worker");
         sync_workers(&env, &stamp(id), &cancel)?;
         assert_eq!(fs::read(&script)?, WORKER[0].1);
         assert!(!env.join(paths::ready_marker_name()).exists());
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn worker_sync_checks_changed_scripts_before_removing_activation() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let tmp = tempfile::tempdir()?;
+        let id = EngineId::Espeak;
+        let cancel = AtomicBool::new(false);
+        seed_valid_env(tmp.path(), id, &["pykakasi"])?;
+        let env = environment(tmp.path(), id);
+        let marker = env.join(paths::ready_marker_name());
+        let original = fs::read(&marker)?;
+        let script = env.join(WORKER[0].0);
+        let mut stale = WORKER[0].1.to_vec();
+        stale[0] ^= 1; // Same length, different bytes.
+        fs::write(&script, &stale)?;
+        let reader = fs::File::options().read(true).share_mode(1).open(&script)?;
+        let _unchanged = fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(env.join(WORKER[1].0))?;
+
+        assert!(sync_workers(&env, &stamp(id), &cancel).is_err());
+        assert_eq!(fs::read(&marker)?, original);
+        assert_eq!(fs::read(&script)?, stale);
+        drop(reader);
+        sync_workers(&env, &stamp(id), &cancel)?;
+        assert_eq!(fs::read(&script)?, WORKER[0].1);
+        assert!(!marker.exists());
         Ok(())
     }
 

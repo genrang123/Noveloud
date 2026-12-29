@@ -375,6 +375,21 @@ mod tests {
         fs::write(&proof, legacy(LOCK.as_bytes())?)?;
         assert!(!installed(root));
         assert!(!check(env.clone()).needs_rebuild());
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let marker = env.join(paths::ready_marker_name());
+            let original = fs::read(&marker)?;
+            let _reader = fs::File::options()
+                .read(true)
+                .share_mode(1)
+                .open(env.join("tts_worker.py"))?;
+            assert!(sync_workers(&env, &STAMP, &cancel).is_err());
+            assert_eq!(fs::read(&marker)?, original);
+            assert_eq!(fs::read_to_string(&proof)?, legacy(LOCK.as_bytes())?);
+            assert!(!installed(root));
+        }
         sync_workers(&env, &STAMP, &cancel)?;
         assert_eq!(fs::read(env.join("tts_worker.py"))?, WORKER[0].1);
         assert!(!installed(root));
