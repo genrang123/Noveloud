@@ -2071,47 +2071,44 @@ fn inspect_json_value(value: &Value) -> Result<()> {
 fn insert_job_tx(tx: &Connection, job: &NewJob, now: i64) -> Result<JobRecord> {
     if let Some(key) = &job.dedupe_key {
         let existing: Option<i64> = tx
-            .query_row(
+            .prepare_cached(
                 "SELECT id FROM queue_jobs
                  WHERE dedupe_key = ?1
                    AND state IN ('queued', 'running', 'paused', 'needs_attention')
                  LIMIT 1",
-                [key],
-                |r| r.get(0),
-            )
+            )?
+            .query_row([key], |r| r.get(0))
             .optional()?;
         if let Some(id) = existing {
             return fetch_job(tx, id)?.context("Existing deduplicated job vanished");
         }
     }
 
-    let next_pos: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(position), 0) + 1 FROM queue_jobs",
-        [],
-        |r| r.get(0),
-    )?;
-    tx.execute(
+    let next_pos: i64 = tx
+        .prepare_cached("SELECT COALESCE(MAX(position), 0) + 1 FROM queue_jobs")?
+        .query_row([], |r| r.get(0))?;
+    tx.prepare_cached(
         "INSERT INTO queue_jobs(
             kind, lane, project_id, edition_id, title, subtitle, recipe_revision,
             dedupe_key, payload_json, position, state, total_units,
             created_at_ms, updated_at_ms
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
-        params![
-            job.kind,
-            job.lane.as_str(),
-            job.project_id,
-            job.edition_id,
-            job.title,
-            job.subtitle,
-            job.recipe_revision,
-            job.dedupe_key,
-            job.payload_json,
-            next_pos,
-            JobState::Queued.as_str(),
-            i64::from(job.total_units),
-            now
-        ],
-    )?;
+    )?
+    .execute(params![
+        job.kind,
+        job.lane.as_str(),
+        job.project_id,
+        job.edition_id,
+        job.title,
+        job.subtitle,
+        job.recipe_revision,
+        job.dedupe_key,
+        job.payload_json,
+        next_pos,
+        JobState::Queued.as_str(),
+        i64::from(job.total_units),
+        now
+    ])?;
     let id = tx.last_insert_rowid();
     fetch_job(tx, id)?.context("Inserted job vanished")
 }
@@ -2243,11 +2240,10 @@ fn mark_inflight_ai_uncertain(
 
 fn fetch_job(db: &Connection, id: i64) -> Result<Option<JobRecord>> {
     let row = db
-        .query_row(
-            &format!("SELECT {JOB_COLUMNS} FROM queue_jobs WHERE id = ?1"),
-            [id],
-            map_job_row,
-        )
+        .prepare_cached(&format!(
+            "SELECT {JOB_COLUMNS} FROM queue_jobs WHERE id = ?1"
+        ))?
+        .query_row([id], map_job_row)
         .optional()?;
     row.transpose()
 }

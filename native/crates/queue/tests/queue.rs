@@ -333,6 +333,35 @@ fn q14_sequential_batch_reorder_and_failure_isolation() -> Result<()> {
 }
 
 #[test]
+fn batch_returns_existing_and_new_jobs_in_input_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let q = Queue::open(dir.path())?;
+    let mut old = sample_job("p1", "Existing", JobLane::Audio);
+    old.dedupe_key = Some("audio:p1".into());
+    let existing = q.enqueue(old.clone())?;
+    let mut new = sample_job("p2", "New", JobLane::Audio);
+    new.dedupe_key = Some("audio:p2".into());
+    let mut duplicate = new.clone();
+    duplicate.title = "Ignored".into();
+    let unkeyed = sample_job("p3", "Unkeyed", JobLane::Export);
+
+    let batch = q.enqueue_batch(&[new, old, unkeyed, duplicate])?;
+    assert_eq!(batch.len(), 4);
+    assert_eq!(batch[0].title, "New");
+    assert_eq!(batch[0].position, existing.position + 1);
+    assert_eq!(batch[1], existing);
+    assert_eq!(batch[2].dedupe_key, None);
+    assert_eq!(batch[2].position, existing.position + 2);
+    assert_eq!(batch[2].created_at_ms, batch[0].created_at_ms);
+    assert_eq!(batch[3], batch[0]);
+    assert_eq!(
+        q.snapshot()?.jobs,
+        [existing, batch[0].clone(), batch[2].clone()]
+    );
+    Ok(())
+}
+
+#[test]
 fn validates_inputs_and_zero_capacity_claim_policies() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let q = Queue::open(dir.path())?;
