@@ -2435,25 +2435,30 @@ mod tests {
         let db = open_conn(q.db_path())?;
         drop(q);
 
-        // Restore the pre-index v1 layout and force the second CREATE INDEX to fail.
+        // Simulate a v1 upgrade failing on either the second or the last index.
         db.execute_batch(
             "DROP INDEX idx_queue_jobs_ai_series;
              DROP INDEX idx_queue_jobs_invalid_ai;
-             DROP INDEX idx_queue_checkpoints_approved_from;
-             CREATE TABLE idx_queue_jobs_invalid_ai(x);",
+             DROP INDEX idx_queue_checkpoints_approved_from;",
         )?;
         let schema_version = || db.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0));
-        let before = schema_version()?;
-        let error = Queue::open(dir.path()).err().expect("index name collision");
-        assert!(error.to_string().contains("idx_queue_jobs_invalid_ai"));
-        assert_eq!(schema_version()?, before);
-        assert_eq!(fetch_job(&db, running.id)?.unwrap(), running);
-        assert_eq!(fetch_checkpoint(&db, checkpoint_id)?.unwrap(), checkpoint);
+        for name in [
+            "idx_queue_jobs_invalid_ai",
+            "idx_queue_checkpoints_approved_from",
+        ] {
+            db.execute_batch(&format!("CREATE TABLE {name}(x)"))?;
+            let before = schema_version()?;
+            let error = Queue::open(dir.path()).err().expect("index name collision");
+            assert!(error.to_string().contains(name));
+            assert_eq!(schema_version()?, before);
+            assert_eq!(fetch_job(&db, running.id)?.unwrap(), running);
+            assert_eq!(fetch_checkpoint(&db, checkpoint_id)?.unwrap(), checkpoint);
+            db.execute_batch(&format!("DROP TABLE {name}"))?;
+        }
 
         // A failure after the checkpoint update must also leave the v1 schema intact.
         db.execute_batch(
-            "DROP TABLE idx_queue_jobs_invalid_ai;
-             CREATE TRIGGER fail_recovery BEFORE UPDATE OF state ON queue_jobs
+            "CREATE TRIGGER fail_recovery BEFORE UPDATE OF state ON queue_jobs
              WHEN NEW.attention_kind='ai_uncertain'
              BEGIN SELECT RAISE(ABORT, 'recovery failed'); END;",
         )?;
@@ -2484,6 +2489,7 @@ mod tests {
         let recovered = q.get(running.id)?.unwrap();
         let uncertain = q.latest_checkpoint(running.id)?.unwrap();
         assert_eq!(recovered.attention_kind, Some(AttentionKind::AiUncertain));
+        assert_eq!(recovered.generation, running.generation + 1);
         assert_eq!(uncertain.id, checkpoint_id);
         assert_eq!(uncertain.state, CheckpointState::Uncertain);
         drop(q);
