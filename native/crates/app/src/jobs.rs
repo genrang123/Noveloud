@@ -19,6 +19,7 @@ use std::{
 
 pub(super) mod api;
 mod chapter_cache;
+mod repeat_mp3;
 mod text_export;
 
 pub(super) fn cache_usage(root: &Path) -> Result<(u64, u64)> {
@@ -1399,6 +1400,8 @@ impl Render {
         } else {
             None
         };
+        let mut mp3 =
+            repeat_mp3::Inputs::new(self, ctx, config, batch.is_some(), job_key.as_deref());
         let voice_catalog = use_chapter_cache
             .then(|| chapter_cache::VoiceCatalog::load(&ctx.workspace, &self.engine));
         let model_stamp = if use_chapter_cache {
@@ -1666,6 +1669,9 @@ impl Render {
                         )?
                     }
                 };
+                if let Some(inputs) = &mut mp3 {
+                    inputs.chapter(&ch_key, &chapter.title, &cached, reused);
+                }
                 if recording.is_some() {
                     single_chapter_cues = Some((cached.frame_count, cached.cues));
                 }
@@ -1694,6 +1700,7 @@ impl Render {
             audio_chapters.push((chapter.title.clone(), clips));
         }
         ctx.control.checkpoint()?;
+        let mut receipt = None;
         let index = if let Some((file, _)) = text {
             file.sync_all()?;
             None
@@ -1730,19 +1737,32 @@ impl Render {
                 bitrate_kbps: (config.bitrate > 0).then_some(config.bitrate),
                 ..Default::default()
             };
-            Some(reader_export::export_audio_with_options(
-                &audio_chapters,
-                &self.book.title,
-                cover.as_deref(),
-                &path,
-                &ctx.control.cancel,
-                &options,
-            )?)
+            let guarded =
+                mp3.and_then(|inputs| inputs.guard(&options, cover.as_deref(), &ctx.control));
+            if let Some(hit) = guarded.as_ref().and_then(|g| g.reuse(&path, &ctx.control)) {
+                receipt = Some(hit);
+                None // Whole-book exports never publish a reader recording index.
+            } else {
+                ctx.control.checkpoint()?;
+                let index = reader_export::export_audio_with_options(
+                    &audio_chapters,
+                    &self.book.title,
+                    cover.as_deref(),
+                    &path,
+                    &ctx.control.cancel,
+                    &options,
+                )?;
+                receipt = guarded.map(|g| g.receipt(&index));
+                Some(index)
+            }
         };
         ctx.control.checkpoint()?;
         // Both files are on the same filesystem. Never replace an output that
         // appeared while a long job was running.
         fs::hard_link(&path, &self.destination)?;
+        if self.format == 0 {
+            repeat_mp3::published(&self.destination, receipt);
+        }
         if let (Some(cache), Some(ch_cache), Some(run), Some(job)) =
             (&cache, &chapter_cache, &run_guard, &job_key)
         {
