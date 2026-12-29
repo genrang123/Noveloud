@@ -61,11 +61,10 @@ pub(super) fn load(
     rows: &[Row],
 ) -> Result<Option<PendingTrack>> {
     let Some((fingerprint, current)) = db
-        .query_row(
-            "SELECT fingerprint,current FROM audio WHERE chapter=? AND version=?",
-            params![chapter, language],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
-        )
+        .prepare_cached("SELECT fingerprint,current FROM audio WHERE chapter=? AND version=?")?
+        .query_row(params![chapter, language], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+        })
         .optional()?
     else {
         return Ok(None);
