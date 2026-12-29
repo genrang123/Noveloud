@@ -160,6 +160,31 @@ mod tests {
     }
 
     #[test]
+    fn trims_each_edge_independently_when_room_tone_limits_one_cut() {
+        // In the 500 ms head and 300 ms tail, replace some zeros next to speech
+        // with quiet PCM. One edge runs out of zeros and the other must still
+        // reach its 100 ms target, counting quiet PCM toward that target.
+        let block = STEP * 2;
+        for (head_pad, tail_pad, head_cut, tail_cut) in [(13, 27, 13, 20), (47, 8, 40, 8)] {
+            let mut wav = sample(12_000);
+            let end = wav.len();
+            let head = HEADER + head_pad * block..HEADER + 50 * block;
+            let tail = end - 30 * block..end - tail_pad * block;
+            for span in [head, tail] {
+                for pair in wav[span].chunks_exact_mut(2) {
+                    pair.copy_from_slice(&80i16.to_le_bytes());
+                }
+            }
+            let before = wav.clone();
+            assert!(compact(&mut wav));
+            assert_eq!(
+                &wav[HEADER..],
+                &before[HEADER + head_cut * block..end - tail_cut * block]
+            );
+        }
+    }
+
+    #[test]
     fn skips_silence_unpadded_samples_and_foreign_layouts() {
         let mut different = sample(2000);
         different[36..40].copy_from_slice(b"LIST");
