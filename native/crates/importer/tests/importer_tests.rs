@@ -2,9 +2,10 @@ use crc32fast::Hasher;
 use flate2::Compression;
 use flate2::write::{DeflateEncoder, ZlibEncoder};
 use reader_importer::{
-    CoverFormat, DraftChapter, ImportOptions, MAX_TOTAL_EPUB_BYTES, append_volume, import_book,
-    import_book_with_options, normalize_edition_language, normalize_source_language, parse_book,
-    parse_epub, parse_pdf, parse_txt, read_epub_metadata, split_txt,
+    CoverFormat, DraftChapter, ImportControl, ImportOptions, MAX_TOTAL_EPUB_BYTES, append_volume,
+    import_book, import_book_controlled, import_book_with_options, normalize_edition_language,
+    normalize_source_language, parse_book, parse_epub, parse_pdf, parse_txt, read_epub_metadata,
+    split_txt,
 };
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
@@ -829,8 +830,33 @@ fn validates_languages_and_refuses_overwrite_without_modifying_existing_books() 
     }
     assert!(!created.join("project.db-wal").exists());
 
+    let catalog = Connection::open(created.join(".project-runs/catalog.sqlite3")).unwrap();
+    assert_eq!(
+        catalog
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert!(
+        catalog
+            .prepare(
+                "SELECT 1 FROM runs, allocation, metadata
+                 WHERE number=1 AND active=1 AND main=1 AND id=1 AND highest=1
+                 AND name='project_title' AND value=?"
+            )
+            .unwrap()
+            .exists(["Ngọn Hải Đăng 🌊"])
+            .unwrap()
+    );
+    drop(catalog);
+
     let expected_sha = format!("{:x}", Sha256::digest(&epub_bytes));
     let db = Connection::open(created.join("project.db")).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "wal"
+    );
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
@@ -887,6 +913,37 @@ fn validates_languages_and_refuses_overwrite_without_modifying_existing_books() 
             .source
             .contains("Dòng đầu tiên — tiếng Việt chuẩn Unicode 🌊.")
     );
+}
+
+#[test]
+fn cancelling_before_publication_discards_the_staged_project() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let library = dir.path().join("library");
+    let source = dir.path().join("book.txt");
+    fs::write(&source, "Chapter 1\nHello.")?;
+    let control = ImportControl {
+        checkpoint: &|_, _| {
+            assert!(!library.join("book").exists());
+            let stage = fs::read_dir(&library)?
+                .next()
+                .expect("staged project")?
+                .path();
+            assert!(stage.join("project.db").is_file());
+            assert!(stage.join(".project-runs/catalog.sqlite3").is_file());
+            anyhow::bail!("cancelled before publication")
+        },
+        ..Default::default()
+    };
+    let options = ImportOptions {
+        title: None,
+        source_language: Some("en"),
+        target_language: "vi",
+        project_dir_name: Some("book"),
+    };
+    let err = import_book_controlled(&source, &library, options, &control).unwrap_err();
+    assert_eq!(err.to_string(), "cancelled before publication");
+    assert!(fs::read_dir(&library)?.next().is_none());
+    Ok(())
 }
 
 #[test]

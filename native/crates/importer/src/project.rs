@@ -245,6 +245,14 @@ fn copy_and_hash_new(source: &Path, dest: &Path) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+fn create_schema(db: &mut Connection, schema: &str) -> rusqlite::Result<()> {
+    // Commit once per schema with synchronous=FULL. SQLite ignores changes to
+    // foreign_keys inside a transaction, so set it separately before writing data.
+    let tx = db.transaction()?;
+    tx.execute_batch(schema)?;
+    tx.commit()
+}
+
 fn check_sqlite_integrity(db: &Connection) -> Result<()> {
     let integrity: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     ensure!(
@@ -393,7 +401,7 @@ pub fn import_book_controlled(
         )?;
         cat.execute_batch("PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;")
             .context("cat pragmas")?;
-        cat.execute_batch(CATALOG_SCHEMA).context("cat schema")?;
+        create_schema(&mut cat, CATALOG_SCHEMA).context("cat schema")?;
         let tx = cat.transaction().context("cat tx")?;
         tx.execute(
             "INSERT INTO metadata(name, value) VALUES ('project_title', ?)",
@@ -414,7 +422,7 @@ pub fn import_book_controlled(
         .context("open project.db")?;
         db.execute_batch("PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;")
             .context("db pragmas")?;
-        db.execute_batch(V12_SCHEMA).context("v12 schema")?;
+        create_schema(&mut db, V12_SCHEMA).context("v12 schema")?;
         db.execute_batch("PRAGMA foreign_keys = ON;")
             .context("enable fk")?;
 
@@ -767,4 +775,18 @@ pub fn append_volume(
     let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     db.close().map_err(|(_, e)| e)?;
     Ok(volume_id)
+}
+
+#[test]
+fn schema_failure_rolls_back_objects_and_version() -> Result<()> {
+    for schema in [CATALOG_SCHEMA, V12_SCHEMA] {
+        let mut db = Connection::open_in_memory()?;
+        let broken = format!("{schema}\nINSERT INTO missing_table VALUES (1);");
+        assert!(create_schema(&mut db, &broken).is_err());
+        assert!(db.is_autocommit());
+        assert!(!db.prepare("SELECT 1 FROM sqlite_schema")?.exists([])?);
+        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(version, 0);
+    }
+    Ok(())
 }
