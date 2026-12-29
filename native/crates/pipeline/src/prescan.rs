@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use reader_ai::{Prompt, fingerprint};
-use reader_script::analysis::{Pov, PovType};
+use reader_script::analysis::{Alias, Pov, PovType};
 use reader_script::identities::{
     CROWD, Character, EXTRA_FEMALE, EXTRA_MALE, NARRATOR, name_key, valid_alias,
 };
@@ -693,7 +693,19 @@ pub(crate) fn add_alias(registry: &mut Registry, id: &str, alias: String) -> Res
     LabelOwners::Scan.add_alias(registry, id, alias)
 }
 
-// Only populate the partition index on the first non-exact label check.
+pub(crate) fn apply_analysis_aliases(registry: &mut Registry, aliases: &[Alias]) -> Result<()> {
+    let mut owners = if aliases.len() > 1 {
+        LabelOwners::Indexed(HashMap::new())
+    } else {
+        LabelOwners::Scan
+    };
+    for alias in aliases {
+        owners.add_alias(registry, &alias.canonical_id, alias.alias.clone())?;
+    }
+    Ok(())
+}
+
+// Only populate the index on the first non-exact label check.
 // A key with multiple distinct owners maps to None, so no owner can claim it.
 enum LabelOwners {
     Scan,
@@ -908,6 +920,32 @@ mod tests {
             );
         }
         registry
+    }
+
+    #[test]
+    fn analysis_aliases_stop_at_the_first_conflict_with_an_earlier_row() {
+        let mut registry = shared_registry();
+        let row = |id: &str, label: &str| Alias {
+            canonical_id: id.into(),
+            alias: label.into(),
+            sentence: 1,
+            quote: label.into(),
+        };
+        let aliases = [
+            row("char_mai", "Chị Hai"),
+            row("char_mai", "Hà"),
+            row("char_mai", "HA\u{300}"),
+            row("char_lan", "Ha\u{300}"),
+            row("char_missing", "Hoa"),
+        ];
+        assert!(matches!(
+            apply_analysis_aliases(&mut registry, &aliases),
+            Err(PipelineError::Input(
+                "character label belongs to another registry ID"
+            ))
+        ));
+        assert_eq!(registry["char_mai"].aliases, ["Chị Hai", "Hà"]);
+        assert_eq!(registry["char_lan"].aliases, ["Chị Hai"]);
     }
 
     #[test]

@@ -490,9 +490,7 @@ fn analyze(
     requests.complete(Phase::Analysis, &prompt, |raw| {
         let analysis = context.validate_wire(raw)?;
         let mut registry = registry.clone();
-        for alias in &analysis.aliases {
-            add_alias(&mut registry, &alias.canonical_id, alias.alias.clone())?;
-        }
+        prescan::apply_analysis_aliases(&mut registry, &analysis.aliases)?;
         Ok((analysis, registry))
     })
 }
