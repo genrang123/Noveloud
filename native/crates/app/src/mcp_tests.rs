@@ -162,6 +162,7 @@ fn metadata_scope_token_requires_controls_and_tracks_selection_provider_and_job(
         &books,
         &job,
         &selection,
+        || true,
         false,
         "get_project",
         request.clone(),
@@ -176,6 +177,7 @@ fn metadata_scope_token_requires_controls_and_tracks_selection_provider_and_job(
         &books,
         &job,
         &selection,
+        || true,
         true,
         "get_project",
         request.clone(),
@@ -189,6 +191,7 @@ fn metadata_scope_token_requires_controls_and_tracks_selection_provider_and_job(
         &books,
         &job,
         &selection,
+        || true,
         true,
         "get_project",
         request.clone(),
@@ -200,6 +203,7 @@ fn metadata_scope_token_requires_controls_and_tracks_selection_provider_and_job(
         &books,
         &job,
         &selection,
+        || true,
         true,
         "get_project",
         json!({"project_id":"1", "volume_id":0}),
@@ -213,6 +217,7 @@ fn metadata_scope_token_requires_controls_and_tracks_selection_provider_and_job(
         &books,
         &job,
         &selection,
+        || true,
         true,
         "get_project",
         request.clone(),
@@ -226,6 +231,7 @@ fn metadata_scope_token_requires_controls_and_tracks_selection_provider_and_job(
             &books,
             &job,
             &selection,
+            || true,
             true,
             "get_project",
             request.clone()
@@ -242,6 +248,7 @@ fn metadata_scope_token_requires_controls_and_tracks_selection_provider_and_job(
         &books,
         &job,
         &selection,
+        || true,
         true,
         "get_project",
         request.clone(),
@@ -253,6 +260,7 @@ fn metadata_scope_token_requires_controls_and_tracks_selection_provider_and_job(
         &books,
         &job,
         &selection,
+        || true,
         true,
         "get_job",
         json!({"project_id":"1", "expected_run_number":1}),
@@ -265,6 +273,7 @@ fn metadata_scope_token_requires_controls_and_tracks_selection_provider_and_job(
             &books,
             &job,
             &selection,
+            || true,
             true,
             "get_job",
             json!({"project_id":"1", "expected_run_number":2}),
@@ -287,6 +296,7 @@ fn metadata_scope_token_requires_controls_and_tracks_selection_provider_and_job(
         &books,
         &job,
         &selection,
+        || true,
         true,
         "get_project",
         request,
@@ -301,6 +311,7 @@ fn metadata_scope_token_requires_controls_and_tracks_selection_provider_and_job(
             &books,
             &job,
             &selection,
+            || true,
             true,
             "get_project",
             json!({"project_id":"1"}),
@@ -313,6 +324,7 @@ fn metadata_scope_token_requires_controls_and_tracks_selection_provider_and_job(
         &books,
         &job,
         &selection,
+        || true,
         true,
         "list_projects",
         json!({}),
@@ -402,6 +414,48 @@ fn mcp_host_permissions_reject_ai_phases_and_stale_scope_before_dispatch() -> Re
         state.studio.job_status.lock().unwrap().public()["active"].as_bool(),
         Some(false)
     );
+    Ok(())
+}
+
+#[test]
+fn list_projects_stops_between_books_only_for_the_disabled_session() -> Result<()> {
+    let (ui, mut state, _rx, _tmp) = harness_with_book()?;
+    let mut old = host(&state, false, false);
+    let first = old.handle("list_projects", json!({}))?;
+    let mut stale = old.books[0].as_ref().clone();
+    stale.title.push('!');
+    let stale_error = stale.validate_active().unwrap_err().to_string();
+    old.books.push(Arc::new(stale));
+    let page = old.handle("list_projects", json!({"limit":1}))?;
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["projects"], first["projects"]);
+    let error = old.handle("list_projects", json!({})).unwrap_err();
+    assert_eq!(error.to_string(), stale_error);
+
+    // Stop deterministically before opening the stale second project.
+    let mut checks = 0;
+    let result = metadata::query(
+        &old.folder,
+        &old.workspace,
+        &old.books,
+        &old.job,
+        &old.selection,
+        || {
+            checks += 1;
+            if checks == 2 {
+                state.studio.stop_bridge(&ui);
+            }
+            old.live.load(Ordering::Acquire)
+        },
+        old.allow_controls,
+        "list_projects",
+        json!({}),
+    );
+    assert_eq!(result.unwrap_err().to_string(), "MCP session expired");
+    assert_eq!(checks, 2);
+    assert!(old.handle("list_projects", json!({})).is_err());
+    let next = host(&state, false, false);
+    assert_eq!(next.handle("list_projects", json!({}))?, first);
     Ok(())
 }
 

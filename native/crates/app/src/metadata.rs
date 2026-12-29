@@ -377,6 +377,7 @@ pub fn query(
     books: &[Arc<Book>],
     job: &SharedJob,
     selection: &RwLock<(usize, i64, usize)>,
+    mut session_live: impl FnMut() -> bool,
     controls: bool,
     method: &str,
     args: Value,
@@ -396,6 +397,8 @@ pub fn query(
     if method == "list_projects" {
         let mut projects = vec![];
         for (i, b) in books.iter().enumerate().skip(skip).take(take) {
+            // A blocking callback can outlive the bridge that accepted it.
+            ensure!(session_live(), "MCP session expired");
             b.validate_active()?;
             let current = state.public_for(i + 1);
             let count = b
