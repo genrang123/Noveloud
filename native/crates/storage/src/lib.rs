@@ -738,7 +738,6 @@ impl ChapterReader<'_> {
     ) -> Result<(Vec<Row>, PendingAudio)> {
         let language = self.language;
         let text: String = self.text.query_row([chapter], |r| r.get(0))?;
-        let source = Source::new(&text);
         let mut hints = std::collections::BTreeMap::<i64, Vec<(usize, String)>>::new();
         let mut absolute = std::collections::BTreeMap::new();
         if let Some(stmt) = &mut self.pauses {
@@ -766,6 +765,8 @@ impl ChapterReader<'_> {
             }
         }
         let mut spans = self.spans.query(params![language, chapter])?;
+        // Only stored spans need random access by Unicode scalar offset.
+        let mut offsets = None;
         let mut rows = Vec::new();
         let mut cursor = 0;
         while let Some(s) = spans.next()? {
@@ -773,10 +774,13 @@ impl ChapterReader<'_> {
             ensure!(!cancelled(), "Cancelled");
             let start = usize::try_from(s.get::<_, i64>(1)?)?;
             let end = usize::try_from(s.get::<_, i64>(2)?)?;
+            let source = offsets.get_or_insert_with(|| Source::new(&text));
             if start < cursor || end <= start || end > source.characters() {
                 bail!("Invalid span range");
             }
-            append_plain(&mut rows, &source, cursor, start);
+            if cursor < start {
+                append_plain(&mut rows, source.range(cursor, start).unwrap());
+            }
             let original = source.range(start, end).context("Invalid source offset")?;
             let edit = if self.editable && !original_edition && !original.trim().is_empty() {
                 Some(editing::Sentence {
@@ -818,7 +822,11 @@ impl ChapterReader<'_> {
             });
             cursor = end;
         }
-        append_plain(&mut rows, &source, cursor, source.characters());
+        let tail = match offsets {
+            Some(source) => source.range(cursor, source.characters()).unwrap(),
+            None => &text,
+        };
+        append_plain(&mut rows, tail);
         let audio = PendingAudio(audio::load(
             self.db,
             &self.book.output,
@@ -942,20 +950,27 @@ fn check_web_labels(db: &Connection, labels: &mut HashMap<String, usize>) -> Res
     Ok(())
 }
 
-fn append_plain(rows: &mut Vec<Row>, text: &Source<'_>, mut start: usize, end: usize) {
-    // Imported chapters without analysis can contain hundreds of thousands of characters.
-    while start < end {
-        let mut stop = (start + 800).min(end);
-        if stop < end {
-            let tail = text.range(stop - 120, stop).unwrap();
-            if let Some(n) = tail.chars().rev().position(char::is_whitespace) {
-                stop -= n;
-            }
+fn append_plain(rows: &mut Vec<Row>, mut text: &str) {
+    const ROW_CHARS: usize = 800;
+    rows.reserve(text.len().div_ceil(1024));
+    while !text.is_empty() {
+        let mut chars = text.chars();
+        let _ = chars.nth(ROW_CHARS - 1);
+        let mut stop = text.len() - chars.as_str().len();
+        // Keep the last whitespace in the row. Never shorten the final row.
+        if stop < text.len()
+            && let Some((i, ch)) = text[..stop]
+                .char_indices()
+                .rev()
+                .take(120)
+                .find(|(_, ch)| ch.is_whitespace())
+        {
+            stop = i + ch.len_utf8();
         }
         rows.push(Row {
             id: None,
             edit: None,
-            source: text.range(start, stop).unwrap().into(),
+            source: text[..stop].into(),
             translation: None,
             speaker: String::new(),
             original_role: None,
@@ -966,6 +981,6 @@ fn append_plain(rows: &mut Vec<Row>, text: &Source<'_>, mut start: usize, end: u
             edited: false,
             stale: false,
         });
-        start = stop;
+        text = &text[stop..];
     }
 }
