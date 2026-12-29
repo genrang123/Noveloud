@@ -1172,8 +1172,11 @@ fn decode_html_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after_amp = &rest[amp + 1..];
-        if let Some(semi) = after_amp.find(';')
-            && semi <= 32
+        // Only a semicolon in the first 33 bytes can end a supported entity.
+        // Searching bytes also permits the bound to fall inside a UTF-8 character.
+        if let Some(semi) = after_amp.as_bytes()[..after_amp.len().min(33)]
+            .iter()
+            .position(|&b| b == b';')
         {
             let entity = &after_amp[..semi];
             if let Some(decoded) = resolve_entity(entity) {
@@ -1187,6 +1190,17 @@ fn decode_html_entities(input: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+#[test]
+fn html_entities_respect_byte_limit_and_resume_after_literal_ampersands() {
+    let valid = format!("&#{}65;", "0".repeat(29));
+    let over = format!("&#{}65;", "0".repeat(30));
+    let prefix = format!("&{}🍐{}", "x".repeat(32), "&".repeat(4096));
+    assert_eq!(
+        decode_html_entities(&format!("{prefix}{valid}{over}&amp;")),
+        format!("{prefix}A{over}&")
+    );
 }
 
 fn resolve_entity(entity: &str) -> Option<String> {
