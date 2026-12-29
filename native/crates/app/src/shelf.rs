@@ -243,6 +243,18 @@ impl Shelf {
         }
         Ok(())
     }
+    pub(super) fn project_thumbnail(&self, book: &Book) -> Option<Arc<image::RgbImage>> {
+        use sha2::{Digest, Sha256};
+        // Project actions can run mid-scan. Recheck the file without changing the scan's prefix.
+        let bytes = book.cover_bytes().ok()??;
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        if let Ok(entries) = self.covers.entries.lock()
+            && let Some(cover) = entries.iter().find(|e| e.digest == digest)
+        {
+            return Some(cover.pixels.clone());
+        }
+        thumbnail_bytes(&bytes).map(Arc::new)
+    }
     pub fn scan(&mut self, ui: &Studio, books: &[Arc<Book>], tx: Dispatcher, root: PathBuf) {
         let editions = books
             .iter()

@@ -22,6 +22,50 @@ fn covers(cache: &CoverCache, books: &[Arc<Book>]) -> Vec<Arc<image::RgbImage>> 
     out
 }
 
+fn write_padded_cover(path: &Path, red: u8) -> Result<()> {
+    let png = image::RgbaImage::from_pixel(8, 12, image::Rgba([red, 20, 30, 128]));
+    png.save(path)?;
+    fs::File::options().write(true).open(path)?.set_len(512)?;
+    Ok(())
+}
+
+#[test]
+fn project_thumbnail_rechecks_guarded_bytes_and_leaves_the_cache_unchanged() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let books = [Arc::new(imported(dir.path())?)];
+    let path = books[0].project_root()?.join("source/cover.png");
+    let shelf = Shelf::default();
+    let project = || shelf.project_thumbnail(&books[0]);
+    write_padded_cover(&path, 40)?;
+    let first = project().unwrap();
+    assert_eq!(Some(&*first), thumbnail(&books[0]).as_ref());
+    assert!(shelf.covers.entries.lock().unwrap().is_empty());
+    let cached = covers(&shelf.covers, &books);
+    assert!(Arc::ptr_eq(&cached[0], &project().unwrap()));
+
+    write_padded_cover(&path, 200)?;
+    let changed = project().unwrap();
+    assert_ne!(first, changed);
+    assert_eq!(Some(&*changed), thumbnail(&books[0]).as_ref());
+    assert_eq!(shelf.covers.entries.lock().unwrap().len(), 1);
+    write_padded_cover(&path, 40)?;
+    assert!(Arc::ptr_eq(&cached[0], &project().unwrap()));
+
+    // A malformed higher-priority JPEG must not fall through to the cached PNG.
+    let jpg = path.with_extension("jpg");
+    fs::write(&jpg, b"broken")?;
+    assert!(project().is_none());
+    fs::remove_file(jpg)?;
+    #[cfg(windows)]
+    {
+        let _writer = fs::File::options().write(true).open(&path)?;
+        assert!(project().is_none());
+    }
+    fs::remove_file(path)?;
+    assert!(project().is_none());
+    Ok(())
+}
+
 #[test]
 fn shelf_covers_recheck_guarded_bytes_and_decode_limits() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -30,12 +74,7 @@ fn shelf_covers_recheck_guarded_bytes_and_decode_limits() -> Result<()> {
     let cache = CoverCache::default();
     let scan = || covers(&cache, &books);
     assert!(scan().is_empty());
-    let write = |red| -> Result<()> {
-        let png = image::RgbaImage::from_pixel(8, 12, image::Rgba([red, 20, 30, 128]));
-        png.save(&path)?;
-        fs::File::options().write(true).open(&path)?.set_len(512)?;
-        Ok(())
-    };
+    let write = |red| write_padded_cover(&path, red);
     write(40)?;
     let first = scan();
     assert_eq!(Some(&*first[0]), thumbnail(&books[0]).as_ref());
@@ -95,6 +134,9 @@ fn shelf_covers_reuse_the_prefix_across_long_and_cancelled_scans() -> Result<()>
         cache.scan(&books, &[1, 0], &cancel, |i, p| {
             assert_eq!(i, 1);
             assert!(Arc::ptr_eq(&first[1], &p));
+            let project = shelf.project_thumbnail(&books[0]).unwrap();
+            assert!(Arc::ptr_eq(&project, &first[0]));
+            assert!(Arc::ptr_eq(&cache.entries.lock().unwrap()[0].pixels, &p));
             shelf.invalidate();
         });
         assert!(cancel.load(Ordering::Acquire));
