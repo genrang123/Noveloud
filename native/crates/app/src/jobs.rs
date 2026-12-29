@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -569,7 +569,10 @@ impl Clips {
     }
 }
 
+#[cfg(test)]
 pub(super) fn write_silence_wav(path: &Path, ms: u32) -> Result<()> {
+    use std::io::Write;
+
     const RATE: u32 = 24_000;
     let frames = (u64::from(ms) * u64::from(RATE) / 1000).max(1);
     let data_size = u32::try_from(frames.saturating_mul(2)).context("Silence overflow")?;
