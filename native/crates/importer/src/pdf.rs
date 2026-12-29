@@ -178,6 +178,7 @@ struct PdfDoc<'a> {
     obj_cache: HashMap<u32, PdfObj>,
     objstm_cache: HashMap<u32, HashMap<u32, PdfObj>>,
     font_cache: HashMap<(u32, u16), PdfFont>,
+    unicode_maps: HashMap<(u32, u16), Arc<ToUnicodeCMap>>,
 }
 
 impl<'a> PdfDoc<'a> {
@@ -271,6 +272,7 @@ impl<'a> PdfDoc<'a> {
             obj_cache: HashMap::new(),
             objstm_cache: HashMap::new(),
             font_cache: HashMap::new(),
+            unicode_maps: HashMap::new(),
         })
     }
 
@@ -566,15 +568,23 @@ impl<'a> PdfDoc<'a> {
         let subtype = dict.get("Subtype").and_then(PdfObj::as_name).unwrap_or("");
         let is_type0 = subtype == "Type0";
 
-        let mut to_unicode = None;
-        if let Some(tu_obj) = dict.get("ToUnicode")
+        // Page-local font dictionaries can refer to the same ToUnicode stream.
+        // Only share successfully decoded indirect maps within this document.
+        let reference = dict.get("ToUnicode").and_then(PdfObj::as_ref);
+        let mut to_unicode = reference.and_then(|key| self.unicode_maps.get(&key).cloned());
+        if to_unicode.is_none()
+            && let Some(tu_obj) = dict.get("ToUnicode")
             && let PdfObj::Stream {
                 dict: tu_dict,
                 data: tu_data,
             } = self.resolve(tu_obj, 0)?
             && let Ok(decoded) = decode_stream_bytes(&tu_dict, &tu_data)
         {
-            to_unicode = Some(Arc::new(ToUnicodeCMap::parse(&decoded)));
+            let map = Arc::new(ToUnicodeCMap::parse(&decoded));
+            if let Some(key) = reference {
+                self.unicode_maps.insert(key, Arc::clone(&map));
+            }
+            to_unicode = Some(map);
         }
 
         let mut encoding_kind = BaseEncoding::WinAnsi;
@@ -2138,7 +2148,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cached_fonts_share_cmaps_only_for_the_same_font_reference() {
+    fn cached_fonts_share_indirect_cmaps_but_keep_distinct_inline_maps() {
         fn font(cmap: &[u8]) -> PdfObj {
             let stream = PdfObj::Stream {
                 dict: HashMap::new(),
@@ -2156,6 +2166,7 @@ mod tests {
             ]),
             objstm_cache: HashMap::new(),
             font_cache: HashMap::new(),
+            unicode_maps: HashMap::new(),
         };
         let mut resolve = |num| {
             let fonts = PdfObj::Dict(HashMap::from([("F1".into(), PdfObj::Ref(num, 0))]));
@@ -2173,5 +2184,21 @@ mod tests {
         ));
         assert_eq!(other.decode_bytes(b"A"), "β");
         assert_eq!(repeated.decode_bytes(b"A"), "α");
+        assert!(doc.unicode_maps.is_empty());
+        doc.obj_cache.insert(
+            4,
+            PdfObj::Stream {
+                dict: HashMap::new(),
+                data: b"1 beginbfchar <41> <03B3> endbfchar".to_vec(),
+            },
+        );
+        let shared = PdfObj::Dict(HashMap::from([("ToUnicode".into(), PdfObj::Ref(4, 0))]));
+        let a = doc.parse_font(&shared).unwrap();
+        let b = doc.parse_font(&shared).unwrap();
+        assert_eq!(b.decode_bytes(b"A"), "γ");
+        assert!(Arc::ptr_eq(
+            a.to_unicode.as_ref().unwrap(),
+            b.to_unicode.as_ref().unwrap()
+        ));
     }
 }
