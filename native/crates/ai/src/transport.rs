@@ -490,12 +490,20 @@ fn stream(
     let mut total = 0;
     let mut content = String::new();
     let mut finished = false;
+    let mut at_boundary = true;
+    let mut recoverable = true;
     loop {
         line.clear();
-        let n = (&mut reader)
+        let n = match (&mut reader)
             .take(MAX_CONTENT as u64 + 1)
             .read_until(b'\n', &mut line)
-            .map_err(|e| receive_error(&e, metadata, "incomplete stream"))?;
+        {
+            Ok(n) => n,
+            // Like EOF after stop, but only between complete SSE events. read_until
+            // can append a partial line before returning a transport error.
+            Err(_) if finished && recoverable && at_boundary && line.is_empty() => break,
+            Err(e) => return Err(receive_error(&e, metadata, "incomplete stream")),
+        };
         if n == 0 {
             if finished {
                 break;
@@ -506,9 +514,18 @@ fn stream(
         if n > MAX_CONTENT || total > 128 * 1024 * 1024 {
             return Err(AiError::Invalid("stream size limit"));
         }
+        if matches!(line.as_slice(), b"\n" | b"\r\n") {
+            at_boundary = true;
+            continue;
+        }
         let Some(data) = line.strip_prefix(b"data:").map(<[u8]>::trim_ascii) else {
+            // Only recover the single-data-line format we understand. Unknown
+            // fields (including event: error) make a disconnect ambiguous.
+            recoverable &= line.starts_with(b":");
             continue;
         };
+        recoverable &= at_boundary && !data.is_empty();
+        at_boundary = false;
         if data.is_empty() {
             continue;
         }
@@ -520,6 +537,10 @@ fn stream(
         if !chunk.is_object() || !chunk["error"].is_null() {
             return Err(AiError::Uncertain("provider stream error"));
         }
+        // After stop, only a usage trailer can precede a recoverable disconnect.
+        if finished {
+            recoverable &= chunk["usage"].is_object();
+        }
         if !chunk["usage"].is_null() {
             *usage = Usage::parse(&chunk["usage"]);
         }
@@ -530,6 +551,7 @@ fn stream(
             .as_array()
             .ok_or(AiError::Uncertain("invalid choices"))?
         {
+            recoverable &= !finished;
             if !c.is_object() {
                 return Err(AiError::Uncertain("invalid stream choice"));
             }
