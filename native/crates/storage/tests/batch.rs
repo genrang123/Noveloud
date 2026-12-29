@@ -45,6 +45,36 @@ fn batch_yields_after_large_edits_and_dense_spans_without_splitting_chapters() -
 }
 
 #[test]
+fn cancellation_inside_a_chapter_releases_the_guard_before_summarizing() -> Result<()> {
+    use std::cell::Cell;
+    let dir = tempfile::tempdir()?;
+    let db = project(dir.path())?;
+    db.execute_batch(
+        "INSERT INTO chapters(title,text,included) VALUES('Dense',printf('%01024d',0),1);
+         WITH RECURSIVE offsets(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM offsets WHERE n<1023)
+         INSERT INTO spans(chapter,start,end,role) SELECT 1,n,n+1,'narrator' FROM offsets",
+    )?;
+    drop(db);
+    let project = dir.path().join("book");
+    let book = open_project(&project)?;
+    let checks = Cell::new(0);
+    let result = book.read_batch(
+        0,
+        "original",
+        || {
+            checks.set(checks.get() + 1);
+            checks.get() >= 4
+        },
+        |_, _| panic!("a cancelled chapter reached the summary"),
+    );
+    assert_eq!(result.err().unwrap().to_string(), "Cancelled");
+    Connection::open(project.join("project.db"))?
+        .execute_batch("UPDATE chapters SET title='New'")?;
+    assert_eq!(book.read_parts(1, "original")?.0.len(), 1024);
+    Ok(())
+}
+
+#[test]
 fn next_batch_reopens_the_project_and_matches_individual_reads_after_edits() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db = project(dir.path())?;
