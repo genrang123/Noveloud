@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{BufReader, Cursor, Read, Seek, SeekFrom},
+    io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::atomic::Ordering,
     thread,
@@ -645,6 +645,13 @@ fn read_traits_checked(root: &Path) -> Result<BTreeMap<String, Traits>> {
     casting::catalog(root)
 }
 
+fn write_catalog_json(writer: impl Write, map: &impl Serialize) -> Result<()> {
+    let mut writer = BufWriter::new(writer);
+    serde_json::to_writer_pretty(&mut writer, map)?;
+    writer.flush()?;
+    Ok(())
+}
+
 fn write_traits_locked(root: &Path, map: &BTreeMap<String, Traits>) -> Result<()> {
     fs::create_dir_all(root)?;
     let path = root.join("voice-traits.json");
@@ -653,7 +660,7 @@ fn write_traits_locked(root: &Path, map: &BTreeMap<String, Traits>) -> Result<()
         "Refusing symlinked voice-traits.json"
     );
     let mut tmp = tempfile::NamedTempFile::new_in(root)?;
-    serde_json::to_writer_pretty(&mut tmp, map)?;
+    write_catalog_json(&mut tmp, map)?;
     ensure!(
         tmp.as_file().metadata()?.len() < MAX_TRAITS_BYTES,
         "Voice trait catalog too large"
@@ -747,7 +754,7 @@ fn write_local_meta_locked(root: &Path, map: &BTreeMap<String, LocalVoiceMeta>) 
         "Refusing symlinked {LOCAL_VOICE_META_FILE}"
     );
     let mut tmp = tempfile::NamedTempFile::new_in(root)?;
-    serde_json::to_writer_pretty(&mut tmp, map)?;
+    write_catalog_json(&mut tmp, map)?;
     ensure!(
         tmp.as_file().metadata()?.len() < MAX_TRAITS_BYTES,
         "Local voice metadata catalog too large"
@@ -1263,6 +1270,56 @@ mod tests {
             out.extend_from_slice(&s.to_le_bytes());
         }
         fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn voice_catalogs_propagate_buffered_write_errors() -> Result<()> {
+        // The empty map fits in the buffer, but its final byte won't fit in the sink.
+        let mut bytes = [0; 1];
+        let sink = Cursor::new(bytes.as_mut_slice());
+        let err = write_catalog_json(sink, &BTreeMap::<String, Traits>::new()).unwrap_err();
+        assert_eq!(
+            err.downcast::<std::io::Error>()?.kind(),
+            std::io::ErrorKind::WriteZero
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn voice_catalogs_preserve_pretty_json_and_reject_the_size_limit() -> Result<()> {
+        fn at_limit<T: Serialize>(value: T) -> Result<BTreeMap<String, T>> {
+            let overhead = serde_json::to_vec_pretty(&BTreeMap::from([("", &value)]))?.len();
+            let id = "x".repeat(MAX_TRAITS_BYTES as usize - overhead);
+            Ok(BTreeMap::from([(id, value)]))
+        }
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let traits = BTreeMap::from([(
+            "mai".into(),
+            Traits {
+                gender: "female".into(),
+                tone: "Ấm, \"nhẹ\"".into(),
+            },
+        )]);
+        let meta = BTreeMap::from([("mai".into(), LocalVoiceMeta::default())]);
+        write_traits_locked(root, &traits)?;
+        write_local_meta_locked(root, &meta)?;
+
+        let err = write_traits_locked(root, &at_limit(Traits::default())?).unwrap_err();
+        assert_eq!(err.to_string(), "Voice trait catalog too large");
+        let err = write_local_meta_locked(root, &at_limit(LocalVoiceMeta::default())?).unwrap_err();
+        assert_eq!(err.to_string(), "Local voice metadata catalog too large");
+        assert_eq!(
+            fs::read(root.join("voice-traits.json"))?,
+            serde_json::to_vec_pretty(&traits)?
+        );
+        assert_eq!(
+            fs::read(root.join(LOCAL_VOICE_META_FILE))?,
+            serde_json::to_vec_pretty(&meta)?
+        );
+        assert_eq!(fs::read_dir(root)?.count(), 2);
+        Ok(())
     }
 
     #[test]
