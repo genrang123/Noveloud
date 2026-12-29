@@ -57,7 +57,7 @@ impl Control {
         self.checkpoint().is_ok()
             && self
                 .ai_resends_left
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
                 .is_ok()
     }
 
