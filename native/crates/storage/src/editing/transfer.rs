@@ -1374,6 +1374,18 @@ impl DirectionEdits {
     }
 }
 
+#[cfg(test)]
+mod pov_tests;
+
+// CAST enables a primary-key lookup but also accepts suffixes like '1x'.
+// Keep the exact match in the LEFT JOIN so malformed markers still fail capture.
+const CHAPTER_POV_MARKERS: &str = "SELECT s.value,p.chapter,p.pov_type,p.pov_character_id
+    FROM settings s
+    LEFT JOIN chapter_povs p
+      ON p.chapter=CAST(substr(s.name,length('native_chapter_pov:')+1) AS INTEGER)
+     AND s.name='native_chapter_pov:'||p.chapter
+    WHERE s.name GLOB 'native_chapter_pov:*'";
+
 impl Book {
     /// Capture manual speaker/listener/POV overrides and approved address rules
     /// from this Native run-1 book for a compatible, freshly staged project.
@@ -1424,7 +1436,7 @@ impl Book {
             let people = People::read(db)?;
             let boundaries = read_boundaries(db)?;
             let mut chapter_povs = BTreeMap::new();
-            let mut stmt=db.prepare("SELECT s.value,p.chapter,p.pov_type,p.pov_character_id FROM settings s LEFT JOIN chapter_povs p ON s.name='native_chapter_pov:'||p.chapter WHERE s.name GLOB 'native_chapter_pov:*'")?;
+            let mut stmt = db.prepare(CHAPTER_POV_MARKERS)?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let chapter: i64 = row.get(1)?;
