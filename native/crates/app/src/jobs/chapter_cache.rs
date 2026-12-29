@@ -1593,6 +1593,48 @@ mod tests {
     }
 
     #[test]
+    fn clip_finish_releases_writer_and_preserves_runs_on_busy_commit() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        clips.begin_run("stale", "book")?;
+        clips.begin_run("current", "book")?;
+        let wav = clips.render_for_run("stale", &["same"], false, |p| {
+            write_tone_wav(p, 440.0, 4800)
+        })?;
+        let size = fs::metadata(&wav)?.len();
+
+        // A rollback-journal reader permits BEGIN IMMEDIATE and blocks its COMMIT.
+        let other = Clips::open(tmp.path())?;
+        clips.db.busy_timeout(std::time::Duration::ZERO)?;
+        other.db.busy_timeout(std::time::Duration::ZERO)?;
+        let read = other.db.unchecked_transaction()?;
+        let count: i64 = read.query_row("SELECT count(*) FROM clip_runs", [], |r| r.get(0))?;
+        assert_eq!(count, 2);
+        let err = clips.finish_run_and_cleanup("current", "book").unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        assert!(clips.db.is_autocommit());
+        read.commit()?;
+
+        // The other connection must be able to write immediately after rollback.
+        other.begin_run("next", "another-book")?;
+        let active: i64 = other.db.query_row(
+            "SELECT count(*) FROM clip_runs WHERE job_key='book' AND completed_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(active, 2);
+        assert_eq!(cleanup_ephemeral_clips(&other.dir, &other.db)?, (0, size));
+        reader_speech::validate_wav(&wav)?;
+        assert_eq!(clips.finish_run_and_cleanup("current", "book")?, size);
+        assert!(!wav.exists());
+        Ok(())
+    }
+
+    #[test]
     fn clip_finish_commits_before_sweep_and_preserves_live_siblings() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let clips = Clips::open(tmp.path())?;
