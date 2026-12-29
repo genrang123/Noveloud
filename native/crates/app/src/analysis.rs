@@ -800,7 +800,7 @@ impl Options {
                 &input.source,
                 language,
                 self.target,
-                &chapter,
+                chapter,
             )?;
         }
         drop(published);
@@ -876,25 +876,30 @@ impl Options {
     }
 }
 
+struct PublishedCharacter {
+    profile: reader_script::identities::Character,
+    row_id: i64,
+    last_chapter: i64,
+}
+
 fn store_chapter(
     tx: &rusqlite::Transaction<'_>,
-    published: &mut BTreeMap<String, (reader_script::identities::Character, i64)>,
+    published: &mut BTreeMap<String, PublishedCharacter>,
     id: i64,
     original: &str,
     source_language: &str,
     target: &str,
-    chapter: &ChapterOutput,
+    chapter: ChapterOutput,
 ) -> Result<()> {
+    // Only return the cache after the entire chapter has been stored successfully.
+    let mut identities = std::mem::take(published);
     ensure!(!chapter.passages.is_empty(), "Empty analysis");
     let chars = reader_core::Source::new(original);
-    // Only this chapter's registry may resolve speakers and listeners. Within this
-    // transaction an unchanged character and all its aliases are already stored.
-    let mut identities = BTreeMap::new();
-    for character in &chapter.registry {
-        if let Some((previous, character_id)) = published.get(&character.id)
-            && previous == character
+    for character in chapter.registry {
+        if let Some(previous) = identities.get_mut(&character.id)
+            && previous.profile == character
         {
-            identities.insert(&character.id, *character_id);
+            previous.last_chapter = id;
             continue;
         }
         tx.prepare_cached(
@@ -919,9 +924,18 @@ fn store_chapter(
             )?
             .execute(params![clean, reader_script::casefold(clean), character_id])?;
         }
-        published.insert(character.id.clone(), (character.clone(), character_id));
-        identities.insert(&character.id, character_id);
+        identities.insert(
+            character.id.clone(),
+            PublishedCharacter {
+                profile: character,
+                row_id: character_id,
+                last_chapter: id,
+            },
+        );
     }
+    // Chapter IDs are unique within this publication. Evict absent roles before
+    // resolving speakers and listeners so only the current registry can match.
+    identities.retain(|_, entry| entry.last_chapter == id);
     let pov = &chapter.passages[0].pov;
     tx.prepare_cached(
         "INSERT INTO chapter_povs(chapter,pov_type,pov_character_id) VALUES (?,?,?)",
@@ -943,7 +957,7 @@ fn store_chapter(
             "Analysis changed the source"
         );
         next = row.end;
-        let character = identities.get(&row.speaker_id);
+        let character = identities.get(&row.speaker_id).map(|entry| entry.row_id);
         let role = if character.is_some() {
             "character"
         } else {
@@ -955,7 +969,11 @@ fn store_chapter(
                 _ => anyhow::bail!("Unresolved character"),
             }
         };
-        let listener = row.addressee_id.as_ref().and_then(|id| identities.get(id));
+        let listener = row
+            .addressee_id
+            .as_ref()
+            .and_then(|id| identities.get(id))
+            .map(|entry| entry.row_id);
         let listener_kind = serde_json::to_value(row.addressee_kind)?;
         let pov = serde_json::to_value(row.pov.pov_type)?;
         let segment = serde_json::to_value(row.segment_type)?;
@@ -986,6 +1004,7 @@ fn store_chapter(
         }
     }
     ensure!(next == original.chars().count(), "Incomplete analysis");
+    *published = identities;
     Ok(())
 }
 
