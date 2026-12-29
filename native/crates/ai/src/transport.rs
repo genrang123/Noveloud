@@ -448,6 +448,56 @@ fn check_finish(reason: &Value) -> Result<()> {
         _ => Err(AiError::Invalid("abnormal finish reason")),
     }
 }
+fn incomplete_json(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_err_and(|error| error.is_eof())
+}
+
+fn interrupted_answer(content: &str) -> bool {
+    // A complete structured answer may already have been billed even if the
+    // final stop event or HTTP framing never arrives.
+    let content = content.trim();
+    let json = content
+        .strip_prefix("```json")
+        .or_else(|| content.strip_prefix("```"))
+        .unwrap_or(content);
+    incomplete_json(json.as_bytes())
+}
+
+fn interrupted_http_content(bytes: &mut Vec<u8>) -> bool {
+    if !incomplete_json(bytes) {
+        return false;
+    }
+    if matches!(bytes.trim_ascii(), b"" | b"{") {
+        return true;
+    }
+    // EOF alone also matches a truncated error, refusal, tool call or finish
+    // reason. Probe only the shape of a cut inside the first assistant content
+    // string. The marker must land in that field. Never accept this as output.
+    bytes.extend_from_slice(br#"\u0000"}}]}"#);
+    let Ok(envelope) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    let Some([choice]) = envelope["choices"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    let message = &choice["message"];
+    envelope["error"].is_null()
+        && envelope["usage"].is_null()
+        && choice["finish_reason"].is_null()
+        && choice["error"].is_null()
+        && choice.get("index").is_none_or(|i| i.as_u64() == Some(0))
+        && message.as_object().is_some_and(|fields| {
+            fields
+                .keys()
+                .all(|key| matches!(key.as_str(), "role" | "content"))
+        })
+        && (message["role"].is_null() || message["role"] == "assistant")
+        && message["content"]
+            .as_str()
+            .and_then(|text| text.strip_suffix('\0'))
+            .is_some_and(interrupted_answer)
+}
+
 fn ordinary(
     r: Response,
     usage: &mut Usage,
@@ -458,11 +508,7 @@ fn ordinary(
     r.take(MAX_CONTENT as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| {
-            // A connection can fail after a whole reply (including a refusal)
-            // but before the declared HTTP length or chunk terminator arrives.
-            // Only a missing or still-incomplete JSON document can qualify.
-            metadata.resend_blocked = !serde_json::from_slice::<serde::de::IgnoredAny>(&bytes)
-                .is_err_and(|error| error.is_eof());
+            metadata.resend_blocked = !interrupted_http_content(&mut bytes);
             receive_error(&e, metadata, "incomplete HTTP body")
         })?;
     if bytes.len() > MAX_CONTENT {
@@ -558,7 +604,7 @@ fn stream(
             Err(e) => {
                 // read_until may have buffered a stop, refusal or error that
                 // hasn't reached the event parser. Require a manual decision.
-                metadata.resend_blocked |= !line.is_empty();
+                metadata.resend_blocked |= !line.is_empty() || !interrupted_answer(&content);
                 return Err(receive_error(&e, metadata, "incomplete stream"));
             }
         };
@@ -566,6 +612,7 @@ fn stream(
             if finished {
                 break;
             }
+            metadata.resend_blocked |= !interrupted_answer(&content);
             metadata.failure_code = Some(FailureCode::Disconnected);
             return Err(AiError::Uncertain("stream ended before completion"));
         }
@@ -631,7 +678,12 @@ fn stream(
                 continue;
             }
             let d = &c["delta"];
-            metadata.resend_blocked |= !d.is_object() && c["finish_reason"].is_null();
+            // A tool invocation can precede its finish_reason by several events.
+            metadata.resend_blocked |= (!d.is_object() && c["finish_reason"].is_null())
+                || !c["error"].is_null()
+                || !d["error"].is_null()
+                || !d["tool_calls"].is_null()
+                || !d["function_call"].is_null();
             if !d.is_null() && !d.is_object() {
                 return Err(AiError::Uncertain("invalid delta"));
             }
