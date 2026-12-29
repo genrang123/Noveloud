@@ -34,9 +34,12 @@ static DNS_SLOTS: Semaphore = Semaphore::const_new(MAX_LOOKUPS);
 fn host_slots(name: &str) -> Arc<Semaphore> {
     static HOSTS: LazyLock<Mutex<HashMap<String, Weak<Semaphore>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
+    // Share capacity across spellings with and without a DNS root dot. Pass the
+    // original name to getaddrinfo so its search-suffix rules stay intact.
+    let key = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
     let mut hosts = HOSTS.lock().unwrap_or_else(|err| err.into_inner());
     hosts.retain(|_, slots| slots.strong_count() > 0);
-    let entry = hosts.entry(name.to_ascii_lowercase()).or_default();
+    let entry = hosts.entry(key).or_default();
     entry.upgrade().unwrap_or_else(|| {
         let slots = Arc::new(Semaphore::new(MAX_LOOKUPS / 2));
         *entry = Arc::downgrade(&slots);
@@ -286,15 +289,19 @@ mod tests {
         let mut releases = Vec::new();
         runtime.block_on(async {
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-            for _ in 0..MAX_LOOKUPS {
+            for i in 0..MAX_LOOKUPS {
+                let name = if i % 2 == 0 {
+                    "stalled.localhost"
+                } else {
+                    "STALLED.localhost."
+                };
                 let (release, gate) = mpsc::channel();
                 releases.push(release);
-                let mut lookup =
-                    resolve_with(&SLOTS, "stalled.localhost".parse().unwrap(), move |_| {
-                        gate.recv_timeout(Duration::from_secs(5))
-                            .map_err(io::Error::other)?;
-                        Ok(Box::new(std::iter::empty()) as Addrs)
-                    });
+                let mut lookup = resolve_with(&SLOTS, name.parse().unwrap(), move |_| {
+                    gate.recv_timeout(Duration::from_secs(5))
+                        .map_err(io::Error::other)?;
+                    Ok(Box::new(std::iter::empty()) as Addrs)
+                });
                 assert!(lookup.as_mut().poll(&mut cx).is_pending());
                 // Drop the future as on cancellation, keeping started lookups blocked.
             }
@@ -316,6 +323,22 @@ mod tests {
             host_slots("stalled.localhost").available_permits(),
             MAX_LOOKUPS / 2
         );
+    }
+
+    #[test]
+    fn cancelling_a_global_wait_returns_the_shared_hostname_slot() {
+        static SLOTS: Semaphore = Semaphore::const_new(1);
+        let held = SLOTS.try_acquire().unwrap();
+        let host = host_slots("queued.localhost");
+        let name = "queued.localhost.".parse().unwrap();
+        let mut queued = resolve_with(&SLOTS, name, |_| panic!("cancelled lookup ran"));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(queued.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(host.available_permits(), MAX_LOOKUPS / 2 - 1);
+        drop(queued);
+        assert_eq!(host.available_permits(), MAX_LOOKUPS / 2);
+        drop(held);
+        assert_eq!(SLOTS.available_permits(), 1);
     }
 
     static TEST_SLOTS: Semaphore = Semaphore::const_new(1);
