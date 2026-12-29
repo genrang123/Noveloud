@@ -2,7 +2,7 @@ use super::*;
 use std::fs;
 
 #[test]
-fn shelf_reads_retry_and_rebind_after_errors_and_misses() -> Result<()> {
+fn shelf_reader_recovers_from_prepare_and_step_errors_and_rebinds() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let book = imported(dir.path())?;
     let mut other = book.clone();
@@ -16,15 +16,19 @@ fn shelf_reads_retry_and_rebind_after_errors_and_misses() -> Result<()> {
     )?;
     let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(Duration::ZERO)?;
-    writer.execute_batch("BEGIN EXCLUSIVE")?;
-    assert!(Shelf::read(&db, &book).is_none());
-    writer.execute_batch("COMMIT")?;
-    assert_eq!(Shelf::read(&db, &book).unwrap().milliseconds, 0);
-    assert!(Shelf::read(&db, &other).is_none());
+    let mut read = Shelf::reader(&db);
+    // Fail first during preparation, then while stepping the prepared statement.
+    for _ in 0..2 {
+        writer.execute_batch("BEGIN EXCLUSIVE")?;
+        assert!(read(&book).is_none());
+        writer.execute_batch("COMMIT")?;
+        assert_eq!(read(&book).unwrap().milliseconds, 0);
+    }
+    assert!(read(&other).is_none());
     writer.execute_batch("UPDATE reading SET milliseconds='invalid'")?;
-    assert!(Shelf::read(&db, &book).is_none());
+    assert!(read(&book).is_none());
     writer.execute_batch("UPDATE reading SET milliseconds=42")?;
-    assert_eq!(Shelf::read(&db, &book).unwrap().milliseconds, 42);
+    assert_eq!(read(&book).unwrap().milliseconds, 42);
     Ok(())
 }
 
