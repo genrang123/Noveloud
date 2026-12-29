@@ -896,12 +896,29 @@ fn chapter_data_version(db: &Connection) -> rusqlite::Result<i64> {
     db.query_row("PRAGMA data_version", [], |row| row.get(0))
 }
 
+fn definitely_missing(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
+fn commit_missing_batch(tx: rusqlite::Transaction<'_>, removed: &[PathBuf]) -> Result<bool> {
+    // A publisher can restore an early blob while we delete later receipts.
+    // Recheck only affected paths after the SQL work, just before committing.
+    if removed.iter().any(|path| !definitely_missing(path)) {
+        tx.rollback()?;
+        return Ok(false);
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Returns false if the sweep must defer physical eviction as well. A writer
+/// can invalidate the snapshot's live references or replace a present receipt.
 fn clean_missing_chapters(
     dir: &Path,
     db: &mut Connection,
     version: i64,
     missing: &[ChapterRow],
-) -> Result<()> {
+) -> Result<bool> {
     for batch in missing.chunks(MISSING_CHAPTER_BATCH_SIZE) {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // This sweep owns the connection. Under the writer lock an unchanged
@@ -909,9 +926,10 @@ fn clean_missing_chapters(
         // or unfinished runs since the protection scan. Defer stale work instead
         // of scanning run_chapters (no cache_key index) for every candidate.
         if chapter_data_version(&tx)? != version {
-            break;
+            return Ok(false);
         }
         checked_dir(dir)?;
+        let mut removed = Vec::with_capacity(batch.len());
         let mut expected_changes = tx.total_changes();
         let mut delete = tx.prepare(
             "DELETE FROM chapters WHERE rowid=? AND cache_key=? AND sha256=?
@@ -920,20 +938,25 @@ fn clean_missing_chapters(
         for entry in batch {
             // Never form a path from a malformed digest. Keep restored files,
             // reparse points and ambiguous metadata failures for a later sweep.
-            if is_sha256_hex(&entry.sha256) {
-                let path = dir.join(format!("{}.flac", entry.sha256));
-                if !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
-                {
-                    continue;
-                }
+            let path =
+                is_sha256_hex(&entry.sha256).then(|| dir.join(format!("{}.flac", entry.sha256)));
+            if path
+                .as_deref()
+                .is_some_and(|path| !definitely_missing(path))
+            {
+                continue;
             }
-            expected_changes += delete.execute(params![
+            let deleted = delete.execute(params![
                 entry.rowid,
                 entry.cache_key,
                 entry.sha256,
                 entry.completed_at,
                 entry.last_used_at,
-            ])? as u64;
+            ])?;
+            expected_changes += deleted as u64;
+            if deleted > 0 {
+                removed.extend(path);
+            }
         }
         drop(delete);
         // data_version excludes this connection's writes. Roll back if a
@@ -942,9 +965,13 @@ fn clean_missing_chapters(
             tx.total_changes() == expected_changes,
             "Unexpected chapter cache changes during cleanup"
         );
-        tx.commit()?;
+        if !commit_missing_batch(tx, &removed)? {
+            return Ok(false);
+        }
     }
-    Ok(())
+    // Check again after releasing the final writer lock, including when the
+    // scan found only present files and no batch acquired a lock.
+    Ok(chapter_data_version(db)? == version)
 }
 
 /// Clean eligible audio cache files under `root` and return total bytes removed.
@@ -1040,8 +1067,21 @@ fn clean_cache_with_limits(
 
     let mut total_bytes: u64 = protected_wav_bytes
         .saturating_add(blob_sizes.values().copied().fold(0u64, u64::saturating_add));
-    let mut freed_chapters = 0u64;
+    let cutoff = (days > 0).then(|| now.saturating_sub(i64::from(days).saturating_mul(86_400)));
+    let expired = |entry: &ChapterRow| {
+        cutoff.is_some_and(|limit| entry.completed_at.is_some_and(|done| done <= limit))
+    };
+    // A healthy cache under the limit needs neither an eviction list nor a
+    // second copy of all surviving entries after the metadata scan.
+    if !manual
+        && total_bytes <= max_bytes
+        && missing_shas.is_empty()
+        && !entries.iter().any(expired)
+    {
+        return Ok(freed_wavs);
+    }
 
+    let mut freed_chapters = 0u64;
     let mut evictable = Vec::<ChapterRow>::new();
     let mut missing = Vec::new();
     for entry in entries {
@@ -1055,7 +1095,9 @@ fn clean_cache_with_limits(
         }
     }
     // Missing digests never participate in physical eviction or byte accounting.
-    clean_missing_chapters(&dir, &mut db, version, &missing)?;
+    if !clean_missing_chapters(&dir, &mut db, version, &missing)? {
+        return Ok(freed_wavs);
+    }
 
     let evict = |row: &ChapterRow,
                  refcounts: &mut HashMap<String, usize>,
@@ -1095,10 +1137,9 @@ fn clean_cache_with_limits(
         return Ok(freed_wavs.saturating_add(freed_chapters));
     }
 
-    let cutoff = (days > 0).then(|| now.saturating_sub(i64::from(days).saturating_mul(86_400)));
     let mut survivors = Vec::<ChapterRow>::new();
     for entry in evictable {
-        if cutoff.is_some_and(|limit| entry.completed_at.is_some_and(|done| done <= limit)) {
+        if expired(&entry) {
             evict(
                 &entry,
                 &mut refcounts,
@@ -1927,7 +1968,7 @@ mod tests {
              UPDATE chapters SET completed_at=NULL WHERE cache_key='unfinished';",
         )?;
         let version = chapter_data_version(db)?;
-        clean_missing_chapters(&cache.dir, db, version, &rows)?;
+        assert!(clean_missing_chapters(&cache.dir, db, version, &rows)?);
         assert_eq!(
             chapter_keys(db)?,
             ["replaced", "restored", "unfinished", "unsafe"]
@@ -1951,10 +1992,83 @@ mod tests {
             "INSERT INTO run_chapters VALUES(?, 'live', ?)",
             params![live.id(), "b".repeat(64)],
         )?;
-        clean_missing_chapters(&cache.dir, &mut cache.db, version, &[row])?;
+        let can_evict = clean_missing_chapters(&cache.dir, &mut cache.db, version, &[row])?;
+        assert!(!can_evict, "the old protection snapshot is stale");
         assert_eq!(chapter_keys(&cache.db)?, ["live"]);
         assert_eq!(public_clean_cache(tmp.path(), 0, 0, true)?, 0);
         assert_eq!(chapter_keys(&cache.db)?, ["live"]);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_chapters_defer_eviction_after_a_present_receipt_is_replaced() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut cache = ChapterCache::open(tmp.path())?;
+        let other = ChapterCache::open(tmp.path())?;
+        let sha = "a".repeat(64);
+        let path = cache.dir.join(format!("{sha}.flac"));
+        fs::write(&path, b"keep")?;
+        seed_missing_chapter(&cache.db, "present", &sha)?;
+        let stale = seed_missing_chapter(&cache.db, "stale", &"b".repeat(64))?;
+        let version = chapter_data_version(&cache.db)?;
+        let can_evict = clean_missing_chapters(&cache.dir, &mut cache.db, version, &[stale])?;
+        assert!(can_evict);
+        // Another connection replaces a present receipt after the last commit.
+        // The scan's old key and digest still match but the new row is unfinished.
+        other.db.execute(
+            "INSERT OR REPLACE INTO chapters VALUES('present',?,4,24000,1,'[]',1,NULL,3)",
+            [&sha],
+        )?;
+        let can_evict = clean_missing_chapters(&cache.dir, &mut cache.db, version, &[])?;
+        assert!(!can_evict);
+        assert_eq!(public_clean_cache(tmp.path(), 0, 0, true)?, 0);
+        assert_eq!(chapter_keys(&cache.db)?, ["present"]);
+        assert_eq!(fs::read(path)?, b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn missing_chapter_batch_rolls_back_when_a_file_returns_before_commit() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut cache = ChapterCache::open(tmp.path())?;
+        let sha = "a".repeat(64);
+        let path = cache.dir.join(format!("{sha}.flac"));
+        seed_missing_chapter(&cache.db, "first", &sha)?;
+        seed_missing_chapter(&cache.db, "second", &"b".repeat(64))?;
+        let tx = cache
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        assert!(definitely_missing(&path));
+        tx.execute("DELETE FROM chapters WHERE cache_key='first'", [])?;
+        fs::write(&path, b"restored")?;
+        tx.execute("DELETE FROM chapters WHERE cache_key='second'", [])?;
+        assert!(!commit_missing_batch(tx, std::slice::from_ref(&path))?);
+        assert_eq!(chapter_keys(&cache.db)?, ["first", "second"]);
+        assert_eq!(public_clean_cache(tmp.path(), 0, 30, false)?, 0);
+        assert_eq!(chapter_keys(&cache.db)?, ["first"]);
+        assert_eq!(fs::read(path)?, b"restored");
+        Ok(())
+    }
+
+    #[test]
+    fn missing_chapter_fast_return_respects_shared_size_expiry_and_capacity() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = ChapterCache::open(tmp.path())?;
+        let sha = "a".repeat(64);
+        let path = cache.dir.join(format!("{sha}.flac"));
+        fs::write(&path, b"data")?;
+        seed_missing_chapter(&cache.db, "first", &sha)?;
+        seed_missing_chapter(&cache.db, "second", &sha)?;
+        // Both completed at t=2. One physical file fits exactly until expiry.
+        let sweep = |cap, now| clean_cache_with_limits(tmp.path(), 1, cap, false, now);
+        assert_eq!(sweep(4, 86_401)?, 0);
+        assert_eq!(chapter_keys(&cache.db)?, ["first", "second"]);
+        assert_eq!(sweep(4, 86_402)?, 4);
+        assert!(chapter_keys(&cache.db)?.is_empty());
+        fs::write(&path, b"data")?;
+        seed_missing_chapter(&cache.db, "fresh", &sha)?;
+        assert_eq!(sweep(3, 86_401)?, 4);
+        assert!(chapter_keys(&cache.db)?.is_empty());
         Ok(())
     }
 
