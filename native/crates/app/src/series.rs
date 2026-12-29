@@ -80,7 +80,8 @@ use reader_storage::{Book, editing::Profile};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    cell::OnceCell,
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
 };
 
@@ -435,7 +436,8 @@ impl Series {
         if !self.volumes[&n].options.people {
             return Ok(());
         }
-        let mut known = None;
+        let snapshot = OnceCell::new();
+        let mut owners = None;
         for (role, mut item) in profiles {
             if self.volumes[&n].roles.contains_key(role)
                 || self.volumes[&n].review.contains_key(role)
@@ -444,53 +446,55 @@ impl Series {
             }
             // Snapshot only once, before resolving the first new role. Aliases and people
             // added by resolve must not influence later matches in the same batch.
-            let known = known.get_or_insert_with(|| {
+            let known = snapshot.get_or_init(|| {
                 self.people
                     .range(1..)
                     .map(|(&id, person)| (id, MatchPerson::new(person)))
                     .collect::<BTreeMap<_, _>>()
             });
-            let mut exact = vec![];
+            let mut matched = None;
             if !known.is_empty() {
                 let names: BTreeSet<_> = std::iter::once(&item.name)
                     .chain(&item.aliases)
                     .map(|x| norm(x))
                     .filter(|x| !x.is_empty())
                     .collect();
-                let incoming: Vec<_> = names.iter().map(|s| MatchLabel::new(s)).collect();
-                for (&id, person) in known.iter() {
-                    if person
-                        .labels
-                        .iter()
-                        .any(|label| names.contains(&label.text))
-                    {
-                        exact.push(id);
-                    } else if person
-                        .labels
-                        .iter()
-                        .any(|label| incoming.iter().any(|other| label.similar(other)))
-                    {
-                        item.candidates.push(id);
+                let owners = owners.get_or_insert_with(|| LabelOwners::new(known));
+                matched = owners.unique(&names).filter(|id| {
+                    compatible(&known[id].gender, &item.gender)
+                        && !self.volumes[&n].roles.values().any(|v| v == id)
+                });
+                // Only automatic matches discard their candidates. All other cases need
+                // the full review list in person ID order, exact matches before fuzzy ones.
+                if matched.is_none() {
+                    let mut exact = vec![];
+                    let incoming: Vec<_> = names.iter().map(|s| MatchLabel::new(s)).collect();
+                    for (&id, person) in known.iter() {
+                        if person
+                            .labels
+                            .iter()
+                            .any(|label| names.contains(&label.text))
+                        {
+                            exact.push(id);
+                        } else if person
+                            .labels
+                            .iter()
+                            .any(|label| incoming.iter().any(|other| label.similar(other)))
+                        {
+                            item.candidates.push(id);
+                        }
                     }
+                    item.candidates.splice(0..0, exact);
                 }
             }
-            let matched = match exact.as_slice() {
-                [] if item.candidates.is_empty() => Some(None),
-                [id] if compatible(&known[id].gender, &item.gender)
-                    && !self.volumes[&n].roles.values().any(|v| v == id) =>
-                {
-                    Some(Some(*id))
-                }
-                _ => None,
-            };
-            item.candidates.splice(0..0, exact);
+            let resolve = matched.is_some() || item.candidates.is_empty();
             self.volumes
                 .get_mut(&n)
                 .unwrap()
                 .review
                 .insert(role.clone(), item);
-            if let Some(id) = matched {
-                self.resolve(n, role, id)?;
+            if resolve {
+                self.resolve(n, role, matched)?;
             }
         }
         Ok(())
@@ -581,6 +585,34 @@ fn compatible(a: &str, b: &str) -> bool {
         || [a, b]
             .iter()
             .any(|v| matches!(*v, "" | "unknown" | "unspecified"))
+}
+
+// Borrow the prepared snapshot's text. None marks a label shared by distinct people.
+struct LabelOwners<'a>(HashMap<&'a str, Option<u64>>);
+impl<'a> LabelOwners<'a> {
+    fn new(known: &'a BTreeMap<u64, MatchPerson>) -> Self {
+        let mut owners = HashMap::with_capacity(known.values().map(|p| p.labels.len()).sum());
+        for (&id, person) in known {
+            for label in &person.labels {
+                owners
+                    .entry(label.text.as_str())
+                    .and_modify(|owner| {
+                        if *owner != Some(id) {
+                            *owner = None;
+                        }
+                    })
+                    .or_insert(Some(id));
+            }
+        }
+        Self(owners)
+    }
+
+    fn unique(&self, names: &BTreeSet<String>) -> Option<u64> {
+        // Ignore unseen aliases, but even one shared label rules out a unique match.
+        let mut hits = names.iter().filter_map(|s| self.0.get(s.as_str()).copied());
+        let id = hits.next().flatten()?;
+        hits.all(|owner| owner == Some(id)).then_some(id)
+    }
 }
 
 struct MatchPerson {
