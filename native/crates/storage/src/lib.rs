@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 pub use audio::{PendingAudio, Track};
 use reader_core::Source;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use url::Url;
@@ -184,6 +184,27 @@ fn active_run(root: &Path) -> Result<(i64, Option<String>)> {
     })
 }
 
+#[test]
+fn library_candidates_skip_unlinked_databases_and_keep_linked_failures() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let books = dir.path().join("Books");
+    let linked = books.join("linked");
+    let sibling = books.join("sibling");
+    let outside = dir.path().join("sibling");
+    for folder in [&linked, &sibling, &outside] {
+        fs::create_dir_all(folder)?;
+        fs::write(folder.join("project.db"), b"invalid")?;
+    }
+    assert_eq!(library(&books)?.unavailable.len(), 2);
+    assert!(library_candidates(&books, [])?.unavailable.is_empty());
+    let output = linked.join(".project-runs/run-000002");
+    let links = [linked.as_path(), output.as_path(), outside.as_path()];
+    let candidates = library_candidates(&books, links)?;
+    assert_eq!(candidates.unavailable.len(), 1);
+    assert!(candidates.unavailable[0].starts_with("linked · "));
+    Ok(())
+}
+
 /// Make an isolated copy before opening a legacy token log. Even read-only
 /// SQLite connections may otherwise create WAL shared-memory files.
 pub fn token_snapshot(library: &Path) -> Result<Option<tempfile::TempDir>> {
@@ -238,22 +259,44 @@ pub fn voice_in_use(books: &Path, ids: &[String]) -> Result<bool> {
 }
 
 pub fn library(path: &Path) -> Result<Library> {
-    let mut library = scan_library(path, None)?;
-    library.books.sort_by_key(|b| b.title.to_lowercase());
-    Ok(library)
+    scan_library(path, Projects::All)
+}
+
+/// Scan only possible matches for project roots or active output paths. Callers
+/// must still check Book::belongs_to, since a link may name an inactive run.
+pub fn library_candidates<'a>(
+    path: &Path,
+    links: impl IntoIterator<Item = &'a Path>,
+) -> Result<Library> {
+    let mut runs = HashSet::new();
+    for link in links {
+        // Compare the same joined paths as Book::belongs_to, even when Windows
+        // normalizes a verbatim path on join. Never open a supplied link.
+        runs.insert(link.join(".project-runs"));
+        if let Some(parent) = link.parent().filter(|p| p.ends_with(".project-runs")) {
+            runs.insert(parent.to_owned());
+        }
+    }
+    scan_library(path, Projects::LinkedRuns(runs))
 }
 
 /// Reopen one library entry with the same path spelling and active run as a full scan.
 pub fn open_project(project: &Path) -> Result<Book> {
     let root = project.parent().context("Invalid library")?;
-    scan_library(root, Some(project))?
+    scan_library(root, Projects::One(project))?
         .books
         .into_iter()
         .find(|b| b.belongs_to(project))
         .context("Project unavailable")
 }
 
-fn scan_library(path: &Path, requested: Option<&Path>) -> Result<Library> {
+enum Projects<'a> {
+    All,
+    One(&'a Path),
+    LinkedRuns(HashSet<PathBuf>),
+}
+
+fn scan_library(path: &Path, requested: Projects<'_>) -> Result<Library> {
     let path = std::path::absolute(path)?;
     check_path(&path)?;
     let mut books = Vec::new();
@@ -262,10 +305,13 @@ fn scan_library(path: &Path, requested: Option<&Path>) -> Result<Library> {
         let entry = item?;
         // Path equality accepts mixed separators, but cache_id hashes the entry's raw bytes.
         let root = entry.path();
-        if requested.is_some_and(|project| project != root) {
-            continue;
-        }
+        let include = match &requested {
+            Projects::One(project) if *project != root => continue,
+            Projects::LinkedRuns(runs) => runs.contains(&root.join(".project-runs")),
+            _ => true,
+        };
         if !entry.file_type()?.is_dir()
+            || !include
             || check_path(&root).is_err()
             || !root.join("project.db").exists()
         {
@@ -275,10 +321,11 @@ fn scan_library(path: &Path, requested: Option<&Path>) -> Result<Library> {
             Ok(book) => books.push(book),
             Err(e) => unavailable.push(format!("{} · {e}", entry.file_name().to_string_lossy())),
         }
-        if requested.is_some() {
+        if matches!(requested, Projects::One(_)) {
             break;
         }
     }
+    books.sort_by_key(|b| b.title.to_lowercase());
     Ok(Library { books, unavailable })
 }
 
@@ -289,7 +336,7 @@ fn targeted_scan_skips_unavailable_siblings() -> Result<()> {
     fs::create_dir(&sibling)?;
     fs::write(sibling.join("project.db"), b"invalid")?;
     assert_eq!(library(dir.path())?.unavailable.len(), 1);
-    let result = scan_library(dir.path(), Some(&dir.path().join("missing")))?;
+    let result = scan_library(dir.path(), Projects::One(&dir.path().join("missing")))?;
     assert!(result.unavailable.is_empty());
     Ok(())
 }
