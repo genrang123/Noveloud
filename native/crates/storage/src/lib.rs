@@ -487,7 +487,7 @@ impl Book {
                 matches!(version, 8 | 11 | 12),
                 "Unsupported project schema v{version}"
             );
-            let mut settings = db.prepare_cached("SELECT value FROM settings WHERE name=?")?;
+            let mut settings = db.prepare("SELECT value FROM settings WHERE name=?")?;
             let mut setting = |key: &str| {
                 settings
                     .query_row([key], |r| r.get::<_, String>(0))
