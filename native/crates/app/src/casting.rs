@@ -10,7 +10,7 @@ use reader_ai::{AiError, Consent, Journal, Prompt, Unit};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io::BufReader,
     path::{Path, PathBuf},
@@ -239,6 +239,18 @@ pub(super) fn cast_input(
     Ok((directory, parts))
 }
 
+fn emotions_by_base(voices: &[reader_speech::Voice]) -> HashMap<&str, Vec<&str>> {
+    // Only base selection is language-specific. Keep each exact key's catalog order and repeats.
+    let mut emotions = HashMap::<_, Vec<_>>::new();
+    for voice in voices {
+        emotions
+            .entry(voice.base_voice_id.as_str())
+            .or_default()
+            .push(voice.emotion.as_str());
+    }
+    emotions
+}
+
 pub fn select(
     ctx: &ContextJob,
     project: PathBuf,
@@ -297,6 +309,7 @@ pub fn select(
             &ctx.workspace,
         )?;
         let traits = catalog(&ctx.workspace)?;
+        let emotions = emotions_by_base(worker.voices());
         for voice in worker
             .voices_for_language(&recipe.language)
             .into_iter()
@@ -319,12 +332,10 @@ pub fn select(
             }
             ids.push(voice.id.clone());
             labels.push(voice.label.clone());
-            let moods = worker
-                .voices()
-                .iter()
-                .filter(|v| v.base_voice_id == voice.id)
-                .map(|v| v.emotion.as_str())
-                .collect::<Vec<_>>();
+            let moods = emotions
+                .get(voice.id.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             candidates.push(json!({"id":ids.len(),"language":recipe.language,"gender":info.gender,"age":crate::voices::resolved_age(&meta,&voice.id,&info,&voice.description),"tone":info.tone,"emotions":moods}));
         }
     }
@@ -454,6 +465,46 @@ fn rejects_unknown_or_duplicate_voice_assignments() {
     );
     assert!(validate(&v, 2, 0).is_err());
     assert!(validate(&v, 1, 1).is_err());
+}
+
+#[test]
+fn casting_emotions_match_the_full_catalog_in_order() {
+    let voices = [
+        ("early", "a", "fr", "sad"),
+        ("a", "", "en", ""),
+        ("b", "", "en", ""),
+        ("other", "b", "en", "angry"),
+        ("second", "a", "en", "happy"),
+        ("repeat", "a", "en", "sad"),
+        ("a", "", "en", ""),
+        ("none", "", "en", ""),
+        ("", "", "en", ""),
+    ]
+    .map(|(id, base, language, emotion)| reader_speech::Voice {
+        id: id.into(),
+        label: id.into(),
+        language: language.into(),
+        description: String::new(),
+        sample_text: String::new(),
+        preview: None,
+        base_voice_id: base.into(),
+        emotion: emotion.into(),
+        audio_revision: String::new(),
+        supported_languages: Vec::new(),
+    });
+    let emotions = emotions_by_base(&voices);
+    for base in voices.iter().filter(|v| v.is_base_voice()) {
+        let expected: Vec<_> = voices
+            .iter()
+            .filter(|v| v.base_voice_id == base.id)
+            .map(|v| v.emotion.as_str())
+            .collect();
+        let actual = emotions
+            .get(base.id.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        assert_eq!(actual, expected, "base {:?}", base.id);
+    }
 }
 
 #[test]
