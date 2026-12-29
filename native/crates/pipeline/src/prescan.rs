@@ -37,9 +37,7 @@ fn object(properties: Value) -> Value {
     json!({"type":"object", "additionalProperties":false, "required":required, "properties":properties})
 }
 
-/// Compare evidence after preserving content while ignoring presentation-only differences.
-/// The strict source match remains first. The fallback treats whitespace runs and quotation
-/// marks as formatting, while every other character must remain in the same order.
+/// Ignore presentation quotes and collapse whitespace while preserving all other characters.
 fn normalize_evidence_text(text: &str) -> String {
     let mut normalized = String::with_capacity(text.len());
     let mut pending_space = false;
@@ -60,12 +58,34 @@ fn normalize_evidence_text(text: &str) -> String {
     normalized
 }
 
-fn evidence_matches_source(source: &str, quote: &str) -> bool {
-    if source.contains(quote) {
-        return true;
+struct EvidenceSource<'a> {
+    text: &'a str,
+    normalized: Option<String>,
+}
+
+impl<'a> EvidenceSource<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            normalized: None,
+        }
     }
-    let normalized_quote = normalize_evidence_text(quote);
-    !normalized_quote.is_empty() && normalize_evidence_text(source).contains(&normalized_quote)
+
+    fn matches(&mut self, quote: &str) -> bool {
+        let cached = self.normalized.is_some();
+        if !cached && self.text.contains(quote) {
+            return true;
+        }
+        // A normalized exact match is still a substring of the normalized source.
+        // Formatting-only quotes need the raw check if we skipped it above.
+        let normalized_quote = normalize_evidence_text(quote);
+        if normalized_quote.is_empty() {
+            return cached && self.text.contains(quote);
+        }
+        self.normalized
+            .get_or_insert_with(|| normalize_evidence_text(self.text))
+            .contains(&normalized_quote)
+    }
 }
 
 // A speaker may hesitate between name parts. Match one continuous span of a
@@ -551,7 +571,10 @@ pub(crate) fn validate_partition(
     prior_povs: &BTreeMap<i64, Pov>,
     raw: &Value,
 ) -> Result<(Registry, BTreeMap<i64, Pov>)> {
-    let sources: BTreeMap<_, _> = chapters.iter().map(|c| (c.id, c.text)).collect();
+    let mut sources: BTreeMap<_, _> = chapters
+        .iter()
+        .map(|c| (c.id, EvidenceSource::new(c.text)))
+        .collect();
     let scan: Scan =
         serde_json::from_value(raw.clone()).map_err(|_| PipelineError::Input("invalid prescan"))?;
     if scan.chapter_povs.len() != chapters.len() || sources.len() != chapters.len() {
@@ -596,8 +619,8 @@ pub(crate) fn validate_partition(
             || evidence.iter().any(|item| {
                 item.quote.trim().is_empty()
                     || !sources
-                        .get(&item.chapter)
-                        .is_some_and(|source| evidence_matches_source(source, &item.quote))
+                        .get_mut(&item.chapter)
+                        .is_some_and(|source| source.matches(&item.quote))
             })
         {
             return Err(PipelineError::Input(
@@ -1104,16 +1127,78 @@ mod tests {
     fn evidence_matching_accepts_presentation_quotes_and_whitespace_only() {
         let source = "“I figured I could play with friends. Oh, you know that Miyamoto guy in our class? He’s really good at video games.” Miyamoto was the rather plump boy.";
         let model_quote = "“Oh, you know that Miyamoto guy in our class? He’s really good at video games.” Miyamoto was the rather plump boy.";
-        assert!(evidence_matches_source(source, model_quote));
-        assert!(evidence_matches_source(
-            "Good\n morning, Yamauchi!",
-            "“Good morning, Yamauchi!”"
-        ));
-        assert!(!evidence_matches_source(
-            source,
-            "Miyamoto was the rather thin boy."
-        ));
-        assert!(!evidence_matches_source("He’s here.", "Hes here."));
+        let mut source = EvidenceSource::new(source);
+        assert!(source.matches(model_quote));
+        let mut greeting = EvidenceSource::new("Good\n morning, Yamauchi!");
+        assert!(greeting.matches("“Good morning, Yamauchi!”"));
+        assert!(!source.matches("Miyamoto was the rather thin boy."));
+        assert!(!EvidenceSource::new("He’s here.").matches("Hes here."));
+    }
+
+    #[test]
+    fn evidence_cache_preserves_exact_and_empty_unicode_matches() {
+        let text = "「Hà」\u{2003}\n“安” e\u{301}🍃『』";
+        let mut source = EvidenceSource::new(text);
+        assert!(source.matches("「Hà」"));
+        assert!(!source.matches("\""));
+        assert!(source.normalized.is_none());
+        assert!(source.matches("\"Hà 安\""));
+        assert!(source.normalized.is_some());
+        for (quote, expected) in [
+            ("", true),
+            ("\n", true),
+            (" \t", false),
+            ("『』", true),
+            ("\"", false),
+            ("à」\u{2003}\n“安", true),
+            ("安 e\u{301}", true),
+            ("安 é", false),
+            ("🍃", true),
+        ] {
+            assert_eq!(source.matches(quote), expected, "warm {quote:?}");
+            let mut cold = EvidenceSource::new(text);
+            assert_eq!(cold.matches(quote), expected, "cold {quote:?}");
+        }
+    }
+
+    #[test]
+    fn partition_evidence_cache_is_scoped_to_the_cited_chapter() {
+        let chapters = [
+            chapter_input(1, "「Mai」\tđến.".into()),
+            chapter_input(2, "“Lan”\nchờ.".into()),
+        ];
+        let mut scan = json!({
+            "new_or_updated_characters": [
+                character_row("char_mai", "Mai", &[], "Mai đến."),
+                character_row("char_lan", "Lan", &[], "Lan chờ.")
+            ],
+            "chapter_povs": [
+                {"chapter":1, "pov_type":"third_person", "pov_character_id":null},
+                {"chapter":2, "pov_type":"third_person", "pov_character_id":null}
+            ]
+        });
+        scan["new_or_updated_characters"][1]["evidence"][0]["chapter"] = json!(2);
+        let check = |scan: &Value| validate_volume(&chapters, &Registry::new(), scan);
+        assert_eq!(check(&scan).unwrap().0.len(), 2);
+        for (chapter, quote) in [
+            (1, "Lan chờ."),
+            (2, "Mai đến."),
+            (3, "Lan chờ."),
+            (2, "\n"),
+            (2, "\""),
+        ] {
+            let mut invalid = scan.clone();
+            invalid["new_or_updated_characters"][1]["evidence"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"chapter":chapter, "quote":quote}));
+            assert!(matches!(
+                check(&invalid),
+                Err(PipelineError::Input(
+                    "prescan evidence must quote the supplied chapter verbatim"
+                ))
+            ));
+        }
     }
 
     fn scan_with_pov(registry: &Registry, id: &str) -> Result<String> {
