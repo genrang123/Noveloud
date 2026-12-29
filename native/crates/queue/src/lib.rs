@@ -1848,8 +1848,7 @@ fn acquire_session_lock(lock_path: &Path, db_path: &Path) -> Result<File> {
         .with_context(|| format!("Opening queue session lock {}", lock_path.display()))?;
     match probe.try_lock() {
         Ok(()) => {
-            init_db(db_path)?;
-            reconcile_startup(db_path)?;
+            init_db(db_path, true)?;
             let shared = File::open(lock_path)
                 .with_context(|| format!("Reopening queue session lock {}", lock_path.display()))?;
             drop(probe);
@@ -1862,7 +1861,7 @@ fn acquire_session_lock(lock_path: &Path, db_path: &Path) -> Result<File> {
             probe
                 .lock_shared()
                 .context("Joining live queue session lock")?;
-            init_db(db_path)?;
+            init_db(db_path, false)?;
             Ok(probe)
         }
         Err(TryLockError::Error(err)) => {
@@ -1884,7 +1883,7 @@ fn open_conn(path: &Path) -> Result<Connection> {
     Ok(db)
 }
 
-fn init_db(path: &Path) -> Result<()> {
+fn init_db(path: &Path, recover_interrupted: bool) -> Result<()> {
     let mut db = open_conn(path)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let app_id: i32 = tx.query_row("PRAGMA application_id", [], |r| r.get(0))?;
@@ -1915,6 +1914,11 @@ fn init_db(path: &Path) -> Result<()> {
         tx.prepare("SELECT id, state, generation FROM queue_jobs LIMIT 0")?;
         tx.prepare("SELECT id, job_id, state FROM queue_checkpoints LIMIT 0")?;
     }
+    // Only the exclusive session owner recovers interrupted jobs. Keep recovery
+    // and schema changes atomic, and build missing indexes on the recovered rows.
+    if recover_interrupted {
+        reconcile_startup(&tx)?;
+    }
     // Install on new and existing v1 queues. Match the claim expressions exactly:
     // SQLite orders each series by volume and then by rowid (job id). Failed AI
     // jobs still block their successors. Exclude malformed JSON before extraction.
@@ -1930,9 +1934,7 @@ fn init_db(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn reconcile_startup(path: &Path) -> Result<()> {
-    let mut db = open_conn(path)?;
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+fn reconcile_startup(tx: &Transaction<'_>) -> Result<()> {
     let now = now_ms();
 
     tx.execute(
@@ -1973,7 +1975,6 @@ fn reconcile_startup(path: &Path) -> Result<()> {
         params![PauseReason::Interrupted.as_str(), now],
     )?;
 
-    tx.commit()?;
     Ok(())
 }
 
@@ -2443,9 +2444,23 @@ mod tests {
         assert!(error.to_string().contains("idx_queue_jobs_invalid_ai"));
         assert_eq!(schema_version()?, before);
         assert_eq!(fetch_job(&db, running.id)?.unwrap(), running);
-        assert_eq!(fetch_checkpoint(&db, checkpoint_id)?, Some(checkpoint));
+        assert_eq!(fetch_checkpoint(&db, checkpoint_id)?.unwrap(), checkpoint);
 
-        db.execute_batch("DROP TABLE idx_queue_jobs_invalid_ai")?;
+        // A failure after the checkpoint update must also leave the v1 schema intact.
+        db.execute_batch(
+            "DROP TABLE idx_queue_jobs_invalid_ai;
+             CREATE TRIGGER fail_recovery BEFORE UPDATE OF state ON queue_jobs
+             WHEN NEW.attention_kind='ai_uncertain'
+             BEGIN SELECT RAISE(ABORT, 'recovery failed'); END;",
+        )?;
+        let before = schema_version()?;
+        let error = Queue::open(dir.path()).err().expect("recovery failure");
+        assert!(error.to_string().contains("recovery failed"));
+        assert_eq!(schema_version()?, before);
+        assert_eq!(fetch_job(&db, running.id)?.unwrap(), running);
+        assert_eq!(fetch_checkpoint(&db, checkpoint_id)?.unwrap(), checkpoint);
+
+        db.execute_batch("DROP TRIGGER fail_recovery")?;
         let q = Queue::open(dir.path())?;
         let upgraded = schema_version()?;
         let indexes: i64 = db.query_row(
