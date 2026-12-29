@@ -225,6 +225,10 @@ pub(super) fn install(
     if state.healthy {
         return Ok(());
     }
+    #[cfg(windows)]
+    if state.exists {
+        check_worker_sharing(&env)?;
+    }
     if !state.needs_rebuild() {
         let scratch = tempfile::tempdir_in(root)?;
         progress(Step::CudaTest);

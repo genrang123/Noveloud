@@ -440,6 +440,23 @@ fn stage_environment(
     Ok(stage)
 }
 
+// Inventory treats unreadable receipts and legacy worker bytes as invalid.
+// A Windows sharing violation is temporary, so stop before rebuilding packages
+// or removing the activation marker. Missing files still follow normal repair.
+#[cfg(windows)]
+fn check_worker_sharing(env: &Path) -> Result<()> {
+    for name in std::iter::once(".native-ready").chain(WORKER.map(|(name, _)| name)) {
+        let file = env.join(name);
+        paths::check_no_reparse_point(&file)?;
+        if let Err(err) = fs::File::open(paths::extended_fs_path(&file))
+            && matches!(err.raw_os_error(), Some(32 | 33))
+        {
+            return Err(err).context("TTS");
+        }
+    }
+    Ok(())
+}
+
 // The package stamp survives a cancelled worker update. Only publish the ready
 // marker after the replacement scripts pass the device-specific smoke test.
 fn sync_workers(env: &Path, package_stamp: &str, cancel: &AtomicBool) -> Result<()> {
@@ -507,6 +524,10 @@ fn install_one_with(
 
     let env = environment(root, id);
     paths::ensure_safe_root_ancestors(&env)?;
+    #[cfg(windows)]
+    if inspection.env.exists {
+        check_worker_sharing(&env)?;
+    }
     let bundle = ManifestBundle::builtin();
     let manager = RuntimeManager::with_system_defaults(&bundle);
     let mut options = InstallOptions::new(root, DeviceKind::Cpu);
@@ -921,6 +942,25 @@ mod tests {
         assert_eq!(before.health, InstallHealth::NeedsRepair);
         assert!(before.model.healthy && !before.env.needs_rebuild());
         assert!(!before.env.worker_scripts_ok && ready(root, id).is_err());
+        #[cfg(windows)]
+        for file in [
+            &proof,
+            &env.join("tts_worker.py"),
+            &env.join("espeak_spec.py"),
+        ] {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let _reader = fs::File::options().read(true).share_mode(0).open(file)?;
+            let result = install_one_with(
+                root,
+                id,
+                &cancel,
+                &mut |step| panic!("Locked receipt or script triggered {step:?}"),
+                &mut |_, _| panic!("Worker must not run during a sharing violation"),
+            );
+            assert!(result.is_err());
+            assert!(env.join(paths::ready_marker_name()).exists());
+        }
         let mut verified = false;
         install_one_with(
             root,
