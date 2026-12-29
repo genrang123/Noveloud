@@ -68,20 +68,20 @@ impl Shelf {
     }
     fn read(db: &Connection, book: &Book) -> Option<Place> {
         let place = db
-            .query_row(
+            .prepare_cached(
                 "SELECT chapter,edition,milliseconds,audio,scroll,recent FROM reading WHERE book=?",
-                [book.cache_id(0)],
-                |r| {
-                    Ok(Place {
-                        chapter: r.get(0)?,
-                        edition: r.get(1)?,
-                        milliseconds: r.get::<_, i64>(2)?.max(0) as u64,
-                        audio: r.get(3)?,
-                        scroll: r.get(4)?,
-                        recent: r.get(5)?,
-                    })
-                },
             )
+            .ok()?
+            .query_row([book.cache_id(0)], |r| {
+                Ok(Place {
+                    chapter: r.get(0)?,
+                    edition: r.get(1)?,
+                    milliseconds: r.get::<_, i64>(2)?.max(0) as u64,
+                    audio: r.get(3)?,
+                    scroll: r.get(4)?,
+                    recent: r.get(5)?,
+                })
+            })
             .ok()?;
         place.selected(book)?;
         Some(place)

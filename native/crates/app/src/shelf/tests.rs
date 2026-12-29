@@ -1,6 +1,33 @@
 use super::*;
 use std::fs;
 
+#[test]
+fn shelf_reads_retry_and_rebind_after_errors_and_misses() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let book = imported(dir.path())?;
+    let mut other = book.clone();
+    other.run += 1;
+    let shelf = Shelf::open(dir.path())?;
+    let path = shelf.db.as_ref().unwrap();
+    let writer = Connection::open(path)?;
+    writer.execute(
+        "INSERT INTO reading VALUES(?,?,?,-1,'track',0.25,1)",
+        params![book.cache_id(0), book.chapters[0].id, book.languages[0]],
+    )?;
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::ZERO)?;
+    writer.execute_batch("BEGIN EXCLUSIVE")?;
+    assert!(Shelf::read(&db, &book).is_none());
+    writer.execute_batch("COMMIT")?;
+    assert_eq!(Shelf::read(&db, &book).unwrap().milliseconds, 0);
+    assert!(Shelf::read(&db, &other).is_none());
+    writer.execute_batch("UPDATE reading SET milliseconds='invalid'")?;
+    assert!(Shelf::read(&db, &book).is_none());
+    writer.execute_batch("UPDATE reading SET milliseconds=42")?;
+    assert_eq!(Shelf::read(&db, &book).unwrap().milliseconds, 42);
+    Ok(())
+}
+
 fn imported(root: &Path) -> Result<Book> {
     let source = root.join("Light.txt");
     fs::write(&source, "Light over the water.")?;
