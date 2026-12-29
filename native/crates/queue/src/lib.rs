@@ -601,6 +601,21 @@ impl Queue {
         &self.db_path
     }
 
+    /// Return unfinished jobs in snapshot order, including paused jobs and jobs
+    /// awaiting attention. Only matching rows are decoded and validated.
+    pub fn nonterminal_jobs(&self) -> Result<Vec<JobRecord>> {
+        let db = open_conn(&self.db_path)?;
+        let mut stmt = db.prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM queue_jobs
+             WHERE state IN ('queued', 'running', 'paused', 'needs_attention')
+             ORDER BY position ASC, id ASC"
+        ))?;
+        stmt.query_map([], map_job_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .collect()
+    }
+
     fn with_tx<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         let mut db = open_conn(&self.db_path)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2585,6 +2600,55 @@ mod tests {
         check(&queue)?;
         let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         assert_eq!(version, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn nonterminal_jobs_match_snapshot_across_states_and_position_ties() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let queue = Queue::open(dir.path())?;
+        let db = open_conn(queue.db_path())?;
+        for (state, position) in [
+            (JobState::Queued, 4),
+            (JobState::Cancelled, 1),
+            (JobState::Running, 2),
+            (JobState::Completed, 2),
+            (JobState::Paused, 2),
+            (JobState::Failed, 3),
+            (JobState::NeedsAttention, 1),
+        ] {
+            db.execute(
+                "INSERT INTO queue_jobs(
+                    kind, lane, title, payload_json, position, state, created_at_ms, updated_at_ms
+                 ) VALUES ('audio', 'audio', ?1, '{}', ?2, ?1, 1, 1)",
+                params![state.as_str(), position],
+            )?;
+        }
+        let expected: Vec<_> = queue
+            .snapshot()?
+            .jobs
+            .into_iter()
+            .filter(|job| !job.state.is_terminal())
+            .collect();
+        assert_eq!(queue.nonterminal_jobs()?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn nonterminal_jobs_validate_only_matching_rows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let queue = Queue::open(dir.path())?;
+        let job = queue.enqueue(NewJob::new("audio", JobLane::Audio, "Book", "{}"))?;
+        let db = open_conn(queue.db_path())?;
+        db.execute(
+            "UPDATE queue_jobs SET total_units=4294967296 WHERE id=?1",
+            [job.id],
+        )?;
+        let error = queue.nonterminal_jobs().unwrap_err();
+        assert!(error.to_string().contains("Invalid total_units"));
+        assert!(queue.cancel(job.id)?);
+        assert!(queue.nonterminal_jobs()?.is_empty());
+        assert!(queue.snapshot().is_err());
         Ok(())
     }
 

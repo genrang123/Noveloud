@@ -384,6 +384,20 @@ impl Plan {
     }
 }
 
+/// Batch imports accept any kind carrying a Plan. Series handoff reserves audio jobs only.
+pub(super) fn reserved_outputs(queue: &Queue, kind: Option<&str>) -> Result<Vec<PathBuf>> {
+    Ok(queue
+        .nonterminal_jobs()?
+        .into_iter()
+        .filter(|job| kind.is_none_or(|kind| job.kind == kind))
+        .filter_map(|job| {
+            serde_json::from_str::<Plan>(&job.payload_json)
+                .ok()
+                .map(|plan| plan.destination)
+        })
+        .collect())
+}
+
 pub struct Batch {
     pub selections: ChapterSelections,
     pub sources: Vec<PathBuf>,
@@ -393,17 +407,7 @@ pub struct Batch {
 }
 impl Batch {
     pub fn enqueue(self, ctx: &ContextJob, queue: &Queue) -> Result<Vec<String>> {
-        let mut reserved = queue
-            .snapshot()?
-            .jobs
-            .into_iter()
-            .filter(|j| !j.state.is_terminal())
-            .filter_map(|j| {
-                serde_json::from_str::<Plan>(&j.payload_json)
-                    .ok()
-                    .map(|p| p.destination)
-            })
-            .collect::<Vec<_>>();
+        let mut reserved = reserved_outputs(queue, None)?;
         let mut failures = Vec::new();
         let mut count = 0;
         let mut add = |project: &Path, edition: &str, mut recipe: Recipe| -> Result<()> {
@@ -495,6 +499,66 @@ impl Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reservations_keep_legacy_plans_and_release_cancelled_outputs() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let queue = Queue::open(tmp.path())?;
+        let folder = output_folder(tmp.path(), "Sách")?;
+        let first = folder.join("Sách.m4b");
+        let second = folder.join("Sách (2).m4b");
+        let third = folder.join("Sách (3).m4b");
+        fs::write(&first, b"original")?;
+        // Older recipes omit series, chapters and preserved voices.
+        let legacy = |destination: &Path| {
+            serde_json::json!({
+                "project": tmp.path(), "revision": "v1", "edition": "original",
+                "destination": destination, "force": null,
+                "recipe": {
+                    "folder": folder, "language": "vi", "voice": "reader", "engine": "local",
+                    "format": 0, "split": false, "stereo": false, "cuda": false,
+                    "cover": false, "markup": false, "speed": 1.0, "bitrate": 192,
+                    "pause_ms": 200, "intro": false, "preface": false, "notes": false, "roles": {}
+                }
+            })
+            .to_string()
+        };
+        let ambiguous = legacy(&second).replacen(
+            r#""destination":"#,
+            r#""destination":"ignored","destination":"#,
+            1,
+        );
+        let partial = r#"{"destination":"x"}"#;
+        let jobs = queue.enqueue_batch(&[
+            NewJob::new("audio", JobLane::Audio, "First", legacy(&second)),
+            NewJob::new("ensemble", JobLane::Ai, "Other", legacy(&third)),
+            NewJob::new("Audio", JobLane::Audio, "Duplicate", legacy(&third)),
+            NewJob::new("audio", JobLane::Audio, "Ambiguous", ambiguous),
+            NewJob::new("audio", JobLane::Audio, "Partial", partial),
+            NewJob::new("audio", JobLane::Audio, "Malformed", "{}"),
+        ])?;
+        // Simulate damaged JSON already on disk, which enqueue itself rejects.
+        rusqlite::Connection::open(queue.db_path())?.execute(
+            "UPDATE queue_jobs SET payload_json='{' WHERE id=?1",
+            [jobs[5].id],
+        )?;
+        assert!(queue.pause(jobs[0].id)?);
+        let batch = reserved_outputs(&queue, None)?;
+        let audio = reserved_outputs(&queue, Some("audio"))?;
+        assert_eq!(batch, [second.clone(), third.clone(), third.clone()]);
+        assert_eq!(audio, [second.clone()]);
+        assert_eq!(
+            next_path(&folder, "Sách", "m4b", &batch)?,
+            folder.join("Sách (4).m4b")
+        );
+        assert_eq!(next_path(&folder, "Sách", "m4b", &audio)?, third);
+        assert!(queue.cancel(jobs[0].id)?);
+        assert!(reserved_outputs(&queue, Some("audio"))?.is_empty());
+        let batch = reserved_outputs(&queue, None)?;
+        assert_eq!(next_path(&folder, "Sách", "m4b", &batch)?, second);
+        assert_eq!(fs::read(first)?, b"original");
+        Ok(())
+    }
+
     #[test]
     fn outputs_never_replace_existing_files() -> Result<()> {
         let tmp = tempfile::tempdir()?;
