@@ -213,9 +213,16 @@ pub(super) fn worker(
     reader_speech::TtsWorker::spawn(config, cancel)
 }
 pub fn list_voices(engine: &str, language: &str, cuda: bool, ctx: &ContextJob) -> Result<Outcome> {
-    let _lease = (canonical_engine(engine) == OMNI_LOCAL)
-        .then(|| super::voices::lease(&ctx.workspace, false))
-        .transpose()?;
+    if canonical_engine(engine) == OMNI_LOCAL {
+        // This action only displays compatible IDs, including emotion variants.
+        // Synthesis still loads and validates the selected device and model.
+        ctx.control.checkpoint()?;
+        let _lease = super::voices::lease(&ctx.workspace, false)?;
+        let store = reader_speech::PresetStore::new(ctx.workspace.join("voices"))?;
+        let voices = store.list_user_voices(Some(language))?;
+        ctx.control.checkpoint()?;
+        return Ok(Outcome::Voices(voices.into_iter().map(|v| v.id).collect()));
+    }
     let worker = worker(engine, cuda, &ctx.control.cancel, &ctx.workspace)?;
     let voices = worker
         .voices_for_language(language)
@@ -224,6 +231,34 @@ pub fn list_voices(engine: &str, language: &str, cuda: bool, ctx: &ContextJob) -
         .collect();
     Ok(Outcome::Voices(voices))
 }
+#[test]
+fn omni_picker_filters_presets_and_honors_cancellation_without_a_worker() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ctx = ContextJob {
+        control: Default::default(),
+        tx: None,
+        language: "en",
+        workspace: dir.path().to_owned(),
+    };
+    let id = "1234567890abcdef1234567890abcdef";
+    let folder = dir.path().join("voices").join(id);
+    fs::create_dir_all(&folder)?;
+    write_silence_wav(&folder.join("reference.wav"), 100)?;
+    fs::write(
+        folder.join("voice.json"),
+        r#"{"label":"Synthetic","language":"vi","text":"test"}"#,
+    )?;
+    assert!(
+        matches!(list_voices(OMNI_LOCAL, "vi", true, &ctx)?, Outcome::Voices(ids) if ids == [id])
+    );
+    assert!(
+        matches!(list_voices(OMNI_LOCAL, "de", false, &ctx)?, Outcome::Voices(ids) if ids.is_empty())
+    );
+    ctx.control.cancel.store(true, Ordering::Release);
+    assert!(list_voices(OMNI_LOCAL, "vi", false, &ctx).is_err());
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum AudioPhase {
     Preparing,
