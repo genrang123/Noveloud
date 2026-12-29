@@ -1043,6 +1043,126 @@ fn preset_update_preserves_custom_audio_and_revisions() -> Result<()> {
 }
 
 #[test]
+fn malformed_recovery_journals_preserve_every_move_until_corrected() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    let store = PresetStore::new(root)?;
+    let journal = root.join(".omni-journal.json");
+    let staged = root.join(".editing-pending");
+    fs::create_dir(&staged)?;
+    let saved = root.join(".deleted-presets/batch/Voice..One");
+    write_test_wav(&saved.join("neutral.wav"), 1000);
+    let original = root.join("Voice..One");
+    write_test_wav(&root.join("Other/neutral.wav"), 2000);
+    let other = store.list_user_presets()?.pop().unwrap();
+    let retry = || store.update_user_preset(&other.id, Default::default(), &NoExternalLocks);
+    let first = ["Voice..One", ".deleted-presets/batch/Voice..One"];
+    let second = ["Other", ".deleted-presets/batch/Other"];
+    let mut invalid = vec![
+        "{".to_string(),
+        "[]".to_string(),
+        r#"{"op":"unknown"}"#.to_string(),
+        r#"{"op":"update","old_folder":"Other"}"#.to_string(),
+        r#"{"op":"delete","moves":[]}"#.to_string(),
+        r#"{"op":"update_legacy","moves":[["Other",".legacy-backup/Other"]]}"#.to_string(),
+    ];
+    for bad in [
+        serde_json::json!(["incomplete"]),
+        serde_json::json!(["Other", 1]),
+        serde_json::json!(["Other", "../escape"]),
+        serde_json::json!(["Third", ".deleted-presets/another/Third"]),
+        serde_json::json!(["Third", ".legacy-backup/Third"]),
+        serde_json::json!(["Third", ".deleted-presets/batch/Voice..One"]),
+        serde_json::json!(["Other", ".deleted-presets/batch/Third"]),
+    ] {
+        // The first two entries alone would trigger a rollback. A bad third
+        // entry must prevent that rollback before the first rename happens.
+        let entry = serde_json::json!({"op": "delete", "moves": [first, second, bad]});
+        invalid.push(entry.to_string());
+    }
+    for record in invalid {
+        fs::write(&journal, &record)?;
+        assert!(retry().is_err(), "{record}");
+        assert_eq!(fs::read_to_string(&journal)?, record);
+        assert!(staged.is_dir() && saved.is_dir() && !original.exists());
+    }
+    // Older records can omit archive_batch and use Windows separators.
+    let corrected = serde_json::json!({
+        "op": "delete", "moves": [first, ["Other", r".deleted-presets\batch\Other"]]
+    });
+    fs::write(&journal, corrected.to_string())?;
+    assert_eq!(retry()?, other);
+    assert!(original.is_dir() && !saved.exists() && !journal.exists() && !staged.exists());
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn recovery_rejects_linked_archive_ancestors_and_dangling_entries() -> Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as link_dir;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_dir as link_dir;
+
+    let tmp = TempDir::new()?;
+    let outside = tmp.path().join("outside");
+    write_test_wav(&outside.join("Voice/neutral.wav"), 1000);
+    write_test_wav(&outside.join("batch/Voice/neutral.wav"), 1000);
+    for (case, component) in [
+        ("linked-root", ".deleted-presets"),
+        ("linked-batch", ".deleted-presets/batch"),
+        ("dangling", ".deleted-presets/batch/Voice"),
+    ] {
+        let root = tmp.path().join(case);
+        let store = PresetStore::new(&root)?;
+        write_test_wav(&root.join("Other/neutral.wav"), 2000);
+        let other = store.list_user_presets()?.pop().unwrap();
+        let link = root.join(component);
+        fs::create_dir_all(link.parent().unwrap())?;
+        let target = if case == "dangling" {
+            outside.join("missing")
+        } else {
+            outside.clone()
+        };
+        if let Err(err) = link_dir(&target, &link) {
+            #[cfg(windows)]
+            if err.raw_os_error() == Some(1314) {
+                eprintln!("Skipping symlink cases without Windows symlink privileges");
+                return Ok(());
+            }
+            return Err(err.into());
+        }
+        let journal = root.join(".omni-journal.json");
+        if case == "linked-root" {
+            let result =
+                store.delete_user_preset(&other.id, Some(&other.revision), &NoExternalLocks);
+            assert!(result.is_err());
+            assert!(!journal.exists());
+            assert_eq!(store.get_user_preset(&other.id)?, other);
+        }
+        let record = serde_json::json!({
+            "op": "delete", "archive_batch": ".deleted-presets/batch",
+            "moves": [
+                ["Voice", ".deleted-presets/batch/Voice"],
+                ["Other", ".deleted-presets/batch/Other"]
+            ]
+        });
+        fs::write(&journal, record.to_string())?;
+        assert!(
+            store
+                .update_user_preset(&other.id, Default::default(), &NoExternalLocks)
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&journal)?, record.to_string());
+        assert!(fs::symlink_metadata(&link)?.is_symlink());
+        assert!(!root.join("Voice").exists());
+        assert!(outside.join("Voice/neutral.wav").is_file());
+        assert!(outside.join("batch/Voice/neutral.wav").is_file());
+    }
+    Ok(())
+}
+
+#[test]
 fn interrupted_preset_moves_retry_after_a_blocked_restore() -> Result<()> {
     let base = "1234567890abcdef1234567890abcdef";
     let variant = "abcdef1234567890abcdef1234567890";

@@ -1164,6 +1164,9 @@ impl PresetStore {
         copy_unrelated_entries(&preset.primary_folder, &staged, &managed_skip_lower)?;
         write_grouped_manifest(&staged, &new_manifest)?;
 
+        if !preset.all_legacy_folders.is_empty() {
+            recovery_directory(&self.root.join(BACKUP_DIR_NAME))?;
+        }
         if preset.kind == PresetKind::Legacy {
             let backup_root = self.root.join(BACKUP_DIR_NAME);
             let mut backup_plan = Vec::new();
@@ -1346,7 +1349,13 @@ impl PresetStore {
             .map_or(0, |d| d.as_secs());
         let id_prefix = &clean_id[..clean_id.len().min(8)];
         let batch_name = format!("{stamp}-{id_prefix}-{}", &random_hex_32()[..8]);
-        let archive_batch = self.root.join(DELETED_ARCHIVE_DIR_NAME).join(&batch_name);
+        let archive_root = self.root.join(DELETED_ARCHIVE_DIR_NAME);
+        recovery_directory(&archive_root)?;
+        let archive_batch = archive_root.join(&batch_name);
+        ensure!(
+            !recovery_directory(&archive_batch)?,
+            "Preset archive batch already exists"
+        );
 
         let mut move_plan = Vec::new();
         let mut reserved_names = HashSet::new();
@@ -1378,7 +1387,8 @@ impl PresetStore {
             }),
         )?;
 
-        fs::create_dir_all(&archive_batch)?;
+        fs::create_dir_all(&archive_root)?;
+        fs::create_dir(&archive_batch)?;
         let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
         for (src, dst) in &move_plan {
             if let Err(err) = fs::rename(src, dst) {
@@ -2512,119 +2522,181 @@ fn restore_preset_swap(swap: &Path, original: &Path) -> Result<()> {
 // have no remaining archive entry and can be skipped on the next attempt.
 fn restore_archived_presets(moves: &[(PathBuf, PathBuf)]) -> Result<()> {
     for (original, archived) in moves.iter().rev() {
-        if archived.try_exists()? {
-            ensure!(
-                !is_reparse_or_symlink(archived) && archived.is_dir(),
-                "Invalid preset archive: {}",
-                archived.display()
-            );
+        if recovery_directory(archived)? {
             restore_preset_swap(archived, original)?;
         }
     }
     Ok(())
 }
 
+// Unlike try_exists, this distinguishes a missing entry from a dangling link.
+// Callers check each parent directory before looking up its children.
+fn recovery_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(
+                !meta.is_symlink() && !is_reparse_or_symlink(path),
+                "Refusing linked preset recovery path: {}",
+                path.display()
+            );
+            Ok(Some(meta))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn recovery_directory(path: &Path) -> Result<bool> {
+    let Some(meta) = recovery_metadata(path)? else {
+        return Ok(false);
+    };
+    ensure!(
+        meta.is_dir(),
+        "Invalid preset directory: {}",
+        path.display()
+    );
+    Ok(true)
+}
+
 fn recover_interrupted_journal(root: &Path) -> Result<()> {
     let journal_path = root.join(JOURNAL_FILE_NAME);
-    if !path_exists_or_link(&journal_path) {
-        return Ok(());
-    }
-    if is_reparse_or_symlink(&journal_path) {
-        return Ok(());
-    }
-    // A transient read failure must not discard the only record of a pending swap.
-    let text = fs::read_to_string(&journal_path).context("Cannot read preset recovery journal")?;
-    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&text) else {
-        clear_journal(root);
+    let Some(meta) = recovery_metadata(&journal_path)? else {
         return Ok(());
     };
-    let op = obj.get("op").and_then(Value::as_str).unwrap_or("");
-    match op {
-        "update" => {
-            if let (Some(old_name), Some(final_name), Some(swap_name)) = (
-                obj.get("old_folder").and_then(Value::as_str),
-                obj.get("final_target").and_then(Value::as_str),
-                obj.get("backup_swap").and_then(Value::as_str),
-            ) && is_safe_single_filename(old_name)
-                && is_safe_single_filename(final_name)
-                && swap_name
-                    .strip_prefix(".swap-")
-                    .is_some_and(is_safe_single_filename)
-            {
-                let swap = root.join(swap_name);
-                if swap.try_exists()? {
+    ensure!(meta.is_file(), "Invalid preset recovery journal");
+    let text = fs::read_to_string(&journal_path).context("Cannot read preset recovery journal")?;
+    let mut obj: Map<String, Value> =
+        serde_json::from_str(&text).context("Invalid preset recovery journal")?;
+    let op = obj
+        .remove("op")
+        .context("Missing preset journal operation")?;
+    match op.as_str() {
+        Some("update") => {
+            let old_name = journal_filename(&obj, "old_folder", "")?;
+            let final_name = journal_filename(&obj, "final_target", "")?;
+            let swap = root.join(journal_filename(&obj, "backup_swap", ".swap-")?);
+            // Publication renames the stage. A surviving stage means the
+            // destination belongs to something else, even if it exists.
+            let unpublished = if obj.contains_key("staged") {
+                let staged = journal_filename(&obj, "staged", ".editing-")?;
+                recovery_directory(&root.join(staged))?
+            } else {
+                false
+            };
+            if recovery_directory(&swap)? {
+                let target = root.join(final_name);
+                let manifest = target.join("voice.json");
+                let published = !unpublished
+                    && recovery_metadata(&target)?.is_some_and(|meta| meta.is_dir())
+                    && recovery_metadata(&manifest)?.is_some_and(|meta| meta.is_file());
+                if published {
+                    fs::remove_dir_all(&swap)?;
+                } else {
+                    restore_preset_swap(&swap, &root.join(old_name))?;
+                }
+            }
+        }
+        Some("delete" | "update_legacy") => {
+            let delete = op.as_str() == Some("delete");
+            let archive = root.join(if delete {
+                DELETED_ARCHIVE_DIR_NAME
+            } else {
+                BACKUP_DIR_NAME
+            });
+            recovery_directory(&archive)?;
+            let moves: Vec<(String, String)> = serde_json::from_value(
+                obj.remove("moves")
+                    .context("Missing preset journal moves")?,
+            )
+            .context("Invalid preset journal moves")?;
+            ensure!(!moves.is_empty(), "Empty preset recovery plan");
+            // Older journals can omit archive_batch. In that case infer it from
+            // the first destination, and require the rest to use the same batch.
+            let mut batch = match obj.get("archive_batch") {
+                Some(value) if delete => Some(
+                    value
+                        .as_str()
+                        .and_then(|name| safe_journal_child(root, name))
+                        .context("Invalid preset archive batch")?,
+                ),
+                _ => None,
+            };
+            let mut pairs = Vec::with_capacity(moves.len());
+            let mut originals = HashSet::new();
+            let mut archives = HashSet::new();
+            let mut incomplete = false;
+            // Validate the entire plan before moving anything. A skipped entry
+            // could make a partial delete look complete and lose its journal.
+            for (src, dst) in moves {
+                ensure!(is_safe_single_filename(&src), "Invalid preset source");
+                let original = root.join(src);
+                let archived = safe_journal_child(root, &dst).context("Invalid preset archive")?;
+                ensure!(
+                    originals.insert(original.clone()) && archives.insert(archived.clone()),
+                    "Duplicate preset journal move"
+                );
+                let parent = archived.parent().context("Missing preset archive parent")?;
+                if delete {
+                    let expected = batch.get_or_insert_with(|| parent.to_path_buf());
                     ensure!(
-                        !is_reparse_or_symlink(&swap) && swap.is_dir(),
-                        "Invalid preset swap"
+                        parent.parent() == Some(archive.as_path()) && parent == expected.as_path(),
+                        "Invalid preset archive batch"
                     );
-                    let target = root.join(final_name);
-                    // Publication renames the stage. A surviving stage means the
-                    // destination belongs to something else, even if it exists.
-                    let unpublished = match obj.get("staged").and_then(Value::as_str) {
-                        Some(name)
-                            if name
-                                .strip_prefix(".editing-")
-                                .is_some_and(is_safe_single_filename) =>
-                        {
-                            root.join(name).try_exists()?
-                        }
-                        _ => false,
-                    };
-                    if unpublished
-                        || !target.try_exists()?
-                        || is_reparse_or_symlink(&target)
-                        || !target.join("voice.json").is_file()
-                    {
-                        restore_preset_swap(&swap, &root.join(old_name))?;
-                    } else {
-                        fs::remove_dir_all(&swap)?;
-                    }
+                    recovery_directory(parent)?;
+                } else {
+                    ensure!(parent == archive.as_path(), "Invalid legacy preset archive");
                 }
+                let saved = recovery_directory(&archived)?;
+                let active = recovery_directory(&original)?;
+                ensure!(
+                    saved || active,
+                    "Missing preset and archive: {}",
+                    original.display()
+                );
+                incomplete |= !saved;
+                pairs.push((original, archived));
+            }
+            let rollback = if delete {
+                incomplete
+            } else {
+                let target = journal_filename(&obj, "final_target", "")?;
+                if obj.contains_key("staged") {
+                    let staged = journal_filename(&obj, "staged", ".editing-")
+                        .or_else(|_| journal_filename(&obj, "staged", ".migrating-"))?;
+                    recovery_directory(&root.join(staged))?;
+                }
+                !recovery_directory(&root.join(target))?
+            };
+            if rollback {
+                restore_archived_presets(&pairs)?;
             }
         }
-        "delete" | "update_legacy" => {
-            if let Some(moves) = obj.get("moves").and_then(Value::as_array) {
-                let mut pairs = Vec::new();
-                for pair in moves {
-                    if let Some(arr) = pair.as_array()
-                        && arr.len() == 2
-                        && let (Some(s), Some(d)) = (arr[0].as_str(), arr[1].as_str())
-                        && let (Some(src), Some(dst)) =
-                            (safe_journal_child(root, s), safe_journal_child(root, d))
-                    {
-                        pairs.push((src, dst));
-                    }
-                }
-                if op == "delete" {
-                    for (_, dst) in &pairs {
-                        if !dst.try_exists()? {
-                            restore_archived_presets(&pairs)?;
-                            break;
-                        }
-                    }
-                } else if let Some(final_name) = obj.get("final_target").and_then(Value::as_str)
-                    && is_safe_single_filename(final_name)
-                    && !root.join(final_name).try_exists()?
-                {
-                    restore_archived_presets(&pairs)?;
-                }
-            }
-        }
-        _ => {}
+        _ => bail!("Unknown preset journal operation"),
     }
-    clear_journal(root);
-    Ok(())
+    fs::remove_file(journal_path).context("Cannot clear preset recovery journal")
+}
+
+fn journal_filename<'a>(obj: &'a Map<String, Value>, key: &str, prefix: &str) -> Result<&'a str> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .filter(|name| {
+            name.strip_prefix(prefix)
+                .is_some_and(is_safe_single_filename)
+        })
+        .with_context(|| format!("Invalid preset journal field: {key}"))
 }
 
 fn safe_journal_child(root: &Path, rel: &str) -> Option<PathBuf> {
-    // Reject traversal and rooted paths component by component. Interior dots
-    // in a valid preset name must not cause its move to vanish from the plan.
-    rel.split(['/', '\\'])
-        .all(|part| {
-            matches!(part, BACKUP_DIR_NAME | DELETED_ARCHIVE_DIR_NAME)
-                || is_safe_single_filename(part)
-        })
-        .then(|| root.join(rel))
+    // Normalize both separators, including Windows journals read on Unix.
+    let mut child = root.to_path_buf();
+    for (index, part) in rel.split(['/', '\\']).enumerate() {
+        let archive_root = index == 0 && matches!(part, BACKUP_DIR_NAME | DELETED_ARCHIVE_DIR_NAME);
+        if !archive_root && !is_safe_single_filename(part) {
+            return None;
+        }
+        child.push(part);
+    }
+    Some(child)
 }
 
 struct RootWriteLock {
@@ -2633,6 +2705,7 @@ struct RootWriteLock {
 
 impl RootWriteLock {
     fn acquire(root: &Path) -> Result<Self> {
+        ensure!(!is_reparse_or_symlink(root), "Invalid preset root");
         fs::create_dir_all(root)?;
         let lock_path = root.join(WRITE_LOCK_FILE);
         let deadline = Instant::now() + WRITE_LOCK_TIMEOUT;
