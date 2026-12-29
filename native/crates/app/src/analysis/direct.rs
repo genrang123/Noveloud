@@ -1298,17 +1298,14 @@ pub(crate) fn find_active_job_for_book(
     target: &str,
     run_id: Option<&str>,
 ) -> Result<Option<JobRecord>> {
-    let snapshot = queue.snapshot()?;
-    Ok(snapshot.jobs.into_iter().rev().find(|job| {
-        !job.state.is_terminal()
-            && job.kind == JOB_KIND
-            && job.edition_id == target
-            && serde_json::from_str::<TranslationPlan>(&job.payload_json)
-                .ok()
-                .is_some_and(|plan| {
-                    plan.source_hash == source_hash
-                        && run_id.is_none_or(|expected| plan.run_id == expected)
-                })
+    let jobs = queue.nonterminal_jobs_for_edition(JOB_KIND, target)?;
+    Ok(jobs.into_iter().rev().find(|job| {
+        serde_json::from_str::<TranslationPlan>(&job.payload_json)
+            .ok()
+            .is_some_and(|plan| {
+                plan.source_hash == source_hash
+                    && run_id.is_none_or(|expected| plan.run_id == expected)
+            })
     }))
 }
 
