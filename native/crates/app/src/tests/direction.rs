@@ -147,7 +147,7 @@ fn direction_preserves_text_locks_and_independent_editions() -> Result<()> {
             text.len()
         })
         .collect();
-    let parts = narration::parts(&text, &ends, &rows, false, 0)?;
+    let parts = narration::parts(&text, &ends, &rows, false, narration::Pauses::Minimum(0))?;
     assert_eq!(parts[0].gap, 790);
     let original = book.direction(root, 1, 2, "original")?;
     let mut p = original.draft();
@@ -281,7 +281,13 @@ fn new_interior_pause_uses_the_same_unicode_boundary_as_synthesis() -> Result<()
     marks.set_row_data(0, mark);
     line.save(tmp.path(), crate::direction::draft(&ui, &line)?)?;
     let rows = book.read_parts(1, "vi")?.0;
-    let parts = crate::narration::parts(text, &[text.len()], &rows[..1], false, 0)?;
+    let parts = crate::narration::parts(
+        text,
+        &[text.len()],
+        &rows[..1],
+        false,
+        crate::narration::Pauses::Minimum(0),
+    )?;
     assert_eq!(parts.len(), 2);
     assert_eq!(parts[0].gap, 740);
     assert_eq!(parts[1].text, "Thuyền về!");

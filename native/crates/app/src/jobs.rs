@@ -17,6 +17,9 @@ use std::{
     time::Duration,
 };
 
+// Local audio processing runs before the clip is validated and published.
+mod omni_edges;
+
 pub(super) mod api;
 mod chapter_cache;
 mod repeat_mp3;
@@ -174,6 +177,16 @@ fn cache_engine(engine: &str) -> &str {
         LEGACY_OMNI
     } else {
         engine
+    }
+}
+
+const OMNI_CLIP_VERSION: &str = "v2-omni-edges";
+
+fn clip_version(engine: &str) -> &'static str {
+    if canonical_engine(engine) == OMNI_LOCAL {
+        OMNI_CLIP_VERSION
+    } else {
+        "v1"
     }
 }
 
@@ -431,6 +444,11 @@ impl Clips {
         let tmp = stage.path().join("clip.wav");
         make(&tmp)?;
         chapter_cache::check_regular_file(&tmp)?;
+        // Both the preview and export paths use the clip version as the
+        // first key field. Never trim a cache hit or another engine's WAV.
+        if spec.first().copied() == Some(OMNI_CLIP_VERSION) {
+            omni_edges::trim_staged(&tmp)?;
+        }
         reader_speech::validate_wav(&tmp)?;
         let hash = digest(&tmp)?;
         let path = self.dir.join(format!("{hash}.wav"));
@@ -953,8 +971,13 @@ impl DraftPreview {
             }
             ends.push(script.len());
         }
-        let parts =
-            super::narration::parts_for_rows(&script, &ends, &view, self.markup, self.pause_ms)?;
+        let parts = super::narration::parts_for_rows(
+            &script,
+            &ends,
+            &view,
+            self.markup,
+            super::narration::Pauses::Minimum(self.pause_ms),
+        )?;
         let segments: Vec<PreviewSegment> = parts
             .into_iter()
             .filter(|phrase| phrase.row == target_idx)
@@ -1027,7 +1050,7 @@ impl DraftPreview {
             )?;
             let clip = cache.render(
                 &[
-                    "v1",
+                    clip_version(&self.engine),
                     synth.device().as_str(),
                     cache_engine(&self.engine),
                     language,
@@ -1072,6 +1095,7 @@ impl DraftPreview {
 
 #[derive(Clone, Copy)]
 struct RenderConfig {
+    paragraph_pause_ms: Option<u32>,
     speed: f32,
     bitrate: u32,
     force_chapter: Option<usize>,
@@ -1079,6 +1103,7 @@ struct RenderConfig {
 impl Default for RenderConfig {
     fn default() -> Self {
         Self {
+            paragraph_pause_ms: None,
             speed: 1.0,
             bitrate: 0,
             force_chapter: None,
@@ -1199,7 +1224,7 @@ impl PartSynth for LazyWorkerSynth<'_> {
             Ok((selected.id, selected.audio_revision))
         })?;
         let spec = [
-            "v1",
+            clip_version(engine),
             worker.device().as_str(),
             engine,
             language,
@@ -1256,6 +1281,9 @@ impl Render {
             ctx,
             None,
             RenderConfig {
+                // Preserve remote chapter receipts. A timing change must not
+                // silently turn a cache hit into a paid TTS request.
+                paragraph_pause_ms: (!self.engine.starts_with("tts:")).then_some(self.pause_ms),
                 speed,
                 bitrate,
                 force_chapter,
@@ -1483,8 +1511,11 @@ impl Render {
                     }
                     ends.push(script.len());
                 }
-                let parts =
-                    super::narration::parts(&script, &ends, &rows, self.markup, self.pause_ms)?;
+                let pauses = match config.paragraph_pause_ms {
+                    Some(ms) => super::narration::Pauses::Paragraph(ms),
+                    None => super::narration::Pauses::Minimum(self.pause_ms),
+                };
+                let parts = super::narration::parts(&script, &ends, &rows, self.markup, pauses)?;
                 if self.preview {
                     for phrase in parts {
                         let i = phrase.row;

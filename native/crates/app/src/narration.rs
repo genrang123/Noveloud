@@ -27,6 +27,43 @@ pub(super) struct DraftRow<'a> {
     pub pauses: &'a [(usize, String)],
 }
 
+/// The chapter editor exposes a minimum. The book creation form instead
+/// specifies the pause between paragraphs, which must not split a sentence.
+#[derive(Clone, Copy)]
+pub(super) enum Pauses {
+    Minimum(u32),
+    Paragraph(u32),
+}
+
+fn book_gap(
+    paragraph_ms: u32,
+    paragraph: bool,
+    speaker_change: bool,
+    sentence: bool,
+    before: &str,
+    level: Option<&str>,
+) -> u32 {
+    let text = before.trim_end_matches(['”', '’', '»', '」', '』', '）', ')', ']', '"', '\'']);
+    let clause = text.ends_with([',', '，', ';', '；', ':', '：', '、']);
+    let automatic = if paragraph {
+        paragraph_ms
+    } else if clause || text.ends_with('…') || text.ends_with("...") {
+        160
+    } else if speaker_change {
+        320
+    } else if sentence {
+        280
+    } else {
+        // A worker size limit or a new database row is not a pause.
+        0
+    };
+    match level {
+        Some("shorter") => automatic.saturating_sub(180),
+        Some("longer") => automatic.saturating_add(250).min(1000),
+        _ => automatic,
+    }
+}
+
 /// Translate the text boundaries into gaps before invoking a worker. SML can
 /// split a row into several phrases. Offsets remain relative to the full row.
 pub(super) fn parts<'a>(
@@ -34,7 +71,7 @@ pub(super) fn parts<'a>(
     ends: &[usize],
     rows: &[reader_storage::Row],
     markup: bool,
-    minimum: u32,
+    pauses: Pauses,
 ) -> Result<Vec<Part<'a>>> {
     let view: Vec<DraftRow<'_>> = rows
         .iter()
@@ -45,7 +82,7 @@ pub(super) fn parts<'a>(
             pauses: &r.pauses,
         })
         .collect();
-    parts_for_rows(script, ends, &view, markup, minimum)
+    parts_for_rows(script, ends, &view, markup, pauses)
 }
 
 pub(super) fn parts_for_rows<'a>(
@@ -53,7 +90,7 @@ pub(super) fn parts_for_rows<'a>(
     ends: &[usize],
     rows: &[DraftRow<'_>],
     markup: bool,
-    minimum: u32,
+    pauses: Pauses,
 ) -> Result<Vec<Part<'a>>> {
     use reader_script::reading::{has_paragraph_break, pause_target, reading_breaks, speech_parts};
     let role = |i: usize| {
@@ -101,21 +138,33 @@ pub(super) fn parts_for_rows<'a>(
                         space.push_str(&after[..after.len() - after.trim_start().len()]);
                         has_paragraph_break(&space)
                     });
-                let target = pause_target(
-                    prev.text,
-                    text,
-                    paragraph,
-                    role(prev.row),
-                    role(i),
-                    previous_level,
-                    previous_sentence,
-                );
-                prev.gap = if prev.silence > 0 {
-                    minimum
-                } else if prev.row != i || target > 0 || new_phrase {
-                    minimum.max(target)
-                } else {
-                    0
+                prev.gap = match pauses {
+                    Pauses::Paragraph(_) if prev.silence > 0 => 0,
+                    Pauses::Paragraph(ms) => book_gap(
+                        ms,
+                        paragraph,
+                        role(prev.row) != role(i) || prev.voice != phrase.voice,
+                        previous_sentence,
+                        prev.text,
+                        previous_level,
+                    ),
+                    Pauses::Minimum(ms) if prev.silence > 0 => ms,
+                    Pauses::Minimum(ms) => {
+                        let target = pause_target(
+                            prev.text,
+                            text,
+                            paragraph,
+                            role(prev.row),
+                            role(i),
+                            previous_level,
+                            previous_sentence,
+                        );
+                        if prev.row != i || target > 0 || new_phrase {
+                            ms.max(target)
+                        } else {
+                            0
+                        }
+                    }
                 };
             }
             previous_end = head + text.len();
@@ -263,6 +312,95 @@ pub(super) fn phrases<'a>(text: &'a str, ends: &[usize], markup: bool) -> Result
     ensure!(voice.is_none(), "Missing [/voice]");
     ensure!(emotion.is_none(), "Missing [/emotion]");
     Ok(result)
+}
+
+#[test]
+fn paragraph_setting_does_not_interrupt_a_continuation() -> Result<()> {
+    let script = "Trời vừa tạnh, chúng ta đi thôi. Tôi đã sẵn sàng.\n\nĐi nhé!";
+    let split = script.find(',').unwrap() + 1;
+    let row = |source| DraftRow {
+        source,
+        role: "narrator",
+        voice_role: "",
+        pauses: &[],
+    };
+    let rows = [row(&script[..split]), row(&script[split..])];
+    for paragraph in [0, 400, 1000] {
+        let parts = parts_for_rows(
+            script,
+            &[split, script.len()],
+            &rows,
+            false,
+            Pauses::Paragraph(paragraph),
+        )?;
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0].text, "Trời vừa tạnh,");
+        assert!(parts[0].gap <= 160, "clause gap {}", parts[0].gap);
+        assert!(
+            parts[1].gap > parts[0].gap && parts[1].gap <= 320,
+            "sentence gap {}",
+            parts[1].gap
+        );
+        assert_eq!(parts[2].gap, paragraph);
+        assert_eq!(parts[3].gap, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn paragraph_setting_does_not_extend_an_explicit_pause() -> Result<()> {
+    let script = "Mình sẽ[pause:0.25] quay lại.";
+    let rows = [DraftRow {
+        source: script,
+        role: "narrator",
+        voice_role: "",
+        pauses: &[],
+    }];
+    let parts = parts_for_rows(script, &[script.len()], &rows, true, Pauses::Paragraph(800))?;
+    assert_eq!((parts[0].gap, parts[0].silence), (0, 250));
+    Ok(())
+}
+
+#[test]
+fn book_pauses_follow_speakers_and_direction_but_keep_editor_minimum() -> Result<()> {
+    let script = "Chờ nhé! Tôi về ngay.";
+    let split = script.find('!').unwrap() + 1;
+    let pauses = [(script[..split].chars().count(), "longer".to_string())];
+    let mut rows = [
+        DraftRow {
+            source: &script[..split],
+            role: "a",
+            voice_role: "a",
+            pauses: &[],
+        },
+        DraftRow {
+            source: &script[split..],
+            role: "b",
+            voice_role: "b",
+            pauses: &[],
+        },
+    ];
+    let ends = [split, script.len()];
+    assert_eq!(
+        parts_for_rows(script, &ends, &rows, false, Pauses::Paragraph(800))?[0].gap,
+        320
+    );
+    assert_eq!(
+        parts_for_rows(script, &ends, &rows, false, Pauses::Minimum(800))?[0].gap,
+        800
+    );
+    rows[0].pauses = &pauses;
+    assert_eq!(
+        parts_for_rows(script, &ends, &rows, false, Pauses::Paragraph(800))?[0].gap,
+        570
+    );
+    assert_eq!(book_gap(400, false, false, false, "chúng ta", None), 0);
+    assert_eq!(book_gap(400, false, false, true, "Đợi đã…”", None), 160);
+    assert_eq!(
+        book_gap(400, true, false, true, "Xong.", Some("shorter")),
+        220
+    );
+    Ok(())
 }
 
 #[test]
