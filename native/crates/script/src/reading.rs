@@ -13,8 +13,6 @@ use crate::unicode::{is_alpha, is_digit, is_space, offsets, regex_fold};
 
 const TERMINAL: &str = ".!?…。！？";
 const CJK_TERMINAL: &str = "。！？";
-const WESTERN_TERMINAL: &str = ".!?…";
-const CLOSERS: &str = "”’»」』）)]\"'";
 const SPEECH_CHUNK: usize = 280;
 const CHUNK_BOUNDARIES: &[&str] = &[
     "\n", "。", "！", "？", "। ", "।", "؟ ", "؟", "、", ". ", " ",
@@ -127,37 +125,72 @@ fn paragraph_followers(chars: &[char]) -> Vec<bool> {
     result
 }
 
-fn run_ends(chars: &[char], alphabet: &str) -> Vec<usize> {
-    let mut ends: Vec<_> = (0..=chars.len()).collect();
-    for i in (0..chars.len()).rev() {
-        if alphabet.contains(chars[i]) {
-            ends[i] = ends[i + 1];
+#[derive(Clone, Copy, Default)]
+struct RunEnds {
+    terminal: usize,
+    cjk: usize,
+    western: usize,
+    closers: usize,
+}
+
+struct PunctuationRuns {
+    ends: Vec<RunEnds>,
+}
+
+impl PunctuationRuns {
+    fn new(chars: &[char]) -> Self {
+        let mut runs = Self {
+            ends: vec![RunEnds::default(); chars.len() + 1],
+        };
+        for (i, &ch) in chars.iter().enumerate().rev() {
+            let next = runs.at(i + 1);
+            let current = &mut runs.ends[i];
+            match ch {
+                '.' | '!' | '?' | '…' => current.western = next.western,
+                '。' | '！' | '？' => current.cjk = next.cjk,
+                '”' | '’' | '»' | '」' | '』' | '）' | ')' | ']' | '"' | '\'' => {
+                    current.closers = next.closers;
+                    continue;
+                }
+                _ => continue,
+            }
+            // A paragraph can end with a mix of Western and CJK punctuation.
+            current.terminal = next.terminal;
+        }
+        runs
+    }
+
+    fn at(&self, i: usize) -> RunEnds {
+        // Zero denotes an empty run ending at i, including the final sentinel.
+        let ends = self.ends[i];
+        RunEnds {
+            terminal: ends.terminal.max(i),
+            cjk: ends.cjk.max(i),
+            western: ends.western.max(i),
+            closers: ends.closers.max(i),
         }
     }
-    ends
 }
 
 /// Character offsets after reading punctuation or immediately before a paragraph.
 pub fn reading_breaks(text: &str) -> BTreeSet<usize> {
     let chars: Vec<_> = text.chars().collect();
     let paragraphs = paragraph_followers(&chars);
-    let terminal = run_ends(&chars, TERMINAL);
-    let cjk = run_ends(&chars, CJK_TERMINAL);
-    let western = run_ends(&chars, WESTERN_TERMINAL);
-    let closers = run_ends(&chars, CLOSERS);
+    let runs = PunctuationRuns::new(&chars);
     let mut result = BTreeSet::new();
     let mut i = 0;
     while i < chars.len() {
         // Preserve the regex's ordered alternatives and nonoverlapping matches.
-        let paragraph_end = closers[terminal[i]];
-        let end = if terminal[i] > i && paragraphs[paragraph_end] {
+        let run = runs.at(i);
+        let paragraph_end = runs.at(run.terminal).closers;
+        let end = if run.terminal > i && paragraphs[paragraph_end] {
             Some(paragraph_end)
         } else if !is_space(chars[i]) && paragraphs[i + 1] {
             Some(i + 1)
-        } else if cjk[i] > i {
-            Some(closers[cjk[i]])
-        } else if western[i] > i {
-            let end = closers[western[i]];
+        } else if run.cjk > i {
+            Some(runs.at(run.cjk).closers)
+        } else if run.western > i {
+            let end = runs.at(run.western).closers;
             (end == chars.len() || is_space(chars[end])).then_some(end)
         } else {
             None
@@ -357,6 +390,30 @@ mod tests {
 
     fn digest(values: &impl serde::Serialize) -> String {
         format!("{:x}", Sha256::digest(serde_json::to_vec(values).unwrap()))
+    }
+
+    #[test]
+    fn punctuation_runs_match_each_alphabet_at_every_offset() {
+        const WESTERN_TERMINAL: &str = ".!?…";
+        const CLOSERS: &str = "”’»」』）)]\"'";
+        let mixed = format!("Đa\u{0301}。!?！…{CLOSERS}\n \t\r\n中{TERMINAL}{CLOSERS}");
+        for text in ["", TERMINAL, CLOSERS, &mixed] {
+            let chars: Vec<_> = text.chars().collect();
+            let runs = PunctuationRuns::new(&chars);
+            for i in 0..=chars.len() {
+                let expected = |alphabet: &str| {
+                    i + chars[i..]
+                        .iter()
+                        .take_while(|&&ch| alphabet.contains(ch))
+                        .count()
+                };
+                let run = runs.at(i);
+                assert_eq!(run.terminal, expected(TERMINAL));
+                assert_eq!(run.cjk, expected(CJK_TERMINAL));
+                assert_eq!(run.western, expected(WESTERN_TERMINAL));
+                assert_eq!(run.closers, expected(CLOSERS));
+            }
+        }
     }
 
     #[test]
