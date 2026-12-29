@@ -1641,6 +1641,22 @@ impl Queue {
             .collect()
     }
 
+    /// Unresolved AI requests for one job, in unspecified order and across generations.
+    /// Validate every pending row since confirming a job can resolve multiple requests.
+    pub fn pending_ai_checkpoints(&self, job_id: i64) -> Result<Vec<CheckpointRecord>> {
+        let db = open_conn(&self.db_path)?;
+        // Leave ordering to the caller so SQLite can use idx_queue_checkpoints_ai_active
+        // even when a long history has no pending requests.
+        let mut stmt = db.prepare(&format!(
+            "SELECT {CHECKPOINT_COLUMNS} FROM queue_checkpoints
+             WHERE job_id = ?1 AND kind = 'ai'
+               AND state IN ('uncertain', 'needs_attention', 'in_flight')"
+        ))?;
+        stmt.query_map([job_id], map_checkpoint_row)?
+            .map(|row| row?)
+            .collect()
+    }
+
     /// Return the exact step's history in ascending ID order, as in [`Self::checkpoints`].
     /// Only matching rows are decoded and validated.
     pub fn checkpoints_for_key(
@@ -2631,6 +2647,69 @@ mod tests {
                 .checkpoints_for_key(job.id, "translate", 7, "unit", "missing")?
                 .is_empty()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pending_ai_checkpoints_match_unresolved_job_history_and_refresh() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let queue = Queue::open(dir.path())?;
+        let job = queue.enqueue(NewJob::new("translation", JobLane::Ai, "Book", "{}"))?;
+        let other = queue.enqueue(NewJob::new("translation", JobLane::Ai, "Other", "{}"))?;
+        let db = open_conn(queue.db_path())?;
+        db.execute(
+            "INSERT INTO queue_checkpoints(
+                job_id, job_generation, kind, phase, unit_id, input_hash, state,
+                created_at_ms, updated_at_ms
+             ) VALUES
+                (?1, 1, 'ai',    'translate', 'a', 'hash', 'uncertain', 1, 9),
+                (?1, 2, 'ai',    'other',     'b', 'hash', 'in_flight', 1, 1),
+                (?1, 3, 'ai',    'translate', 'c', 'hash', 'needs_attention', 1, 1),
+                (?1, 3, 'ai',    'translate', 'd', 'hash', 'retry_approved', 1, 1),
+                (?1, 3, 'ai',    'translate', 'e', 'hash', 'unsent_error', 1, 1),
+                (?1, 3, 'ai',    'translate', 'f', 'hash', 'resolved_skip', 1, 1),
+                (?1, 3, 'ai',    'translate', 'g', 'hash', 'superseded', 1, 1),
+                (?1, 3, 'ai',    'translate', 'h', 'hash', 'done', 1, 1),
+                (?1, 3, 'local', 'translate', 'i', 'hash', 'uncertain', 1, 1),
+                (?2, 3, 'ai',    'translate', 'j', 'hash', 'uncertain', 1, 1)",
+            params![job.id, other.id],
+        )?;
+        let history = queue.checkpoints(job.id)?;
+        let mut pending = queue.pending_ai_checkpoints(job.id)?;
+        pending.sort_unstable_by_key(|c| c.id);
+        assert_eq!(pending, history[..3]);
+        db.execute(
+            "UPDATE queue_checkpoints SET state = 'done' WHERE job_id = ?1 AND kind = 'ai'",
+            [job.id],
+        )?;
+        assert!(queue.pending_ai_checkpoints(job.id)?.is_empty());
+        assert_eq!(queue.pending_ai_checkpoints(other.id)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_ai_checkpoints_validate_all_live_requests_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let queue = Queue::open(dir.path())?;
+        let job = queue.enqueue(NewJob::new("translation", JobLane::Ai, "Book", "{}"))?;
+        let db = open_conn(queue.db_path())?;
+        db.execute(
+            "INSERT INTO queue_checkpoints(
+                job_id, job_generation, kind, phase, unit_id, input_hash, attempt, state,
+                created_at_ms, updated_at_ms
+             ) VALUES
+                (?1, 1, 'ai', 'translate', 'a', 'hash', 4294967296, 'uncertain', 1, 1),
+                (?1, 1, 'ai', 'translate', 'b', 'hash', 1, 'uncertain', 1, 1)",
+            [job.id],
+        )?;
+        let error = queue.pending_ai_checkpoints(job.id).unwrap_err();
+        assert!(error.to_string().contains("Invalid checkpoint attempt"));
+        db.execute(
+            "UPDATE queue_checkpoints SET state = 'superseded' WHERE unit_id = 'a'",
+            [],
+        )?;
+        assert_eq!(queue.pending_ai_checkpoints(job.id)?.len(), 1);
+        assert!(queue.checkpoints(job.id).is_err());
         Ok(())
     }
 
