@@ -55,6 +55,40 @@ fn python_wire_fixture_and_sorted_unicode_digest() {
     );
 }
 #[test]
+fn ordinary_distinguishes_missing_content_from_empty_text() {
+    let missing = "missing message content";
+    let empty = "assistant content must be JSON";
+    for (choices, expected) in [
+        (json!({"0":{"message":{"content":"{}"}}}), missing),
+        (json!([]), missing),
+        (json!([null]), missing),
+        (json!([{"message":false}]), missing),
+        (json!([{"message":{"content":[]}}]), missing),
+        (json!([{"finish_reason":"length"}]), "output token limit"),
+        (
+            json!([{"message":{"refusal":"no"}}]),
+            "provider error or refusal",
+        ),
+        (json!([{"message":{"content":""}}]), empty),
+    ] {
+        let body = json!({"choices":choices,"usage":{"prompt_tokens":9}}).to_string();
+        let fake = Fake::start(move |_| http("application/json", &body));
+        let (c, auth) = setup(&fake, false, ResponseMode::JsonSchema);
+        let tmp = scratch();
+        let j = Journal::open(tmp.path().join("test.db")).unwrap();
+        assert!(matches!(
+            c.complete(&j, unit(), &auth, &prompt(), None),
+            Err(AiError::Invalid(reason)) if reason == expected
+        ));
+        let attempt = &j.history(unit()).unwrap()[0];
+        assert_eq!(attempt.usage.input, Some(9));
+        let timings = j.metadata(attempt.id).unwrap().unwrap().timings;
+        assert!(timings.first_token.is_none());
+        assert_eq!(timings.decode.is_some(), expected == empty);
+        assert_eq!(fake.received.lock().unwrap().len(), 1);
+    }
+}
+#[test]
 fn ordinary_reopens_and_reuses_once_with_input_including_cache() {
     let fake = Fake::start(|_| completion(json!({"speaker":"n"})));
     let (c, auth) = setup(&fake, false, ResponseMode::JsonSchema);
