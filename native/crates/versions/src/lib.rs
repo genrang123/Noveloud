@@ -686,16 +686,29 @@ fn select_volume_run(tx: &Transaction<'_>, volume: i64, number: i64) -> Result<(
         SELECT s.chapter, t.language FROM spans s JOIN translations t ON t.span=s.id
         WHERE t.stale=1 AND t.edited IS NULL;",
     )?;
-    tx.execute(
+    // Probe the target chapters first. Without a span, neither update can match
+    // and executing them would still scan translations from other runs.
+    let has_spans = tx
+        .prepare(
+            "SELECT 1 FROM chapters c CROSS JOIN spans s ON s.chapter=c.id
+             WHERE c.volume_id=? AND c.run_number=? LIMIT 1",
+        )?
+        .exists((volume, number))?;
+    for sql in [
         "UPDATE chapter_runs SET state='pending'
         WHERE chapter IN (SELECT id FROM chapters WHERE volume_id=? AND run_number=?)
         AND kind='translate' AND state='done' AND (chapter,version) IN
             (SELECT chapter,language FROM reactivation_translations)",
-        (volume, number),
-    )?;
-    tx.execute("UPDATE audio SET current=0
+        "UPDATE audio SET current=0
         WHERE chapter IN (SELECT id FROM chapters WHERE volume_id=? AND run_number=?)
-        AND current=1 AND (chapter,version) IN (SELECT chapter,language FROM reactivation_translations)", (volume, number))?;
+        AND current=1 AND (chapter,version) IN (SELECT chapter,language FROM reactivation_translations)",
+    ] {
+        // Still reject incompatible schemas when the run has no spans.
+        let mut statement = tx.prepare(sql)?;
+        if has_spans {
+            statement.execute((volume, number))?;
+        }
+    }
     Ok(())
 }
 
