@@ -30,6 +30,77 @@ fn voice(id: &str) -> Voice {
 }
 
 #[test]
+fn profile_scopes_edits_and_includes_unsaved_voices() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = fixture(dir.path())?;
+    let mut v = voice("shared");
+    v.preview_url = Some("https://example.invalid/sample".into());
+    Store::upsert(&db.0, &db.source(1)?, &v, true)?;
+    Store::upsert(&db.0, &db.source(2)?, &voice("shared"), false)?;
+    db.edit(1, "shared", "Edited", "cmn, en-US", true, false)?;
+
+    let edited = db.profile(1, "shared")?.unwrap();
+    v.name = "Edited".into();
+    v.languages = vec!["cmn".into(), "en-US".into()];
+    assert_eq!(edited.voice, v);
+    assert!(edited.saved && edited.favorite && !edited.ai);
+    let other = db.profile(2, "shared")?.unwrap();
+    assert_eq!(other.voice, voice("shared"));
+    assert!(!other.saved && !other.favorite && other.ai);
+    assert!(db.eligible(&db.source(2)?, &[other.voice.id]).is_err());
+    assert!(db.profile(1, "Shared")?.is_none());
+    assert!(db.profile(3, "shared")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn profile_rejects_mismatched_ids_and_surfaces_selected_errors() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = fixture(dir.path())?;
+    Store::upsert(&db.0, &db.source(1)?, &voice("shared"), true)?;
+    db.0.execute("UPDATE voices SET voice='wrong'", [])?;
+    assert!(db.profile(1, "wrong")?.is_none());
+    assert!(db.profile(1, "shared")?.is_none());
+
+    db.0.execute("UPDATE voices SET voice='shared',saved=NULL", [])?;
+    assert!(db.profile(1, "shared").is_err());
+    db.0.execute_batch(
+        "UPDATE voices SET saved=1;
+         INSERT INTO profile_languages VALUES(1,'shared','broken');",
+    )?;
+    assert!(db.profile(1, "shared").is_err());
+    db.0.execute_batch(
+        "DELETE FROM profile_languages;
+         UPDATE voices SET data='broken';",
+    )?;
+    assert!(db.profile(1, "shared").is_err());
+    Ok(())
+}
+
+#[test]
+fn profile_skips_unrelated_catalog_rows() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = fixture(dir.path())?;
+    Store::upsert(&db.0, &db.source(1)?, &voice("shared"), false)?;
+    let steps = || -> Result<i32> {
+        let mut st = db.0.prepare(Store::PROFILE_BY_ID)?;
+        let rows = st.query_map(params![1, "shared"], |_| Ok(()))?;
+        assert_eq!(rows.collect::<rusqlite::Result<Vec<_>>>()?.len(), 1);
+        Ok(st.get_status(StatementStatus::VmStep))
+    };
+    let before = steps()?;
+    db.0.execute_batch(
+        "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<2000)
+         INSERT INTO voices(source,voice,data) SELECT 1,n,'broken' FROM ids;",
+    )?;
+    assert!(steps()? < 2 * before);
+    assert_eq!(db.profile(1, "shared")?.unwrap().voice, voice("shared"));
+    assert!(db.profile(1, "missing")?.is_none());
+    assert!(db.profiles(1).is_err());
+    Ok(())
+}
+
+#[test]
 fn compatible_keeps_profile_order_and_scopes_the_slot_union() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut db = fixture(dir.path())?;

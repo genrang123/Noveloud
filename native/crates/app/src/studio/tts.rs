@@ -750,11 +750,7 @@ impl Reader {
                 };
                 let s = db.source(t.current)?;
                 show_source(ui, &s);
-                let p = db
-                    .profiles(s.id)?
-                    .into_iter()
-                    .find(|p| p.voice.id == id)
-                    .context("Voice unavailable")?;
+                let p = db.profile(s.id, id)?.context("Voice unavailable")?;
                 if cmd == "preview-voice"
                     && let Some(url) = p.voice.preview_url
                 {
