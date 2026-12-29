@@ -674,19 +674,34 @@ pub(super) fn wav_quiet_edge_ms(path: &Path, limit_ms: u32, tail: bool) -> Resul
     Ok(((quiet * 1000) / u64::from(rate)) as u32)
 }
 
-fn listen_sequence(items: &[(PathBuf, u32)], control: &Control, stage: &Path) -> Result<()> {
+fn preview_silence(ms: u32) -> rodio::source::Zero {
+    rodio::source::Zero::new_samples(1, 24_000, 24 * ms as usize)
+}
+
+#[test]
+fn preview_gaps_have_exact_duration_and_no_signal() {
+    use rodio::Source;
+    for ms in [1, 125, 160, 280, 400, 525, 1_500, 10_000] {
+        let gap = preview_silence(ms);
+        assert_eq!((gap.channels(), gap.sample_rate()), (1, 24_000));
+        assert_eq!(
+            gap.inspect(|&s| assert_eq!(s, 0.)).count(),
+            24 * ms as usize
+        );
+    }
+}
+
+fn listen_sequence(items: &[(PathBuf, u32)], control: &Control) -> Result<()> {
     let mut stream = rodio::OutputStreamBuilder::open_default_stream()?;
     stream.log_on_drop(false);
     let sink = rodio::Sink::connect_new(stream.mixer());
     #[cfg(test)]
     sink.set_volume(0.);
-    for (i, (path, pause_ms)) in items.iter().enumerate() {
+    for (path, pause_ms) in items {
         control.checkpoint()?;
         sink.append(rodio::Decoder::try_from(File::open(path)?)?);
         if *pause_ms > 0 {
-            let gap = stage.join(format!("gap-{i}.wav"));
-            write_silence_wav(&gap, *pause_ms)?;
-            sink.append(rodio::Decoder::try_from(File::open(&gap)?)?);
+            sink.append(preview_silence(*pause_ms));
         }
     }
     while !sink.empty() {
@@ -1025,7 +1040,6 @@ impl DraftPreview {
         let (rows, _pending) = self.book.read_parts(chapter.id, edition)?;
         let segments = self.plan_rows(&rows, original, ctx)?;
         fs::create_dir_all(&ctx.workspace)?;
-        let stage = tempfile::tempdir_in(&ctx.workspace)?;
         let cache = Clips::open(&ctx.workspace)?;
         let _lease = (canonical_engine(&self.engine) == OMNI_LOCAL)
             .then(|| super::voices::lease(&ctx.workspace, false))
@@ -1088,7 +1102,7 @@ impl DraftPreview {
             playlist.push((clip.clone(), pause_ms));
         }
         ctx.progress(0.9, ctx.local("Đang phát mẫu…", "Playing sample…").into());
-        listen_sequence(&playlist, &ctx.control, stage.path())?;
+        listen_sequence(&playlist, &ctx.control)?;
         Ok(Outcome::Preview)
     }
 }
