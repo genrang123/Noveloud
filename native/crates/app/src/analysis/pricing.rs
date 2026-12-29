@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use slint::{ComponentHandle, Model, ModelRc, SharedString};
 use std::{
     fs,
+    io::{BufReader, BufWriter, Write},
     path::{Path, PathBuf},
 };
 
@@ -157,7 +158,7 @@ impl SavedPricing {
         if !file.metadata().is_ok_and(|m| m.len() <= MAX_PRICING_BYTES) {
             return Self::default();
         }
-        let Ok(mut parsed) = serde_json::from_reader::<_, Self>(file) else {
+        let Ok(mut parsed) = serde_json::from_reader::<_, Self>(BufReader::new(file)) else {
             return Self::default();
         };
         parsed.models.retain(|entry| {
@@ -189,7 +190,11 @@ impl SavedPricing {
         }
         fs::create_dir_all(root)?;
         let mut file = tempfile::NamedTempFile::new_in(root)?;
-        serde_json::to_writer(&mut file, self)?;
+        {
+            let mut writer = BufWriter::new(&mut file);
+            serde_json::to_writer(&mut writer, self)?;
+            writer.flush()?;
+        }
         ensure!(
             file.as_file().metadata()?.len() <= MAX_PRICING_BYTES,
             "Pricing settings too large"
@@ -1808,6 +1813,39 @@ mod tests {
             reloaded.exchange_rate.as_ref().unwrap().vnd_per_usd,
             25_400.0
         );
+        Ok(())
+    }
+
+    #[test]
+    fn saved_pricing_enforces_byte_limit_before_replacing_the_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(PRICING_FILE);
+        let mut saved = SavedPricing::default();
+        saved.upsert_model(
+            "https://proxy.example.org/v1",
+            "model",
+            UnitPrice {
+                input_per_million_usd: 1.25,
+                output_per_million_usd: 5.0,
+                source: "Bảng giá".into(),
+                updated_date: "2026-12-16".into(),
+            },
+        )?;
+        let padding = MAX_PRICING_BYTES as usize - serde_json::to_vec(&saved)?.len();
+        saved.models[0].model.push_str(&"x".repeat(padding));
+        let bytes = serde_json::to_vec(&saved)?;
+        assert_eq!(bytes.len() as u64, MAX_PRICING_BYTES);
+        saved.save(dir.path())?;
+        assert_eq!(fs::read(&path)?, bytes);
+        assert_eq!(SavedPricing::load(dir.path()), saved);
+
+        saved.models[0].model.push('x');
+        let err = saved.save(dir.path()).unwrap_err();
+        assert_eq!(err.to_string(), "Pricing settings too large");
+        assert_eq!(fs::read(&path)?, bytes);
+
+        fs::write(&path, serde_json::to_vec(&saved)?)?;
+        assert_eq!(SavedPricing::load(dir.path()), SavedPricing::default());
         Ok(())
     }
 
