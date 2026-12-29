@@ -1030,8 +1030,8 @@ impl<'a> DirectChapter<'a> {
                 address_updates: validated.address_updates,
                 summary_update: validated.summary_update,
             };
-            working_context = apply_delta_into(
-                &working_context,
+            apply_delta_into(
+                &mut working_context,
                 &part_delta,
                 &mut chapter_delta,
                 self.limits.max_summary_chars,
@@ -1398,7 +1398,8 @@ pub fn merge_context(
     limits: &PartLimits,
 ) -> TranslationContext {
     let mut scratch = ContextDelta::default();
-    let mut merged = apply_delta_into(base, delta, &mut scratch, limits.max_summary_chars);
+    let mut merged = base.clone();
+    apply_delta_into(&mut merged, delta, &mut scratch, limits.max_summary_chars);
     if let Some(excerpt) = recent_excerpt.map(str::trim).filter(|s| !s.is_empty()) {
         merged.previous_excerpt = Some(tail_chars(excerpt, limits.context_window_chars).to_owned());
     }
@@ -2102,13 +2103,35 @@ fn select_address_for_part(
 }
 
 fn apply_delta_into(
-    base: &TranslationContext,
+    next: &mut TranslationContext,
     part_delta: &ContextDelta,
     chapter_delta: &mut ContextDelta,
     max_summary_chars: usize,
-) -> TranslationContext {
-    let mut next = base.clone();
+) {
+    if !part_delta.glossary_updates.is_empty() {
+        apply_glossary_updates(next, part_delta, chapter_delta);
+    }
+    if !part_delta.address_updates.is_empty() {
+        apply_address_updates(next, part_delta, chapter_delta);
+    }
 
+    if let Some(summary) = part_delta
+        .summary_update
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let bounded = truncate_chars(summary, max_summary_chars).to_owned();
+        next.previous_summary = Some(bounded.clone());
+        chapter_delta.summary_update = Some(bounded);
+    }
+}
+
+fn apply_glossary_updates(
+    next: &mut TranslationContext,
+    part_delta: &ContextDelta,
+    chapter_delta: &mut ContextDelta,
+) {
     let mut glossary_index: BTreeMap<String, usize> = next
         .glossary
         .iter()
@@ -2154,7 +2177,13 @@ fn apply_delta_into(
             }
         }
     }
+}
 
+fn apply_address_updates(
+    next: &mut TranslationContext,
+    part_delta: &ContextDelta,
+    chapter_delta: &mut ContextDelta,
+) {
     let mut address_index: BTreeMap<(String, String), usize> = next
         .address_rules
         .iter()
@@ -2203,19 +2232,6 @@ fn apply_delta_into(
             }
         }
     }
-
-    if let Some(summary) = part_delta
-        .summary_update
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let bounded = truncate_chars(summary, max_summary_chars).to_owned();
-        next.previous_summary = Some(bounded.clone());
-        chapter_delta.summary_update = Some(bounded);
-    }
-
-    next
 }
 
 fn sum_usage(receipts: &[PartReceipt]) -> Usage {
@@ -2631,6 +2647,153 @@ mod tests {
         // Every unit appears exactly once in contiguous order.
         let flat: Vec<usize> = parts.into_iter().flatten().collect();
         assert_eq!(flat, (0..units.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn merge_context_preserves_legacy_duplicates_and_locked_entries() {
+        let base: TranslationContext = serde_json::from_value(json!({
+            "glossary": [
+                {"source":"North Gate","target":"first"},
+                {"source":"NORTH  GATE","target":"last"},
+                {"source":"Tower","target":"fixed","locked":true}
+            ],
+            "address_rules": [
+                {"speaker":"An","listener":"Minh","self_term":"first","address_term":"you"},
+                {"speaker":"AN","listener":"minh","self_term":"last","address_term":"you"},
+                {"speaker":"Minh","listener":"An","self_term":"fixed","address_term":"you","locked":true}
+            ],
+            "previous_summary":"old summary", "previous_excerpt":"old excerpt"
+        }))
+        .unwrap();
+        let glossary_delta = ContextDelta {
+            glossary_updates: vec![
+                GlossaryEntry::locked("north gate", "interim", TermKind::Place),
+                GlossaryEntry::locked("tower", "ignored", TermKind::Term),
+                GlossaryEntry::locked("North\tGate", "new", TermKind::Place).with_note("gate"),
+            ],
+            ..ContextDelta::default()
+        };
+        let address_delta = ContextDelta {
+            address_updates: vec![
+                AddressRule::locked("an", "MINH", "interim", "you"),
+                AddressRule::locked("minh", "an", "ignored", "you"),
+                AddressRule::locked("An", "Minh", "new", "you").with_note("friends"),
+            ],
+            summary_update: Some("   ".into()),
+            ..ContextDelta::default()
+        };
+        let mut expected = base.clone();
+        expected.glossary[1] =
+            GlossaryEntry::unlocked("North\tGate", "new", TermKind::Place).with_note("gate");
+        expected.address_rules[1] =
+            AddressRule::unlocked("An", "Minh", "new", "you").with_note("friends");
+        let limits = PartLimits::default();
+        let updated = merge_context(&base, &glossary_delta, None, &limits);
+        let merged = merge_context(&updated, &address_delta, Some("  "), &limits);
+        assert_eq!(merged, expected);
+    }
+
+    #[test]
+    fn rolling_context_restarts_cleanly_after_pause_and_conflicting_update() {
+        let style = StyleOptions::default();
+        let base = TranslationContext {
+            previous_summary: Some("old".into()),
+            previous_excerpt: Some("before".into()),
+            ..TranslationContext::default()
+        };
+        let units = [
+            SourceUnit::new("a", "An meets Minh."),
+            SourceUnit::new("b", "An speaks."),
+            SourceUnit::new("c", "Minh answers An."),
+        ];
+        let mut chapter = DirectChapter::new(1, "vi", &style, &base, &units);
+        chapter.limits.max_units = 1;
+        chapter.limits.max_summary_chars = 2;
+        chapter.limits.context_window_chars = 3;
+        let mut rolling = TranslationContext {
+            glossary: vec![GlossaryEntry::unlocked("An", "An", TermKind::ProperNoun)],
+            address_rules: vec![AddressRule::unlocked("An", "Minh", "tôi", "bạn")],
+            ..base.clone()
+        };
+        let mut summarized = rolling.clone();
+        summarized.previous_summary = Some("雪 ".into());
+        let run = |pause_at: usize, reject: bool| {
+            let mut checks = 0;
+            let mut prompts = Vec::new();
+            let result = chapter.run_with_transport(
+                || {
+                    checks += 1;
+                    checks == pause_at
+                },
+                |call| {
+                    let prompt = call.prompt;
+                    let request =
+                        json!([prompt.kind, prompt.instruction, prompt.payload, prompt.schema]);
+                    prompts.push(request.to_string());
+                    let mut reply = json!({
+                        "items":[{"source_ids":[call.units[0].id],"action":"translate","text":"Đến.","reason":null}],
+                        "glossary_updates":[], "address_updates":[], "summary_update":null
+                    });
+                    match call.part {
+                        1 => {
+                            assert_eq!(call.context, &base);
+                            reply["glossary_updates"] = json!([
+                                {"source":"An","target":"An","kind":"proper_noun","note":null}
+                            ]);
+                            reply["address_updates"] = json!([
+                                {"speaker":"An","listener":"Minh","self_term":"tôi","address_term":"bạn","note":null}
+                            ]);
+                        }
+                        2 => {
+                            assert_eq!(call.context, &rolling);
+                            reply["summary_update"] = json!("  雪 山  ");
+                        }
+                        3 => {
+                            assert_eq!(call.context, &summarized);
+                            let read_only = &prompt.payload["read_only_context"];
+                            assert_eq!(read_only["previous_summary"], "雪");
+                            reply["summary_update"] = json!("  ");
+                            if reject {
+                                reply["glossary_updates"] = json!([
+                                    {"source":"An","target":"A","kind":"term","note":null},
+                                    {"source":"AN","target":"B","kind":"term","note":null}
+                                ]);
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    Ok(TransportOutput::json(reply, Usage::default()))
+                },
+            );
+            (result, prompts)
+        };
+        let (paused, prefix) = run(3, false);
+        assert!(matches!(
+            paused.unwrap(),
+            DirectChapterOutcome::Paused {
+                completed_parts: 2,
+                total_parts: 3,
+                ..
+            }
+        ));
+        let (failed, attempts) = run(0, true);
+        assert!(matches!(
+            failed.unwrap_err().validation_issue(),
+            Some(ValidationIssue::ConflictingGlossaryUpdate { .. })
+        ));
+        let (success, prompts) = run(0, false);
+        let DirectChapterOutcome::Complete(done) = success.unwrap() else {
+            panic!("expected completion");
+        };
+        assert_eq!(prefix.as_slice(), &prompts[..2]);
+        assert_eq!(attempts, prompts);
+        assert_eq!(done.delta.glossary_updates, rolling.glossary);
+        assert_eq!(done.delta.address_updates, rolling.address_rules);
+        assert_eq!(done.delta.summary_update.as_deref(), Some("雪 "));
+        // The chapter merge trims the bounded summary again and replaces the excerpt.
+        rolling.previous_summary = Some("雪".into());
+        rolling.previous_excerpt = Some("ến.".into());
+        assert_eq!(done.next_context, rolling);
     }
 
     #[test]
