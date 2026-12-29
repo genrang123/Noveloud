@@ -3995,6 +3995,7 @@ dependencies = [
 name = "reader-script"
 version = "0.1.0-alpha.47"
 dependencies = [
+ "aho-corasick",
  "icu_normalizer",
  "regex",
  "serde",
