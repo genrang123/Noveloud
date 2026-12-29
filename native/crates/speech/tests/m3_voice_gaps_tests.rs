@@ -1043,6 +1043,68 @@ fn preset_update_preserves_custom_audio_and_revisions() -> Result<()> {
 }
 
 #[test]
+fn interrupted_preset_moves_retry_after_a_blocked_restore() -> Result<()> {
+    let base = "1234567890abcdef1234567890abcdef";
+    let variant = "abcdef1234567890abcdef1234567890";
+    for (op, archive) in [
+        ("delete", ".deleted-presets/1700000000-12345678-abcdef12"),
+        ("update_legacy", ".legacy-backup"),
+    ] {
+        let tmp = TempDir::new()?;
+        let root = tmp.path();
+        let store = PresetStore::new(root)?;
+        for (id, amp) in [(base, 1000), (variant, 2000)] {
+            let folder = root.join(id);
+            write_test_wav(&folder.join("reference.wav"), amp);
+            let mut meta = serde_json::json!({"label": "Old", "language": "vi", "text": id});
+            if id == variant {
+                meta["base_voice_id"] = base.into();
+                meta["emotion"] = "happy".into();
+            }
+            fs::write(folder.join("voice.json"), meta.to_string())?;
+        }
+        let name = if op == "delete" {
+            // A grouped base and its attached legacy variant are archived together.
+            let name = "Voice..One";
+            fs::rename(root.join(base), root.join(name))?;
+            let meta = serde_json::json!({
+                "format": "grouped", "version": 1, "id": base, "label": name,
+                "language": "vi", "base_audio": "reference.wav"
+            });
+            fs::write(root.join(name).join("voice.json"), meta.to_string())?;
+            name
+        } else {
+            base
+        };
+        let preset = store.get_user_preset(base)?;
+        assert!(preset.samples.happy);
+        let original = root.join(name);
+        let saved = root.join(archive).join(name);
+        let journal = root.join(".omni-journal.json");
+        let record = serde_json::json!({
+            "op": op, "final_target": "Moved..Voice",
+            "moves": [[name, format!("{archive}/{name}")], [variant, format!("{archive}/{variant}")]]
+        });
+        fs::write(&journal, record.to_string())?;
+        fs::create_dir_all(root.join(archive))?;
+        fs::rename(&original, &saved)?;
+        let retry = || store.update_user_preset(base, Default::default(), &NoExternalLocks);
+        fs::write(&original, b"occupied")?;
+        assert!(retry().is_err());
+        assert_eq!(fs::read(&original)?, b"occupied");
+        assert!(journal.is_file() && saved.is_dir());
+        fs::remove_file(&original)?;
+        assert_eq!(retry()?, preset);
+        assert!(!journal.exists() && !saved.exists());
+        assert_eq!(
+            fs::read(original.join("reference.wav"))?,
+            build_pcm16_wav(&[1000; 240], 24_000)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn preset_update_stages_legacy_references_before_archiving() -> Result<()> {
     let tmp = TempDir::new()?;
     let store = PresetStore::new(tmp.path())?;

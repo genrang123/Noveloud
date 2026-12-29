@@ -1233,11 +1233,8 @@ impl PresetStore {
                 if published && path_exists_or_link(&target_folder) {
                     let _ = fs::remove_dir_all(&target_folder);
                 }
-                for (src, dst) in moved_legacy.into_iter().rev() {
-                    if path_exists_or_link(&dst) && !path_exists_or_link(&src) {
-                        let _ = fs::rename(&dst, &src);
-                    }
-                }
+                restore_archived_presets(&moved_legacy)
+                    .with_context(|| format!("Failed to migrate legacy preset: {err}"))?;
                 clear_journal(&self.root);
                 return Err(err);
             }
@@ -1385,11 +1382,9 @@ impl PresetStore {
         let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
         for (src, dst) in &move_plan {
             if let Err(err) = fs::rename(src, dst) {
-                for (orig_src, orig_dst) in moved.into_iter().rev() {
-                    if path_exists_or_link(&orig_dst) && !path_exists_or_link(&orig_src) {
-                        let _ = fs::rename(&orig_dst, &orig_src);
-                    }
-                }
+                restore_archived_presets(&moved).with_context(|| {
+                    format!("Failed to archive deleted preset {clean_id:?}: {err}")
+                })?;
                 let _ = fs::remove_dir(&archive_batch);
                 clear_journal(&self.root);
                 return Err(err)
@@ -2513,6 +2508,22 @@ fn restore_preset_swap(swap: &Path, original: &Path) -> Result<()> {
         .with_context(|| format!("Failed to restore preset at {}", original.display()))
 }
 
+// A failed restore must leave the journal intact. Earlier successful moves
+// have no remaining archive entry and can be skipped on the next attempt.
+fn restore_archived_presets(moves: &[(PathBuf, PathBuf)]) -> Result<()> {
+    for (original, archived) in moves.iter().rev() {
+        if archived.try_exists()? {
+            ensure!(
+                !is_reparse_or_symlink(archived) && archived.is_dir(),
+                "Invalid preset archive: {}",
+                archived.display()
+            );
+            restore_preset_swap(archived, original)?;
+        }
+    }
+    Ok(())
+}
+
 fn recover_interrupted_journal(root: &Path) -> Result<()> {
     let journal_path = root.join(JOURNAL_FILE_NAME);
     if !path_exists_or_link(&journal_path) {
@@ -2585,23 +2596,17 @@ fn recover_interrupted_journal(root: &Path) -> Result<()> {
                     }
                 }
                 if op == "delete" {
-                    let has_missing_dst = pairs.iter().any(|(_, dst)| !path_exists_or_link(dst));
-                    if has_missing_dst {
-                        for (src, dst) in pairs.into_iter().rev() {
-                            if path_exists_or_link(&dst) && !path_exists_or_link(&src) {
-                                let _ = fs::rename(&dst, &src);
-                            }
+                    for (_, dst) in &pairs {
+                        if !dst.try_exists()? {
+                            restore_archived_presets(&pairs)?;
+                            break;
                         }
                     }
                 } else if let Some(final_name) = obj.get("final_target").and_then(Value::as_str)
-                    && let Some(final_p) = safe_journal_child(root, final_name)
-                    && !path_exists_or_link(&final_p)
+                    && is_safe_single_filename(final_name)
+                    && !root.join(final_name).try_exists()?
                 {
-                    for (src, dst) in pairs.into_iter().rev() {
-                        if path_exists_or_link(&dst) && !path_exists_or_link(&src) {
-                            let _ = fs::rename(&dst, &src);
-                        }
-                    }
+                    restore_archived_presets(&pairs)?;
                 }
             }
         }
@@ -2612,14 +2617,14 @@ fn recover_interrupted_journal(root: &Path) -> Result<()> {
 }
 
 fn safe_journal_child(root: &Path, rel: &str) -> Option<PathBuf> {
-    if rel.is_empty() || rel.contains('\0') || rel.contains("..") {
-        return None;
-    }
-    let candidate = root.join(rel);
-    if candidate == root {
-        return None;
-    }
-    Some(candidate)
+    // Reject traversal and rooted paths component by component. Interior dots
+    // in a valid preset name must not cause its move to vanish from the plan.
+    rel.split(['/', '\\'])
+        .all(|part| {
+            matches!(part, BACKUP_DIR_NAME | DELETED_ARCHIVE_DIR_NAME)
+                || is_safe_single_filename(part)
+        })
+        .then(|| root.join(rel))
 }
 
 struct RootWriteLock {
@@ -2915,6 +2920,25 @@ mod tests {
         fs::write(sample, vec![1; 1024 * 1024])?;
         assert_ne!(compute_preset_revision(&preset)?, revision);
         Ok(())
+    }
+
+    #[test]
+    fn journal_paths_allow_interior_dots_but_not_parent_or_root_components() {
+        let root = Path::new("voices");
+        let archive = ".deleted-presets/batch/Voice..One";
+        assert_eq!(safe_journal_child(root, archive), Some(root.join(archive)));
+        for name in [
+            "",
+            ".",
+            "..",
+            "../Voice",
+            "batch/../Voice",
+            r"batch\..\Voice",
+            "/Voice",
+            r"C:\Voice",
+        ] {
+            assert!(safe_journal_child(root, name).is_none(), "{name}");
+        }
     }
 
     #[test]
