@@ -853,6 +853,96 @@ fn preset_promotion_rejects_conflicting_shared_filename_after_recovery() -> Resu
 }
 
 #[test]
+fn interrupted_update_keeps_the_swap_until_the_original_can_be_restored() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let store = PresetStore::new(tmp.path())?;
+    let old = store.root().join("Voice..One");
+    let swap = store.root().join(".swap-old");
+    let staged = store.root().join(".editing-new");
+    let journal = store.root().join(".omni-journal.json");
+    write_test_wav(&old.join("neutral.wav"), 1000);
+    fs::write(old.join("notes.txt"), b"original")?;
+    let preset = store.list_user_presets()?.pop().unwrap();
+    fs::rename(&old, &swap)?;
+    write_test_wav(&staged.join("neutral.wav"), 2000);
+    let record = serde_json::json!({
+        "op": "update", "old_folder": "Voice..One", "final_target": "Moved",
+        "backup_swap": ".swap-old", "staged": ".editing-new"
+    });
+    fs::write(&journal, record.to_string())?;
+    let recover = || store.update_user_preset(&preset.id, Default::default(), &NoExternalLocks);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Deny reads but allow deletion to catch premature journal cleanup.
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(4)
+            .open(&journal)?;
+        assert!(recover().is_err());
+        drop(lock);
+        assert!(journal.is_file() && swap.is_dir() && staged.is_dir());
+    }
+    fs::write(&old, b"unrelated")?;
+    assert!(recover().is_err());
+    assert_eq!(fs::read(&old)?, b"unrelated");
+    assert_eq!(fs::read(&journal)?, record.to_string().as_bytes());
+    assert!(swap.is_dir() && staged.is_dir());
+    fs::remove_file(&old)?;
+    assert_eq!(recover()?, preset);
+    assert_eq!(fs::read(old.join("notes.txt"))?, b"original");
+    assert!(!journal.exists() && !swap.exists() && !staged.exists());
+    Ok(())
+}
+
+#[test]
+fn interrupted_update_distinguishes_a_blocked_destination_from_publication() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let store = PresetStore::new(tmp.path().join("voices"))?;
+    let wav = tmp.path().join("input.wav");
+    write_test_wav(&wav, 1000);
+    let preset = store.create_user_preset(CreateUserPresetRequest::new("Voice", "vi", &[&wav]))?;
+    let old = store.root().join("Voice");
+    let swap = store.root().join(".swap-old");
+    let staged = store.root().join(".editing-new");
+    let target = store.root().join("Moved");
+    let journal = store.root().join(".omni-journal.json");
+    let record = serde_json::json!({
+        "op": "update", "old_folder": "Voice", "final_target": "Moved",
+        "backup_swap": ".swap-old", "staged": ".editing-new"
+    });
+    // A different preset already has a manifest at the intended destination.
+    let unrelated =
+        store.create_user_preset(CreateUserPresetRequest::new("Moved", "vi", &[&wav]))?;
+    for published in [false, true] {
+        fs::rename(&old, &swap)?;
+        write_test_wav(&staged.join("neutral.wav"), 2000);
+        fs::copy(swap.join("voice.json"), staged.join("voice.json"))?;
+        fs::write(&journal, record.to_string())?;
+        if published {
+            fs::rename(&staged, &target)?;
+        }
+        let recovered =
+            store.update_user_preset(&preset.id, Default::default(), &NoExternalLocks)?;
+        if published {
+            assert_eq!(recovered.preview, target.join("neutral.wav"));
+            assert_eq!(
+                fs::read(recovered.preview)?,
+                build_pcm16_wav(&[2000; 240], 24_000)
+            );
+            assert!(!old.exists());
+        } else {
+            assert_eq!(recovered, preset);
+            assert_eq!(store.get_user_preset(&unrelated.id)?, unrelated);
+            fs::rename(&target, tmp.path().join("unrelated"))?;
+        }
+        assert!(!journal.exists() && !swap.exists() && !staged.exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn preset_update_preserves_custom_audio_and_revisions() -> Result<()> {
     use sha2::{Digest, Sha256};
 
