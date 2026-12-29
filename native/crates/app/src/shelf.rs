@@ -66,12 +66,17 @@ impl Shelf {
         ui.set_shelf_items(Default::default());
         ui.set_library_state(1);
     }
-    fn read(db: &Connection, book: &Book) -> Option<Place> {
-        let place = db
-            .query_row(
-                "SELECT chapter,edition,milliseconds,audio,scroll,recent FROM reading WHERE book=?",
-                [book.cache_id(0)],
-                |r| {
+    fn reader(db: &Connection) -> impl FnMut(&Book) -> Option<Place> + '_ {
+        const SQL: &str =
+            "SELECT chapter,edition,milliseconds,audio,scroll,recent FROM reading WHERE book=?";
+        let mut stmt = None;
+        move |book| {
+            if stmt.is_none() {
+                stmt = db.prepare(SQL).ok();
+            }
+            let place = stmt
+                .as_mut()?
+                .query_row([book.cache_id(0)], |r| {
                     Ok(Place {
                         chapter: r.get(0)?,
                         edition: r.get(1)?,
@@ -80,27 +85,23 @@ impl Shelf {
                         scroll: r.get(4)?,
                         recent: r.get(5)?,
                     })
-                },
-            )
-            .ok()?;
-        place.selected(book)?;
-        Some(place)
+                })
+                .ok()?;
+            place.selected(book)?;
+            Some(place)
+        }
     }
     pub fn populate(&mut self, ui: &Studio, books: &[Arc<Book>]) -> usize {
         let db = self.db.as_ref().and_then(|path| {
             Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()
         });
-        if let Some(db) = &db {
+        self.places = if let Some(db) = db {
             let _ = db.busy_timeout(Duration::ZERO);
-        }
-        self.places = books
-            .iter()
-            .map(|b| {
-                db.as_ref()
-                    .and_then(|db| Self::read(db, b))
-                    .unwrap_or_default()
-            })
-            .collect();
+            let mut read = Self::reader(&db);
+            books.iter().map(|b| read(b).unwrap_or_default()).collect()
+        } else {
+            vec![Place::default(); books.len()]
+        };
         let cards = books
             .iter()
             .enumerate()
