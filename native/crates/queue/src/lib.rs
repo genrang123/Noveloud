@@ -6,7 +6,9 @@
 //! workers, and unconfirmed AI retries are structurally prevented.
 
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, Row, Statement, Transaction, TransactionBehavior, params,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -624,8 +626,9 @@ impl Queue {
         self.with_tx(|tx| {
             let now = now_ms();
             let mut inserted = Vec::with_capacity(jobs.len());
+            let mut statements = InsertStatements::default();
             for job in jobs {
-                inserted.push(insert_job_tx(tx, job, now)?);
+                inserted.push(insert_job_with(tx, job, now, &mut statements)?);
             }
             Ok(inserted)
         })
@@ -2068,32 +2071,64 @@ fn inspect_json_value(value: &Value) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct InsertStatements<'db> {
+    dedupe: Option<Statement<'db>>,
+    position: Option<Statement<'db>>,
+    insert: Option<Statement<'db>>,
+    fetch: Option<Statement<'db>>,
+}
+
+fn prepared<'a, 'db>(
+    slot: &'a mut Option<Statement<'db>>,
+    prepare: impl FnOnce() -> rusqlite::Result<Statement<'db>>,
+) -> rusqlite::Result<&'a mut Statement<'db>> {
+    Ok(match slot {
+        Some(stmt) => stmt,
+        None => slot.insert(prepare()?),
+    })
+}
+
 fn insert_job_tx(tx: &Connection, job: &NewJob, now: i64) -> Result<JobRecord> {
+    insert_job_with(tx, job, now, &mut InsertStatements::default())
+}
+
+fn insert_job_with<'db>(
+    tx: &'db Connection,
+    job: &NewJob,
+    now: i64,
+    statements: &mut InsertStatements<'db>,
+) -> Result<JobRecord> {
     if let Some(key) = &job.dedupe_key {
-        let existing: Option<i64> = tx
-            .prepare_cached(
+        let existing: Option<i64> = prepared(&mut statements.dedupe, || {
+            tx.prepare(
                 "SELECT id FROM queue_jobs
                  WHERE dedupe_key = ?1
                    AND state IN ('queued', 'running', 'paused', 'needs_attention')
                  LIMIT 1",
-            )?
-            .query_row([key], |r| r.get(0))
-            .optional()?;
+            )
+        })?
+        .query_row([key], |r| r.get(0))
+        .optional()?;
         if let Some(id) = existing {
-            return fetch_job(tx, id)?.context("Existing deduplicated job vanished");
+            return fetch_job_with(tx, id, &mut statements.fetch)?
+                .context("Existing deduplicated job vanished");
         }
     }
 
-    let next_pos: i64 = tx
-        .prepare_cached("SELECT COALESCE(MAX(position), 0) + 1 FROM queue_jobs")?
-        .query_row([], |r| r.get(0))?;
-    tx.prepare_cached(
-        "INSERT INTO queue_jobs(
+    let next_pos: i64 = prepared(&mut statements.position, || {
+        tx.prepare("SELECT COALESCE(MAX(position), 0) + 1 FROM queue_jobs")
+    })?
+    .query_row([], |r| r.get(0))?;
+    prepared(&mut statements.insert, || {
+        tx.prepare(
+            "INSERT INTO queue_jobs(
             kind, lane, project_id, edition_id, title, subtitle, recipe_revision,
             dedupe_key, payload_json, position, state, total_units,
             created_at_ms, updated_at_ms
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
-    )?
+        )
+    })?
     .execute(params![
         job.kind,
         job.lane.as_str(),
@@ -2110,7 +2145,7 @@ fn insert_job_tx(tx: &Connection, job: &NewJob, now: i64) -> Result<JobRecord> {
         now
     ])?;
     let id = tx.last_insert_rowid();
-    fetch_job(tx, id)?.context("Inserted job vanished")
+    fetch_job_with(tx, id, &mut statements.fetch)?.context("Inserted job vanished")
 }
 
 fn is_running_at_generation(db: &Connection, id: i64, generation: i64) -> Result<bool> {
@@ -2239,12 +2274,21 @@ fn mark_inflight_ai_uncertain(
 }
 
 fn fetch_job(db: &Connection, id: i64) -> Result<Option<JobRecord>> {
-    let row = db
-        .prepare_cached(&format!(
+    fetch_job_with(db, id, &mut None)
+}
+
+fn fetch_job_with<'db>(
+    db: &'db Connection,
+    id: i64,
+    slot: &mut Option<Statement<'db>>,
+) -> Result<Option<JobRecord>> {
+    let row = prepared(slot, || {
+        db.prepare(&format!(
             "SELECT {JOB_COLUMNS} FROM queue_jobs WHERE id = ?1"
-        ))?
-        .query_row([id], map_job_row)
-        .optional()?;
+        ))
+    })?
+    .query_row([id], map_job_row)
+    .optional()?;
     row.transpose()
 }
 
