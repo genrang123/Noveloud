@@ -4,13 +4,13 @@ use reader_ai::{ChatClient, Consent, Prompt};
 use reader_script::analysis::{Analysis, AnalysisContext, AnalysisMode, Pov, Segment, TempEntity};
 use reader_script::identities::{IdentityMap, is_system};
 use reader_script::prompt::{self, Schema};
-use reader_script::reconcile::{Action, ReconcileContext, Reconciliation, remap_segment};
+use reader_script::reconcile::{ReconcileContext, Reconciliation, remap_segment};
 use reader_script::segmentation::{self, Chunk};
 use reader_script::translation;
 use reader_script::{Payload, Value};
 use serde_json::json;
 
-use crate::prescan::{self, Registry, add_alias, insert_character, system_roles};
+use crate::prescan::{self, Registry, system_roles};
 use crate::{
     ChapterInput, ChapterOutput, Passage, PassageEdit, Phase, Pipeline, PipelineError, Receipt,
     Requests, Result, Retry, RunState,
@@ -546,43 +546,8 @@ fn reconcile(
     };
     requests.complete(Phase::Reconciliation, &prompt, |raw| {
         let mut reconciliation = context.validate_wire(raw)?;
-        reconciliation
-            .mappings
-            .sort_by(|a, b| a.temp_id.cmp(&b.temp_id));
-        let mut registry = registry.clone();
-        let mut ids = BTreeMap::new();
-        for row in &reconciliation.mappings {
-            let id = match row.action {
-                Action::Promote => {
-                    let name = row
-                        .canonical_name
-                        .clone()
-                        .ok_or(PipelineError::Input("promoted character needs a name"))?;
-                    let gender = json!(row.gender).as_str().unwrap().to_owned();
-                    insert_character(
-                        &mut registry,
-                        &input.key.book,
-                        name,
-                        gender,
-                        String::new(),
-                        row.aliases.clone(),
-                    )?
-                }
-                Action::Merge | Action::Fallback => {
-                    let id = row
-                        .speaker_id
-                        .clone()
-                        .ok_or(PipelineError::Input("reconciliation needs a speaker ID"))?;
-                    if row.action == Action::Merge {
-                        for alias in &row.aliases {
-                            add_alias(&mut registry, &id, alias.clone())?;
-                        }
-                    }
-                    id
-                }
-            };
-            ids.insert(row.temp_id.clone(), id);
-        }
+        let (registry, ids) =
+            prescan::apply_reconciliation(&input.key.book, registry, &mut reconciliation.mappings)?;
         Ok(Resolved {
             reconciliation,
             registry,
