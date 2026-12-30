@@ -120,13 +120,28 @@ impl Pair {
     }
 
     pub(in crate::editing) fn invalidate(&self, db: &Connection, version: &str) -> Result<()> {
+        self.invalidate_in(db, version, None)
+    }
+
+    fn invalidate_in(&self, db: &Connection, version: &str, chapter: Option<i64>) -> Result<()> {
         let after = self.load(db, version)?;
-        let mut stmt = db.prepare(
-            "SELECT s.id,c.volume_id,c.id,s.start,s.end FROM spans s
+        let sql = "SELECT s.id,c.volume_id,c.id,s.start,s.end FROM spans s
              JOIN active_chapters c ON c.id=s.chapter JOIN translations t ON t.span=s.id
              WHERE t.language=? AND s.character=? AND s.addressee_kind=? AND s.addressee IS ? AND t.edited IS NULL
-             AND NOT EXISTS(SELECT 1 FROM translation_origins o WHERE o.span=t.span AND o.language=t.language AND o.origin='source_copy')")?;
-        let mut rows = stmt.query(params![version, self.speaker, self.kind, self.listener])?;
+             AND NOT EXISTS(SELECT 1 FROM translation_origins o WHERE o.span=t.span AND o.language=t.language AND o.origin='source_copy')";
+        // A separate statement lets SQLite seek spans by chapter for scene edits.
+        let scoped;
+        let mut stmt = db.prepare(if chapter.is_some() {
+            scoped = format!("{sql} AND s.chapter=?");
+            &scoped
+        } else {
+            sql
+        })?;
+        let mut rows = if let Some(id) = chapter {
+            stmt.query(params![version, self.speaker, self.kind, self.listener, id])?
+        } else {
+            stmt.query(params![version, self.speaker, self.kind, self.listener])?
+        };
         let mut changed = Vec::new();
         while let Some(row) = rows.next()? {
             let span: i64 = row.get(0)?;
@@ -272,7 +287,11 @@ impl Direction {
                 }
                 (None,None) => unreachable!(),
             }
-            pair.invalidate(db,version)?;
+            let chapter = match scope {
+                AddressScope::Passage | AddressScope::Scene { .. } => Some(self.target.chapter),
+                AddressScope::Default | AddressScope::FromHere => None,
+            };
+            pair.invalidate_in(db, version, chapter)?;
             Ok(Some(backup))
         })
     }
