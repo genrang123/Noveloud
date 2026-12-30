@@ -656,12 +656,41 @@ fn unique_quote<'a>(
     found
 }
 
+/// Match the same literal runs as `whitespace_pattern`, keeping the source bytes.
+fn unique_short_quote<'a>(source: &'a str, quote: &str) -> Option<&'a str> {
+    let mut parts = quote.split_whitespace();
+    let first = parts.next()?;
+    // Search by one character so overlapping starts count, even within the first run.
+    let mut hits = source
+        .match_indices(first.chars().next()?)
+        .filter_map(|(start, _)| {
+            let mut tail = source[start..].strip_prefix(first)?;
+            for part in parts.clone() {
+                tail = tail
+                    .strip_prefix(char::is_whitespace)?
+                    .trim_start()
+                    .strip_prefix(part)?;
+            }
+            Some(&source[start..source.len() - tail.len()])
+        });
+    let hit = hits.next()?;
+    hits.next().is_none().then_some(hit)
+}
+
 /// Preserve exact replies. Leave unmatched and ambiguous values for the strict validator.
 pub(crate) fn restore_quote(source: &str, quote: &mut String) {
-    if !source.contains(quote.as_str())
-        && let Some(pattern) = whitespace_pattern(quote)
-        && let Some(original) = unique_quote(&pattern, std::iter::once(source))
-    {
+    if source.contains(quote.as_str()) {
+        return;
+    }
+    // Avoid compiling a regex for short TEMP descriptions. Bound repeated prefix checks
+    // and retain the regex search for chapter-sized samples and long evidence quotes.
+    let original = if source.len() <= 1024 && quote.len() <= 128 {
+        unique_short_quote(source, quote)
+    } else {
+        whitespace_pattern(quote)
+            .and_then(|pattern| unique_quote(&pattern, std::iter::once(source)))
+    };
+    if let Some(original) = original {
         *quote = original.to_owned();
     }
 }
@@ -708,4 +737,74 @@ pub fn anchor(
     }
     let start = sentence.start + sentence.text[..byte].chars().count();
     Ok((start, start + quote.chars().count()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restores_only_unique_whitespace_variants() {
+        for (source, quote, expected) in [
+            ("a\tb / a b", "a b", "a b"),
+            ("ha\tha\nha", "ha ha", "ha ha"),
+            ("雪雪雪", " 雪雪 ", " 雪雪 "),
+            ("雪雪雪\t山", "雪雪 山", "雪雪\t山"),
+            (
+                "🪻x[a+]\u{a0}\r\nđèn.y",
+                " [a+] đèn. ",
+                "[a+]\u{a0}\r\nđèn.",
+            ),
+            ("a\u{200b}b", "a b", "a b"),
+            ("ab", "a b", "a b"),
+            ("x", " \t ", " \t "),
+        ] {
+            let mut actual = quote.to_owned();
+            restore_quote(source, &mut actual);
+            assert_eq!(actual, expected, "{source:?} / {quote:?}");
+        }
+    }
+
+    #[test]
+    fn short_quotes_agree_with_regex_for_all_small_inputs() {
+        fn inputs(depth: usize) -> Vec<String> {
+            let mut strings = vec![String::new()];
+            if depth > 0 {
+                for prefix in inputs(depth - 1) {
+                    for c in ['a', '雪', '\t'] {
+                        strings.push(format!("{prefix}{c}"));
+                    }
+                }
+            }
+            strings
+        }
+
+        let sources = inputs(6);
+        for quote in inputs(4) {
+            let quote = quote.replace('\t', " ");
+            let pattern = whitespace_pattern(&quote);
+            for source in &sources {
+                let expected = pattern
+                    .as_ref()
+                    .and_then(|re| unique_quote(re, std::iter::once(source.as_str())));
+                assert_eq!(
+                    unique_short_quote(source, &quote),
+                    expected,
+                    "{source:?} / {quote:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn restores_quotes_beyond_the_short_search_limits() {
+        for (prefix, run) in [
+            ("x".repeat(1024), "a".into()),
+            (String::new(), "a".repeat(128)),
+        ] {
+            let mut quote = format!("{run} b");
+            restore_quote(&format!("{prefix}{run}\tb"), &mut quote);
+            assert_eq!(quote, format!("{run}\tb"));
+        }
+    }
 }
