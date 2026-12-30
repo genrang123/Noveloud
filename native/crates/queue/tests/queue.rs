@@ -449,6 +449,77 @@ fn q14_sequential_batch_reorder_and_failure_isolation() -> Result<()> {
 }
 
 #[test]
+fn batch_returns_existing_and_new_jobs_in_input_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let q = Queue::open(dir.path())?;
+    let mut old = sample_job("p1", "Existing", JobLane::Audio);
+    old.dedupe_key = Some("audio:p1".into());
+    let existing = q.enqueue(old.clone())?;
+    let mut new = sample_job("p2", "New", JobLane::Audio);
+    new.dedupe_key = Some("audio:p2".into());
+    let mut duplicate = new.clone();
+    duplicate.title = "Ignored".into();
+    let unkeyed = sample_job("p3", "Unkeyed", JobLane::Export);
+
+    let batch = q.enqueue_batch(&[new, old, unkeyed, duplicate])?;
+    assert_eq!(batch.len(), 4);
+    assert_eq!(batch[0].title, "New");
+    assert_eq!(batch[0].position, existing.position + 1);
+    assert_eq!(batch[1], existing);
+    assert_eq!(batch[2].dedupe_key, None);
+    assert_eq!(batch[2].position, existing.position + 2);
+    assert_eq!(batch[2].created_at_ms, batch[0].created_at_ms);
+    assert_eq!(batch[3], batch[0]);
+    assert_eq!(
+        q.snapshot()?.jobs,
+        [existing, batch[0].clone(), batch[2].clone()]
+    );
+    Ok(())
+}
+
+#[test]
+fn duplicate_batch_does_not_prepare_an_insert() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let q = Queue::open(dir.path())?;
+    let mut job = sample_job("p1", "Existing", JobLane::Audio);
+    job.dedupe_key = Some("audio:p1".into());
+    let existing = q.enqueue(job.clone())?;
+    let db = Connection::open(q.db_path())?;
+    db.execute_batch(
+        "CREATE TRIGGER broken_insert BEFORE INSERT ON queue_jobs
+         BEGIN INSERT INTO missing_table VALUES (NEW.id); END;",
+    )?;
+    assert!(q.enqueue_batch(&[])?.is_empty());
+    assert_eq!(
+        q.enqueue_batch(&[job.clone(), job])?,
+        [existing.clone(), existing]
+    );
+    let err = q
+        .enqueue(sample_job("p2", "New", JobLane::Audio))
+        .unwrap_err();
+    assert!(err.to_string().contains("missing_table"));
+    Ok(())
+}
+
+#[test]
+fn batch_rolls_back_when_a_later_insert_fails() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let q = Queue::open(dir.path())?;
+    let db = Connection::open(q.db_path())?;
+    db.execute_batch(
+        "CREATE TRIGGER fail_second BEFORE INSERT ON queue_jobs WHEN NEW.position = 2
+         BEGIN SELECT RAISE(ABORT, 'second insert failed'); END;",
+    )?;
+    let first = sample_job("p1", "First", JobLane::Audio);
+    let second = sample_job("p2", "Second", JobLane::Audio);
+    let err = q.enqueue_batch(&[first.clone(), second]).unwrap_err();
+    assert!(err.to_string().contains("second insert failed"));
+    assert!(q.snapshot()?.jobs.is_empty());
+    assert_eq!(q.enqueue(first)?.position, 1);
+    Ok(())
+}
+
+#[test]
 fn validates_inputs_and_zero_capacity_claim_policies() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let q = Queue::open(dir.path())?;
