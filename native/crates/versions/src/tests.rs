@@ -127,6 +127,122 @@ fn markers(runs: Vec<Run>) -> Vec<(i64, bool, bool)> {
         .collect()
 }
 
+fn volume_selection_db() -> Result<Connection> {
+    let db = Connection::open_in_memory()?;
+    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;")?;
+    db.execute_batch(include_str!("../../importer/src/project-v12.sql"))?;
+    db.execute_batch(
+        "INSERT INTO volumes(id,title) VALUES (1,'First'),(2,'Other');
+        INSERT INTO volume_runs(volume_id,number) VALUES (1,2),(2,2);
+        INSERT INTO settings VALUES ('volume_summary:1','old'),('volume_summary:2','keep');
+        INSERT INTO chapters(id,title,text,included,volume_id,run_number) VALUES
+            (1,'Previous','a',1,1,1),(2,'Fresh','b',1,1,2),
+            (3,'Other','c',1,2,2),(4,'Excluded','d',0,1,2);
+        INSERT INTO spans(id,chapter,start,end,role) VALUES
+            (1,1,0,1,'narrator'),(3,3,0,1,'narrator');
+        INSERT INTO translations(span,language,generated,stale) SELECT id,'vi','old',1 FROM spans;
+        INSERT INTO chapter_runs SELECT id,'translate','vi','done' FROM chapters;
+        INSERT INTO audio SELECT id,'vi','cached',1 FROM chapters;",
+    )?;
+    Ok(db)
+}
+
+#[test]
+fn spanless_run_still_switches_and_clears_only_its_volume_summary() -> Result<()> {
+    let mut db = volume_selection_db()?;
+    let tx = db.transaction()?;
+    select_volume_run(&tx, 1, 2)?;
+    // The summary deletion is the last write. Either empty UPDATE would reset changes() to 0.
+    assert_eq!(tx.changes(), 1);
+    check_integrity(&tx)?;
+    tx.commit()?;
+    assert_eq!(
+        markers(volume_runs(&db, 1)?),
+        [(1, false, true), (2, true, false)]
+    );
+    assert_eq!(
+        markers(volume_runs(&db, 2)?),
+        [(1, true, true), (2, false, false)]
+    );
+    assert_eq!(setting(&db, "volume_summary:1")?, None);
+    assert_eq!(setting(&db, "volume_summary:2")?.as_deref(), Some("keep"));
+    let unchanged: i64 = db.query_row(
+        "SELECT count(*) FROM chapter_runs JOIN audio USING(chapter,version)
+         WHERE state='done' AND current=1",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(unchanged, 4);
+    Ok(())
+}
+
+#[test]
+fn one_span_in_an_excluded_chapter_still_reactivates_stale_translations() -> Result<()> {
+    let mut db = volume_selection_db()?;
+    let tx = db.transaction()?;
+    tx.execute_batch(
+        "INSERT INTO spans(id,chapter,start,end,role) VALUES (4,4,0,1,'narrator');
+        INSERT INTO translations(span,language,generated,edited,stale) VALUES
+            (4,'vi','old',NULL,1),(4,'en','old','manual',1),
+            (4,'de','new',NULL,0),(4,'fr','old',NULL,1);
+        INSERT INTO chapter_runs VALUES (4,'translate','en','done'),
+            (4,'translate','de','done'),(4,'translate','fr','failed');
+        INSERT INTO audio VALUES (4,'en','cached',1),(4,'de','cached',1),(4,'fr','cached',1);",
+    )?;
+    select_volume_run(&tx, 1, 2)?;
+    let rows = tx
+        .prepare(
+            "SELECT chapter || '/' || version || '/' || state || '/' || current
+             FROM chapter_runs JOIN audio USING(chapter,version) ORDER BY chapter,version",
+        )?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        rows,
+        [
+            "1/vi/done/1",
+            "2/vi/done/1",
+            "3/vi/done/1",
+            "4/de/done/1",
+            "4/en/done/1",
+            "4/fr/failed/0",
+            "4/vi/pending/0",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn spanless_selection_rejects_tracked_exports_and_incompatible_schemas() -> Result<()> {
+    let mut db = volume_selection_db()?;
+    for (setup, expected) in [
+        (
+            "INSERT INTO settings VALUES ('series_export_sha256:vi','receipt')",
+            "Tracked text exports",
+        ),
+        (
+            "ALTER TABLE translations RENAME COLUMN stale TO old_stale",
+            "no such column",
+        ),
+        (
+            "ALTER TABLE audio RENAME COLUMN current TO old_current",
+            "no such column",
+        ),
+    ] {
+        let tx = db.transaction()?;
+        tx.execute_batch(setup)?;
+        let error = select_volume_run(&tx, 1, 2).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        tx.rollback()?;
+        assert_eq!(
+            markers(volume_runs(&db, 1)?),
+            [(1, true, true), (2, false, false)]
+        );
+        assert_eq!(setting(&db, "volume_summary:1")?.as_deref(), Some("old"));
+    }
+    Ok(())
+}
+
 #[test]
 fn run_operations_preserve_histories_and_reopen_in_python() -> Result<()> {
     let fixture = Fixture::new();
