@@ -233,6 +233,10 @@ pub fn output_folder(base: &Path, title: &str) -> Result<PathBuf> {
 
 pub fn next_path(folder: &Path, title: &str, ext: &str, reserved: &[PathBuf]) -> Result<PathBuf> {
     let stem = file_stem(title);
+    // Usually the first name is free. Build an index only after repeated collisions
+    // with queued destinations, keeping every filesystem check in the same order.
+    let mut collisions = 0;
+    let mut index = None;
     for n in 1..=10000 {
         let mut name = stem.clone();
         if n > 1 {
@@ -243,9 +247,20 @@ pub fn next_path(folder: &Path, title: &str, ext: &str, reserved: &[PathBuf]) ->
             name.push_str(ext)
         }
         let path = folder.join(name);
-        if !path.try_exists()? && !reserved.contains(&path) {
+        if path.try_exists()? {
+            continue;
+        }
+        let taken = if reserved.len() < 32 || collisions < 3 {
+            reserved.contains(&path)
+        } else {
+            index
+                .get_or_insert_with(|| reserved.iter().collect::<std::collections::HashSet<_>>())
+                .contains(&path)
+        };
+        if !taken {
             return Ok(path);
         }
+        collisions += 1;
     }
     bail!("Too many output versions")
 }
@@ -510,6 +525,35 @@ mod tests {
             b
         );
         assert_eq!(fs::read(a)?, b"original");
+        Ok(())
+    }
+
+    #[test]
+    fn reserved_output_index_keeps_the_first_gap_and_existing_files() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let folder = output_folder(tmp.path(), "Sách")?;
+        for ext in ["m4b", ""] {
+            let name = |n| {
+                let number = if n == 1 {
+                    String::new()
+                } else {
+                    format!(" ({n})")
+                };
+                let ending = if ext.is_empty() { "" } else { ".m4b" };
+                folder.join(format!("Sách{number}{ending}"))
+            };
+            let existing = name(16);
+            fs::write(&existing, b"keep")?;
+            let mut reserved: Vec<_> = (1..=128)
+                .rev()
+                .filter(|n| !matches!(n, 16 | 64))
+                .map(name)
+                .collect();
+            reserved.push(name(1));
+            reserved.push(tmp.path().join(name(64).file_name().unwrap()));
+            assert_eq!(next_path(&folder, "Sách", ext, &reserved)?, name(64));
+            assert_eq!(fs::read(existing)?, b"keep");
+        }
         Ok(())
     }
 }
