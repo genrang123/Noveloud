@@ -654,6 +654,23 @@ impl Queue {
         fetch_job(&db, id)
     }
 
+    /// Return jobs for one exact project ID in snapshot order. Only matching rows are decoded.
+    pub fn jobs_for_project(&self, project_id: &str) -> Result<Vec<JobRecord>> {
+        let db = open_conn(&self.db_path)?;
+        let mut stmt = db.prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM queue_jobs WHERE project_id = ?1"
+        ))?;
+        let mut rows = stmt.query([project_id])?;
+        let mut jobs = Vec::new();
+        while let Some(row) = rows.next()? {
+            jobs.push(map_job_row(row)??);
+        }
+        // Sort only this project's matches so SQLite can use the project index
+        // without scanning the global queue in position order.
+        jobs.sort_unstable_by_key(|job| (job.position, job.id));
+        Ok(jobs)
+    }
+
     pub fn snapshot(&self) -> Result<QueueSnapshot> {
         let db = open_conn(&self.db_path)?;
         let mut stmt = db.prepare(&format!(
