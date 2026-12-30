@@ -9,6 +9,7 @@ use percent_encoding::percent_decode_str;
 use regex::Regex;
 use roxmltree::{Document, Node, ParsingOptions};
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -951,6 +952,17 @@ enum HtmlToken {
 
 fn tokenize_html(input: &str) -> Vec<HtmlToken> {
     let mut tokens = Vec::new();
+    let _: ControlFlow<()> = visit_html_tokens(input, |token| {
+        tokens.push(token);
+        ControlFlow::Continue(())
+    });
+    tokens
+}
+
+fn visit_html_tokens<B>(
+    input: &str,
+    mut visit: impl FnMut(HtmlToken) -> ControlFlow<B>,
+) -> ControlFlow<B> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -963,7 +975,7 @@ fn tokenize_html(input: &str) -> Vec<HtmlToken> {
             }
             let raw = &input[start..i];
             if !raw.is_empty() {
-                tokens.push(HtmlToken::Text(decode_html_entities(raw)));
+                visit(HtmlToken::Text(decode_html_entities(raw)))?;
             }
             continue;
         }
@@ -981,13 +993,13 @@ fn tokenize_html(input: &str) -> Vec<HtmlToken> {
             if let Some(rel_end) = input[i + 9..].find("]]>") {
                 let cdata = &input[i + 9..i + 9 + rel_end];
                 if !cdata.is_empty() {
-                    tokens.push(HtmlToken::Text(cdata.to_owned()));
+                    visit(HtmlToken::Text(cdata.to_owned()))?;
                 }
                 i += 9 + rel_end + 3;
             } else {
                 let cdata = &input[i + 9..];
                 if !cdata.is_empty() {
-                    tokens.push(HtmlToken::Text(cdata.to_owned()));
+                    visit(HtmlToken::Text(cdata.to_owned()))?;
                 }
                 break;
             }
@@ -1022,7 +1034,7 @@ fn tokenize_html(input: &str) -> Vec<HtmlToken> {
         }
         if cursor >= len {
             // Unclosed '<'
-            tokens.push(HtmlToken::Text(input[i..].to_owned()));
+            visit(HtmlToken::Text(input[i..].to_owned()))?;
             break;
         }
 
@@ -1039,7 +1051,7 @@ fn tokenize_html(input: &str) -> Vec<HtmlToken> {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if !name.is_empty() {
-                tokens.push(HtmlToken::End { name });
+                visit(HtmlToken::End { name })?;
             }
             continue;
         }
@@ -1055,22 +1067,22 @@ fn tokenize_html(input: &str) -> Vec<HtmlToken> {
         }
 
         let is_raw_text = matches!(name.as_str(), "script" | "style");
-        tokens.push(HtmlToken::Start {
+        visit(HtmlToken::Start {
             name: name.clone(),
             attrs,
             self_closing,
-        });
+        })?;
 
         if is_raw_text && !self_closing {
             let Some(end) = raw_text_end(&input[i..], &name) else {
                 break;
             };
             i += end;
-            tokens.push(HtmlToken::End { name });
+            visit(HtmlToken::End { name })?;
         }
     }
 
-    tokens
+    ControlFlow::Continue(())
 }
 
 pub(super) fn raw_text_end(input: &str, name: &str) -> Option<usize> {
@@ -1773,24 +1785,24 @@ fn blank_blocks_do_not_create_chapter_text() {
     assert_eq!(page.first_heading, None);
 }
 
-fn extract_wrapper_cover_images(html_text: &str, base_dir: &str) -> Vec<String> {
-    let tokens = tokenize_html(html_text);
+fn find_wrapper_cover(
+    html_text: &str,
+    base_dir: &str,
+    mut try_image: impl FnMut(&str) -> Option<CoverImage>,
+) -> Option<CoverImage> {
     let mut stack: Vec<(String, bool)> = Vec::new();
     let mut skip_depth = 0usize;
-    let mut image_paths: Vec<String> = Vec::new();
 
-    let mut record = |raw_ref: &str| {
-        if raw_ref.is_empty() {
-            return;
-        }
+    let mut try_path = |raw_ref: &str| {
         if let Some(resolved) = safe_resolve_optional_path(base_dir, raw_ref)
-            && !image_paths.contains(&resolved)
+            && let Some(cover) = try_image(&resolved)
         {
-            image_paths.push(resolved);
+            return ControlFlow::Break(cover);
         }
+        ControlFlow::Continue(())
     };
 
-    for token in tokens {
+    visit_html_tokens(html_text, |token| {
         match token {
             HtmlToken::Start {
                 name,
@@ -1809,9 +1821,9 @@ fn extract_wrapper_cover_images(html_text: &str, base_dir: &str) -> Vec<String> 
                                 raw_src = first.split_whitespace().next().unwrap_or("");
                             }
                         }
-                        record(raw_src);
+                        return try_path(raw_src);
                     }
-                    continue;
+                    return ControlFlow::Continue(());
                 }
                 if name == "image" {
                     if skip_depth == 0 && !is_hidden {
@@ -1832,12 +1844,12 @@ fn extract_wrapper_cover_images(html_text: &str, base_dir: &str) -> Vec<String> 
                                 }
                             }
                         };
-                        record(raw_href);
+                        return try_path(raw_href);
                     }
-                    continue;
+                    return ControlFlow::Continue(());
                 }
                 if is_void_tag(&name) || self_closing {
-                    continue;
+                    return ControlFlow::Continue(());
                 }
                 let skipped = is_skip_tag(&name) || is_hidden;
                 stack.push((name, skipped));
@@ -1856,9 +1868,50 @@ fn extract_wrapper_cover_images(html_text: &str, base_dir: &str) -> Vec<String> 
             }
             HtmlToken::Text(_) => {}
         }
-    }
+        ControlFlow::Continue(())
+    })
+    .break_value()
+}
 
-    image_paths
+#[test]
+fn wrapper_cover_tries_visible_images_in_order_and_stops_on_success() {
+    let html = concat!(
+        "<script><img src='script.png'></script><!-- <img src='comment.png'> -->",
+        "<div hidden><span><img src='hidden.png'></div>",
+        "<img style='visibility:hidden' src='invisible.png'>",
+        "<img src='../../escape.png'><img src='https://example.org/remote.png'>",
+        "<img src='old.png' src='bad.png' srcset='ignored.png 1x'>",
+        "<img src=' ' srcset='./small%20image.jpg#p 1x, large.jpg 2x'>",
+        "<svg><image href='other.png' xlink:href='cover.png'/></svg>",
+        "<img src='later.png'>",
+    );
+    let mut tried = Vec::new();
+    let cover = find_wrapper_cover(html, "OPS", |path| {
+        tried.push(path.to_owned());
+        (path == "OPS/cover.png").then(|| CoverImage {
+            format: CoverFormat::Png,
+            bytes: b"\x89PNG\r\n\x1a\ncover".to_vec(),
+        })
+    });
+    assert_eq!(
+        tried,
+        ["OPS/bad.png", "OPS/small image.jpg", "OPS/cover.png"]
+    );
+    assert_eq!(cover.unwrap().bytes, b"\x89PNG\r\n\x1a\ncover");
+}
+
+#[test]
+fn wrapper_cover_keeps_scanning_after_rejection_and_respects_unclosed_markup() {
+    for tail in ["<style>", "<!--", "<![CDATA[", "<div title='"] {
+        let html = format!("<image ns:href='bad.jpg'/>{tail}<img src='later.png'>");
+        let mut tried = Vec::new();
+        let cover = find_wrapper_cover(&html, "OPS", |path| {
+            tried.push(path.to_owned());
+            None
+        });
+        assert!(cover.is_none());
+        assert_eq!(tried, ["OPS/bad.jpg"]);
+    }
 }
 
 fn expected_cover_format(href: &str, media_type: &str) -> Option<CoverFormat> {
@@ -1954,14 +2007,10 @@ fn discover_epub_cover(
                 return None;
             }
             let wrapper_text = decode_text_bytes(&wrapper_bytes, None).ok()?;
-            let img_hrefs =
-                extract_wrapper_cover_images(&wrapper_text, posix_dirname(wrapper_href));
-            for img_href in img_hrefs {
-                if let Some(cover) = self.try_image(&img_href, "") {
-                    return Some(cover);
-                }
-            }
-            None
+            // The whole member has passed the byte checks. try_image handles duplicates and limits.
+            find_wrapper_cover(&wrapper_text, posix_dirname(wrapper_href), |href| {
+                self.try_image(href, "")
+            })
         }
 
         fn try_target(&mut self, href: &str, item: Option<&ManifestItem>) -> Option<CoverImage> {
