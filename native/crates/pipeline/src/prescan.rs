@@ -6,6 +6,7 @@ use reader_script::identities::{
     CROWD, Character, EXTRA_FEMALE, EXTRA_MALE, NARRATOR, name_key, valid_alias,
 };
 use reader_script::prompt::compact_json;
+use reader_script::reconcile::{Action, Mapping};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -678,27 +679,62 @@ pub(crate) fn validate_partition(
     Ok((merged, povs))
 }
 
-pub(crate) fn insert_character(
-    registry: &mut Registry,
+pub(crate) fn apply_reconciliation(
     book: &str,
-    name: String,
-    gender: String,
-    traits: String,
-    aliases: Vec<String>,
-) -> Result<String> {
-    LabelOwners::Scan.insert_character(registry, book, name, gender, traits, aliases)
-}
-
-pub(crate) fn add_alias(registry: &mut Registry, id: &str, alias: String) -> Result<()> {
-    LabelOwners::Scan.add_alias(registry, id, alias)
+    registry: &Registry,
+    mappings: &mut [Mapping],
+) -> Result<(Registry, BTreeMap<String, String>)> {
+    mappings.sort_by(|a, b| a.temp_id.cmp(&b.temp_id));
+    // Unlike wire validation, later mappings must see labels introduced by earlier ones.
+    let updates = mappings
+        .iter()
+        .filter(|row| match row.action {
+            Action::Promote => true,
+            Action::Merge => !row.aliases.is_empty(),
+            Action::Fallback => false,
+        })
+        .take(2)
+        .count();
+    let mut owners = LabelOwners::for_batch(updates);
+    let mut registry = registry.clone();
+    let mut ids = BTreeMap::new();
+    for row in mappings {
+        let id = match row.action {
+            Action::Promote => {
+                let name = row
+                    .canonical_name
+                    .clone()
+                    .ok_or(PipelineError::Input("promoted character needs a name"))?;
+                let gender = json!(row.gender).as_str().unwrap().to_owned();
+                owners.insert_character(
+                    &mut registry,
+                    book,
+                    name,
+                    gender,
+                    String::new(),
+                    row.aliases.clone(),
+                )?
+            }
+            Action::Merge | Action::Fallback => {
+                let id = row
+                    .speaker_id
+                    .clone()
+                    .ok_or(PipelineError::Input("reconciliation needs a speaker ID"))?;
+                if row.action == Action::Merge {
+                    for alias in &row.aliases {
+                        owners.add_alias(&mut registry, &id, alias.clone())?;
+                    }
+                }
+                id
+            }
+        };
+        ids.insert(row.temp_id.clone(), id);
+    }
+    Ok((registry, ids))
 }
 
 pub(crate) fn apply_analysis_aliases(registry: &mut Registry, aliases: &[Alias]) -> Result<()> {
-    let mut owners = if aliases.len() > 1 {
-        LabelOwners::Indexed(HashMap::new())
-    } else {
-        LabelOwners::Scan
-    };
+    let mut owners = LabelOwners::for_batch(aliases.len());
     for alias in aliases {
         owners.add_alias(registry, &alias.canonical_id, alias.alias.clone())?;
     }
@@ -713,6 +749,14 @@ enum LabelOwners {
 }
 
 impl LabelOwners {
+    fn for_batch(len: usize) -> Self {
+        if len > 1 {
+            Self::Indexed(HashMap::new())
+        } else {
+            Self::Scan
+        }
+    }
+
     fn insert_character(
         &mut self,
         registry: &mut Registry,
@@ -922,6 +966,71 @@ mod tests {
         registry
     }
 
+    fn mapping(temp: &str, action: Action, target: &str, aliases: &[&str]) -> Mapping {
+        Mapping {
+            temp_id: temp.into(),
+            action,
+            speaker_id: (action != Action::Promote).then(|| target.into()),
+            canonical_name: (action == Action::Promote).then(|| target.into()),
+            gender: reader_script::identities::Gender::Female,
+            aliases: aliases.iter().map(|s| (*s).into()).collect(),
+            evidence: Vec::new(),
+            review: None,
+        }
+    }
+
+    #[test]
+    fn reconciliation_orders_mappings_and_preserves_first_alias_spelling() {
+        let registry = shared_registry();
+        let mut rows = [
+            mapping("TEMP_3", Action::Merge, "char_mai", &["HA\u{300}", "Hoa"]),
+            mapping("TEMP_4", Action::Fallback, EXTRA_FEMALE, &["Hương"]),
+            mapping("TEMP_2", Action::Promote, "An", &["AN", "Bé An", "BÉ  AN"]),
+            mapping("TEMP_1", Action::Merge, "char_mai", &["Chị Hai", "Hà"]),
+        ];
+        let (merged, ids) = apply_reconciliation("book", &registry, &mut rows).unwrap();
+        assert!(rows.is_sorted_by(|a, b| a.temp_id <= b.temp_id));
+        assert_eq!(ids["TEMP_1"], "char_mai");
+        assert_eq!(ids["TEMP_3"], "char_mai");
+        assert_eq!(ids["TEMP_4"], EXTRA_FEMALE);
+        assert_eq!(merged["char_mai"].aliases, ["Chị Hai", "Hà", "Hoa"]);
+        assert_eq!(merged["char_lan"], registry["char_lan"]);
+        assert_eq!(merged.len(), registry.len() + 1);
+
+        let (single, one_id) = apply_reconciliation("book", &registry, &mut rows[1..2]).unwrap();
+        let promoted = &ids["TEMP_2"];
+        assert_eq!(promoted, &one_id["TEMP_2"]);
+        assert_eq!(merged[promoted], single[promoted]);
+        assert_eq!(merged[promoted].aliases, ["Bé An"]);
+    }
+
+    #[test]
+    fn reconciliation_rejects_claims_on_new_or_ambiguous_labels() {
+        let registry = shared_registry();
+        for (first, second) in [
+            (
+                mapping("TEMP_1", Action::Merge, "char_mai", &["Hà"]),
+                mapping("TEMP_2", Action::Promote, "HA\u{300}", &[]),
+            ),
+            (
+                mapping("TEMP_1", Action::Promote, "An", &["Bé An"]),
+                mapping("TEMP_2", Action::Merge, "char_lan", &["BÉ  AN"]),
+            ),
+            (
+                mapping("TEMP_1", Action::Promote, "An", &[]),
+                mapping("TEMP_2", Action::Merge, "char_mai", &["CHỊ HAI"]),
+            ),
+        ] {
+            let later = mapping("TEMP_3", Action::Merge, "char_missing", &["Hoa"]);
+            assert!(matches!(
+                apply_reconciliation("book", &registry, &mut [later, second, first]),
+                Err(PipelineError::Input(
+                    "character label belongs to another registry ID"
+                ))
+            ));
+        }
+    }
+
     #[test]
     fn analysis_aliases_stop_at_the_first_conflict_with_an_earlier_row() {
         let mut registry = shared_registry();
@@ -967,7 +1076,7 @@ mod tests {
                 ("char_mai", "LAN"),
                 ("char_lan", "Hồng "),
             ] {
-                let scan = add_alias(&mut expected, id, alias.into());
+                let scan = LabelOwners::Scan.add_alias(&mut expected, id, alias.into());
                 let indexed = owners.add_alias(&mut actual, id, alias.into());
                 assert_eq!(
                     indexed.map_err(|e| e.to_string()),
