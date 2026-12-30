@@ -7,7 +7,7 @@ use reader_script::identities::name_key;
 use rusqlite::{Connection, Transaction, params};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::Path,
 };
 
@@ -929,6 +929,7 @@ pub struct DirectionEdits {
     sources: Vec<String>,
     volumes: Vec<VolumeBinding>,
     chapters: Vec<ChapterBinding>,
+    marker_positions: Option<HashMap<i64, usize>>,
     chapter_povs: BTreeMap<i64, Option<CharacterRef>>,
     spans: BTreeMap<(i64, i64, i64), SpanEdit>,
     rules: BTreeMap<RuleKey, RuleTerms>,
@@ -951,7 +952,10 @@ impl DirectionEdits {
     /// Return only approved terms, ordered by the same scope precedence as the editor.
     pub fn preferences(&self, chapter: i64) -> Vec<reader_script::translation::AddressPreference> {
         use reader_script::translation::AddressPreference;
-        let position = |id| self.chapters.iter().position(|c| c.id == id);
+        let position = |id| match &self.marker_positions {
+            Some(positions) => positions.get(&id).copied(),
+            None => self.chapters.iter().position(|c| c.id == id),
+        };
         let Some(here) = position(chapter) else {
             return Vec::new();
         };
@@ -1457,6 +1461,16 @@ impl Book {
             }
             let spans = read_old_spans(db, &people, &chapter_map)?;
             let rules = read_old_rules(db, &people, &chapter_map, &boundaries, &target)?;
+            // Marker precedence follows the captured chapter order, not numeric IDs.
+            // A scene-only snapshot never needs to look up marker origins.
+            let marker_positions = rules.keys().any(|k| k.scope == "from_marker").then(|| {
+                chapters
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .map(|(i, c)| (c.id, i))
+                    .collect()
+            });
             let edits = DirectionEdits {
                 production,
                 reading: reading::ReadingEdits::read(db, &target)?,
@@ -1465,6 +1479,7 @@ impl Book {
                 sources: old_sources,
                 volumes,
                 chapters,
+                marker_positions,
                 chapter_povs,
                 spans,
                 rules,
