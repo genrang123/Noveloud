@@ -1082,7 +1082,11 @@ impl Reader {
         ui.set_import_author(book.author.as_deref().unwrap_or_default().into());
         ui.set_import_chapters(book.chapters.len() as i32);
         ui.set_import_characters(0);
-        ui.set_import_cover(cover_image(shelf::thumbnail(&book)));
+        let cover = self
+            .shelf
+            .project_thumbnail(&book)
+            .map(Arc::unwrap_or_clone);
+        ui.set_import_cover(cover_image(cover));
         ui.set_source_format(edition.to_uppercase().into());
         ui.set_language_detected(!language.is_empty());
         if let Some(index) = LANGUAGES
