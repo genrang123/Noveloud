@@ -212,10 +212,52 @@ pub(super) fn worker(
     }
     reader_speech::TtsWorker::spawn(config, cancel)
 }
+// Grouped presets store variants beside the base. Legacy variants instead use
+// separate folders and worker-specific ordering. Let the worker handle those
+// catalogs, duplicate IDs and languages outside Studio's supported set.
+fn local_picker_ids(
+    store: &reader_speech::PresetStore,
+    language: &str,
+) -> Result<Option<Vec<String>>> {
+    if !super::studio::LANGUAGES.contains(&language) {
+        return Ok(None);
+    }
+    let voices = store.list_user_voices(None)?;
+    let mut seen = BTreeMap::new();
+    for voice in &voices {
+        let Some(folder) = voice.preview.as_deref().and_then(Path::parent) else {
+            return Ok(None);
+        };
+        if !voice.is_base_voice() && seen.get(voice.base_voice_id.as_str()) != Some(&folder) {
+            return Ok(None);
+        }
+        if seen.insert(voice.id.as_str(), folder).is_some() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(
+        voices
+            .into_iter()
+            .filter(|v| v.supports_language(language))
+            .map(|v| v.id)
+            .collect(),
+    ))
+}
+
 pub fn list_voices(engine: &str, language: &str, cuda: bool, ctx: &ContextJob) -> Result<Outcome> {
-    let _lease = (canonical_engine(engine) == OMNI_LOCAL)
+    let omni = canonical_engine(engine) == OMNI_LOCAL;
+    let _lease = omni
         .then(|| super::voices::lease(&ctx.workspace, false))
         .transpose()?;
+    if omni {
+        ctx.control.checkpoint()?;
+        let store = reader_speech::PresetStore::new(ctx.workspace.join("voices"))?;
+        let ids = local_picker_ids(&store, language)?;
+        ctx.control.checkpoint()?;
+        if let Some(ids) = ids {
+            return Ok(Outcome::Voices(ids));
+        }
+    }
     let worker = worker(engine, cuda, &ctx.control.cancel, &ctx.workspace)?;
     let voices = worker
         .voices_for_language(language)
@@ -224,6 +266,50 @@ pub fn list_voices(engine: &str, language: &str, cuda: bool, ctx: &ContextJob) -
         .collect();
     Ok(Outcome::Voices(voices))
 }
+#[test]
+fn omni_picker_filters_presets_and_honors_cancellation_without_a_worker() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ctx = ContextJob {
+        control: Default::default(),
+        tx: None,
+        language: "en",
+        workspace: dir.path().to_owned(),
+    };
+    let id = "1234567890abcdef1234567890abcdef";
+    let folder = dir.path().join("voices").join(id);
+    fs::create_dir_all(&folder)?;
+    write_silence_wav(&folder.join("reference.wav"), 100)?;
+    fs::write(
+        folder.join("voice.json"),
+        r#"{"label":"Synthetic","language":"vi","text":"test"}"#,
+    )?;
+    assert!(
+        matches!(list_voices(OMNI_LOCAL, "vi", true, &ctx)?, Outcome::Voices(ids) if ids == [id])
+    );
+    assert!(
+        matches!(list_voices(OMNI_LOCAL, "de", false, &ctx)?, Outcome::Voices(ids) if ids.is_empty())
+    );
+    let store = reader_speech::PresetStore::new(dir.path().join("voices"))?;
+    assert!(local_picker_ids(&store, "unknown")?.is_none());
+    let extra = dir
+        .path()
+        .join("voices")
+        .join("abcdef1234567890abcdef1234567890");
+    fs::create_dir(&extra)?;
+    fs::copy(folder.join("reference.wav"), extra.join("reference.wav"))?;
+    fs::write(
+        extra.join("voice.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "label":"Synthetic", "language":"vi", "text":"test", "base_voice_id":id, "emotion":"happy"
+        }))?,
+    )?;
+    assert_eq!(store.list_user_voices(None)?.len(), 2);
+    assert!(local_picker_ids(&store, "vi")?.is_none());
+    ctx.control.cancel.store(true, Ordering::Release);
+    assert!(list_voices(OMNI_LOCAL, "vi", false, &ctx).is_err());
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum AudioPhase {
     Preparing,
