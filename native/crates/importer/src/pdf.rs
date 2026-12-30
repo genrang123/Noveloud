@@ -804,20 +804,24 @@ impl TextExtractor<'_, '_> {
                         && dict.get("Subtype").and_then(PdfObj::as_name) == Some("Form")
                     {
                         let decoded = decode_stream_bytes(&dict, &data)?;
-                        let saved_fonts = self.fonts.clone();
-                        let saved_xo = self.xobjects.clone();
-                        if let Some(res_obj) = dict.get("Resources") {
-                            let resolved = self.doc.resolve(res_obj, 0)?;
-                            if let Some(res_dict) = resolved.as_dict() {
-                                let new_fonts = self.doc.resolve_fonts(res_dict)?;
-                                let new_xo = self.doc.resolve_xobject_refs(res_dict)?;
+                        // A Form without local resources inherits both maps unchanged.
+                        let mut saved = None;
+                        if let Some(res_obj) = dict.get("Resources")
+                            && let Some(res_dict) = self.doc.resolve(res_obj, 0)?.as_dict()
+                        {
+                            let new_fonts = self.doc.resolve_fonts(res_dict)?;
+                            let new_xo = self.doc.resolve_xobject_refs(res_dict)?;
+                            if !new_fonts.is_empty() || !new_xo.is_empty() {
+                                saved = Some((self.fonts.clone(), self.xobjects.clone()));
                                 self.fonts.extend(new_fonts);
                                 self.xobjects.extend(new_xo);
                             }
                         }
                         let res = self.run_stream(&decoded, depth + 1);
-                        self.fonts = saved_fonts;
-                        self.xobjects = saved_xo;
+                        if let Some((fonts, xobjects)) = saved {
+                            self.fonts = fonts;
+                            self.xobjects = xobjects;
+                        }
                         self.visited_forms.remove(&obj_num);
                         res?;
                     } else {
