@@ -702,7 +702,7 @@ impl Book {
 
     /// Return text immediately, leaving the expensive MP3 hash outside the SQLite read guard.
     pub fn read_parts(&self, chapter: i64, language: &str) -> Result<(Vec<Row>, PendingAudio)> {
-        self.with_reader(language, |reader| {
+        self.with_reader_for_chapter(language, Some(chapter), |reader| {
             let original = language == "original"
                 || self.chapters.iter().any(|c| {
                     c.id == chapter && c.source_language.split('-').next() == Some(language)
@@ -761,6 +761,15 @@ impl Book {
         language: &str,
         read: impl FnOnce(&mut ChapterReader<'_>) -> Result<T>,
     ) -> Result<T> {
+        self.with_reader_for_chapter(language, None, read)
+    }
+
+    fn with_reader_for_chapter<T>(
+        &self,
+        language: &str,
+        chapter: Option<i64>,
+        read: impl FnOnce(&mut ChapterReader<'_>) -> Result<T>,
+    ) -> Result<T> {
         ensure!(
             self.languages.iter().any(|s| s == language),
             "Unknown edition"
@@ -769,7 +778,7 @@ impl Book {
         read_db(&self.output.join("project.db"), |db| {
             let editable = (language == "vi"
                 && setting(db, "native_demo")?.as_deref() == Some(editing::DEMO))
-                || editing::native_edition(db, language)?;
+                || editing::native_edition_with_hint(db, language, chapter)?;
             let pauses = if db.table_exists(None, "reading_pauses")? {
                 Some(db.prepare(
                     "SELECT unit,offset,level FROM reading_pauses WHERE chapter=? AND version=? ORDER BY unit,offset",
