@@ -1255,6 +1255,51 @@ fn per_chapter_checkpoint_resumes_after_restart_without_replaying_completed_chap
 }
 
 #[test]
+fn active_translation_lookup_preserves_legacy_plans_order_and_cancellation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let queue = Queue::open(dir.path())?;
+    // Older plans lack selected_chapters and other optional fields, and may have no dedupe key.
+    let legacy = |hash: &str, run: &str| {
+        let payload = json!({
+            "version": 1, "project": dir.path(), "source_hash": hash, "run_id": run,
+            "title": "Book", "source_language": "en", "target_language": "vi",
+            "style": {}, "provider": {
+                "endpoint": "http://localhost", "model": "test", "streaming": false,
+                "schema": false, "use_saved_key": false
+            }
+        });
+        let mut job = NewJob::new(JOB_KIND, JobLane::Ai, "Book", payload.to_string());
+        job.edition_id = "vi".into();
+        job
+    };
+    let mut incomplete = legacy("book", "a");
+    incomplete.payload_json = json!({"source_hash": "book", "run_id": "a"}).to_string();
+    let jobs = queue.enqueue_batch(&[
+        legacy("book", "a"),
+        legacy("book", "a"),
+        legacy("book", "b"),
+        legacy("other", "a"),
+        incomplete,
+        legacy("book", "a"),
+    ])?;
+    Connection::open(queue.db_path())?.execute(
+        "UPDATE queue_jobs SET payload_json = '{' WHERE id = ?1",
+        [jobs[5].id],
+    )?;
+    let find = |run| find_active_job_for_book(&queue, "book", "vi", run);
+    assert_eq!(find(None)?, Some(jobs[2].clone()));
+    assert_eq!(find(Some("a"))?, Some(jobs[1].clone()));
+    assert_eq!(find(Some("missing"))?, None);
+    assert!(queue.move_down(jobs[0].id)?);
+    assert_eq!(find(Some("a"))?, queue.get(jobs[0].id)?);
+    assert!(queue.cancel(jobs[0].id)?);
+    assert_eq!(find(Some("a"))?, queue.get(jobs[1].id)?);
+    assert!(queue.cancel(jobs[1].id)?);
+    assert_eq!(find(Some("a"))?, None);
+    Ok(())
+}
+
+#[test]
 fn uncertain_request_never_auto_resends_and_recovers_via_retry_needed() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let workspace = tmp.path().join("workspace");

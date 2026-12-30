@@ -734,6 +734,21 @@ impl Queue {
         })
     }
 
+    /// Return nonterminal jobs of this kind and edition in [`Self::snapshot`] order.
+    /// Includes paused and needs-attention jobs. Only matching rows are decoded.
+    pub fn nonterminal_jobs_for_edition(
+        &self,
+        kind: &str,
+        edition_id: &str,
+    ) -> Result<Vec<JobRecord>> {
+        let db = open_conn(&self.db_path)?;
+        let mut stmt = prepare_nonterminal_edition_jobs(&db)?;
+        stmt.query_map([kind, edition_id], map_job_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .collect()
+    }
+
     /// Claim the next eligible `Queued` job using sequential default policy (`max_running = 1`).
     pub fn claim_next(&self) -> Result<Option<JobRecord>> {
         self.claim_next_with(&ClaimPolicy::sequential())
@@ -1836,6 +1851,15 @@ CREATE UNIQUE INDEX idx_queue_checkpoints_one_done
     WHERE state = 'done';
 ";
 
+fn prepare_nonterminal_edition_jobs(db: &Connection) -> rusqlite::Result<rusqlite::Statement<'_>> {
+    db.prepare(&format!(
+        "SELECT {JOB_COLUMNS} FROM queue_jobs
+         WHERE state IN ('queued', 'running', 'paused', 'needs_attention')
+           AND kind = ?1 AND edition_id = ?2
+         ORDER BY position ASC, id ASC"
+    ))
+}
+
 fn prepare_claim_candidate(db: &Connection) -> rusqlite::Result<rusqlite::Statement<'_>> {
     // Check the normally empty invalid-payload index inside the claim transaction.
     // If a legacy row is malformed, keep the original scan and its short-circuiting
@@ -2882,6 +2906,66 @@ mod tests {
             .checkpoints_for_key(job.id, "translate", 7, "unit", "hash")
             .unwrap_err();
         assert!(error.to_string().contains("Invalid checkpoint attempt"));
+        Ok(())
+    }
+
+    #[test]
+    fn nonterminal_edition_jobs_match_snapshot_order_without_full_scan() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let queue = Queue::open(dir.path())?;
+        let db = open_conn(queue.db_path())?;
+        db.execute_batch(
+            "INSERT INTO queue_jobs(
+                 kind, edition_id, position, state, lane, title, payload_json,
+                 created_at_ms, updated_at_ms
+             ) VALUES
+                 ('translation', 'vi', 4, 'queued',          'ai', 'A', '{}', 1, 1),
+                 ('translation', 'vi', 2, 'paused',          'ai', 'B', '{}', 1, 1),
+                 ('translation', 'vi', 2, 'running',         'ai', 'C', '{}', 1, 1),
+                 ('translation', 'vi', 3, 'needs_attention', 'ai', 'D', '{}', 1, 1),
+                 ('translation', 'vi', 5, 'failed',          'ai', 'E', '{}', 1, 1),
+                 ('translation', 'vi', 6, 'completed',       'ai', 'F', '{}', 1, 1),
+                 ('translation', 'vi', 7, 'cancelled',       'ai', 'G', '{}', 1, 1),
+                 ('translation', 'VI', 8, 'queued',          'ai', 'H', '{}', 1, 1),
+                 ('other',       'vi', 9, 'queued',          'ai', 'I', '{}', 1, 1);",
+        )?;
+        let expected: Vec<_> = queue
+            .snapshot()?
+            .jobs
+            .into_iter()
+            .filter(|j| !j.state.is_terminal() && j.kind == "translation" && j.edition_id == "vi")
+            .collect();
+        let jobs = queue.nonterminal_jobs_for_edition("translation", "vi")?;
+        assert_eq!(jobs.len(), 4);
+        assert_eq!(jobs, expected);
+        let mut stmt = prepare_nonterminal_edition_jobs(&db)?;
+        assert!(!stmt.exists(["translation", "missing"])?);
+        assert_eq!(stmt.get_status(rusqlite::StatementStatus::FullscanStep), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn nonterminal_edition_jobs_validate_only_matching_records() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let queue = Queue::open(dir.path())?;
+        let mut job = NewJob::new("translation", JobLane::Ai, "Book", "{}");
+        job.edition_id = "vi".into();
+        let corrupt = queue.enqueue(job.clone())?;
+        let valid = queue.enqueue(job)?;
+        let db = open_conn(queue.db_path())?;
+        db.execute(
+            "UPDATE queue_jobs SET retry_after_secs = -1 WHERE id = ?1",
+            [corrupt.id],
+        )?;
+        let error = queue
+            .nonterminal_jobs_for_edition("translation", "vi")
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Invalid negative retry_after_secs");
+        assert!(queue.cancel(corrupt.id)?);
+        assert_eq!(
+            queue.nonterminal_jobs_for_edition("translation", "vi")?,
+            vec![valid]
+        );
         Ok(())
     }
 
