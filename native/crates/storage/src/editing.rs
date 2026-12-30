@@ -62,11 +62,36 @@ pub struct Demo {
 }
 
 pub(super) fn native_edition(db: &Connection, language: &str) -> Result<bool> {
+    native_edition_with_hint(db, language, None)
+}
+
+// Limit the spans before the join so a dense untranslated chapter costs at most
+// eight translation lookups on the v12 (span, language) primary key.
+const CHAPTER_TRANSLATION: &str = "SELECT 1 FROM
+    (SELECT id FROM spans WHERE chapter=?2 LIMIT 8) s
+    CROSS JOIN translations t ON t.span=s.id AND t.language=?1 LIMIT 1";
+
+pub(super) fn native_edition_with_hint(
+    db: &Connection,
+    language: &str,
+    chapter: Option<i64>,
+) -> Result<bool> {
     if setting(db, "native_workspace")?.as_deref() == Some("web-copy-v1") {
-        return Ok(language != "original"
+        if language == "original" {
+            return Ok(false);
+        }
+        if let Some(chapter) = chapter
+            && db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 12
             && db
-                .prepare("SELECT 1 FROM translations WHERE language=? LIMIT 1")?
-                .exists([language])?);
+                .prepare(CHAPTER_TRANSLATION)?
+                .exists(params![language, chapter])?
+        {
+            return Ok(true);
+        }
+        // Any translation in the book enables edits, even in an unfilled chapter.
+        return Ok(db
+            .prepare("SELECT 1 FROM translations WHERE language=? LIMIT 1")?
+            .exists([language])?);
     }
     Ok(language != "original"
         && setting(db, "native_workspace")?.as_deref() == Some("analysis-v1")
@@ -495,5 +520,114 @@ impl Writer {
         }) {
             (error.0.complete)(Err(anyhow::anyhow!("Writer stopped")));
         }
+    }
+}
+
+#[cfg(test)]
+mod edition_tests {
+    use super::*;
+
+    #[test]
+    fn web_copy_edits_follow_live_translations_across_chapters() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("book");
+        fs::create_dir(&root)?;
+        let path = root.join("project.db");
+        let db = Connection::open(&path)?;
+        db.execute_batch(include_str!("../../importer/src/project-v12.sql"))?;
+        db.execute_batch(
+            "INSERT INTO settings VALUES ('native_workspace','web-copy-v1'),('source_language','en-US');
+             INSERT INTO volumes(id,title) VALUES (1,'Book');
+             INSERT INTO chapters(id,title,text,included) VALUES (1,'A','a',1),(2,'B','bc',1);
+             INSERT INTO spans(id,chapter,start,end,role) VALUES
+                (1,1,0,1,'narrator'),(2,2,0,1,'narrator'),(3,2,1,2,'narrator');
+             INSERT INTO translations(span,language,generated,edited,stale) VALUES
+                (3,'fr','draft','edit',1),(1,'en','a',NULL,0),(1,'original','a',NULL,0);
+             INSERT INTO audio VALUES (2,'de','recording',1);",
+        )?;
+        assert!(db.prepare(CHAPTER_TRANSLATION)?.exists(params!["fr", 2])?);
+        assert!(!db.prepare(CHAPTER_TRANSLATION)?.exists(params!["fr", 1])?);
+        drop(db);
+
+        let book = crate::open_project(&root)?;
+        let (rows, _) = book.read_parts(2, "fr")?;
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].edit.is_some() && rows[0].translation.is_none());
+        assert_eq!(rows[1].translation.as_deref(), Some("edit"));
+        assert_eq!(rows[1].edit.as_ref().unwrap().generated(), Some("draft"));
+        assert!(rows[1].edited && rows[1].stale);
+        let (empty, _) = book.read_parts(1, "fr")?;
+        assert!(empty[0].edit.is_some() && empty[0].translation.is_none());
+        for language in ["original", "en", "de"] {
+            assert!(book.read_parts(1, language)?.0[0].edit.is_none());
+        }
+        assert!(book.read_parts(1, "ja").is_err());
+
+        // The open Book still lists French. Recheck the guarded database on each read.
+        Connection::open(path)?.execute_batch("DELETE FROM translations WHERE language='fr'")?;
+        let (rows, _) = book.read_parts(2, "fr")?;
+        assert!(rows.iter().all(|row| row.edit.is_none()));
+        Ok(())
+    }
+
+    #[test]
+    fn translation_outside_the_chapter_sample_still_enables_edits() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("../../importer/src/project-v12.sql"))?;
+        db.execute_batch(
+            "INSERT INTO settings VALUES ('native_workspace','web-copy-v1');
+             INSERT INTO volumes(id,title) VALUES (1,'Book');
+             INSERT INTO chapters(id,title,text,included) VALUES (1,'A','abcdefghi',1);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<9)
+             INSERT INTO spans(id,chapter,start,end,role) SELECT i,1,i-1,i,'narrator' FROM n;",
+        )?;
+        // One edition per span makes the bound observable regardless of index order.
+        let languages = ["vi", "zh", "ja", "ko", "fr", "de", "es", "it", "pt"];
+        for (i, language) in languages.iter().enumerate() {
+            db.execute(
+                "INSERT INTO translations(span,language,generated) VALUES (?,?,'draft')",
+                params![(i + 1) as i64, language],
+            )?;
+        }
+        let mut probe = db.prepare(CHAPTER_TRANSLATION)?;
+        let mut hits = 0;
+        for language in languages {
+            if probe.exists(params![language, 1])? {
+                hits += 1;
+            }
+            assert!(native_edition_with_hint(&db, language, Some(1))?);
+        }
+        assert_eq!(hits, 8);
+        Ok(())
+    }
+
+    #[test]
+    fn edition_hint_preserves_legacy_and_disabled_checks() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        // No spans table. Legacy, write-side and non-migrated checks must not probe it.
+        db.execute_batch(
+            "CREATE TABLE settings(name TEXT PRIMARY KEY,value TEXT);
+             INSERT INTO settings VALUES ('native_workspace','web-copy-v1'),
+                ('target_language','fr'),('source_language','en-US');
+             CREATE TABLE translations(language TEXT);
+             INSERT INTO translations VALUES ('fr'),('fr'),('original');",
+        )?;
+        for version in [8, 11] {
+            db.pragma_update(None, "user_version", version)?;
+            assert!(native_edition_with_hint(&db, "fr", Some(7))?);
+            assert!(!native_edition_with_hint(&db, "de", Some(7))?);
+        }
+        db.pragma_update(None, "user_version", 12)?;
+        assert!(native_edition(&db, "fr")?);
+        assert!(!native_edition_with_hint(&db, "original", Some(7))?);
+        assert!(native_edition_with_hint(&db, "fr", Some(7)).is_err());
+        let workspace = "UPDATE settings SET value=? WHERE name='native_workspace'";
+        db.execute(workspace, ["import-v1"])?;
+        assert!(!native_edition_with_hint(&db, "fr", Some(7))?);
+        db.execute(workspace, ["analysis-v1"])?;
+        assert!(native_edition_with_hint(&db, "fr", Some(7))?);
+        db.execute_batch("UPDATE settings SET value='fr-CA' WHERE name='source_language'")?;
+        assert!(!native_edition_with_hint(&db, "fr", Some(7))?);
+        Ok(())
     }
 }

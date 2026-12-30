@@ -178,6 +178,7 @@ struct PdfDoc<'a> {
     obj_cache: HashMap<u32, PdfObj>,
     objstm_cache: HashMap<u32, HashMap<u32, PdfObj>>,
     font_cache: HashMap<(u32, u16), PdfFont>,
+    unicode_maps: HashMap<(u32, u16), Arc<ToUnicodeCMap>>,
 }
 
 impl<'a> PdfDoc<'a> {
@@ -271,6 +272,7 @@ impl<'a> PdfDoc<'a> {
             obj_cache: HashMap::new(),
             objstm_cache: HashMap::new(),
             font_cache: HashMap::new(),
+            unicode_maps: HashMap::new(),
         })
     }
 
@@ -566,15 +568,23 @@ impl<'a> PdfDoc<'a> {
         let subtype = dict.get("Subtype").and_then(PdfObj::as_name).unwrap_or("");
         let is_type0 = subtype == "Type0";
 
-        let mut to_unicode = None;
-        if let Some(tu_obj) = dict.get("ToUnicode")
+        // Page-local font dictionaries can refer to the same ToUnicode stream.
+        // Only share successfully decoded indirect maps within this document.
+        let reference = dict.get("ToUnicode").and_then(PdfObj::as_ref);
+        let mut to_unicode = reference.and_then(|key| self.unicode_maps.get(&key).cloned());
+        if to_unicode.is_none()
+            && let Some(tu_obj) = dict.get("ToUnicode")
             && let PdfObj::Stream {
                 dict: tu_dict,
                 data: tu_data,
             } = self.resolve(tu_obj, 0)?
             && let Ok(decoded) = decode_stream_bytes(&tu_dict, &tu_data)
         {
-            to_unicode = Some(Arc::new(ToUnicodeCMap::parse(&decoded)));
+            let map = Arc::new(ToUnicodeCMap::parse(&decoded));
+            if let Some(key) = reference {
+                self.unicode_maps.insert(key, Arc::clone(&map));
+            }
+            to_unicode = Some(map);
         }
 
         let mut encoding_kind = BaseEncoding::WinAnsi;
@@ -783,6 +793,10 @@ impl TextExtractor<'_, '_> {
             "Do" => {
                 if let Some(name) = args.last().and_then(PdfObj::as_name)
                     && let Some(&(obj_num, _)) = self.xobjects.get(name)
+                    // An image cannot contribute text. Repeated Do commands for cached
+                    // backgrounds would otherwise copy the entire stream on each page.
+                    && !matches!(self.doc.obj_cache.get(&obj_num), Some(PdfObj::Stream { dict, .. })
+                        if dict.get("Subtype").and_then(PdfObj::as_name) == Some("Image"))
                     && self.visited_forms.insert(obj_num)
                 {
                     let obj = self.doc.get_object(obj_num, 0)?;
@@ -790,20 +804,24 @@ impl TextExtractor<'_, '_> {
                         && dict.get("Subtype").and_then(PdfObj::as_name) == Some("Form")
                     {
                         let decoded = decode_stream_bytes(&dict, &data)?;
-                        let saved_fonts = self.fonts.clone();
-                        let saved_xo = self.xobjects.clone();
-                        if let Some(res_obj) = dict.get("Resources") {
-                            let resolved = self.doc.resolve(res_obj, 0)?;
-                            if let Some(res_dict) = resolved.as_dict() {
-                                let new_fonts = self.doc.resolve_fonts(res_dict)?;
-                                let new_xo = self.doc.resolve_xobject_refs(res_dict)?;
+                        // A Form without local resources inherits both maps unchanged.
+                        let mut saved = None;
+                        if let Some(res_obj) = dict.get("Resources")
+                            && let Some(res_dict) = self.doc.resolve(res_obj, 0)?.as_dict()
+                        {
+                            let new_fonts = self.doc.resolve_fonts(res_dict)?;
+                            let new_xo = self.doc.resolve_xobject_refs(res_dict)?;
+                            if !new_fonts.is_empty() || !new_xo.is_empty() {
+                                saved = Some((self.fonts.clone(), self.xobjects.clone()));
                                 self.fonts.extend(new_fonts);
                                 self.xobjects.extend(new_xo);
                             }
                         }
                         let res = self.run_stream(&decoded, depth + 1);
-                        self.fonts = saved_fonts;
-                        self.xobjects = saved_xo;
+                        if let Some((fonts, xobjects)) = saved {
+                            self.fonts = fonts;
+                            self.xobjects = xobjects;
+                        }
                         self.visited_forms.remove(&obj_num);
                         res?;
                     } else {
@@ -2138,7 +2156,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cached_fonts_share_cmaps_only_for_the_same_font_reference() {
+    fn cached_fonts_share_indirect_cmaps_but_keep_distinct_inline_maps() {
         fn font(cmap: &[u8]) -> PdfObj {
             let stream = PdfObj::Stream {
                 dict: HashMap::new(),
@@ -2156,6 +2174,7 @@ mod tests {
             ]),
             objstm_cache: HashMap::new(),
             font_cache: HashMap::new(),
+            unicode_maps: HashMap::new(),
         };
         let mut resolve = |num| {
             let fonts = PdfObj::Dict(HashMap::from([("F1".into(), PdfObj::Ref(num, 0))]));
@@ -2173,5 +2192,21 @@ mod tests {
         ));
         assert_eq!(other.decode_bytes(b"A"), "β");
         assert_eq!(repeated.decode_bytes(b"A"), "α");
+        assert!(doc.unicode_maps.is_empty());
+        doc.obj_cache.insert(
+            4,
+            PdfObj::Stream {
+                dict: HashMap::new(),
+                data: b"1 beginbfchar <41> <03B3> endbfchar".to_vec(),
+            },
+        );
+        let shared = PdfObj::Dict(HashMap::from([("ToUnicode".into(), PdfObj::Ref(4, 0))]));
+        let a = doc.parse_font(&shared).unwrap();
+        let b = doc.parse_font(&shared).unwrap();
+        assert_eq!(b.decode_bytes(b"A"), "γ");
+        assert!(Arc::ptr_eq(
+            a.to_unicode.as_ref().unwrap(),
+            b.to_unicode.as_ref().unwrap()
+        ));
     }
 }

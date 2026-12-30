@@ -9,6 +9,7 @@ use reader_script::{
 };
 use rusqlite::{Connection, params};
 use std::{
+    cell::LazyCell,
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
 };
@@ -196,13 +197,8 @@ impl Directory {
     ) -> Result<(Self, Option<PathBuf>)> {
         let previous = self.people.get(index).context("Unknown character")?;
         let next = self.prepare(previous, draft)?;
-        self.write(workspace,|db,editor,id|{
-            let mut retired=db.prepare("SELECT r.value,m.value FROM settings r JOIN settings m ON m.name='native_merged_id:'||substr(r.name,length('native_merged_role:')+1) WHERE r.name GLOB 'native_merged_role:*'")?;
-            let mut rows=retired.query([])?;
-            while let Some(row)=rows.next()? {
-                let key=name_key(&row.get::<_,String>(0)?);
-                ensure!(row.get::<_,String>(1)?==next.id || std::iter::once(&next.name).chain(&next.aliases).all(|v|name_key(v)!=key),"Name already in use");
-            }
+        self.write(workspace, |db, editor, id| {
+            Self::check_retired_roles(db, &next)?;
             let backup = if &next == previous {
                 None
             } else {
@@ -221,6 +217,38 @@ impl Directory {
                 backup,
             ))
         })
+    }
+
+    fn check_retired_roles(db: &Connection, next: &Profile) -> Result<()> {
+        // Keep the canonical check first so a direct conflict never builds the alias set.
+        let name = LazyCell::new(|| name_key(&next.name));
+        let mut aliases: Option<HashSet<String>> = None;
+        let mut retired = db.prepare(
+            "SELECT r.value,m.value FROM settings r JOIN settings m
+             ON m.name='native_merged_id:'||substr(r.name,length('native_merged_role:')+1)
+             WHERE r.name GLOB 'native_merged_role:*'",
+        )?;
+        let mut rows = retired.query([])?;
+        while let Some(row) = rows.next()? {
+            let key = name_key(&row.get::<_, String>(0)?);
+            if row.get::<_, String>(1)? == next.id {
+                continue;
+            }
+            ensure!(*name != key, "Name already in use");
+            if let Some(keys) = &aliases {
+                ensure!(!keys.contains(&key), "Name already in use");
+            } else {
+                // Preserve early rejection when the first retired name hits an alias.
+                let mut keys = HashSet::new();
+                for label in &next.aliases {
+                    let alias = name_key(label);
+                    ensure!(alias != key, "Name already in use");
+                    keys.insert(alias);
+                }
+                aliases = Some(keys);
+            }
+        }
+        Ok(())
     }
 
     fn update(db: &Connection, id: &str, previous: &Profile, next: &Profile) -> Result<()> {
@@ -307,6 +335,84 @@ impl Directory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn retired_fixture() -> Result<(Connection, Profile)> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("../../../importer/src/project-v12.sql"))?;
+        db.execute_batch(
+            "INSERT INTO settings VALUES ('novel_id','test');
+             INSERT INTO characters(id,name,public_id) VALUES (1,'Nora Lee','char_nora');
+             INSERT INTO aliases VALUES ('Kou Mori','kou mori',1);
+             INSERT INTO settings VALUES ('native_cast_role:1','Kou Mori'),
+                ('native_merged_role:char_old','Nora Lee'),
+                ('native_merged_id:char_old','char_nora');",
+        )?;
+        let next = profiles(&db)?.remove(0);
+        Ok((db, next))
+    }
+
+    #[test]
+    fn retired_roles_match_normalized_canonical_and_alias() -> Result<()> {
+        let (db, mut next) = retired_fixture()?;
+        db.execute(
+            "UPDATE settings SET value='char_other' WHERE name='native_merged_id:char_old'",
+            [],
+        )?;
+        for role in ["  nORA   lee ", "Ko\u{304}  MORI"] {
+            db.execute(
+                "UPDATE settings SET value=? WHERE name='native_merged_role:char_old'",
+                [role],
+            )?;
+            let error = Directory::check_retired_roles(&db, &next).unwrap_err();
+            assert_eq!(error.to_string(), "Name already in use");
+        }
+        // The cast key alone is not a proposed name.
+        next.aliases.clear();
+        Directory::check_retired_roles(&db, &next)
+    }
+
+    #[test]
+    fn retired_roles_exempt_only_the_exact_owner_per_row() -> Result<()> {
+        let (db, next) = retired_fixture()?;
+        db.execute_batch(
+            "INSERT INTO settings VALUES ('native_merged_role:orphan','Kou Mori'),
+                ('native_merged_role:duplicate','  NORA  Lee '),
+                ('native_merged_id:duplicate','char_nora');",
+        )?;
+        Directory::check_retired_roles(&db, &next)?;
+        db.execute(
+            "UPDATE settings SET value='char_Nora' WHERE name='native_merged_id:duplicate'",
+            [],
+        )?;
+        let error = Directory::check_retired_roles(&db, &next).unwrap_err();
+        assert_eq!(error.to_string(), "Name already in use");
+        Ok(())
+    }
+
+    #[test]
+    fn retired_roles_propagate_malformed_role_and_owner() -> Result<()> {
+        let (db, next) = retired_fixture()?;
+        // Even an exempt owner must have a decodable role.
+        db.execute(
+            "UPDATE settings SET value=x'ff' WHERE name='native_merged_role:char_old'",
+            [],
+        )?;
+        let error = Directory::check_retired_roles(&db, &next).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::InvalidColumnType(0, ..))
+        ));
+        db.execute_batch(
+            "UPDATE settings SET value='Nora Lee' WHERE name='native_merged_role:char_old';
+             UPDATE settings SET value=x'ff' WHERE name='native_merged_id:char_old';",
+        )?;
+        let error = Directory::check_retired_roles(&db, &next).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::InvalidColumnType(1, ..))
+        ));
+        Ok(())
+    }
 
     #[test]
     fn profiles_count_only_included_chapters_in_active_volume_runs() -> Result<()> {

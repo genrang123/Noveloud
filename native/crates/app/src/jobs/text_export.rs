@@ -15,7 +15,7 @@ impl<'a> Chapters<'a> {
     pub(super) fn new(render: &'a Render, chapters: &[&'a Chapter], edition: &'a str) -> Self {
         let mut book = Cow::Borrowed(render.book.as_ref());
         if chapters.len() > 1 && chapters.len() != book.chapters.len() {
-            // read_batch follows the book's order. Never read past a selected volume.
+            // Batches follow the book's order. Never read past a selected volume.
             book.to_mut().chapters = chapters.iter().copied().cloned().collect();
         }
         Self {
@@ -48,7 +48,7 @@ impl<'a> Chapters<'a> {
     ) -> Result<()> {
         if let Some(chapter) = self.single {
             // Keep a single (possibly very large) chapter streaming directly to disk.
-            let (rows, _) = self.book.read_parts(chapter.id, self.edition)?;
+            let rows = self.book.read_rows(chapter.id, self.edition)?;
             write_chapter(
                 file,
                 chapter,
@@ -70,7 +70,7 @@ impl<'a> Chapters<'a> {
             // progress and observes errors in chapter order, outside the read guard.
             let stop = Cell::new(false);
             let mut bytes = 0;
-            let result = self.book.read_batch(
+            let result = self.book.read_rows_batch(
                 index,
                 self.edition,
                 || stop.get() || ctx.control.cancelled(),
@@ -97,8 +97,8 @@ impl<'a> Chapters<'a> {
                     self.ready.push_back(text);
                 },
             );
-            // A local stop makes read_batch return "Cancelled" before the next read.
-            // Real cancellation is checked again below, after dropping pending audio.
+            // A local stop returns "Cancelled" before the next read. The next
+            // checkpoint handles real cancellation outside the read guard.
             if let Some(error) = result.err()
                 && !stop.get()
             {
@@ -299,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn txt_continues_after_pending_audio_and_the_storage_batch_limit() -> Result<()> {
+    fn txt_prefetches_past_stale_audio_and_resumes_at_the_batch_limit() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (mut render, ctx) = fixture(dir.path())?;
         let project = dir.path().join("book");
@@ -313,6 +313,9 @@ mod tests {
         render.edition = book.languages.iter().position(|e| e == "original").unwrap();
         render.book = Arc::new(book);
         render.scope = 2;
+        let mut text = Chapters::new(&render, &render.chapters()?, "original");
+        text.write_next(0, &mut std::io::sink(), &ctx)?;
+        assert_eq!(text.ready.len(), 127);
         render.run(&ctx)?;
         let mut expected = String::from("One\n\n A  B \n\nTwo\n\nC\n\n");
         for i in 10..=140 {

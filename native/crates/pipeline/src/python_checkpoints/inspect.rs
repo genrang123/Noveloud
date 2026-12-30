@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use reader_script::analysis::{Analysis, AnalysisContext, AnalysisMode, Pov, TempEntity};
 use reader_script::identities::{Character, IdentityMap, name_key};
@@ -664,34 +664,82 @@ fn verified_short_names_from_prescan(
     let Some(prescan) = prescan else {
         return BTreeMap::new();
     };
-    let supported: BTreeSet<&str> = prescan
-        .characters
-        .iter()
-        .filter(|ch| roster.contains_key(&ch.id))
-        .map(|ch| ch.id.as_str())
+    if prescan.characters.is_empty() || roster.is_empty() {
+        return BTreeMap::new();
+    }
+
+    fn parts(ch: &Character) -> impl Iterator<Item = &str> {
+        std::iter::once(&ch.canonical_name)
+            .chain(&ch.aliases)
+            .flat_map(|name| name.split_whitespace())
+    }
+
+    let eligible: Vec<_> = temps
+        .values()
+        .filter_map(|entity| {
+            let label = entity.description.as_str();
+            (entity.canonical_name == label
+                && !label.is_empty()
+                && label.chars().all(char::is_alphabetic))
+            .then(|| (label, name_key(label)))
+        })
         .collect();
     let mut names = BTreeMap::new();
-    for entity in temps.values() {
-        let label = &entity.description;
-        if entity.canonical_name != *label
-            || label.is_empty()
-            || !label.chars().all(char::is_alphabetic)
-        {
-            continue;
-        }
-        let key = name_key(label);
-        let owners: Vec<&str> = roster
+    let Some((_, first_key)) = eligible.first() else {
+        return names;
+    };
+    // One normalized query needs no index, even with repeated TEMP labels.
+    if eligible.iter().all(|(_, key)| key == first_key) {
+        let mut hits = roster
             .iter()
-            .filter(|(_, ch)| {
-                std::iter::once(ch.canonical_name.as_str())
-                    .chain(ch.aliases.iter().map(String::as_str))
-                    .flat_map(|name| name.split_whitespace())
-                    .any(|part| name_key(part) == key)
-            })
-            .map(|(id, _)| id.as_str())
-            .collect();
-        if owners.len() == 1 && supported.contains(owners[0]) {
-            names.insert(label.clone(), owners[0].to_owned());
+            .filter(|(_, ch)| parts(ch).any(|part| name_key(part) == *first_key));
+        if let Some((id, _)) = hits.next()
+            && hits.next().is_none()
+            && prescan.characters.iter().any(|ch| ch.id == *id)
+        {
+            for &(label, _) in &eligible {
+                names.insert(label.to_owned(), id.clone());
+            }
+        }
+        return names;
+    }
+
+    enum Owner<'a> {
+        Missing,
+        Unique(&'a str),
+        Ambiguous,
+    }
+
+    // Index only requested parts. Even a roster key absent from the prescan
+    // can make a name ambiguous, but repeated hits under one key cannot.
+    let mut owners: HashMap<_, _> = eligible
+        .iter()
+        .map(|(_, key)| (key.as_str(), Owner::Missing))
+        .collect();
+    let mut remaining = owners.len();
+    for (id, ch) in roster {
+        for part in parts(ch) {
+            if let Some(owner) = owners.get_mut(name_key(part).as_str()) {
+                match owner {
+                    Owner::Missing => *owner = Owner::Unique(id),
+                    Owner::Unique(known) if *known != id.as_str() => {
+                        *owner = Owner::Ambiguous;
+                        remaining -= 1;
+                        if remaining == 0 {
+                            return names;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let supported: BTreeSet<_> = prescan.characters.iter().map(|ch| ch.id.as_str()).collect();
+    for (label, key) in &eligible {
+        if let Some(Owner::Unique(id)) = owners.get(key.as_str())
+            && supported.contains(id)
+        {
+            names.insert((*label).to_owned(), (*id).to_owned());
         }
     }
     names
@@ -2600,4 +2648,102 @@ pub(crate) fn inspect_chapter_continue(
         pending_stages,
         validated_hashes,
     }))
+}
+
+#[cfg(test)]
+mod short_name_tests {
+    use super::*;
+    use reader_script::identities::Gender;
+
+    fn character(id: &str, name: &str, aliases: &[&str]) -> Character {
+        Character {
+            id: id.into(),
+            canonical_name: name.into(),
+            aliases: aliases.iter().map(|s| (*s).to_owned()).collect(),
+            gender: "unknown".into(),
+            traits: String::new(),
+        }
+    }
+
+    fn prescan(ch: Character) -> ReusablePrescan {
+        ReusablePrescan {
+            volume_id: 1,
+            run_number: 1,
+            fingerprint: String::new(),
+            pov_resolution_done: true,
+            characters: vec![ch],
+            chapter_povs: BTreeMap::new(),
+        }
+    }
+
+    fn temps(rows: &[(&str, &str)]) -> BTreeMap<String, TempEntity> {
+        rows.iter()
+            .enumerate()
+            .map(|(i, &(canonical, description))| {
+                let temp_id = format!("TEMP_{i}");
+                let entity = TempEntity {
+                    temp_id: temp_id.clone(),
+                    canonical_name: canonical.into(),
+                    description: description.into(),
+                    sample_context: String::new(),
+                    gender: Gender::Unknown,
+                };
+                (temp_id, entity)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn repeated_short_names_keep_original_spelling_and_exact_eligibility() {
+        let ch = character("a", "Lê\u{2003}Minh", &["MINH Minh", "Bà Ý", "Ngọc."]);
+        let roster = BTreeMap::from([("a".into(), ch.clone())]);
+        let pre = prescan(ch);
+        let rows = temps(&[
+            ("Minh", "Minh"),
+            ("MINH", "MINH"),
+            ("Minh", "Minh"),
+            ("Minh", "minh"),
+            ("LÊ", "LÊ"),
+            ("Ý", "Ý"),
+            ("Ngọc", "Ngọc"),
+            ("Ngọc.", "Ngọc."),
+            ("Bà Ý", "Bà Ý"),
+            ("", ""),
+        ]);
+        assert_eq!(
+            verified_short_names_from_prescan(Some(&pre), &rows, &roster),
+            BTreeMap::from([
+                ("LÊ".into(), "a".into()),
+                ("MINH".into(), "a".into()),
+                ("Minh".into(), "a".into()),
+                ("Ý".into(), "a".into()),
+            ])
+        );
+        assert!(verified_short_names_from_prescan(None, &rows, &roster).is_empty());
+    }
+
+    #[test]
+    fn short_name_ambiguity_uses_all_roster_keys_before_prescan_support() {
+        // Legacy rows can disagree with their map keys. An empty key is still an ID.
+        let a = character("", "An Bình", &["Bình", "Mai"]);
+        let b = character("", "Hà", &["AN An", "Mai"]);
+        let roster = BTreeMap::from([("".into(), a.clone()), ("b".into(), b)]);
+        let pre = prescan(a);
+        let verify = |rows: &[(&str, &str)]| {
+            verified_short_names_from_prescan(Some(&pre), &temps(rows), &roster)
+        };
+        let unique = [("Bình", "Bình"), ("BÌNH", "BÌNH")];
+        let expected = BTreeMap::from([
+            ("Bình".into(), String::new()),
+            ("BÌNH".into(), String::new()),
+        ]);
+        assert_eq!(verify(&unique), expected);
+        assert!(verify(&[("An", "An")]).is_empty());
+        assert!(verify(&[("An", "An"), ("Mai", "Mai")]).is_empty());
+        assert!(verify(&[("Hà", "Hà")]).is_empty());
+        assert_eq!(
+            verify(&[unique[0], unique[1], ("An", "An"), ("Hà", "Hà")]),
+            expected
+        );
+    }
 }

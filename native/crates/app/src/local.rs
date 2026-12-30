@@ -258,7 +258,12 @@ pub fn save_cast(
         );
     }
     let mut tmp = tempfile::NamedTempFile::new_in(&directory)?;
-    serde_json::to_writer(&mut tmp, value)?;
+    {
+        use std::io::{BufWriter, Write};
+        let mut writer = BufWriter::new(&mut tmp);
+        serde_json::to_writer(&mut writer, value)?;
+        writer.flush()?;
+    }
     ensure!(
         tmp.as_file().metadata()?.len() < 1024 * 1024,
         "Invalid cast size"
@@ -607,6 +612,39 @@ mod tests {
         assert_eq!(load()?.unwrap().speakers.len(), 1024 * 1024 - 1);
         extend("x")?;
         assert_eq!(load().unwrap_err().to_string(), "Invalid cast size");
+        Ok(())
+    }
+
+    #[test]
+    fn save_cast_preserves_json_bytes_and_rejects_exact_size_limit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let path = root.join("source.txt");
+        fs::write(&path, "A bright afternoon.")?;
+        let library = root.join("Books");
+        reader_importer::import_book(&path, &library, "en", "vi")?;
+        let book = reader_storage::library(&library)?.books.remove(0);
+        let value = Casting {
+            voice: "Tom".into(),
+            speakers: (0..1024)
+                .map(|i| format!("Bình {i:04} = voice-{i:04}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            locked: false,
+        };
+        let file = root.join("casting").join(cast_name(&book, 0, "espeak")?);
+        let bytes = serde_json::to_vec(&value)?;
+        save_cast(root, &book, 0, "espeak", &value, None, false)?;
+        assert_eq!(fs::read(&file)?, bytes);
+
+        let mut large = value.clone();
+        large
+            .speakers
+            .push_str(&"x".repeat(1024 * 1024 - bytes.len()));
+        assert_eq!(serde_json::to_vec(&large)?.len(), 1024 * 1024);
+        let error = save_cast(root, &book, 0, "espeak", &large, Some(&value), false).unwrap_err();
+        assert_eq!(error.to_string(), "Invalid cast size");
+        assert_eq!(fs::read(file)?, bytes);
         Ok(())
     }
 

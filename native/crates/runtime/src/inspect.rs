@@ -542,7 +542,7 @@ pub fn describe_install(
     if engine == EngineId::Omnivoice
         && let Some(vdir) = voice_dir
     {
-        let voices = list_omnivoice_voice_languages(vdir);
+        let voices = scan_omnivoice_voice_languages(vdir, clean_lang);
         if voices.is_empty() {
             return DescribeReport {
                 available: true,
@@ -1200,9 +1200,22 @@ pub(crate) fn uses_native_kokoro(model_path: &str) -> bool {
         .is_some_and(|entries| {
             entries.flatten().any(|e| {
                 let p = e.path();
-                p.is_file() && p.extension().is_some_and(|ext| ext == "pth")
+                p.extension().is_some_and(|ext| ext == "pth") && p.is_file()
             })
         })
+}
+
+#[test]
+fn native_kokoro_requires_a_lowercase_pth_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(path.join("config.json"), b"{}").unwrap();
+    fs::create_dir(path.join("voices")).unwrap();
+    fs::create_dir(path.join("empty.pth")).unwrap();
+    fs::write(path.join("upper.PTH"), []).unwrap();
+    assert!(!uses_native_kokoro(path.to_str().unwrap()));
+    fs::write(path.join("model.pth"), []).unwrap();
+    assert!(uses_native_kokoro(path.to_str().unwrap()));
 }
 
 fn inspect_kokoro_fs(model_str: &str, plan: &EngineDevicePlan) -> ModelFsInspection {
@@ -1533,6 +1546,22 @@ fn missing_bytes_for_repo(base_dir: &Path, repo: &HfRepoManifest, bad_paths: &[&
     if sum == 0 { repo.total_bytes() } else { sum }
 }
 
+#[test]
+fn snapshot_fallback_ignores_files_and_prefers_the_main_revision() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("models--org--name");
+    let snaps = repo.join("snapshots");
+    let rev = "f".repeat(40);
+    fs::create_dir_all(snaps.join(&rev)).unwrap();
+    fs::create_dir(snaps.join("b")).unwrap();
+    fs::write(snaps.join("a"), []).unwrap();
+    let find = || hf_repo_snapshot_dir(root.path(), "org/name").unwrap();
+    assert_eq!(find().file_name().unwrap(), "b");
+    fs::create_dir(repo.join("refs")).unwrap();
+    fs::write(repo.join("refs/main"), &rev).unwrap();
+    assert_eq!(find().file_name().unwrap(), rev.as_str());
+}
+
 pub(crate) fn hf_repo_snapshot_dir(hf_cache: &Path, repo_id: &str) -> Option<PathBuf> {
     let (org, name) = repo_id.split_once('/')?;
     let repo_dir = hf_cache.join(format!("models--{org}--{name}"));
@@ -1548,18 +1577,21 @@ pub(crate) fn hf_repo_snapshot_dir(hf_cache: &Path, repo_id: &str) -> Option<Pat
     }
     let snaps = repo_dir.join("snapshots");
     if let Ok(entries) = fs::read_dir(extended_fs_path(&snaps)) {
-        let mut dirs: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
-        dirs.sort();
-        return dirs.into_iter().next();
+        let mut best: Option<PathBuf> = None;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if best.as_ref().is_none_or(|current| path < *current) && path.is_dir() {
+                best = Some(path);
+            }
+        }
+        return best;
     }
     None
 }
 
-fn list_omnivoice_voice_languages(voice_dir: &Path) -> Vec<String> {
+// A successful report only needs the first match. On failure the caller
+// still reports every detected language in directory order.
+fn scan_omnivoice_voice_languages(voice_dir: &Path, target: &str) -> Vec<String> {
     let mut langs = Vec::new();
     let Ok(entries) = fs::read_dir(extended_fs_path(voice_dir)) else {
         return langs;
@@ -1584,11 +1616,36 @@ fn list_omnivoice_voice_languages(voice_dir: &Path) -> Vec<String> {
         {
             let trimmed = lang.trim().to_string();
             if !trimmed.is_empty() {
+                let found = target.is_empty() || language_matches(&trimmed, target);
                 langs.push(trimmed);
+                if found {
+                    break;
+                }
             }
         }
     }
     langs
+}
+
+#[test]
+fn voice_scan_keeps_all_languages_for_an_unsupported_request() {
+    let dir = tempfile::tempdir().unwrap();
+    for language in ["vi-VN", "en-US", "fr"] {
+        let folder = dir.path().join(language);
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("reference.wav"), []).unwrap();
+        fs::write(
+            folder.join("voice.json"),
+            format!(r#"{{"language":"{language}"}}"#),
+        )
+        .unwrap();
+    }
+    let scan = |lang| scan_omnivoice_voice_languages(dir.path(), lang);
+    assert_eq!(scan("").len(), 1);
+    assert!(scan("vi").last().is_some_and(|s| s == "vi-VN"));
+    let mut languages = scan("de");
+    languages.sort();
+    assert_eq!(languages, ["en-US", "fr", "vi-VN"]);
 }
 
 fn detect_kokoro_onnx_languages(model_dir: &Path, onnx_file: &Path) -> Vec<String> {

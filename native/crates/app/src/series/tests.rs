@@ -164,6 +164,58 @@ fn series_identity_matching_preserves_batch_snapshot_and_candidate_order() -> Re
 }
 
 #[test]
+fn series_exact_owner_checks_every_alias_before_reusing_a_person() -> Result<()> {
+    let mut s = Series::default();
+    s.add(&person("Mira Park", "", &[]));
+    s.add(&person("Reed", "male", &[" REED ", "Park", "Shared"]));
+    s.add(&person("Plum", "female", &["shared"]));
+    s.add(&person("Jun Park", "", &[]));
+    s.volumes.insert(1, Volume::default());
+
+    let batch: [(String, Identity); 6] = [
+        ("shared".into(), person("Park", "male", &["SHARED"])),
+        ("split".into(), person("Plum", "", &["Park", "Reed"])),
+        ("alias".into(), person("Zed", "male", &["Reed", "Park"])),
+        ("occupied".into(), person("PARK", "", &[])),
+        ("conflict".into(), person("Plum", "male", &["Jun"])),
+        ("learned".into(), person("Zed", "", &[])),
+    ];
+    s.match_people(1, batch.iter().map(|(r, item)| (r, item.clone())))?;
+    let v = &s.volumes[&1];
+    // Neither incompatible owners nor lower-ranked fuzzy matches can be dropped.
+    assert_eq!(v.review["shared"].candidates, [2, 3, 1, 4]);
+    assert_eq!(v.review["split"].candidates, [2, 3, 1, 4]);
+    assert_eq!(v.roles["alias"], 2);
+    assert!(s.people[&2].aliases.contains("Zed"));
+    assert_eq!(v.review["occupied"].candidates, [2, 1, 4]);
+    assert_eq!(v.review["conflict"].candidates, [3, 4]);
+    assert_eq!(v.roles["learned"], 5);
+    Ok(())
+}
+
+#[test]
+fn series_blank_names_skip_exact_matching_but_keep_punctuation_candidates() -> Result<()> {
+    let mut s = Series::default();
+    s.add(&person(" ", "", &[]));
+    s.add(&person("?", "male", &[]));
+    s.volumes.insert(1, Volume::default());
+    let batch: [(String, Identity); 4] = [
+        ("id".into(), person("?", "unspecified", &[" ", "Mango"])),
+        ("blank".into(), person("", "", &[" ", "\t"])),
+        ("marks".into(), person("!!!", "", &[])),
+        ("near".into(), person("Manga", "", &[])),
+    ];
+    s.match_people(1, batch.iter().map(|(r, item)| (r, item.clone())))?;
+    let v = &s.volumes[&1];
+    assert_eq!(v.roles["blank"], 3);
+    assert_eq!(v.review["marks"].candidates, [1, 2]);
+    assert_eq!(v.roles["id"], 2);
+    // The first exact match learned Mango, which would otherwise make Manga a near match.
+    assert_eq!(v.roles["near"], 4);
+    Ok(())
+}
+
+#[test]
 fn series_identity_and_voice_survive_reopen_and_require_unambiguous_aliases() -> Result<()> {
     let (dir, s) = setup()?;
     edit(dir.path(), s.id, Some(s.revision), |s| {

@@ -237,6 +237,23 @@ impl Store {
             })?
             .collect::<rusqlite::Result<_>>()?)
     }
+    /// Disconnect keeps the catalog. Count saved flags without loading voice metadata.
+    pub fn saved_voice_count(&self, id: i64) -> Result<usize> {
+        // Skip only integer zero. Decode malformed flags in the same order as profiles,
+        // even if a legacy column stores a real or text zero.
+        let mut stmt = self.0.prepare(
+            "SELECT saved FROM voices
+             WHERE source=? AND (saved IS NOT 0 OR typeof(saved) != 'integer')
+             ORDER BY favorite DESC,rowid",
+        )?;
+        let mut rows = stmt.query([id])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            count += usize::from(row.get::<_, bool>(0)?);
+        }
+        Ok(count)
+    }
+
     pub fn models(&self, s: &Source) -> Result<Vec<String>> {
         let mut stmt=self.0.prepare("SELECT DISTINCT m.model FROM slot_models m JOIN slots k ON m.slot=k.id WHERE k.source=? AND (? IS NULL OR k.id=?) ORDER BY m.model")?;
         Ok(stmt
@@ -249,6 +266,20 @@ impl Store {
     pub fn saved_profiles(&self, id: i64) -> Result<Vec<Profile>> {
         self.load_profiles(id, true)
     }
+
+    const PROFILE_BY_ID: &str = "SELECT data,saved,ai,favorite,alias,languages FROM voices
+        LEFT JOIN profile_languages USING(source,voice)
+        WHERE source=? AND voice=?";
+
+    /// Read catalog metadata, including unsaved voices. This does not check synthesis grants.
+    pub fn profile(&self, source: i64, voice: &str) -> Result<Option<Profile>> {
+        let mut st = self.0.prepare(Self::PROFILE_BY_ID)?;
+        let mut rows = st.query(params![source, voice])?;
+        let profile = rows.next()?.map(Self::read_profile).transpose()?;
+        // A corrupt row must not supply another voice's metadata or preview URL.
+        Ok(profile.filter(|p| p.voice.id == voice))
+    }
+
     fn load_profiles(&self, id: i64, saved_only: bool) -> Result<Vec<Profile>> {
         // Skip only explicit zeroes so malformed saved flags still reach the decoder.
         let mut st = self.0.prepare(
@@ -260,21 +291,25 @@ impl Store {
         let mut out = vec![];
         let mut rows = st.query(params![id, saved_only])?;
         while let Some(r) = rows.next()? {
-            let mut v: Voice = serde_json::from_str(&r.get::<_, String>(0)?)?;
-            if let Some(alias) = r.get::<_, Option<String>>(4)? {
-                v.name = alias
-            }
-            if let Some(languages) = r.get::<_, Option<String>>(5)? {
-                v.languages = serde_json::from_str(&languages)?;
-            }
-            out.push(Profile {
-                voice: v,
-                saved: r.get(1)?,
-                ai: r.get(2)?,
-                favorite: r.get(3)?,
-            });
+            out.push(Self::read_profile(r)?);
         }
         Ok(out)
+    }
+
+    fn read_profile(r: &rusqlite::Row<'_>) -> Result<Profile> {
+        let mut v: Voice = serde_json::from_str(&r.get::<_, String>(0)?)?;
+        if let Some(alias) = r.get::<_, Option<String>>(4)? {
+            v.name = alias;
+        }
+        if let Some(languages) = r.get::<_, Option<String>>(5)? {
+            v.languages = serde_json::from_str(&languages)?;
+        }
+        Ok(Profile {
+            voice: v,
+            saved: r.get(1)?,
+            ai: r.get(2)?,
+            favorite: r.get(3)?,
+        })
     }
 
     // SQLite preserves CROSS JOIN order. Filter slots first, then look up

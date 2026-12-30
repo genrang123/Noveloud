@@ -52,7 +52,7 @@ impl PreviewRetry {
 pub(crate) struct Remote<'a> {
     ctx: &'a ContextJob,
     tools: reader_export::AudioTools,
-    _guards: (Option<File>, Option<File>),
+    guards: (Option<File>, Option<File>),
     engine: String,
     voices: Vec<String>,
     job: String,
@@ -73,7 +73,7 @@ impl<'a> Remote<'a> {
         );
         let tools = reader_export::AudioTools::default();
         Ok(Self {
-            _guards: tools.verify_both()?,
+            guards: tools.verify_both()?,
             tools,
             ctx,
             engine: task.engine.clone(),
@@ -168,6 +168,7 @@ impl<'a> Remote<'a> {
                     Ok(audio) => {
                         if decode(
                             &self.tools,
+                            self.guards.0.as_ref(),
                             &audio,
                             path,
                             cancel,
@@ -321,6 +322,7 @@ impl PartSynth for Remote<'_> {
                 }
                 decode(
                     &self.tools,
+                    self.guards.0.as_ref(),
                     &Audio {
                         bytes: pcm,
                         pcm_hz: Some(24000),
@@ -336,15 +338,97 @@ impl PartSynth for Remote<'_> {
 
 fn decode(
     tools: &reader_export::AudioTools,
+    pinned_ffmpeg: Option<&File>,
     audio: &Audio,
     path: &Path,
     cancel: &AtomicBool,
     chars: usize,
 ) -> Result<()> {
     ensure!(
-        !audio.bytes.is_empty() && audio.bytes.len() <= 64 * 1024 * 1024,
+        !audio.bytes.is_empty() && audio.bytes.len() <= MAX_AUDIO_BYTES,
         "Invalid audio length"
     );
+    if pinned_ffmpeg.is_none() || !try_write_pcm_wav(audio, path, cancel)? {
+        decode_with_ffmpeg(tools, audio, path, cancel)?;
+    }
+    ensure!(
+        fs::metadata(path)?.len() < MAX_AUDIO_BYTES as u64,
+        "Invalid speech audio"
+    );
+    let info = reader_speech::validate_wav(path)?;
+    ensure!(
+        info.sample_rate == 24000
+            && info.channels == 1
+            && info.frame_count >= 960
+            && info.frame_count < (chars as u64 + 30) * 48000,
+        "Unusual speech duration"
+    );
+    ensure!(
+        chars < 100 || info.frame_count >= chars as u64 * 120,
+        "Truncated speech audio"
+    );
+    Ok(())
+}
+
+const MAX_AUDIO_BYTES: usize = 64 * 1024 * 1024;
+
+fn try_write_pcm_wav(audio: &Audio, path: &Path, cancel: &AtomicBool) -> Result<bool> {
+    // Preserve the pinned muxer's LIST chunk for clip digests and reader_export::pcm.
+    let mut header: [u8; 78] = *b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\
+        \xc0\x5d\0\0\x80\xbb\0\0\x02\0\x10\0\
+        LIST\x1a\0\0\0INFOISFT\x0e\0\0\0Lavf63.16.100\0data\0\0\0\0";
+    let pcm = &audio.bytes;
+    if audio.pcm_hz != Some(24_000)
+        || !pcm.len().is_multiple_of(2)
+        || pcm.len() < 960 * 2
+        || pcm.len() >= MAX_AUDIO_BYTES - header.len()
+        || pcm.starts_with(b"ID3")
+    // Leave possible leading metadata to the demuxer.
+    {
+        return Ok(false);
+    }
+
+    let start = std::time::Instant::now();
+    let checkpoint = || -> Result<()> {
+        ensure!(
+            !cancel.load(Ordering::Acquire) && start.elapsed() <= Duration::from_secs(60),
+            "Audio validation interrupted"
+        );
+        Ok(())
+    };
+    // At unity gain alimiter only needs to act above 0.95 * 32768 = 31129.6.
+    // Finish the scan before creating anything so fallback still has FFmpeg's -n behavior.
+    const CHUNK: usize = 64 * 1024;
+    for chunk in pcm.chunks(CHUNK) {
+        checkpoint()?;
+        for &pair in chunk.as_chunks::<2>().0 {
+            if i16::from_le_bytes(pair).unsigned_abs() > 31_129 {
+                return Ok(false);
+            }
+        }
+    }
+
+    let riff_size = u32::try_from(header.len() + pcm.len() - 8)?;
+    header[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    header[74..].copy_from_slice(&u32::try_from(pcm.len())?.to_le_bytes());
+    checkpoint()?;
+    let mut file = File::create_new(path)?;
+    use std::io::Write;
+    file.write_all(&header)?;
+    for chunk in pcm.chunks(CHUNK) {
+        checkpoint()?;
+        file.write_all(chunk)?;
+    }
+    checkpoint()?;
+    Ok(true)
+}
+
+fn decode_with_ffmpeg(
+    tools: &reader_export::AudioTools,
+    audio: &Audio,
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<()> {
     let input = path.with_extension("input");
     fs::write(&input, &audio.bytes)?;
     let mut command = Command::new(&tools.ffmpeg);
@@ -408,22 +492,7 @@ fn decode(
         }
         thread::sleep(Duration::from_millis(20));
     };
-    ensure!(
-        status.success() && fs::metadata(path)?.len() < 67108864,
-        "Invalid speech audio"
-    );
-    let info = reader_speech::validate_wav(path)?;
-    ensure!(
-        info.sample_rate == 24000
-            && info.channels == 1
-            && info.frame_count >= 960
-            && info.frame_count < (chars as u64 + 30) * 48000,
-        "Unusual speech duration"
-    );
-    ensure!(
-        chars < 100 || info.frame_count >= chars as u64 * 120,
-        "Truncated speech audio"
-    );
+    ensure!(status.success(), "Invalid speech audio");
     Ok(())
 }
 
@@ -446,7 +515,7 @@ fn play_sample(
 ) -> Result<Outcome> {
     let tools = reader_export::AudioTools::default();
     let mut synth = Remote {
-        _guards: tools.verify_both()?,
+        guards: tools.verify_both()?,
         tools,
         ctx,
         engine: s.engine(),
@@ -473,9 +542,16 @@ pub(crate) fn sample(ctx: &ContextJob, url: &str) -> Result<Outcome> {
     let clips = Clips::open(&ctx.workspace)?;
     let clip = clips.render(&["tts-sample-v1", url], |out| {
         let tools = reader_export::AudioTools::default();
-        let _guards = tools.verify_both()?;
+        let guards = tools.verify_both()?;
         let audio = reader_tts_api::sample(url)?;
-        decode(&tools, &audio, out, &ctx.control.cancel, 60)
+        decode(
+            &tools,
+            guards.0.as_ref(),
+            &audio,
+            out,
+            &ctx.control.cancel,
+            60,
+        )
     })?;
     listen(&clip, ctx)?;
     Ok(Outcome::Preview)
@@ -484,6 +560,170 @@ pub(crate) fn sample(ctx: &ContextJob, url: &str) -> Result<Outcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pcm(frames: usize) -> Audio {
+        let mut bytes = vec![0; frames * 2];
+        if frames >= 2 {
+            bytes[..2].copy_from_slice(&(-31_129i16).to_le_bytes());
+            bytes[frames * 2 - 2..].copy_from_slice(&31_129i16.to_le_bytes());
+        }
+        Audio {
+            bytes,
+            pcm_hz: Some(24_000),
+        }
+    }
+
+    #[test]
+    fn pcm_preserves_pinned_wav_bytes_and_persistent_receipt() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let guard = File::create_new(tmp.path().join("guard"))?;
+        let cancel = AtomicBool::new(false);
+        let audio = pcm(960);
+        let spec = ["tts-v1", "engine", "en", "voice", "", "hello"];
+        let clips = Clips::open(tmp.path())?;
+        clips.begin_run("run", "job")?;
+        let path = clips.render_for_run("run", &spec, false, |out| {
+            decode(&Default::default(), Some(&guard), &audio, out, &cancel, 5)?;
+            assert!(!out.with_extension("input").exists());
+            Ok(())
+        })?;
+        let reference = tmp.path().join("reference.wav");
+        write_silence_wav(&reference, 40)?;
+        let mut expected = fs::read(reference)?;
+        expected[44..].copy_from_slice(&audio.bytes);
+        expected.splice(36..36, *b"LIST\x1a\0\0\0INFOISFT\x0e\0\0\0Lavf63.16.100\0");
+        let size = (expected.len() as u32 - 8).to_le_bytes();
+        expected[4..8].copy_from_slice(&size);
+        assert_eq!(fs::read(&path)?, expected);
+        let hash = format!("{:x}", Sha256::digest(&expected));
+        assert_eq!(path, clips.dir.join(format!("{hash}.wav")));
+        drop(clips);
+        let reopened = Clips::open(tmp.path())?;
+        assert_eq!(reopened.render(&spec, |_| panic!("cache miss"))?, path);
+        Ok(())
+    }
+
+    #[test]
+    fn pcm_falls_back_before_writing_for_ambiguous_or_loud_input() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("clip.wav");
+        let fallback = |audio: &Audio| -> Result<()> {
+            assert!(!try_write_pcm_wav(audio, &path, &AtomicBool::new(false))?);
+            assert!(!path.exists());
+            Ok(())
+        };
+        fallback(&pcm(0))?;
+        fallback(&pcm(959))?;
+        let mut audio = pcm(32_769);
+        for hz in [None, Some(0), Some(16_000), Some(96_000)] {
+            audio.pcm_hz = hz;
+            fallback(&audio)?;
+        }
+        audio.pcm_hz = Some(24_000);
+        audio.bytes[..3].copy_from_slice(b"ID3");
+        fallback(&audio)?;
+        audio.bytes[..3].fill(0);
+        for peak in [31_130, -31_130, i16::MIN, i16::MAX] {
+            audio.bytes[65_536..].copy_from_slice(&peak.to_le_bytes());
+            fallback(&audio)?;
+        }
+        audio.bytes.pop();
+        fallback(&audio)?;
+        Ok(())
+    }
+
+    #[test]
+    fn pcm_validation_and_cancellation_do_not_publish_invalid_receipts() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        let guard = File::create_new(tmp.path().join("guard"))?;
+        let cancel = AtomicBool::new(false);
+        let tools = reader_export::AudioTools::default();
+        let render = |audio: &Audio, chars| {
+            clips.render(&["tts-v1", "invalid"], |out| {
+                decode(&tools, Some(&guard), audio, out, &cancel, chars)
+            })
+        };
+        let mut quiet = pcm(960);
+        quiet.bytes.fill(0);
+        assert!(
+            render(&quiet, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("silent")
+        );
+        quiet.bytes[0] = 40;
+        assert!(
+            render(&quiet, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("silent")
+        );
+        assert_eq!(
+            render(&pcm(11_999), 100).unwrap_err().to_string(),
+            "Truncated speech audio"
+        );
+        assert_eq!(
+            render(&pcm(31 * 48_000), 1).unwrap_err().to_string(),
+            "Unusual speech duration"
+        );
+        cancel.store(true, Ordering::Release);
+        assert_eq!(
+            render(&pcm(960), 1).unwrap_err().to_string(),
+            "Audio validation interrupted"
+        );
+        let count: i64 = clips
+            .db
+            .query_row("SELECT count(*) FROM clips", [], |row| row.get(0))?;
+        assert_eq!(count, 0);
+        cancel.store(false, Ordering::Release);
+        let path = render(&pcm(12_000), 100)?;
+        let before = digest(&path)?;
+        assert!(try_write_pcm_wav(&pcm(960), &path, &cancel).is_err());
+        assert_eq!(digest(&path)?, before);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires verified ffmpeg/ next to the test binary"]
+    fn pcm_matches_pinned_limiter_and_fallback_byte_for_byte() -> Result<()> {
+        let tools = reader_export::AudioTools::default();
+        let guards = tools.verify_both()?;
+        let guard = guards.0.as_ref().context("Missing pinned FFmpeg")?;
+        let cancel = AtomicBool::new(false);
+        let compare = |audio: &Audio, chars: usize, direct: bool| -> Result<()> {
+            let tmp = tempfile::tempdir()?;
+            let old = tmp.path().join("old.wav");
+            let new = tmp.path().join("new.wav");
+            decode(&tools, None, audio, &old, &cancel, chars)?;
+            decode(&tools, Some(guard), audio, &new, &cancel, chars)?;
+            assert!(old.with_extension("input").exists());
+            assert_eq!(new.with_extension("input").exists(), !direct);
+            assert_eq!(digest(&old)?, digest(&new)?);
+            Ok(())
+        };
+        compare(&pcm(960), 10, true)?;
+        let mut audio = pcm(65_537);
+        let mut state = 123u32;
+        for sample in audio.bytes[2..131_072].chunks_exact_mut(2) {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let value = (state % 62_259) as i32 - 31_129;
+            sample.copy_from_slice(&(value as i16).to_le_bytes());
+        }
+        compare(&audio, 10, true)?;
+        audio.bytes[131_072..].copy_from_slice(&(-31_130i16).to_le_bytes());
+        compare(&audio, 10, false)?;
+        audio.pcm_hz = Some(16_000);
+        compare(&audio, 10, false)?;
+
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("clip.wav");
+        let mut largest = pcm((MAX_AUDIO_BYTES - 78 - 2) / 2);
+        compare(&largest, 800, true)?;
+        largest.bytes.extend([0, 0]);
+        assert!(!try_write_pcm_wav(&largest, &path, &cancel)?);
+        Ok(())
+    }
 
     #[test]
     fn planning_rechecks_the_source_even_on_hits_and_recovers_after_errors() -> Result<()> {
@@ -497,7 +737,7 @@ mod tests {
         let mut remote = Remote {
             ctx: &ctx,
             tools: reader_export::AudioTools::default(),
-            _guards: (None, None),
+            guards: (None, None),
             engine: "tts:1:story".into(),
             voices: vec![],
             job: "test".into(),

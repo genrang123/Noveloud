@@ -107,6 +107,13 @@ fn legacy_volumes(s: &Series) -> (HashMap<&Path, u32>, HashMap<&str, u32>) {
     (projects, identities)
 }
 
+fn project_links(v: &Volume) -> impl Iterator<Item = &Path> {
+    v.audio_project
+        .iter()
+        .chain(&v.projects)
+        .map(PathBuf::as_path)
+}
+
 pub fn scan(root: &Path, s: &Series, jobs: &[JobRecord]) -> Vec<Entry> {
     let mut folders = BTreeSet::new();
     let mut states = BTreeMap::new();
@@ -140,18 +147,15 @@ pub fn scan(root: &Path, s: &Series, jobs: &[JobRecord]) -> Vec<Entry> {
             }
         }
     }
-    let books = crate::library(&root.join("Books"))
+    let links = s.volumes.values().flat_map(project_links);
+    let books = reader_storage::library_candidates(&root.join("Books"), links)
         .ok()
         .map(|l| l.books)
         .unwrap_or_default();
     s.volumes
         .iter()
         .map(|(&n, v)| {
-            let book = v
-                .audio_project
-                .iter()
-                .chain(v.projects.iter())
-                .find_map(|p| books.iter().find(|b| b.belongs_to(p)));
+            let book = project_links(v).find_map(|p| books.iter().find(|b| b.belongs_to(p)));
             let path = locate(root, v, &folders);
             let chapters = book
                 .map(|b| b.chapters.len())
@@ -216,6 +220,56 @@ mod tests {
 
     fn job(root: &Path) -> Result<JobRecord> {
         Queue::open(root)?.enqueue(NewJob::new("audio", JobLane::Audio, "Volume", "{}"))
+    }
+
+    #[test]
+    fn scan_prefers_active_output_and_falls_back_for_stale_or_ambiguous_runs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let books = root.join("Books");
+        let project = books.join("audio");
+        let runs = project.join(".project-runs");
+        let active = runs.join("run-000002");
+        let fallback = books.join("fallback");
+        for folder in [&project, &active, &fallback] {
+            fs::create_dir_all(folder)?;
+            let db = Connection::open(folder.join("project.db"))?;
+            db.execute_batch(include_str!("../../../importer/src/project-v12.sql"))?;
+            db.execute_batch(
+                "INSERT INTO volumes(id,title) VALUES(1,'Book');
+                 INSERT INTO chapters(title,text,included) VALUES('One','A',1);",
+            )?;
+        }
+        Connection::open(active.join("project.db"))?
+            .execute_batch("INSERT INTO chapters(title,text,included) VALUES('Two','B',1);")?;
+        Connection::open(fallback.join("project.db"))?.execute_batch(
+            "INSERT INTO settings(name,value) VALUES('native_workspace','web-copy-v1');",
+        )?;
+        let catalog = runs.join("catalog.sqlite3");
+        Connection::open(&catalog)?.execute_batch(
+            "CREATE TABLE runs(number INTEGER,active INTEGER,main INTEGER);
+             INSERT INTO runs VALUES(1,0,1),(2,1,0);",
+        )?;
+        let volume = |audio_project| Volume {
+            audio_project: Some(audio_project),
+            projects: BTreeSet::from([books.join("./fallback")]),
+            ..Volume::default()
+        };
+        let series = Series {
+            volumes: BTreeMap::from([(1, volume(active)), (2, volume(runs.join("run-000003")))]),
+            ..Series::default()
+        };
+        let entries = scan(root, &series, &[]);
+        assert_eq!(entries[0].project.as_ref(), Some(&project));
+        assert_eq!(entries[0].chapters, 2);
+        assert_eq!(entries[1].project.as_ref(), Some(&fallback));
+        assert_eq!(entries[1].chapters, 1);
+
+        Connection::open(catalog)?.execute_batch("UPDATE runs SET active=1")?;
+        let entries = scan(root, &series, &[]);
+        assert_eq!(entries[0].project.as_ref(), Some(&fallback));
+        assert_eq!(entries[0].chapters, 1);
+        Ok(())
     }
 
     #[test]

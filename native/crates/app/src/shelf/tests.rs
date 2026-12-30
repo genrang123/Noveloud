@@ -1,6 +1,37 @@
 use super::*;
 use std::fs;
 
+#[test]
+fn shelf_reader_recovers_from_prepare_and_step_errors_and_rebinds() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let book = imported(dir.path())?;
+    let mut other = book.clone();
+    other.run += 1;
+    let shelf = Shelf::open(dir.path())?;
+    let path = shelf.db.as_ref().unwrap();
+    let writer = Connection::open(path)?;
+    writer.execute(
+        "INSERT INTO reading VALUES(?,?,?,-1,'track',0.25,1)",
+        params![book.cache_id(0), book.chapters[0].id, book.languages[0]],
+    )?;
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::ZERO)?;
+    let mut read = Shelf::reader(&db);
+    // Fail first during preparation, then while stepping the prepared statement.
+    for _ in 0..2 {
+        writer.execute_batch("BEGIN EXCLUSIVE")?;
+        assert!(read(&book).is_none());
+        writer.execute_batch("COMMIT")?;
+        assert_eq!(read(&book).unwrap().milliseconds, 0);
+    }
+    assert!(read(&other).is_none());
+    writer.execute_batch("UPDATE reading SET milliseconds='invalid'")?;
+    assert!(read(&book).is_none());
+    writer.execute_batch("UPDATE reading SET milliseconds=42")?;
+    assert_eq!(read(&book).unwrap().milliseconds, 42);
+    Ok(())
+}
+
 fn imported(root: &Path) -> Result<Book> {
     let source = root.join("Light.txt");
     fs::write(&source, "Light over the water.")?;
@@ -22,6 +53,50 @@ fn covers(cache: &CoverCache, books: &[Arc<Book>]) -> Vec<Arc<image::RgbImage>> 
     out
 }
 
+fn write_padded_cover(path: &Path, red: u8) -> Result<()> {
+    let png = image::RgbaImage::from_pixel(8, 12, image::Rgba([red, 20, 30, 128]));
+    png.save(path)?;
+    fs::File::options().write(true).open(path)?.set_len(512)?;
+    Ok(())
+}
+
+#[test]
+fn project_thumbnail_rechecks_guarded_bytes_and_leaves_the_cache_unchanged() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let books = [Arc::new(imported(dir.path())?)];
+    let path = books[0].project_root()?.join("source/cover.png");
+    let shelf = Shelf::default();
+    let project = || shelf.project_thumbnail(&books[0]);
+    write_padded_cover(&path, 40)?;
+    let first = project().unwrap();
+    assert_eq!(Some(&*first), thumbnail(&books[0]).as_ref());
+    assert!(shelf.covers.entries.lock().unwrap().is_empty());
+    let cached = covers(&shelf.covers, &books);
+    assert!(Arc::ptr_eq(&cached[0], &project().unwrap()));
+
+    write_padded_cover(&path, 200)?;
+    let changed = project().unwrap();
+    assert_ne!(first, changed);
+    assert_eq!(Some(&*changed), thumbnail(&books[0]).as_ref());
+    assert_eq!(shelf.covers.entries.lock().unwrap().len(), 1);
+    write_padded_cover(&path, 40)?;
+    assert!(Arc::ptr_eq(&cached[0], &project().unwrap()));
+
+    // A malformed higher-priority JPEG must not fall through to the cached PNG.
+    let jpg = path.with_extension("jpg");
+    fs::write(&jpg, b"broken")?;
+    assert!(project().is_none());
+    fs::remove_file(jpg)?;
+    #[cfg(windows)]
+    {
+        let _writer = fs::File::options().write(true).open(&path)?;
+        assert!(project().is_none());
+    }
+    fs::remove_file(path)?;
+    assert!(project().is_none());
+    Ok(())
+}
+
 #[test]
 fn shelf_covers_recheck_guarded_bytes_and_decode_limits() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -30,12 +105,7 @@ fn shelf_covers_recheck_guarded_bytes_and_decode_limits() -> Result<()> {
     let cache = CoverCache::default();
     let scan = || covers(&cache, &books);
     assert!(scan().is_empty());
-    let write = |red| -> Result<()> {
-        let png = image::RgbaImage::from_pixel(8, 12, image::Rgba([red, 20, 30, 128]));
-        png.save(&path)?;
-        fs::File::options().write(true).open(&path)?.set_len(512)?;
-        Ok(())
-    };
+    let write = |red| write_padded_cover(&path, red);
     write(40)?;
     let first = scan();
     assert_eq!(Some(&*first[0]), thumbnail(&books[0]).as_ref());
@@ -95,6 +165,9 @@ fn shelf_covers_reuse_the_prefix_across_long_and_cancelled_scans() -> Result<()>
         cache.scan(&books, &[1, 0], &cancel, |i, p| {
             assert_eq!(i, 1);
             assert!(Arc::ptr_eq(&first[1], &p));
+            let project = shelf.project_thumbnail(&books[0]).unwrap();
+            assert!(Arc::ptr_eq(&project, &first[0]));
+            assert!(Arc::ptr_eq(&cache.entries.lock().unwrap()[0].pixels, &p));
             shelf.invalidate();
         });
         assert!(cancel.load(Ordering::Acquire));
@@ -339,6 +412,70 @@ fn shelf_checks_the_active_run_for_changes_between_batches() -> Result<()> {
         .open(&file)?
         .set_modified(file.metadata()?.modified()? - Duration::from_secs(10))?;
     assert!(check_project_revision(&book, &mut revision).is_err());
+    Ok(())
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn shelf_detects_a_checkpointed_edit_with_restored_mtime() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let book = imported(dir.path())?;
+    let path = book.project_root()?.join("project.db");
+    Connection::open(&path)?
+        .execute_batch("PRAGMA journal_mode=WAL; UPDATE chapters SET text='First' WHERE id=1")?;
+    let before = path.metadata()?;
+    #[cfg(windows)]
+    let before_change = windows_change_time(&fs::File::open(&path)?);
+    let mut initial = None;
+    check_project_revision(&book, &mut initial)?;
+    Connection::open(&path)?.execute_batch("UPDATE chapters SET text='Other' WHERE id=1")?;
+    fs::File::options()
+        .write(true)
+        .open(&path)?
+        .set_modified(before.modified()?)?;
+    let after = path.metadata()?;
+    assert_eq!(before.len(), after.len());
+    assert_eq!(before.modified()?, after.modified()?);
+    // A checkpoint and timestamp restoration can fit in a single filesystem
+    // clock tick. Windows can also report no change time at all.
+    #[cfg(windows)]
+    let changed = before_change != windows_change_time(&fs::File::open(&path)?);
+    #[cfg(unix)]
+    let changed = {
+        use std::os::unix::fs::MetadataExt;
+        (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec())
+    };
+    let result = check_project_revision(&book, &mut initial);
+    if changed {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Project changed during scan"
+        );
+    } else {
+        result?;
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn shelf_rejects_a_change_time_difference_alone() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let book = imported(dir.path())?;
+    let mut initial = None;
+    check_project_revision(&book, &mut initial)?;
+    let previous = initial.as_mut().unwrap();
+    // Vary only the saved sample, independent of the host clock's resolution.
+    #[cfg(windows)]
+    {
+        previous.changed = Some(previous.changed.unwrap_or_default() ^ 1);
+    }
+    #[cfg(unix)]
+    {
+        previous.changed.1 ^= 1;
+    }
+    let error = check_project_revision(&book, &mut initial).unwrap_err();
+    assert_eq!(error.to_string(), "Project changed during scan");
     Ok(())
 }
 

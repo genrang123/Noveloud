@@ -525,6 +525,107 @@ pub(crate) fn glossary(db: &Connection, version: &str) -> Result<BTreeMap<String
 }
 
 pub(crate) fn facts_before(db: &Connection, chapter_id: i64) -> Result<Vec<Value>> {
+    // The facts index starts with chapter. Avoid per-chapter lookups for sparse histories.
+    let dense: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM facts WHERE chapter < ?1
+                       GROUP BY chapter HAVING count(*) >= 16)",
+        [chapter_id],
+        |r| r.get(0),
+    )?;
+    if dense && let Some(facts) = facts_before_ordered(db, chapter_id)? {
+        return Ok(facts);
+    }
+    facts_before_sqlite(db, chapter_id)
+}
+
+#[derive(Default)]
+struct FactSource {
+    text: String,
+    char_start: usize,
+    byte_start: usize,
+}
+
+impl FactSource {
+    fn quote(&mut self, start: i64, end: i64) -> Option<&str> {
+        fn byte_at(text: &str, index: usize) -> Option<usize> {
+            text.char_indices()
+                .map(|(byte, _)| byte)
+                .chain([text.len()])
+                .nth(index)
+        }
+
+        // Facts are ordered by start. Retain the start, not the end, for overlapping quotes.
+        let start = usize::try_from(start).ok()?;
+        let len = usize::try_from(end).ok()?.checked_sub(start)?;
+        let skip = start.checked_sub(self.char_start)?;
+        self.byte_start += byte_at(&self.text[self.byte_start..], skip)?;
+        self.char_start = start;
+        let tail = &self.text[self.byte_start..];
+        Some(&tail[..byte_at(tail, len)?])
+    }
+}
+
+// The checkpoint is immutable. Read each active source once, without putting the body
+// in the fact sorter. None requests the original query for nonstandard data or views.
+fn facts_before_ordered(db: &Connection, chapter_id: i64) -> Result<Option<Vec<Value>>> {
+    use rusqlite::types::ValueRef;
+
+    let mut stmt = db.prepare(
+        "SELECT c.id, c.title, f.kind, f.claim, f.start, f.provenance, f.end
+         FROM facts f
+         JOIN active_chapters c ON f.chapter = c.id
+         WHERE c.id < ?1
+         ORDER BY c.volume_id, c.id, f.start, f.rowid",
+    )?;
+    let mut chapters = db.prepare("SELECT text FROM active_chapters WHERE id = ?1 LIMIT 2")?;
+    let mut fallback = db.prepare("SELECT substr(?1, ?2 + 1, ?3 - ?2)")?;
+    let mut rows = stmt.query([chapter_id])?;
+    let mut previous = None;
+    let mut source = FactSource::default();
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let chapter = row.get::<_, i64>(0)?;
+        if previous != Some(chapter) {
+            let mut matches = chapters.query([chapter])?;
+            let Some(active) = matches.next()? else {
+                return Ok(None);
+            };
+            let Ok(text) = active.get_ref(0)?.as_str() else {
+                return Ok(None);
+            };
+            if text.contains('\0') {
+                return Ok(None);
+            }
+            source = FactSource {
+                text: text.to_owned(),
+                ..Default::default()
+            };
+            if matches.next()?.is_some() {
+                return Ok(None);
+            }
+            previous = Some(chapter);
+        }
+        let bounds = (row.get_ref(4)?, row.get_ref(6)?);
+        let (ValueRef::Integer(start), ValueRef::Integer(end)) = bounds else {
+            return Ok(None);
+        };
+        let quote = match source.quote(start, end) {
+            Some(slice) => slice.to_owned(),
+            None => fallback.query_row(params![source.text, start, end], |r| r.get(0))?,
+        };
+        out.push(json!({
+            "chapter": chapter,
+            "title": row.get::<_, String>(1)?,
+            "kind": row.get::<_, String>(2)?,
+            "claim": row.get::<_, String>(3)?,
+            "quote": quote,
+            "provenance": row.get::<_, String>(5)?,
+        }));
+    }
+    Ok(Some(out))
+}
+
+fn facts_before_sqlite(db: &Connection, chapter_id: i64) -> Result<Vec<Value>> {
     let mut stmt = db.prepare(
         "SELECT c.id, c.title, f.kind, f.claim,
                 substr(c.text, f.start + 1, f.end - f.start), f.provenance
@@ -700,11 +801,18 @@ fn volume_summary_readonly(db: &Connection, volume_id: i64) -> Result<String> {
         }
     }
 
+    // Materialize lengths once per chapter for fact bounds. Unlike the completion
+    // check above, the fact query also includes whitespace-only chapters.
     let mut fact_stmt = db.prepare(
-        "SELECT f.chapter, f.start, f.end, f.kind, substr(f.claim, 1, 240), f.provenance
+        "WITH chapter_sizes AS MATERIALIZED (
+             SELECT id, length(text) AS size FROM active_chapters c
+             WHERE volume_id=?1 AND included
+               AND EXISTS (SELECT 1 FROM facts WHERE chapter=c.id)
+         )
+         SELECT f.chapter, f.start, f.end, f.kind, substr(f.claim, 1, 240), f.provenance
          FROM facts f
-         JOIN active_chapters c ON c.id=f.chapter
-         WHERE c.volume_id=?1 AND c.included AND f.start>=0 AND f.start<f.end AND f.end<=length(c.text)
+         JOIN chapter_sizes c ON c.id=f.chapter
+         WHERE f.start>=0 AND f.start<f.end AND f.end<=c.size
          ORDER BY f.chapter, f.start, f.end, f.kind, f.claim, f.provenance",
     )?;
     let fact_rows = fact_stmt.query_map([volume_id], |r| {
@@ -817,6 +925,91 @@ pub(crate) fn earlier_background_readonly(
         );
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::{
+        BACKGROUND_HEADER, Connection, PythonCheckpointError, earlier_background_readonly,
+        volume_summary_readonly,
+    };
+
+    fn summary_db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../../../importer/src/project-v12.sql"))
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO volumes(id,title) VALUES(1,'Previous'),(2,'Current');
+             INSERT INTO volume_runs(volume_id,number) VALUES(1,2);
+             INSERT INTO chapters(id,title,text,included,volume_id,run_number) VALUES
+                (1,'Opening','漢🙂',1,1,1), (2,'Blank',char(9,10,13,32),1,1,1),
+                (3,'Excluded','abc',0,1,1), (4,'Inactive','abc',1,1,2), (5,'Next','abc',1,2,1);
+             INSERT INTO spans(chapter,role,start,end) VALUES(1,'narrator',0,2);
+             INSERT INTO chapter_runs VALUES(1,'analyze','','done');",
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn previous_summary_keeps_active_fact_scope_bounds_and_order() {
+        let db = summary_db();
+        db.execute_batch(
+            "UPDATE chapters SET text=text||char(0)||'界' WHERE id=1;
+             INSERT INTO facts VALUES
+                (2,0,0,4,'diễn biến','Blank','inferred'),
+                (1,0,0,2,'diễn biến','Opening','direct'),
+                (1,0,1,2,'quan hệ','Tie','inferred'),
+                (1,1,1,2,'quan hệ','Tie','direct'),
+                (1,0,0,3,'other','Past NUL','direct'),
+                (1,0,-1,1,'other','Negative','direct'),
+                (1,0,1,1,'other','Empty','direct'),
+                (1,0,2,1,'other','Inverted','direct'),
+                (3,0,0,1,'other','Excluded','direct'),
+                (4,0,0,1,'other','Inactive','direct'),
+                (5,0,0,1,'other','Next','direct');
+             PRAGMA query_only=ON;",
+        )
+        .unwrap();
+        let background = earlier_background_readonly(&db, 2).unwrap();
+        assert_eq!(
+            background["earlier_volume_background"],
+            format!(
+                "{BACKGROUND_HEADER}\n\nTập 1\n\
+                 Diễn biến: Opening [ch. 1, 0:2, trực tiếp]\n\
+                 Mạch truyện cuối tập: Blank [ch. 2, 0:4, suy luận]\n\
+                 Quan hệ: Tie [ch. 1, 1:2, trực tiếp]\n\
+                 Quan hệ: Tie [ch. 1, 1:2, suy luận]"
+            )
+        );
+    }
+
+    #[test]
+    fn previous_summary_falls_back_only_for_complete_volumes() {
+        let db = summary_db();
+        db.execute_batch("INSERT INTO facts VALUES(1,0,0,3,'diễn biến','Overflow','direct')")
+            .unwrap();
+        assert_eq!(
+            volume_summary_readonly(&db, 1).unwrap(),
+            "Tập 1\nĐầu tập (trích đoạn ch. 1): 漢🙂"
+        );
+        db.execute_batch(
+            "INSERT INTO script_chunks(chapter,version,unit,state) VALUES(1,'',-2,'uncertain')",
+        )
+        .unwrap();
+        assert!(earlier_background_readonly(&db, 2).unwrap().is_empty());
+    }
+
+    #[test]
+    fn previous_summary_propagates_fractional_fact_offset_errors() {
+        let db = summary_db();
+        db.execute_batch("INSERT INTO facts VALUES(1,0,0,1.5,'other','Fractional','direct')")
+            .unwrap();
+        assert!(matches!(
+            volume_summary_readonly(&db, 1),
+            Err(PythonCheckpointError::Sqlite(_))
+        ));
+    }
 }
 
 pub(crate) fn reference_context(
@@ -1100,4 +1293,116 @@ pub(crate) fn prior_pov_character_ids(
 
 pub(crate) fn valid_speaker_id(id: &str, by_public: &BTreeMap<String, Character>) -> bool {
     is_system(id) || by_public.contains_key(id)
+}
+
+#[cfg(test)]
+mod fact_tests {
+    use super::*;
+    use reader_script::prompt::request_digest;
+
+    fn history() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE chapters(id INTEGER, volume_id INTEGER, title TEXT, text TEXT,
+                                   included INTEGER, active INTEGER);
+             CREATE VIEW active_chapters AS SELECT * FROM chapters WHERE active;
+             CREATE TABLE facts(chapter INTEGER, start INTEGER, end INTEGER, kind TEXT,
+                                claim TEXT, provenance TEXT);
+             INSERT INTO chapters VALUES (1,2,'Later volume','終🌠é',0,1),
+                (2,1,'Dense','',1,1), (3,1,'Inactive','x',1,0), (4,1,'Current','y',1,1);
+             INSERT INTO facts VALUES (1,0,2,'k','excluded','p'), (3,0,1,'k','inactive','p'),
+                (4,0,1,'k','current','p'), (2,1,4,'k','z','p'), (2,1,3,'k','a','p'),
+                (2,2,5,'k','overlap','p'), (2,129998,130000,'k','tail','p'),
+                (2,130000,130000,'k','empty','p');
+             WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<32)
+             INSERT INTO facts SELECT 2,n*4000+2,n*4000+33,'k',n,'p' FROM ids;",
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE chapters SET text=?1 WHERE id=2",
+            ["A界💡e\u{301}".repeat(26_000)],
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn facts_before_preserves_order_unicode_and_digest() {
+        let db = history();
+        db.execute_batch("PRAGMA query_only=ON").unwrap();
+        let expected = facts_before_sqlite(&db, 4).unwrap();
+        let actual = facts_before(&db, 4).unwrap();
+        assert_eq!(facts_before_ordered(&db, 4).unwrap().unwrap(), expected);
+        assert_eq!(actual.len(), 38);
+        assert_eq!(actual[0]["quote"], "界💡e");
+        assert_eq!(actual[1]["quote"], "界💡");
+        assert_eq!(actual[2]["quote"], "💡e\u{301}");
+        assert_eq!(actual[35]["quote"], "e\u{301}");
+        assert_eq!(actual[36]["quote"], "");
+        assert_eq!(actual[37]["quote"], "終🌠");
+        assert_eq!(
+            serde_json::to_vec(&actual).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        assert_eq!(
+            request_digest(&[Value::Array(actual)]).unwrap(),
+            request_digest(&[Value::Array(expected)]).unwrap()
+        );
+    }
+
+    #[test]
+    fn facts_before_respects_sparse_history_and_active_view_text() {
+        let db = history();
+        assert!(facts_before(&db, 1).unwrap().is_empty());
+        assert_eq!(
+            facts_before(&db, 2).unwrap(),
+            facts_before_sqlite(&db, 2).unwrap()
+        );
+        db.execute_batch(
+            "DROP VIEW active_chapters;
+             CREATE VIEW active_chapters AS
+               SELECT id, volume_id, title, 'XY'||text AS text FROM chapters WHERE active;",
+        )
+        .unwrap();
+        let facts = facts_before(&db, 4).unwrap();
+        assert_eq!(facts[0]["quote"], "YA界");
+        assert_eq!(facts, facts_before_sqlite(&db, 4).unwrap());
+    }
+
+    #[test]
+    fn facts_before_uses_sqlite_for_out_of_range_quotes() {
+        let db = history();
+        db.execute_batch(
+            "INSERT INTO facts VALUES (2,-1,2,'k','negative','p'), (2,4,1,'k','reverse','p'),
+                (2,4,300000,'k','overflow','p'), (2,130001,130002,'k','past','p'),
+                (2,9223372036854775807,0,'k','max','p');",
+        )
+        .unwrap();
+        assert_eq!(
+            facts_before_ordered(&db, 4).unwrap().unwrap(),
+            facts_before_sqlite(&db, 4).unwrap()
+        );
+    }
+
+    #[test]
+    fn facts_before_replays_ambiguous_or_malformed_rows_in_sqlite() {
+        for change in [
+            "UPDATE chapters SET text='a'||char(0)||'b' WHERE id=2",
+            "UPDATE chapters SET text=CAST(x'61ff' AS TEXT) WHERE id=2",
+            "UPDATE chapters SET text=x'6162' WHERE id=2",
+            "INSERT INTO chapters VALUES (2,1,'Duplicate','other',1,1)",
+            "UPDATE facts SET start=1.5 WHERE claim='z'",
+            "UPDATE facts SET end='invalid' WHERE claim='a'",
+            "UPDATE facts SET end=NULL WHERE claim='overlap'",
+        ] {
+            let db = history();
+            db.execute_batch(change).unwrap();
+            assert!(facts_before_ordered(&db, 4).unwrap().is_none(), "{change}");
+            assert_eq!(
+                facts_before(&db, 4).map_err(|e| e.to_string()),
+                facts_before_sqlite(&db, 4).map_err(|e| e.to_string()),
+                "{change}"
+            );
+        }
+    }
 }

@@ -184,6 +184,12 @@ fn opt_out_cancel_and_old_intents_never_authorize_another_send() {
     }
 }
 
+fn cut_short(mime: &str, body: &str) -> Vec<u8> {
+    let mut response = http(mime, &format!("{body} "));
+    response.pop();
+    response
+}
+
 #[test]
 fn header_loss_gateway_timeout_and_truncated_body_resend_once() {
     for (reply, code, sent) in [
@@ -195,6 +201,22 @@ fn header_loss_gateway_timeout_and_truncated_body_resend_once() {
         ),
         (
             b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n{".to_vec(),
+            FailureCode::Disconnected,
+            Some(true),
+        ),
+        (
+            cut_short(
+                "application/json",
+                r#"{"choices":[{"message":{"role":"assistant","content":"{\"ok\":tr"#,
+            ),
+            FailureCode::Disconnected,
+            Some(true),
+        ),
+        (
+            cut_short(
+                "text/event-stream",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"ok\\\":tr\"}}]}\n\n",
+            ),
             FailureCode::Disconnected,
             Some(true),
         ),
@@ -260,6 +282,106 @@ fn stream_timeout_keeps_partial_usage_and_a_separate_budget() {
 
 fn forbidden(cfg: &mut ChatConfig) {
     cfg.resend_interrupted = Some(Box::new(|| panic!("unexpected resend offer")));
+}
+
+#[test]
+fn disconnect_with_buffered_final_or_ambiguous_bytes_requires_manual_confirmation() {
+    for (mime, body) in [
+        (
+            "text/event-stream",
+            r#"data: {"error":{"message":"blocked"}}"#,
+        ),
+        (
+            "text/event-stream",
+            r#"data: {"choices":[{"delta":{"refusal":"no"}}]}"#,
+        ),
+        (
+            "text/event-stream",
+            r#"data: {"choices":[{"finish_reason":"stop"}]}"#,
+        ),
+        ("text/event-stream", "data: [DONE]"),
+        ("text/event-stream", "event: error"),
+        ("text/event-stream", r#"data: {"error":"#),
+        ("application/json", r#"{"error":{"message":"blocked"}}"#),
+        (
+            "application/json",
+            r#"{"choices":[{"message":{"refusal":"no"}}]}"#,
+        ),
+        (
+            "application/json",
+            r#"{"choices":[{"message":{"content":"{\"ok\":true}"},"finish_reason":"stop"}]}"#,
+        ),
+    ] {
+        let prefix = if mime == "text/event-stream" {
+            "data: {\"choices\":[{\"delta\":{\"content\":\"{\"}}],\"usage\":{\"prompt_tokens\":7}}\n\n"
+        } else {
+            ""
+        };
+        // The socket closes one byte short. The final SSE line has no newline.
+        let response = cut_short(mime, &format!("{prefix}{body}"));
+        assert_manual_only(response, (!prefix.is_empty()).then_some(7));
+    }
+}
+
+#[test]
+fn incomplete_http_error_refusal_tool_and_final_bytes_need_approval() {
+    for body in [
+        r#"{"error":{"message":"blocked"#,
+        r#"{"choices":[{"index":1,"message":{"content":"{"#,
+        r#"{"choices":[{"message":{"content":"{","role":"assistant"#,
+        r#"{"choices":[{"message":{"refusal":"declined"#,
+        r#"{"choices":[{"message":{"tool_calls":[{"id":"call_"#,
+        r#"{"choices":[{"message":{"function_call":{"name":"lookup"#,
+        r#"{"choices":[{"message":{"content":"{\"ok\":true}"#,
+        r#"{"choices":[{"message":{"content":"{\"ok\":true}"},"finish_reason":"st"#,
+        r#"{"choices":[{"message":{"content":"{}"}}],"usage":{"total_tokens":3"#,
+    ] {
+        assert_manual_only(cut_short("application/json", body), None);
+    }
+}
+
+#[test]
+fn interrupted_stream_with_tool_or_final_content_needs_approval() {
+    for delta in [
+        json!({"tool_calls":[{"index":0,"id":"call_1"}]}),
+        json!({"function_call":{"name":"lookup"}}),
+        json!({"error":{"message":"blocked"}}),
+        json!({"content":"{\"ok\":true}"}),
+        json!({"content":"```json\n{\"ok\":true}\n```"}),
+    ] {
+        let event = json!({"choices":[{"delta":delta}]});
+        let body = format!("data: {event}\n\n");
+        assert_manual_only(http("text/event-stream", &body), None);
+        assert_manual_only(cut_short("text/event-stream", &body), None);
+    }
+}
+
+fn assert_manual_only(response: Vec<u8>, input_tokens: Option<u64>) {
+    let fake = Fake::start(move |_| response.clone());
+    let (sender, auth) = client(&fake, forbidden);
+    let dir = scratch();
+    let path = dir.path().join("journal.db");
+    let run = || {
+        sender.complete(
+            &Journal::open(&path).unwrap(),
+            unit(),
+            &auth,
+            &prompt(),
+            None,
+        )
+    };
+    assert!(matches!(run(), Err(AiError::Uncertain(_))));
+    assert!(matches!(run(), Err(AiError::NeedsConfirmation(1))));
+    let journal = Journal::open(&path).unwrap();
+    let history = journal.history(unit()).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].state, "uncertain");
+    assert_eq!(history[0].usage.input, input_tokens);
+    assert_eq!(
+        journal.metadata(1).unwrap().unwrap().failure_code,
+        Some(FailureCode::Disconnected)
+    );
+    assert_eq!(fake.received.lock().unwrap().len(), 1);
 }
 
 #[test]

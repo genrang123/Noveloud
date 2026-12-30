@@ -13,7 +13,7 @@ use crate::wav::{validate_wav, validate_wav_source};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -56,6 +56,7 @@ pub struct TtsWorker {
     kana_converter: Option<JapaneseKanaConverter>,
     sample_rate: u32,
     voices: Vec<Voice>,
+    voice_indices: Option<HashMap<String, usize>>,
     supports_voices_refresh: bool,
 }
 
@@ -92,6 +93,7 @@ impl TtsWorker {
             kana_converter: None,
             sample_rate: 0,
             voices: Vec::new(),
+            voice_indices: None,
             supports_voices_refresh: false,
         };
 
@@ -152,9 +154,14 @@ impl TtsWorker {
             "TTS worker returned an empty voice catalog"
         );
         self.sample_rate = loaded.sample_rate;
-        self.voices = parsed;
+        self.replace_voices(parsed);
         self.supports_voices_refresh = loaded.supports_voices_refresh;
         Ok(())
+    }
+
+    fn replace_voices(&mut self, voices: Vec<Voice>) {
+        self.voices = voices;
+        self.voice_indices = None;
     }
 
     /// Returns the configuration this worker was spawned with.
@@ -226,7 +233,7 @@ impl TtsWorker {
             .into_iter()
             .map(Voice::try_from)
             .collect::<Result<Vec<_>>>()?;
-        self.voices = parsed;
+        self.replace_voices(parsed);
         Ok(&self.voices)
     }
 
@@ -390,6 +397,7 @@ impl TtsWorker {
         } else {
             self.voices.push(voice.clone());
         }
+        self.voice_indices = None;
 
         Ok(CreatedVoice { voice, preview })
     }
@@ -445,7 +453,7 @@ impl TtsWorker {
         );
     }
 
-    fn find_voice_local(&self, clean_voice: &str, clean_lang: &str) -> Result<Option<Voice>> {
+    fn find_voice_local(&mut self, clean_voice: &str, clean_lang: &str) -> Result<Option<Voice>> {
         if clean_voice.is_empty() {
             let preferred = self
                 .voices
@@ -455,7 +463,16 @@ impl TtsWorker {
             return Ok(preferred.cloned());
         }
 
-        if let Some(matched) = self.voices.iter().find(|v| v.id == clean_voice) {
+        let indices = self.voice_indices.get_or_insert_with(|| {
+            let mut indices = HashMap::with_capacity(self.voices.len());
+            for (index, voice) in self.voices.iter().enumerate() {
+                // A duplicate ID must still select the first entry before checking language.
+                indices.entry(voice.id.clone()).or_insert(index);
+            }
+            indices
+        });
+        if let Some(&index) = indices.get(clean_voice) {
+            let matched = &self.voices[index];
             ensure!(
                 matched.supports_language(clean_lang),
                 "Voice {:?} ({}) does not support language {:?}",
