@@ -1020,6 +1020,128 @@ fn non_overwriting_outputs_and_manual_edits_and_locks_preserved() -> Result<()> 
 }
 
 #[test]
+fn retry_recovery_uses_highest_pending_translation_id_and_observes_completion() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let workspace = tmp.path();
+    let queue = Queue::open(workspace)?;
+    // Legacy payload without optional fields, including selected_chapters.
+    let payload = json!({
+        "version": PLAN_VERSION, "run_id": "run", "source_hash": "book", "project": "sample",
+        "title": "Book", "source_language": "en", "target_language": "vi", "style": preset(0, ""),
+        "provider": {
+            "endpoint": "http://127.0.0.1/v1", "model": "local", "streaming": false,
+            "schema": false, "use_saved_key": false
+        }
+    });
+    let mut task = NewJob::new(JOB_KIND, JobLane::Ai, "Book", payload.to_string());
+    task.edition_id = "vi".into();
+    let id = queue.enqueue(task)?.id;
+    assert!(queue.pause(id)?);
+    let job = queue.get(id)?.unwrap();
+    let db = Connection::open(queue.db_path())?;
+    db.execute(
+        "INSERT INTO queue_checkpoints(
+            job_id, job_generation, kind, phase, unit_id, input_hash, state,
+            detail_json, created_at_ms, updated_at_ms
+         ) VALUES
+            (?1, 1, 'ai', 'translate', 'a', 'hash', 'uncertain', ?2, 1, 9),
+            (?1, 1, 'ai', 'translate', 'b', 'hash', 'needs_attention', ?3, 1, 2),
+            (?1, 1, 'ai', 'translate', 'c', 'hash', 'in_flight', ?4, 1, 1),
+            (?1, 1, 'ai', 'translate', 'd', 'hash', 'done', ?2, 1, 1),
+            (?1, 1, 'ai', 'other', 'e', 'hash', 'done', ?2, 1, 1)",
+        params![
+            id,
+            r#"{"chapter_index":0,"part":1,"attempt":91}"#,
+            r#"{"chapter_index":1,"part":2,"attempt":82}"#,
+            r#"{"chapter_index":2,"part":3,"attempt":73}"#,
+        ],
+    )?;
+    let recover = || -> Result<Option<RecoveredRetry>> {
+        let retry = recover_retry_for_job(workspace, &queue, &queue.get(id)?.unwrap())?;
+        assert_eq!(retry, pending_retry_for_book(workspace, "book", "vi")?);
+        Ok(retry)
+    };
+    let retry = |chapter, part, attempt| RetryNeeded(chapter, RetryPart { part, attempt });
+    let latest = recover()?.unwrap();
+    assert_eq!(latest.job_generation, job.generation);
+    assert_eq!(latest.retry, retry(2, 3, 73));
+    assert!(latest.uncertain);
+    db.execute(
+        "UPDATE queue_checkpoints SET state = 'done' WHERE unit_id = 'c'",
+        [],
+    )?;
+    let previous = recover()?.unwrap();
+    assert_eq!(previous.retry, retry(1, 2, 82));
+    assert!(!previous.uncertain);
+    // Without a journal, malformed detail must not revive an older retry.
+    db.execute(
+        "UPDATE queue_checkpoints SET detail_json = '{' WHERE unit_id = 'b'",
+        [],
+    )?;
+    assert!(recover()?.is_none());
+    db.execute(
+        "UPDATE queue_checkpoints SET state = 'superseded' WHERE unit_id = 'b'",
+        [],
+    )?;
+    assert_eq!(recover()?.unwrap().retry.1.attempt, 91);
+    assert!(queue.cancel(id)?);
+    assert!(recover()?.is_none());
+    assert!(approve_retry_job(&queue, id, latest.retry, Some("run")).is_err());
+    Ok(())
+}
+
+#[test]
+fn queue_retry_approval_requires_the_live_linked_translation_request() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let queue = Queue::open(tmp.path())?;
+    let job = queue.enqueue(NewJob::new(JOB_KIND, JobLane::Ai, "Book", "{}"))?;
+    let other = queue.enqueue(NewJob::new(JOB_KIND, JobLane::Ai, "Other", "{}"))?;
+    let db = Connection::open(queue.db_path())?;
+    db.execute(
+        "INSERT INTO queue_checkpoints(
+            job_id, job_generation, kind, phase, unit_id, input_hash, state,
+            detail_json, created_at_ms, updated_at_ms
+         ) VALUES (?1, 1, 'ai', 'translate', 'a', 'hash', 'retry_approved', ?2, 1, 1)",
+        params![job.id, r#"{"chapter_index":0,"part":2,"attempt":7}"#],
+    )?;
+    let prev = queue.latest_checkpoint(job.id)?.unwrap();
+    db.execute(
+        "INSERT INTO queue_checkpoints(
+            job_id, job_generation, kind, phase, unit_id, input_hash, state,
+            approved_from, created_at_ms, updated_at_ms
+         ) VALUES (?1, 2, 'ai', 'translate', 'a', 'hash', 'in_flight', ?2, 2, 2)",
+        params![job.id, prev.id],
+    )?;
+    let id = db.last_insert_rowid();
+    let retry = |part, attempt| RetryNeeded(0, RetryPart { part, attempt });
+    let pending = retry(2, 7);
+    let approved = |job_id, checkpoint_id, retry| {
+        queue_approved_retry(&queue, job_id, checkpoint_id, Some(&prev), retry)
+    };
+    assert!(approved(job.id, id, pending)?);
+    assert!(!approved(other.id, id, pending)?);
+    assert!(!approved(job.id, id + 1, pending)?);
+    assert!(!approved(job.id, id, retry(3, 7))?);
+    assert!(!approved(job.id, id, retry(2, 8))?);
+    db.execute(
+        "UPDATE queue_checkpoints SET phase = 'other' WHERE id = ?1",
+        [id],
+    )?;
+    assert!(!approved(job.id, id, pending)?);
+    db.execute(
+        "UPDATE queue_checkpoints SET phase = 'translate', approved_from = NULL WHERE id = ?1",
+        [id],
+    )?;
+    assert!(!approved(job.id, id, pending)?);
+    db.execute(
+        "UPDATE queue_checkpoints SET state = 'done', approved_from = ?1 WHERE id = ?2",
+        params![prev.id, id],
+    )?;
+    assert!(!approved(job.id, id, pending)?);
+    Ok(())
+}
+
+#[test]
 fn per_chapter_checkpoint_resumes_after_restart_without_replaying_completed_chapter() -> Result<()>
 {
     let tmp = tempfile::tempdir()?;
