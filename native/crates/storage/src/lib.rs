@@ -750,11 +750,16 @@ impl Book {
     /// Return text immediately, leaving the expensive MP3 hash outside the SQLite read guard.
     pub fn read_parts(&self, chapter: i64, language: &str) -> Result<(Vec<Row>, PendingAudio)> {
         self.with_reader_for_chapter(language, Some(chapter), |reader| {
-            let original = language == "original"
-                || self.chapters.iter().any(|c| {
-                    c.id == chapter && c.source_language.split('-').next() == Some(language)
-                });
-            reader.read(chapter, original, || false)
+            let rows = reader.read_single(chapter)?;
+            let audio = reader.audio(chapter, &rows);
+            Ok((rows, audio))
+        })
+    }
+
+    /// Read a single chapter without looking up or opening project audio.
+    pub fn read_rows(&self, chapter: i64, language: &str) -> Result<Vec<Row>> {
+        self.with_reader_for_chapter(language, Some(chapter), |reader| {
+            reader.read_single(chapter)
         })
     }
 
@@ -768,12 +773,46 @@ impl Book {
         cancelled: impl Fn() -> bool,
         mut summarize: impl FnMut(&Chapter, &[Row]) -> T,
     ) -> Result<Vec<(T, PendingAudio)>> {
+        let mut batch = Vec::new();
+        self.visit_batch(start, language, &cancelled, |reader, chapter, rows| {
+            let pending = reader.audio(chapter.id, rows);
+            ensure!(!cancelled(), "Cancelled");
+            // Never queue multiple open project MP3s or defer a read error.
+            let has_audio = !matches!(pending.0, Ok(None));
+            batch.push((summarize(chapter, rows), pending));
+            Ok(has_audio)
+        })?;
+        Ok(batch)
+    }
+
+    /// Visit a bounded batch under the read guard without checking project audio.
+    /// Keep the callback short. Advance by the number of completed callbacks.
+    pub fn read_rows_batch(
+        &self,
+        start: usize,
+        language: &str,
+        cancelled: impl Fn() -> bool,
+        mut visit: impl FnMut(&Chapter, &[Row]),
+    ) -> Result<()> {
+        self.visit_batch(start, language, &cancelled, |_, chapter, rows| {
+            ensure!(!cancelled(), "Cancelled");
+            visit(chapter, rows);
+            Ok(false)
+        })
+    }
+
+    fn visit_batch(
+        &self,
+        start: usize,
+        language: &str,
+        cancelled: impl Fn() -> bool,
+        mut visit: impl FnMut(&ChapterReader<'_>, &Chapter, &[Row]) -> Result<bool>,
+    ) -> Result<()> {
         let chapters = self
             .chapters
             .get(start..)
             .context("Invalid chapter index")?;
-        let batch = self.with_reader(language, |reader| {
-            let mut batch = Vec::new();
+        self.with_reader(language, |reader| {
             // Dense spans and long edits can keep writers out even with little
             // source text. Yield between whole chapters on either limit.
             let mut bytes = 0;
@@ -782,25 +821,22 @@ impl Book {
                 ensure!(!cancelled(), "Cancelled");
                 let original = language == "original"
                     || chapter.source_language.split('-').next() == Some(language);
-                let (rows, pending) = reader.read(chapter.id, original, &cancelled)?;
-                ensure!(!cancelled(), "Cancelled");
+                let rows = reader.read_rows(chapter.id, original, &cancelled)?;
+                let stop = visit(reader, chapter, &rows)?;
                 row_count += rows.len();
                 for row in &rows {
                     bytes += row.source.len() + row.translation.as_ref().map_or(0, String::len);
                 }
-                // Never queue multiple open project MP3s or defer a read error.
-                let has_audio = !matches!(pending.0, Ok(None));
-                batch.push((summarize(chapter, &rows), pending));
-                if has_audio || bytes >= 1024 * 1024 || row_count >= 4096 {
+                if stop || bytes >= 1024 * 1024 || row_count >= 4096 {
                     break;
                 }
             }
-            Ok(batch)
+            Ok(())
         })?;
         // The final summary can trigger cancellation even when no next chapter
         // will be read. Check after releasing the project guard.
         ensure!(!cancelled(), "Cancelled");
-        Ok(batch)
+        Ok(())
     }
 
     fn with_reader<T>(
@@ -857,12 +893,22 @@ struct ChapterReader<'a> {
 }
 
 impl ChapterReader<'_> {
-    fn read(
+    fn read_single(&mut self, chapter: i64) -> Result<Vec<Row>> {
+        let language = self.language;
+        let original =
+            language == "original"
+                || self.book.chapters.iter().any(|c| {
+                    c.id == chapter && c.source_language.split('-').next() == Some(language)
+                });
+        self.read_rows(chapter, original, || false)
+    }
+
+    fn read_rows(
         &mut self,
         chapter: i64,
         original_edition: bool,
         cancelled: impl Fn() -> bool,
-    ) -> Result<(Vec<Row>, PendingAudio)> {
+    ) -> Result<Vec<Row>> {
         let language = self.language;
         let text: String = {
             let mut query = self.text.query([chapter])?;
@@ -961,14 +1007,17 @@ impl ChapterReader<'_> {
             None => &text,
         };
         append_plain(&mut rows, tail, &cancelled)?;
-        let audio = PendingAudio(audio::load(
+        Ok(rows)
+    }
+
+    fn audio(&self, chapter: i64, rows: &[Row]) -> PendingAudio {
+        PendingAudio(audio::load(
             self.db,
             &self.book.output,
             chapter,
-            language,
-            &rows,
-        ));
-        Ok((rows, audio))
+            self.language,
+            rows,
+        ))
     }
 }
 
