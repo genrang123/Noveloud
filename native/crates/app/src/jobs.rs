@@ -180,7 +180,7 @@ fn cache_engine(engine: &str) -> &str {
     }
 }
 
-const OMNI_CLIP_VERSION: &str = "v2-omni-edges";
+const OMNI_CLIP_VERSION: &str = "v3-omni-zero-edges";
 
 fn clip_version(engine: &str) -> &'static str {
     if canonical_engine(engine) == OMNI_LOCAL {
