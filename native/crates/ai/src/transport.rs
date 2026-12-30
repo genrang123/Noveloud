@@ -212,16 +212,16 @@ pub struct AttemptMetadata {
     pub timings: Timings,
     #[serde(skip)]
     pub(crate) assistant_text: Option<String>,
-    // A trailing read error after stop, or an unrecognized SSE response,
-    // must never authorize another POST. Only relevant to the live request.
+    // Buffered response bytes can rule out a safe repeat even when the
+    // transport reports a disconnect. Only relevant to the live request.
     #[serde(skip)]
-    pub(crate) stream_resend_blocked: bool,
+    pub(crate) resend_blocked: bool,
 }
 
 impl AttemptMetadata {
     /// Only use the transport's own signal, before journal error categorization.
     pub(crate) fn response_interrupted(&self) -> bool {
-        !self.stream_resend_blocked
+        !self.resend_blocked
             && matches!(
                 self.failure_code,
                 Some(
@@ -448,6 +448,56 @@ fn check_finish(reason: &Value) -> Result<()> {
         _ => Err(AiError::Invalid("abnormal finish reason")),
     }
 }
+fn incomplete_json(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_err_and(|error| error.is_eof())
+}
+
+fn interrupted_answer(content: &str) -> bool {
+    // A complete structured answer may already have been billed even if the
+    // final stop event or HTTP framing never arrives.
+    let content = content.trim();
+    let json = content
+        .strip_prefix("```json")
+        .or_else(|| content.strip_prefix("```"))
+        .unwrap_or(content);
+    incomplete_json(json.as_bytes())
+}
+
+fn interrupted_http_content(bytes: &mut Vec<u8>) -> bool {
+    if !incomplete_json(bytes) {
+        return false;
+    }
+    if matches!(bytes.trim_ascii(), b"" | b"{") {
+        return true;
+    }
+    // EOF alone also matches a truncated error, refusal, tool call or finish
+    // reason. Probe only the shape of a cut inside the first assistant content
+    // string. The marker must land in that field. Never accept this as output.
+    bytes.extend_from_slice(br#"\u0000"}}]}"#);
+    let Ok(envelope) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    let Some([choice]) = envelope["choices"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    let message = &choice["message"];
+    envelope["error"].is_null()
+        && envelope["usage"].is_null()
+        && choice["finish_reason"].is_null()
+        && choice["error"].is_null()
+        && choice.get("index").is_none_or(|i| i.as_u64() == Some(0))
+        && message.as_object().is_some_and(|fields| {
+            fields
+                .keys()
+                .all(|key| matches!(key.as_str(), "role" | "content"))
+        })
+        && (message["role"].is_null() || message["role"] == "assistant")
+        && message["content"]
+            .as_str()
+            .and_then(|text| text.strip_suffix('\0'))
+            .is_some_and(interrupted_answer)
+}
+
 fn ordinary(
     r: Response,
     usage: &mut Usage,
@@ -457,7 +507,10 @@ fn ordinary(
     let mut bytes = Vec::new();
     r.take(MAX_CONTENT as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| receive_error(&e, metadata, "incomplete HTTP body"))?;
+        .map_err(|e| {
+            metadata.resend_blocked = !interrupted_http_content(&mut bytes);
+            receive_error(&e, metadata, "incomplete HTTP body")
+        })?;
     if bytes.len() > MAX_CONTENT {
         return Err(AiError::Invalid("response size limit"));
     }
@@ -553,12 +606,18 @@ fn stream(
             // Like EOF after stop, but only between complete SSE events. read_until
             // can append a partial line before returning a transport error.
             Err(_) if finished && recoverable && at_boundary && line.is_empty() => break,
-            Err(e) => return Err(receive_error(&e, metadata, "incomplete stream")),
+            Err(e) => {
+                // read_until may have buffered a stop, refusal or error that
+                // hasn't reached the event parser. Require a manual decision.
+                metadata.resend_blocked |= !line.is_empty() || !interrupted_answer(&content);
+                return Err(receive_error(&e, metadata, "incomplete stream"));
+            }
         };
         if n == 0 {
             if finished {
                 break;
             }
+            metadata.resend_blocked |= !interrupted_answer(&content);
             metadata.failure_code = Some(FailureCode::Disconnected);
             return Err(AiError::Uncertain("stream ended before completion"));
         }
@@ -566,7 +625,7 @@ fn stream(
         // unrecognized response (including a non-SSE error page).
         if !line.starts_with(b"data:") {
             let field = line.trim_ascii();
-            metadata.stream_resend_blocked |= !(field.is_empty()
+            metadata.resend_blocked |= !(field.is_empty()
                 || field.starts_with(b":")
                 || field.starts_with(b"id:")
                 || field == b"event: message");
@@ -603,12 +662,12 @@ fn stream(
             recoverable &= chunk["usage"].is_object();
         }
         if !chunk["usage"].is_null() {
-            metadata.stream_resend_blocked |= !chunk["usage"].is_object();
+            metadata.resend_blocked |= !chunk["usage"].is_object();
             *usage = Usage::parse(&chunk["usage"]);
         }
         let choices = &chunk["choices"];
         if choices.is_null() || choices.as_array().is_some_and(Vec::is_empty) {
-            metadata.stream_resend_blocked |= !chunk["usage"].is_object();
+            metadata.resend_blocked |= !chunk["usage"].is_object();
             continue;
         }
         for c in choices
@@ -620,11 +679,16 @@ fn stream(
                 return Err(AiError::Uncertain("invalid stream choice"));
             }
             if c.get("index").is_some_and(|i| i.as_u64() != Some(0)) {
-                metadata.stream_resend_blocked = true;
+                metadata.resend_blocked = true;
                 continue;
             }
             let d = &c["delta"];
-            metadata.stream_resend_blocked |= !d.is_object() && c["finish_reason"].is_null();
+            // A tool invocation can precede its finish_reason by several events.
+            metadata.resend_blocked |= (!d.is_object() && c["finish_reason"].is_null())
+                || !c["error"].is_null()
+                || !d["error"].is_null()
+                || !d["tool_calls"].is_null()
+                || !d["function_call"].is_null();
             if !d.is_null() && !d.is_object() {
                 return Err(AiError::Uncertain("invalid delta"));
             }
@@ -633,7 +697,7 @@ fn stream(
             }
             check_finish(&c["finish_reason"])?;
             finished |= c["finish_reason"] == "stop";
-            metadata.stream_resend_blocked |= finished;
+            metadata.resend_blocked |= finished;
             if let Some(v) = d.get("content").filter(|v| !v.is_null()) {
                 let s = v
                     .as_str()
