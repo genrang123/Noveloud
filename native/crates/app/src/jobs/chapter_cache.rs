@@ -687,6 +687,10 @@ fn publish_blob(
     }
 }
 
+// Sample only a bounded prefix. A miss merely defers this optional index.
+const RETAINED_SAMPLE: &str = "SELECT EXISTS(
+    SELECT 1 FROM (SELECT ephemeral FROM clips LIMIT 128) WHERE ephemeral=0)";
+
 pub(super) fn init_clips_schema(db: &Connection) -> Result<()> {
     db.execute_batch(
         "PRAGMA busy_timeout=5000;
@@ -714,14 +718,23 @@ pub(super) fn init_clips_schema(db: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS idx_clip_refs_digest ON clip_refs(digest);
          CREATE INDEX IF NOT EXISTS idx_clip_runs_job ON clip_runs(job_key);",
     )?;
-    let has_ephemeral: i64 = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('clips') WHERE name='ephemeral')",
+    let (has_ephemeral, has_index): (bool, bool) = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('clips') WHERE name='ephemeral'),
+                EXISTS(SELECT 1 FROM pragma_index_list('clips') WHERE name='idx_clips_ephemeral_digest')",
         [],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    if has_ephemeral == 0 {
+    if !has_ephemeral {
         db.execute(
             "ALTER TABLE clips ADD COLUMN ephemeral INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    // A temporary-only cache would index every write without skipping any receipts.
+    // A large temporary cache must also stay cheap to reopen between chapters.
+    if !has_index && db.query_row(RETAINED_SAMPLE, [], |row| row.get::<_, bool>(0))? {
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_clips_ephemeral_digest ON clips(digest) WHERE ephemeral=1",
             [],
         )?;
     }
@@ -1743,6 +1756,128 @@ mod tests {
             clips.render_for_run("live", &["key"], false, |_| anyhow::bail!("expected hit"))?;
         assert_eq!(hit, old);
         assert!(old.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn clip_schema_upgrades_legacy_receipts_before_indexing_ephemeral_digests() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join(CLIPS_DIR);
+        fs::create_dir(&dir)?;
+        let db = Connection::open(dir.join("receipts.sqlite3"))?;
+        db.execute_batch(
+            "CREATE TABLE clips(key TEXT PRIMARY KEY, digest TEXT NOT NULL,
+                                created TEXT DEFAULT CURRENT_TIMESTAMP);",
+        )?;
+        let digest = "a".repeat(64);
+        let wav = dir.join(format!("{digest}.wav"));
+        fs::write(&wav, b"preview")?;
+        db.execute("INSERT INTO clips(key,digest) VALUES('old',?)", [&digest])?;
+        drop(db);
+
+        let clips = Clips::open(tmp.path())?;
+        let temporary = seed_ephemeral(&clips, &"b".repeat(64))?;
+        drop(clips);
+        let clips = Clips::open(tmp.path())?;
+        let indexed: bool = clips.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_index_list('clips') i
+             JOIN pragma_index_info(i.name) c WHERE i.name='idx_clips_ephemeral_digest'
+             AND i.partial=1 AND c.name='digest')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(indexed);
+        assert_eq!(cleanup_ephemeral_clips(&clips.dir, &clips.db)?, (3, 0));
+        assert!(!temporary.exists());
+        assert_eq!(fs::read(wav)?, b"preview");
+        let old: (String, i64) = clips.db.query_row(
+            "SELECT digest, ephemeral FROM clips WHERE key='old'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(old, (digest, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn temporary_cache_index_probe_is_bounded() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        clips.db.execute_batch(
+            "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<4096)
+             INSERT INTO clips(key,digest,ephemeral) SELECT n,n,1 FROM ids;",
+        )?;
+        let mut probe = clips.db.prepare(RETAINED_SAMPLE)?;
+        assert!(!probe.query_row([], |row| row.get::<_, bool>(0))?);
+        assert!(probe.get_status(rusqlite::StatementStatus::FullscanStep) <= 128);
+        Ok(())
+    }
+
+    #[test]
+    fn clip_index_waits_for_a_retained_receipt() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        let temporary = seed_ephemeral(&clips, &"a".repeat(64))?;
+        let preview = "b".repeat(64);
+        let retained = seed_ephemeral(&clips, &preview)?;
+        drop(clips);
+
+        let clips = Clips::open(tmp.path())?;
+        let indexed: bool = clips.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_index_list('clips')
+             WHERE name='idx_clips_ephemeral_digest')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(!indexed);
+        clips
+            .db
+            .execute("UPDATE clips SET ephemeral=0 WHERE key=?", [&preview])?;
+        drop(clips);
+
+        let clips = Clips::open(tmp.path())?;
+        let candidate: String = clips.db.query_row(
+            "SELECT digest FROM clips INDEXED BY idx_clips_ephemeral_digest WHERE ephemeral=1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(candidate, "a".repeat(64));
+        assert_eq!(cleanup_ephemeral_clips(&clips.dir, &clips.db)?, (3, 0));
+        assert!(!temporary.exists());
+        assert_eq!(fs::read(retained)?, b"wav");
+        Ok(())
+    }
+
+    #[test]
+    fn failed_clip_index_upgrade_stops_cleanup_before_unlinking_wavs() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        let digest = "a".repeat(64);
+        let wav = seed_ephemeral(&clips, &digest)?;
+        clips.db.execute(
+            "INSERT INTO clips(key,digest,ephemeral) VALUES('preview',?,0)",
+            ["b".repeat(64)],
+        )?;
+        // A table with the same name prevents even CREATE INDEX IF NOT EXISTS.
+        clips
+            .db
+            .execute_batch("CREATE TABLE idx_clips_ephemeral_digest(dummy)")?;
+        assert!(clean_cache(tmp.path(), 30, 30, false).is_err());
+        assert_eq!(fs::read(&wav)?, b"wav");
+        clips
+            .db
+            .execute_batch("DROP TABLE idx_clips_ephemeral_digest")?;
+        drop(clips);
+
+        let clips = Clips::open(tmp.path())?;
+        let candidate: String = clips.db.query_row(
+            "SELECT digest FROM clips INDEXED BY idx_clips_ephemeral_digest
+             WHERE key=? AND ephemeral=1",
+            [&digest],
+            |row| row.get(0),
+        )?;
+        assert_eq!(candidate, digest);
+        assert_eq!(fs::read(wav)?, b"wav");
         Ok(())
     }
 
