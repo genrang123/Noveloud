@@ -361,12 +361,9 @@ pub struct Narration {
     pub destination: PathBuf,
 }
 impl Narration {
-    pub fn finish(&self, ctx: &ContextJob, project: &Path, language: &str) -> Result<()> {
-        let book = reader_storage::library(project.parent().context("Missing library")?)?
-            .books
-            .into_iter()
-            .find(|b| b.belongs_to(project))
-            .context("Cannot reopen new book")?;
+    fn reopen(project: &Path, language: &str) -> Result<(Book, usize)> {
+        project.parent().context("Missing library")?;
+        let book = reader_storage::open_project(project).context("Cannot reopen new book")?;
         let edition = book
             .languages
             .iter()
@@ -379,6 +376,11 @@ impl Narration {
                     .flatten()
             })
             .context("The requested edition is unavailable")?;
+        Ok((book, edition))
+    }
+
+    pub fn finish(&self, ctx: &ContextJob, project: &Path, language: &str) -> Result<()> {
+        let (book, edition) = Self::reopen(project, language)?;
         let output = Render {
             book: Arc::new(book),
             chapter: 0,
@@ -1937,6 +1939,145 @@ impl Render {
             }
         }
         Ok(Outcome::Exported(self.destination.clone()))
+    }
+}
+
+#[cfg(test)]
+mod narration_tests {
+    use super::*;
+
+    fn publish(root: &Path) -> Result<PathBuf> {
+        let source = root.join("Light.txt");
+        fs::write(&source, "Light the beacon tonight.")?;
+        let project = reader_importer::import_book(&source, &root.join("Books"), "en", "vi")?;
+        Connection::open(project.join("project.db"))?.execute_batch(
+            "INSERT INTO settings VALUES('native_workspace','analysis-v1');
+             UPDATE settings SET value='en-GB' WHERE name='volume_source_language:1';",
+        )?;
+        Ok(project)
+    }
+
+    #[test]
+    fn reopen_preserves_active_run_cache_identity_and_edition() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let project = publish(root.path())?;
+        let books = project.parent().unwrap();
+        // Same title and novel_id. Only the published project's active run has a translation.
+        let sibling = books.join("copy");
+        fs::create_dir(&sibling)?;
+        fs::copy(project.join("project.db"), sibling.join("project.db"))?;
+        let runs = project.join(".project-runs");
+        let active = runs.join("run-000002");
+        fs::create_dir(&active)?;
+        fs::copy(project.join("project.db"), active.join("project.db"))?;
+        Connection::open(active.join("project.db"))?.execute_batch(
+            "INSERT INTO spans(chapter,start,end,role) VALUES(1,0,5,'narrator');
+             INSERT INTO translations(span,language,generated) VALUES(1,'vi','Thắp');",
+        )?;
+        Connection::open(runs.join("catalog.sqlite3"))?.execute_batch(
+            "UPDATE runs SET active=0; INSERT INTO runs(number,active,main) VALUES(2,1,0);",
+        )?;
+        let expected = reader_storage::library(books)?
+            .books
+            .into_iter()
+            .find(|b| b.belongs_to(&project))
+            .unwrap();
+        let path = books.join(".").join(project.file_name().unwrap());
+        for (language, selected) in [("vi", "vi"), ("en", "original")] {
+            let (book, edition) = Narration::reopen(&path, language)?;
+            assert_eq!(book, expected);
+            assert_eq!(book.run, 2);
+            assert_eq!(book.cache_id(1), expected.cache_id(1));
+            assert_eq!(book.languages[edition], selected);
+        }
+        let err = Narration::reopen(&project, "fr").unwrap_err();
+        assert_eq!(err.to_string(), "The requested edition is unavailable");
+        Ok(())
+    }
+
+    #[test]
+    fn reopen_rejects_missing_malformed_and_ambiguous_projects() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let project = publish(root.path())?;
+        let books = project.parent().unwrap();
+        let bad = books.join("bad");
+        fs::create_dir(&bad)?;
+        fs::write(bad.join("project.db"), b"invalid")?;
+        let other = publish(root.path())?;
+        Connection::open(project.join(".project-runs/catalog.sqlite3"))?.execute_batch(
+            "DROP INDEX active_project_run; INSERT INTO runs(number,active,main) VALUES(2,1,0);",
+        )?;
+        Narration::reopen(&other, "en")?;
+        for path in [books.join("missing"), bad, project] {
+            let err = Narration::reopen(&path, "en").unwrap_err();
+            assert_eq!(err.to_string(), "Cannot reopen new book");
+        }
+        let err = Narration::reopen(Path::new(""), "en").unwrap_err();
+        assert_eq!(err.to_string(), "Missing library");
+        Ok(())
+    }
+
+    #[test]
+    fn reopen_keeps_legacy_demo_read_only() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let project = publish(root.path())?;
+        let legacy = project.with_file_name("lighthouse");
+        fs::create_dir(&legacy)?;
+        let path = legacy.join("project.db");
+        fs::copy(project.join("project.db"), &path)?;
+        Connection::open(&path)?.execute_batch(
+            "DELETE FROM settings WHERE name='native_workspace';
+             INSERT INTO settings VALUES('native_demo','lighthouse-v1');
+             PRAGMA user_version=11;",
+        )?;
+        let before = fs::read(&path)?;
+        let (book, edition) = Narration::reopen(&legacy, "en")?;
+        assert_eq!(book.languages[edition], "original");
+        assert!(book.native_id(root.path()).is_none());
+        assert!(!book.can_direct(root.path()));
+        assert_eq!(fs::read(&path)?, before);
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn reopen_rejects_linked_projects() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let project = publish(root.path())?;
+        let link = project.with_file_name("alias");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&project, &link)?;
+        #[cfg(windows)]
+        if let Err(err) = std::os::windows::fs::symlink_dir(&project, &link) {
+            if err.raw_os_error() == Some(1314) {
+                return Ok(()); // Symlink privilege unavailable.
+            }
+            return Err(err.into());
+        }
+        assert!(Narration::reopen(&link, "en").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_narration_stops_before_rendering() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let project = publish(root.path())?;
+        let ctx = ContextJob {
+            control: Arc::default(),
+            tx: None,
+            language: "en",
+            workspace: root.path().to_owned(),
+        };
+        ctx.control.cancel.store(true, Ordering::Release);
+        let narration = Narration {
+            engine: String::new(),
+            cuda: false,
+            destination: root.path().join("cancelled.m4b"),
+        };
+        let err = narration.finish(&ctx, &project, "en").unwrap_err();
+        assert_eq!(err.to_string(), "Cancelled");
+        assert!(!narration.destination.try_exists()?);
+        Ok(())
     }
 }
 
