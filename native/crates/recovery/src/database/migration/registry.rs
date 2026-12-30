@@ -301,10 +301,28 @@ fn retire(db: &Connection, id: i64, identity: &str, system: &str, role: &str) ->
     db.execute("DELETE FROM aliases WHERE character=?", [id])?;
     db.execute("DELETE FROM characters WHERE id=?", [id])?;
 
+    remap_chunks(db, identity, system)
+}
+
+fn may_contain_id(result: ValueRef<'_>, identity: &str) -> bool {
+    let Ok(text) = result.as_str() else {
+        // Let the typed read report invalid UTF-8 and non-text values as before.
+        return true;
+    };
+    // Without JSON escapes, every decoded string occurs verbatim in the input.
+    text.contains('\\') || text.contains(identity)
+}
+
+fn remap_chunks(db: &Connection, identity: &str, system: &str) -> Result<()> {
     let mut stmt = db.prepare("SELECT rowid,result FROM script_chunks")?;
-    let chunks = stmt
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+    let mut rows = stmt.query([])?;
+    let mut chunks = Vec::new();
+    while let Some(row) = rows.next()? {
+        let rowid: i64 = row.get(0)?;
+        if may_contain_id(row.get_ref(1)?, identity) {
+            chunks.push((rowid, row.get::<_, String>(1)?));
+        }
+    }
     for (rowid, result) in chunks {
         if let Ok(mut value) = serde_json::from_str(&result)
             && remap(&mut value, identity, system)
@@ -343,4 +361,72 @@ fn remap(value: &mut Value, identity: &str, system: &str) -> bool {
         _ => (),
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_filter_skips_only_unambiguous_misses() {
+        let plain = ValueRef::Text(br#"{"speaker_id":"char_91"}"#);
+        assert!(!may_contain_id(plain, "char_4"));
+        assert!(may_contain_id(plain, "char_91"));
+        assert!(may_contain_id(plain, "char_9"));
+        assert!(may_contain_id(plain, ""));
+        let escaped = ValueRef::Text(br#"{"speaker_id":"char_\u0039"}"#);
+        assert!(may_contain_id(escaped, "char_9"));
+    }
+
+    #[test]
+    fn chunk_remaps_resolve_escaped_ids_and_preserve_write_order() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            r#"CREATE TABLE script_chunks(result TEXT);
+            INSERT INTO script_chunks VALUES
+                (' {"nested":[{"speak\u0065r_id":"char_\u0039"}]} '),
+                (' {"speaker_id":"char_91", "text":"char_9"} '),
+                (' {"canonical_id":"char_9", "canonical_id":null} '),
+                (' {"addressee_id":"char_9" '),
+                (' {"pov_character_id":"char_4"} ');
+            CREATE TABLE writes(id INTEGER, result TEXT);
+            CREATE TRIGGER observe AFTER UPDATE ON script_chunks BEGIN
+                INSERT INTO writes VALUES (NEW.rowid, NEW.result);
+            END;"#,
+        )?;
+        remap_chunks(&db, "char_9", "SYS_CROWD")?;
+        remap_chunks(&db, "SYS_CROWD", "SYS_NARRATOR")?;
+        let writes = db
+            .prepare("SELECT id,result FROM writes ORDER BY rowid")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+        let expected = ["SYS_CROWD", "SYS_NARRATOR"].map(|id| {
+            let result = json!({"nested": [{"speaker_id": id}]});
+            (1, result.to_string())
+        });
+        assert_eq!(writes, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn chunk_remaps_validate_all_rows_before_writing() -> Result<()> {
+        for bad in [
+            "(2,NULL)",
+            "(2,x'41')",
+            "(2,CAST(x'80' AS TEXT))",
+            "('bad','{}')",
+        ] {
+            let db = Connection::open_in_memory()?;
+            let original = r#"{"speaker_id":"char_9"}"#;
+            db.execute_batch("CREATE TABLE script_chunks(rowid, result);")?;
+            db.execute("INSERT INTO script_chunks VALUES (1,?)", [original])?;
+            db.execute_batch(&format!("INSERT INTO script_chunks VALUES {bad}"))?;
+            let error = remap_chunks(&db, "char_9", "SYS_CROWD").unwrap_err();
+            assert!(error.is::<rusqlite::Error>());
+            let query = "SELECT result FROM script_chunks WHERE rowid=1";
+            let saved: String = db.query_row(query, [], |row| row.get(0))?;
+            assert_eq!(saved, original);
+        }
+        Ok(())
+    }
 }
