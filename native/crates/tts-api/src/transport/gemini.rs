@@ -657,7 +657,11 @@ fn extract_audio(value: &Value) -> Result<Audio, Failure> {
         if bytes.len().saturating_add(decoded.len()) > MAX_AUDIO_BYTES {
             return Err(Failure::InvalidAudio);
         }
-        bytes.extend_from_slice(&decoded);
+        if bytes.is_empty() {
+            bytes = decoded;
+        } else {
+            bytes.extend_from_slice(&decoded);
+        }
     }
     validate_audio_bytes(&bytes, pcm_hz)?;
     Ok(Audio { bytes, pcm_hz })
@@ -709,4 +713,22 @@ pub(super) fn prebuilt_voices() -> Vec<Voice> {
             preview_url: None,
         })
         .collect()
+}
+
+#[test]
+fn extract_audio_joins_mixed_inline_parts_at_the_same_rate() {
+    let response = |rate| {
+        json!({"candidates": [{"content": {"parts": [
+            {"text": "ignored"},
+            {"inline_data": {"mime_type": "audio/L16;rate=16000", "data": " AQ\n== "}},
+            {"inlineData": {"mimeType": format!("audio/L16;rate={rate}"), "data": "AgME"}}
+        ]}}]})
+    };
+    let audio = extract_audio(&response(16_000)).unwrap();
+    assert_eq!(audio.bytes, [1, 2, 3, 4]);
+    assert_eq!(audio.pcm_hz, Some(16_000));
+    assert_eq!(
+        extract_audio(&response(24_000)).unwrap_err(),
+        Failure::InvalidAudio
+    );
 }

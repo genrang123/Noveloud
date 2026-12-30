@@ -1472,6 +1472,7 @@ impl Document {
         let mut fragment_titles_by_href: HashMap<(String, String), String> = HashMap::new();
         let mut expected_images: Vec<(String, String)> = Vec::new();
         let mut expected_links: Vec<String> = Vec::new();
+        let mut seen_links = HashSet::new();
 
         // Collect all expected preserved valid internal images and internal link targets.
         for ch in &self.chapters {
@@ -1483,7 +1484,7 @@ impl Document {
             for link in &ch.links {
                 if let Some(ref target) = link.resolved_path
                     && source_archive.contains(target)
-                    && !expected_links.contains(target)
+                    && seen_links.insert(target.as_str())
                 {
                     expected_links.push(target.clone());
                 }

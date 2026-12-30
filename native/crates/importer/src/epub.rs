@@ -8,7 +8,9 @@ use encoding_rs::Encoding;
 use percent_encoding::percent_decode_str;
 use regex::Regex;
 use roxmltree::{Document, Node, ParsingOptions};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -145,10 +147,11 @@ pub fn parse_epub_with_spine(path: &Path) -> Result<(ParsedBook, Vec<usize>)> {
 
     let mut nav_titles: HashMap<String, String> = HashMap::new();
     let mut nav_non_reading: HashSet<String> = HashSet::new();
-    let mut seen_nav: HashSet<String> = HashSet::new();
+    let mut nav_covers = NavCoverCache::new();
+    let mut cache_remaining = MAX_META_BYTES;
 
     for item in &parsed.manifest_items {
-        if !item.has_property("nav") || !seen_nav.insert(item.href.clone()) {
+        if !item.has_property("nav") || nav_covers.contains_key(item.href.as_str()) {
             continue;
         }
         if obfuscated_paths.contains(&item.href) || !reader.contains(&item.href) {
@@ -159,6 +162,10 @@ pub fn parse_epub_with_spine(path: &Path) -> Result<(ParsedBook, Vec<usize>)> {
         }
         let nav_bytes = reader.read(&item.href, MAX_META_BYTES)?;
         let nav_doc = parse_nav_document(&nav_bytes, posix_dirname(&item.href), false)?;
+        nav_covers.insert(
+            item.href.as_str(),
+            CachedNavCover::retain_if_fits(nav_bytes, nav_doc.cover_paths, &mut cache_remaining),
+        );
         for (href, title) in nav_doc.titles {
             nav_titles.entry(href).or_insert(title);
         }
@@ -239,7 +246,13 @@ pub fn parse_epub_with_spine(path: &Path) -> Result<(ParsedBook, Vec<usize>)> {
         }
     }
 
-    let cover = discover_epub_cover(&mut reader, &obfuscated_paths, opf_dir, &parsed);
+    let cover = discover_epub_cover(
+        &mut reader,
+        &obfuscated_paths,
+        opf_dir,
+        &parsed,
+        &nav_covers,
+    );
 
     Ok((
         ParsedBook {
@@ -268,7 +281,13 @@ pub fn read_epub_metadata(path: &Path, include_cover: bool) -> Result<EpubMetada
     let opf_dir = posix_dirname(&opf_path);
     let parsed = parse_opf_document(&opf_bytes, opf_dir, false)?;
     let cover = if include_cover {
-        discover_epub_cover(&mut reader, &obfuscated_paths, opf_dir, &parsed)
+        discover_epub_cover(
+            &mut reader,
+            &obfuscated_paths,
+            opf_dir,
+            &parsed,
+            &NavCoverCache::new(),
+        )
     } else {
         None
     };
@@ -951,6 +970,17 @@ enum HtmlToken {
 
 fn tokenize_html(input: &str) -> Vec<HtmlToken> {
     let mut tokens = Vec::new();
+    let _: ControlFlow<()> = visit_html_tokens(input, |token| {
+        tokens.push(token);
+        ControlFlow::Continue(())
+    });
+    tokens
+}
+
+fn visit_html_tokens<B>(
+    input: &str,
+    mut visit: impl FnMut(HtmlToken) -> ControlFlow<B>,
+) -> ControlFlow<B> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -963,7 +993,7 @@ fn tokenize_html(input: &str) -> Vec<HtmlToken> {
             }
             let raw = &input[start..i];
             if !raw.is_empty() {
-                tokens.push(HtmlToken::Text(decode_html_entities(raw)));
+                visit(HtmlToken::Text(decode_html_entities(raw)))?;
             }
             continue;
         }
@@ -981,13 +1011,13 @@ fn tokenize_html(input: &str) -> Vec<HtmlToken> {
             if let Some(rel_end) = input[i + 9..].find("]]>") {
                 let cdata = &input[i + 9..i + 9 + rel_end];
                 if !cdata.is_empty() {
-                    tokens.push(HtmlToken::Text(cdata.to_owned()));
+                    visit(HtmlToken::Text(cdata.to_owned()))?;
                 }
                 i += 9 + rel_end + 3;
             } else {
                 let cdata = &input[i + 9..];
                 if !cdata.is_empty() {
-                    tokens.push(HtmlToken::Text(cdata.to_owned()));
+                    visit(HtmlToken::Text(cdata.to_owned()))?;
                 }
                 break;
             }
@@ -1022,7 +1052,7 @@ fn tokenize_html(input: &str) -> Vec<HtmlToken> {
         }
         if cursor >= len {
             // Unclosed '<'
-            tokens.push(HtmlToken::Text(input[i..].to_owned()));
+            visit(HtmlToken::Text(input[i..].to_owned()))?;
             break;
         }
 
@@ -1039,7 +1069,7 @@ fn tokenize_html(input: &str) -> Vec<HtmlToken> {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if !name.is_empty() {
-                tokens.push(HtmlToken::End { name });
+                visit(HtmlToken::End { name })?;
             }
             continue;
         }
@@ -1055,22 +1085,22 @@ fn tokenize_html(input: &str) -> Vec<HtmlToken> {
         }
 
         let is_raw_text = matches!(name.as_str(), "script" | "style");
-        tokens.push(HtmlToken::Start {
+        visit(HtmlToken::Start {
             name: name.clone(),
             attrs,
             self_closing,
-        });
+        })?;
 
         if is_raw_text && !self_closing {
             let Some(end) = raw_text_end(&input[i..], &name) else {
                 break;
             };
             i += end;
-            tokens.push(HtmlToken::End { name });
+            visit(HtmlToken::End { name })?;
         }
     }
 
-    tokens
+    ControlFlow::Continue(())
 }
 
 pub(super) fn raw_text_end(input: &str, name: &str) -> Option<usize> {
@@ -1172,8 +1202,11 @@ fn decode_html_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after_amp = &rest[amp + 1..];
-        if let Some(semi) = after_amp.find(';')
-            && semi <= 32
+        // Only a semicolon in the first 33 bytes can end a supported entity.
+        // Searching bytes also permits the bound to fall inside a UTF-8 character.
+        if let Some(semi) = after_amp.as_bytes()[..after_amp.len().min(33)]
+            .iter()
+            .position(|&b| b == b';')
         {
             let entity = &after_amp[..semi];
             if let Some(decoded) = resolve_entity(entity) {
@@ -1187,6 +1220,17 @@ fn decode_html_entities(input: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+#[test]
+fn html_entities_respect_byte_limit_and_resume_after_literal_ampersands() {
+    let valid = format!("&#{}65;", "0".repeat(29));
+    let over = format!("&#{}65;", "0".repeat(30));
+    let prefix = format!("&{}🍐{}", "x".repeat(32), "&".repeat(4096));
+    assert_eq!(
+        decode_html_entities(&format!("{prefix}{valid}{over}&amp;")),
+        format!("{prefix}A{over}&")
+    );
 }
 
 fn resolve_entity(entity: &str) -> Option<String> {
@@ -1258,6 +1302,46 @@ struct NavDocument {
     titles: HashMap<String, String>,
     non_reading_paths: HashSet<String>,
     cover_paths: Vec<String>,
+}
+
+// A missing value still marks this normalized href as strictly parsed. Limit retained
+// buffers across all navigation documents independently of the ZIP read budget.
+type NavCoverCache<'a> = HashMap<&'a str, Option<CachedNavCover>>;
+
+struct CachedNavCover {
+    bytes: Vec<u8>,
+    paths: Vec<String>,
+}
+
+impl CachedNavCover {
+    fn retain_if_fits(bytes: Vec<u8>, paths: Vec<String>, remaining: &mut usize) -> Option<Self> {
+        let size = bytes.capacity()
+            + paths.capacity() * size_of::<String>()
+            + paths.iter().map(String::capacity).sum::<usize>();
+        *remaining = remaining.checked_sub(size)?;
+        Some(Self { bytes, paths })
+    }
+}
+
+fn nav_cover_paths<'a>(
+    href: &str,
+    bytes: &[u8],
+    cache: &'a NavCoverCache<'_>,
+) -> Option<Cow<'a, [String]>> {
+    // A successful strict pass resolves the same links as the optional pass. A different
+    // path changes the base directory, and changed bytes require a fresh optional parse.
+    let cached = cache
+        .get(href)
+        .and_then(Option::as_ref)
+        .filter(|nav| nav.bytes == bytes);
+    if cached.is_some_and(|nav| nav.paths.is_empty()) || has_entity_declaration(bytes) {
+        return None;
+    }
+    if let Some(nav) = cached {
+        return Some(Cow::Borrowed(&nav.paths));
+    }
+    let nav = parse_nav_document(bytes, posix_dirname(href), true).ok()?;
+    Some(Cow::Owned(nav.cover_paths))
 }
 
 fn parse_nav_document(data: &[u8], base_dir: &str, skip_invalid_refs: bool) -> Result<NavDocument> {
@@ -1383,6 +1467,22 @@ fn parse_nav_document(data: &[u8], base_dir: &str, skip_invalid_refs: bool) -> R
         non_reading_paths,
         cover_paths,
     })
+}
+
+#[test]
+fn stray_void_closers_leave_paragraphs_open() {
+    let parse = |s| {
+        standalone_html(s)
+            .unwrap()
+            .chapters
+            .into_iter()
+            .map(|ch| ch.text)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        parse("<p>One</br> two</img><p>Three</input>"),
+        parse("<p>One two<p>Three")
+    );
 }
 
 fn is_void_tag(tag: &str) -> bool {
@@ -1658,6 +1758,10 @@ fn extract_html_content(html_text: &str, mobi: bool) -> ExtractedHtml {
                     }
                 }
 
+                // Void elements are never pushed. A stray </br> cannot close a frame.
+                if is_void_tag(&name) {
+                    continue;
+                }
                 let Some(match_idx) = stack.iter().rposition(|(t, _, _)| t == &name) else {
                     continue;
                 };
@@ -1739,24 +1843,24 @@ fn blank_blocks_do_not_create_chapter_text() {
     assert_eq!(page.first_heading, None);
 }
 
-fn extract_wrapper_cover_images(html_text: &str, base_dir: &str) -> Vec<String> {
-    let tokens = tokenize_html(html_text);
+fn find_wrapper_cover(
+    html_text: &str,
+    base_dir: &str,
+    mut try_image: impl FnMut(&str) -> Option<CoverImage>,
+) -> Option<CoverImage> {
     let mut stack: Vec<(String, bool)> = Vec::new();
     let mut skip_depth = 0usize;
-    let mut image_paths: Vec<String> = Vec::new();
 
-    let mut record = |raw_ref: &str| {
-        if raw_ref.is_empty() {
-            return;
-        }
+    let mut try_path = |raw_ref: &str| {
         if let Some(resolved) = safe_resolve_optional_path(base_dir, raw_ref)
-            && !image_paths.contains(&resolved)
+            && let Some(cover) = try_image(&resolved)
         {
-            image_paths.push(resolved);
+            return ControlFlow::Break(cover);
         }
+        ControlFlow::Continue(())
     };
 
-    for token in tokens {
+    visit_html_tokens(html_text, |token| {
         match token {
             HtmlToken::Start {
                 name,
@@ -1775,9 +1879,9 @@ fn extract_wrapper_cover_images(html_text: &str, base_dir: &str) -> Vec<String> 
                                 raw_src = first.split_whitespace().next().unwrap_or("");
                             }
                         }
-                        record(raw_src);
+                        return try_path(raw_src);
                     }
-                    continue;
+                    return ControlFlow::Continue(());
                 }
                 if name == "image" {
                     if skip_depth == 0 && !is_hidden {
@@ -1798,12 +1902,12 @@ fn extract_wrapper_cover_images(html_text: &str, base_dir: &str) -> Vec<String> 
                                 }
                             }
                         };
-                        record(raw_href);
+                        return try_path(raw_href);
                     }
-                    continue;
+                    return ControlFlow::Continue(());
                 }
                 if is_void_tag(&name) || self_closing {
-                    continue;
+                    return ControlFlow::Continue(());
                 }
                 let skipped = is_skip_tag(&name) || is_hidden;
                 stack.push((name, skipped));
@@ -1822,9 +1926,50 @@ fn extract_wrapper_cover_images(html_text: &str, base_dir: &str) -> Vec<String> 
             }
             HtmlToken::Text(_) => {}
         }
-    }
+        ControlFlow::Continue(())
+    })
+    .break_value()
+}
 
-    image_paths
+#[test]
+fn wrapper_cover_tries_visible_images_in_order_and_stops_on_success() {
+    let html = concat!(
+        "<script><img src='script.png'></script><!-- <img src='comment.png'> -->",
+        "<div hidden><span><img src='hidden.png'></div>",
+        "<img style='visibility:hidden' src='invisible.png'>",
+        "<img src='../../escape.png'><img src='https://example.org/remote.png'>",
+        "<img src='old.png' src='bad.png' srcset='ignored.png 1x'>",
+        "<img src=' ' srcset='./small%20image.jpg#p 1x, large.jpg 2x'>",
+        "<svg><image href='other.png' xlink:href='cover.png'/></svg>",
+        "<img src='later.png'>",
+    );
+    let mut tried = Vec::new();
+    let cover = find_wrapper_cover(html, "OPS", |path| {
+        tried.push(path.to_owned());
+        (path == "OPS/cover.png").then(|| CoverImage {
+            format: CoverFormat::Png,
+            bytes: b"\x89PNG\r\n\x1a\ncover".to_vec(),
+        })
+    });
+    assert_eq!(
+        tried,
+        ["OPS/bad.png", "OPS/small image.jpg", "OPS/cover.png"]
+    );
+    assert_eq!(cover.unwrap().bytes, b"\x89PNG\r\n\x1a\ncover");
+}
+
+#[test]
+fn wrapper_cover_keeps_scanning_after_rejection_and_respects_unclosed_markup() {
+    for tail in ["<style>", "<!--", "<![CDATA[", "<div title='"] {
+        let html = format!("<image ns:href='bad.jpg'/>{tail}<img src='later.png'>");
+        let mut tried = Vec::new();
+        let cover = find_wrapper_cover(&html, "OPS", |path| {
+            tried.push(path.to_owned());
+            None
+        });
+        assert!(cover.is_none());
+        assert_eq!(tried, ["OPS/bad.jpg"]);
+    }
 }
 
 fn expected_cover_format(href: &str, media_type: &str) -> Option<CoverFormat> {
@@ -1860,6 +2005,7 @@ fn discover_epub_cover(
     obfuscated_paths: &HashSet<String>,
     opf_dir: &str,
     parsed: &ParsedOpf,
+    nav_covers: &NavCoverCache<'_>,
 ) -> Option<CoverImage> {
     struct State<'a> {
         reader: &'a mut BudgetedZipReader,
@@ -1920,14 +2066,10 @@ fn discover_epub_cover(
                 return None;
             }
             let wrapper_text = decode_text_bytes(&wrapper_bytes, None).ok()?;
-            let img_hrefs =
-                extract_wrapper_cover_images(&wrapper_text, posix_dirname(wrapper_href));
-            for img_href in img_hrefs {
-                if let Some(cover) = self.try_image(&img_href, "") {
-                    return Some(cover);
-                }
-            }
-            None
+            // The whole member has passed the byte checks. try_image handles duplicates and limits.
+            find_wrapper_cover(&wrapper_text, posix_dirname(wrapper_href), |href| {
+                self.try_image(href, "")
+            })
         }
 
         fn try_target(&mut self, href: &str, item: Option<&ManifestItem>) -> Option<CoverImage> {
@@ -1991,22 +2133,93 @@ fn discover_epub_cover(
         if obfuscated_paths.contains(&nav_item.href) || !state.reader.contains(&nav_item.href) {
             continue;
         }
+        // Recheck size and CRC and charge the original read even for an empty cached list.
         let Ok(nav_bytes) = state.reader.read(&nav_item.href, MAX_META_BYTES) else {
             continue;
         };
-        if has_entity_declaration(&nav_bytes) {
-            continue;
-        }
-        let Ok(nav_doc) = parse_nav_document(&nav_bytes, posix_dirname(&nav_item.href), true)
-        else {
+        let Some(paths) = nav_cover_paths(&nav_item.href, &nav_bytes, nav_covers) else {
             continue;
         };
-        for landmark_href in nav_doc.cover_paths {
-            if let Some(cover) = state.try_target(&landmark_href, None) {
+        for landmark_href in paths.iter() {
+            if let Some(cover) = state.try_target(landmark_href, None) {
                 return Some(cover);
             }
         }
     }
 
     None
+}
+
+#[cfg(test)]
+mod nav_cover_tests {
+    use super::*;
+
+    const HREF: &str = "OPS/nav.xhtml";
+    const LANDMARKS: &str = r#"<nav epub:type="toc landmarks">
+        <a role="doc-cover" href="wrong.jpg">Contents</a></nav>
+        <nav epub:type="Landm&#97;rks">
+        <a role="doc-cover" href="front.xhtml#top">Front</a>
+        <a epub:type="cover" href="./front.xhtml">Duplicate</a>
+        <a epub:type="cover" href="next.png">Alternative</a></nav>"#;
+
+    fn strict_cache(bytes: &[u8], mut limit: usize) -> NavCoverCache<'static> {
+        let nav = parse_nav_document(bytes, posix_dirname(HREF), false).unwrap();
+        let cached = CachedNavCover::retain_if_fits(bytes.to_vec(), nav.cover_paths, &mut limit);
+        HashMap::from([(HREF, cached)])
+    }
+
+    #[test]
+    fn reuses_ordered_landmarks_only_for_identical_path_and_bytes() {
+        let bytes = LANDMARKS.as_bytes();
+        let cache = strict_cache(bytes, MAX_META_BYTES);
+        let paths = nav_cover_paths(HREF, bytes, &cache).unwrap();
+        assert!(matches!(paths, Cow::Borrowed(_)));
+        assert_eq!(paths.as_ref(), ["OPS/front.xhtml", "OPS/next.png"]);
+
+        let other = nav_cover_paths("alt/nav.xhtml", bytes, &cache).unwrap();
+        assert_eq!(other.as_ref(), ["alt/front.xhtml", "alt/next.png"]);
+        let changed = LANDMARKS.replace("next.png", "last.png");
+        let paths = nav_cover_paths(HREF, changed.as_bytes(), &cache).unwrap();
+        assert_eq!(paths.as_ref(), ["OPS/front.xhtml", "OPS/last.png"]);
+    }
+
+    #[test]
+    fn empty_and_over_budget_entries_preserve_fallback() {
+        let empty = b"<nav><a href='text.xhtml'>Chapter</a></nav>";
+        let cache = strict_cache(empty, MAX_META_BYTES);
+        assert!(nav_cover_paths(HREF, empty, &cache).is_none());
+        let bytes = LANDMARKS.as_bytes();
+        assert_eq!(nav_cover_paths(HREF, bytes, &cache).unwrap().len(), 2);
+
+        let cache = strict_cache(bytes, bytes.len());
+        assert!(cache[HREF].is_none());
+        let paths = nav_cover_paths(HREF, bytes, &cache).unwrap();
+        assert!(matches!(paths, Cow::Owned(_)));
+        assert_eq!(paths.as_ref(), ["OPS/front.xhtml", "OPS/next.png"]);
+    }
+
+    #[test]
+    fn entity_declarations_disqualify_even_cached_landmarks() {
+        let text = format!("<!ENTITY unsafe 'test'>{LANDMARKS}");
+        let utf16: Vec<u8> = format!("\u{feff}{text}")
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for bytes in [text.as_bytes(), utf16.as_slice()] {
+            let cache = strict_cache(bytes, MAX_META_BYTES);
+            assert_eq!(cache[HREF].as_ref().unwrap().paths.len(), 2);
+            assert!(nav_cover_paths(HREF, bytes, &cache).is_none());
+            assert!(nav_cover_paths(HREF, bytes, &NavCoverCache::new()).is_none());
+        }
+    }
+
+    #[test]
+    fn metadata_skips_invalid_references_that_fail_strict_import() {
+        let bytes = br#"<nav type="landmarks"><a role="cover" href="../../bad.png">Bad</a>
+            <a role="cover" href="ok.png">Good</a></nav>"#;
+        assert!(parse_nav_document(bytes, "OPS", false).is_err());
+        let cache = NavCoverCache::new();
+        let paths = nav_cover_paths(HREF, bytes, &cache).unwrap();
+        assert_eq!(paths.as_ref(), ["OPS/ok.png"]);
+    }
 }

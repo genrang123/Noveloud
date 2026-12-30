@@ -6,7 +6,9 @@
 //! workers, and unconfirmed AI retries are structurally prevented.
 
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, Row, Statement, Transaction, TransactionBehavior, params,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -601,6 +603,21 @@ impl Queue {
         &self.db_path
     }
 
+    /// Return unfinished jobs in snapshot order, including paused jobs and jobs
+    /// awaiting attention. Only matching rows are decoded and validated.
+    pub fn nonterminal_jobs(&self) -> Result<Vec<JobRecord>> {
+        let db = open_conn(&self.db_path)?;
+        let mut stmt = db.prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM queue_jobs
+             WHERE state IN ('queued', 'running', 'paused', 'needs_attention')
+             ORDER BY position ASC, id ASC"
+        ))?;
+        stmt.query_map([], map_job_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .collect()
+    }
+
     fn with_tx<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         let mut db = open_conn(&self.db_path)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -624,8 +641,9 @@ impl Queue {
         self.with_tx(|tx| {
             let now = now_ms();
             let mut inserted = Vec::with_capacity(jobs.len());
+            let mut statements = InsertStatements::default();
             for job in jobs {
-                inserted.push(insert_job_tx(tx, job, now)?);
+                inserted.push(insert_job_with(tx, job, now, &mut statements)?);
             }
             Ok(inserted)
         })
@@ -637,9 +655,38 @@ impl Queue {
         self.with_tx(|tx|Ok(tx.execute("UPDATE queue_jobs SET project_id=?1,updated_at_ms=?2 WHERE id=?3 AND generation=?4 AND state='running'",params![project.display().to_string(),now_ms(),id,generation])?==1))
     }
 
+    /// Count paused jobs awaiting startup confirmation without decoding the task list.
+    /// This matches `QueueCounts::interrupted_pending`, excluding uncertain AI requests.
+    pub fn interrupted_pending_count(&self) -> Result<usize> {
+        let db = open_conn(&self.db_path)?;
+        let count: i64 = db.query_row(
+            "SELECT COUNT(*) FROM queue_jobs WHERE state = ?1 AND needs_user_resume <> 0",
+            [JobState::Paused.as_str()],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count)?)
+    }
+
     pub fn get(&self, id: i64) -> Result<Option<JobRecord>> {
         let db = open_conn(&self.db_path)?;
         fetch_job(&db, id)
+    }
+
+    /// Return jobs for one exact project ID in snapshot order. Only matching rows are decoded.
+    pub fn jobs_for_project(&self, project_id: &str) -> Result<Vec<JobRecord>> {
+        let db = open_conn(&self.db_path)?;
+        let mut stmt = db.prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM queue_jobs WHERE project_id = ?1"
+        ))?;
+        let mut rows = stmt.query([project_id])?;
+        let mut jobs = Vec::new();
+        while let Some(row) = rows.next()? {
+            jobs.push(map_job_row(row)??);
+        }
+        // Sort only this project's matches so SQLite can use the project index
+        // without scanning the global queue in position order.
+        jobs.sort_unstable_by_key(|job| (job.position, job.id));
+        Ok(jobs)
     }
 
     pub fn snapshot(&self) -> Result<QueueSnapshot> {
@@ -685,6 +732,21 @@ impl Queue {
             recovery_pending_ids,
             uncertain_ai_ids,
         })
+    }
+
+    /// Return nonterminal jobs of this kind and edition in [`Self::snapshot`] order.
+    /// Includes paused and needs-attention jobs. Only matching rows are decoded.
+    pub fn nonterminal_jobs_for_edition(
+        &self,
+        kind: &str,
+        edition_id: &str,
+    ) -> Result<Vec<JobRecord>> {
+        let db = open_conn(&self.db_path)?;
+        let mut stmt = prepare_nonterminal_edition_jobs(&db)?;
+        stmt.query_map([kind, edition_id], map_job_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .collect()
     }
 
     /// Claim the next eligible `Queued` job using sequential default policy (`max_running = 1`).
@@ -1641,6 +1703,22 @@ impl Queue {
             .collect()
     }
 
+    /// Unresolved AI requests for one job, in unspecified order and across generations.
+    /// Validate every pending row since confirming a job can resolve multiple requests.
+    pub fn pending_ai_checkpoints(&self, job_id: i64) -> Result<Vec<CheckpointRecord>> {
+        let db = open_conn(&self.db_path)?;
+        // Leave ordering to the caller so SQLite can use idx_queue_checkpoints_ai_active
+        // even when a long history has no pending requests.
+        let mut stmt = db.prepare(&format!(
+            "SELECT {CHECKPOINT_COLUMNS} FROM queue_checkpoints
+             WHERE job_id = ?1 AND kind = 'ai'
+               AND state IN ('uncertain', 'needs_attention', 'in_flight')"
+        ))?;
+        stmt.query_map([job_id], map_checkpoint_row)?
+            .map(|row| row?)
+            .collect()
+    }
+
     /// Return the exact step's history in ascending ID order, as in [`Self::checkpoints`].
     /// Only matching rows are decoded and validated.
     pub fn checkpoints_for_key(
@@ -1772,6 +1850,15 @@ CREATE UNIQUE INDEX idx_queue_checkpoints_one_done
     ON queue_checkpoints(job_id, phase, chapter_id, unit_id, input_hash)
     WHERE state = 'done';
 ";
+
+fn prepare_nonterminal_edition_jobs(db: &Connection) -> rusqlite::Result<rusqlite::Statement<'_>> {
+    db.prepare(&format!(
+        "SELECT {JOB_COLUMNS} FROM queue_jobs
+         WHERE state IN ('queued', 'running', 'paused', 'needs_attention')
+           AND kind = ?1 AND edition_id = ?2
+         ORDER BY position ASC, id ASC"
+    ))
+}
 
 fn prepare_claim_candidate(db: &Connection) -> rusqlite::Result<rusqlite::Statement<'_>> {
     // Check the normally empty invalid-payload index inside the claim transaction.
@@ -1922,13 +2009,16 @@ fn init_db(path: &Path, recover_interrupted: bool) -> Result<()> {
     // Install on new and existing v1 queues. Match the claim expressions exactly:
     // SQLite orders each series by volume and then by rowid (job id). Failed AI
     // jobs still block their successors. Exclude malformed JSON before extraction.
+    // The last index serves ON DELETE SET NULL when removing checkpoint history.
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_queue_jobs_ai_series ON queue_jobs(
              coalesce(json_extract(payload_json,'$.recipe.series.id'),json_extract(payload_json,'$.series.id')),
              coalesce(json_extract(payload_json,'$.recipe.series.number'),json_extract(payload_json,'$.series.number'))
          ) WHERE lane='ai' AND state NOT IN ('completed','cancelled') AND json_valid(payload_json);
          CREATE INDEX IF NOT EXISTS idx_queue_jobs_invalid_ai ON queue_jobs(id)
-         WHERE lane='ai' AND state NOT IN ('completed','cancelled') AND NOT json_valid(payload_json);",
+         WHERE lane='ai' AND state NOT IN ('completed','cancelled') AND NOT json_valid(payload_json);
+         CREATE INDEX IF NOT EXISTS idx_queue_checkpoints_approved_from
+             ON queue_checkpoints(approved_from) WHERE approved_from IS NOT NULL;",
     )?;
     tx.commit()?;
     Ok(())
@@ -2068,52 +2158,81 @@ fn inspect_json_value(value: &Value) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct InsertStatements<'db> {
+    dedupe: Option<Statement<'db>>,
+    position: Option<Statement<'db>>,
+    insert: Option<Statement<'db>>,
+    fetch: Option<Statement<'db>>,
+}
+
+fn prepared<'a, 'db>(
+    slot: &'a mut Option<Statement<'db>>,
+    prepare: impl FnOnce() -> rusqlite::Result<Statement<'db>>,
+) -> rusqlite::Result<&'a mut Statement<'db>> {
+    Ok(match slot {
+        Some(stmt) => stmt,
+        None => slot.insert(prepare()?),
+    })
+}
+
 fn insert_job_tx(tx: &Connection, job: &NewJob, now: i64) -> Result<JobRecord> {
+    insert_job_with(tx, job, now, &mut InsertStatements::default())
+}
+
+fn insert_job_with<'db>(
+    tx: &'db Connection,
+    job: &NewJob,
+    now: i64,
+    statements: &mut InsertStatements<'db>,
+) -> Result<JobRecord> {
     if let Some(key) = &job.dedupe_key {
-        let existing: Option<i64> = tx
-            .query_row(
+        let existing: Option<i64> = prepared(&mut statements.dedupe, || {
+            tx.prepare(
                 "SELECT id FROM queue_jobs
                  WHERE dedupe_key = ?1
                    AND state IN ('queued', 'running', 'paused', 'needs_attention')
                  LIMIT 1",
-                [key],
-                |r| r.get(0),
             )
-            .optional()?;
+        })?
+        .query_row([key], |r| r.get(0))
+        .optional()?;
         if let Some(id) = existing {
-            return fetch_job(tx, id)?.context("Existing deduplicated job vanished");
+            return fetch_job_with(tx, id, &mut statements.fetch)?
+                .context("Existing deduplicated job vanished");
         }
     }
 
-    let next_pos: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(position), 0) + 1 FROM queue_jobs",
-        [],
-        |r| r.get(0),
-    )?;
-    tx.execute(
-        "INSERT INTO queue_jobs(
+    let next_pos: i64 = prepared(&mut statements.position, || {
+        tx.prepare("SELECT COALESCE(MAX(position), 0) + 1 FROM queue_jobs")
+    })?
+    .query_row([], |r| r.get(0))?;
+    prepared(&mut statements.insert, || {
+        tx.prepare(
+            "INSERT INTO queue_jobs(
             kind, lane, project_id, edition_id, title, subtitle, recipe_revision,
             dedupe_key, payload_json, position, state, total_units,
             created_at_ms, updated_at_ms
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
-        params![
-            job.kind,
-            job.lane.as_str(),
-            job.project_id,
-            job.edition_id,
-            job.title,
-            job.subtitle,
-            job.recipe_revision,
-            job.dedupe_key,
-            job.payload_json,
-            next_pos,
-            JobState::Queued.as_str(),
-            i64::from(job.total_units),
-            now
-        ],
-    )?;
+        )
+    })?
+    .execute(params![
+        job.kind,
+        job.lane.as_str(),
+        job.project_id,
+        job.edition_id,
+        job.title,
+        job.subtitle,
+        job.recipe_revision,
+        job.dedupe_key,
+        job.payload_json,
+        next_pos,
+        JobState::Queued.as_str(),
+        i64::from(job.total_units),
+        now
+    ])?;
     let id = tx.last_insert_rowid();
-    fetch_job(tx, id)?.context("Inserted job vanished")
+    fetch_job_with(tx, id, &mut statements.fetch)?.context("Inserted job vanished")
 }
 
 fn is_running_at_generation(db: &Connection, id: i64, generation: i64) -> Result<bool> {
@@ -2242,13 +2361,21 @@ fn mark_inflight_ai_uncertain(
 }
 
 fn fetch_job(db: &Connection, id: i64) -> Result<Option<JobRecord>> {
-    let row = db
-        .query_row(
-            &format!("SELECT {JOB_COLUMNS} FROM queue_jobs WHERE id = ?1"),
-            [id],
-            map_job_row,
-        )
-        .optional()?;
+    fetch_job_with(db, id, &mut None)
+}
+
+fn fetch_job_with<'db>(
+    db: &'db Connection,
+    id: i64,
+    slot: &mut Option<Statement<'db>>,
+) -> Result<Option<JobRecord>> {
+    let row = prepared(slot, || {
+        db.prepare(&format!(
+            "SELECT {JOB_COLUMNS} FROM queue_jobs WHERE id = ?1"
+        ))
+    })?
+    .query_row([id], map_job_row)
+    .optional()?;
     row.transpose()
 }
 
@@ -2432,24 +2559,30 @@ mod tests {
         let db = open_conn(q.db_path())?;
         drop(q);
 
-        // Restore the pre-index v1 layout and force the second CREATE INDEX to fail.
+        // Simulate a v1 upgrade failing on either the second or the last index.
         db.execute_batch(
             "DROP INDEX idx_queue_jobs_ai_series;
              DROP INDEX idx_queue_jobs_invalid_ai;
-             CREATE TABLE idx_queue_jobs_invalid_ai(x);",
+             DROP INDEX idx_queue_checkpoints_approved_from;",
         )?;
         let schema_version = || db.query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0));
-        let before = schema_version()?;
-        let error = Queue::open(dir.path()).err().expect("index name collision");
-        assert!(error.to_string().contains("idx_queue_jobs_invalid_ai"));
-        assert_eq!(schema_version()?, before);
-        assert_eq!(fetch_job(&db, running.id)?.unwrap(), running);
-        assert_eq!(fetch_checkpoint(&db, checkpoint_id)?.unwrap(), checkpoint);
+        for name in [
+            "idx_queue_jobs_invalid_ai",
+            "idx_queue_checkpoints_approved_from",
+        ] {
+            db.execute_batch(&format!("CREATE TABLE {name}(x)"))?;
+            let before = schema_version()?;
+            let error = Queue::open(dir.path()).err().expect("index name collision");
+            assert!(error.to_string().contains(name));
+            assert_eq!(schema_version()?, before);
+            assert_eq!(fetch_job(&db, running.id)?.unwrap(), running);
+            assert_eq!(fetch_checkpoint(&db, checkpoint_id)?.unwrap(), checkpoint);
+            db.execute_batch(&format!("DROP TABLE {name}"))?;
+        }
 
         // A failure after the checkpoint update must also leave the v1 schema intact.
         db.execute_batch(
-            "DROP TABLE idx_queue_jobs_invalid_ai;
-             CREATE TRIGGER fail_recovery BEFORE UPDATE OF state ON queue_jobs
+            "CREATE TRIGGER fail_recovery BEFORE UPDATE OF state ON queue_jobs
              WHEN NEW.attention_kind='ai_uncertain'
              BEGIN SELECT RAISE(ABORT, 'recovery failed'); END;",
         )?;
@@ -2470,9 +2603,17 @@ mod tests {
             |r| r.get(0),
         )?;
         assert_eq!(indexes, 2);
+        assert!(
+            db.prepare(
+                "SELECT 1 FROM pragma_index_list('queue_checkpoints')
+                     WHERE name='idx_queue_checkpoints_approved_from' AND partial=1"
+            )?
+            .exists([])?
+        );
         let recovered = q.get(running.id)?.unwrap();
         let uncertain = q.latest_checkpoint(running.id)?.unwrap();
         assert_eq!(recovered.attention_kind, Some(AttentionKind::AiUncertain));
+        assert_eq!(recovered.generation, running.generation + 1);
         assert_eq!(uncertain.id, checkpoint_id);
         assert_eq!(uncertain.state, CheckpointState::Uncertain);
         drop(q);
@@ -2589,6 +2730,55 @@ mod tests {
     }
 
     #[test]
+    fn nonterminal_jobs_match_snapshot_across_states_and_position_ties() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let queue = Queue::open(dir.path())?;
+        let db = open_conn(queue.db_path())?;
+        for (state, position) in [
+            (JobState::Queued, 4),
+            (JobState::Cancelled, 1),
+            (JobState::Running, 2),
+            (JobState::Completed, 2),
+            (JobState::Paused, 2),
+            (JobState::Failed, 3),
+            (JobState::NeedsAttention, 1),
+        ] {
+            db.execute(
+                "INSERT INTO queue_jobs(
+                    kind, lane, title, payload_json, position, state, created_at_ms, updated_at_ms
+                 ) VALUES ('audio', 'audio', ?1, '{}', ?2, ?1, 1, 1)",
+                params![state.as_str(), position],
+            )?;
+        }
+        let expected: Vec<_> = queue
+            .snapshot()?
+            .jobs
+            .into_iter()
+            .filter(|job| !job.state.is_terminal())
+            .collect();
+        assert_eq!(queue.nonterminal_jobs()?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn nonterminal_jobs_validate_only_matching_rows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let queue = Queue::open(dir.path())?;
+        let job = queue.enqueue(NewJob::new("audio", JobLane::Audio, "Book", "{}"))?;
+        let db = open_conn(queue.db_path())?;
+        db.execute(
+            "UPDATE queue_jobs SET total_units=4294967296 WHERE id=?1",
+            [job.id],
+        )?;
+        let error = queue.nonterminal_jobs().unwrap_err();
+        assert!(error.to_string().contains("Invalid total_units"));
+        assert!(queue.cancel(job.id)?);
+        assert!(queue.nonterminal_jobs()?.is_empty());
+        assert!(queue.snapshot().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn checkpoints_for_key_matches_filtered_job_history_in_id_order() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let queue = Queue::open(dir.path())?;
@@ -2635,6 +2825,69 @@ mod tests {
     }
 
     #[test]
+    fn pending_ai_checkpoints_match_unresolved_job_history_and_refresh() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let queue = Queue::open(dir.path())?;
+        let job = queue.enqueue(NewJob::new("translation", JobLane::Ai, "Book", "{}"))?;
+        let other = queue.enqueue(NewJob::new("translation", JobLane::Ai, "Other", "{}"))?;
+        let db = open_conn(queue.db_path())?;
+        db.execute(
+            "INSERT INTO queue_checkpoints(
+                job_id, job_generation, kind, phase, unit_id, input_hash, state,
+                created_at_ms, updated_at_ms
+             ) VALUES
+                (?1, 1, 'ai',    'translate', 'a', 'hash', 'uncertain', 1, 9),
+                (?1, 2, 'ai',    'other',     'b', 'hash', 'in_flight', 1, 1),
+                (?1, 3, 'ai',    'translate', 'c', 'hash', 'needs_attention', 1, 1),
+                (?1, 3, 'ai',    'translate', 'd', 'hash', 'retry_approved', 1, 1),
+                (?1, 3, 'ai',    'translate', 'e', 'hash', 'unsent_error', 1, 1),
+                (?1, 3, 'ai',    'translate', 'f', 'hash', 'resolved_skip', 1, 1),
+                (?1, 3, 'ai',    'translate', 'g', 'hash', 'superseded', 1, 1),
+                (?1, 3, 'ai',    'translate', 'h', 'hash', 'done', 1, 1),
+                (?1, 3, 'local', 'translate', 'i', 'hash', 'uncertain', 1, 1),
+                (?2, 3, 'ai',    'translate', 'j', 'hash', 'uncertain', 1, 1)",
+            params![job.id, other.id],
+        )?;
+        let history = queue.checkpoints(job.id)?;
+        let mut pending = queue.pending_ai_checkpoints(job.id)?;
+        pending.sort_unstable_by_key(|c| c.id);
+        assert_eq!(pending, history[..3]);
+        db.execute(
+            "UPDATE queue_checkpoints SET state = 'done' WHERE job_id = ?1 AND kind = 'ai'",
+            [job.id],
+        )?;
+        assert!(queue.pending_ai_checkpoints(job.id)?.is_empty());
+        assert_eq!(queue.pending_ai_checkpoints(other.id)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_ai_checkpoints_validate_all_live_requests_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let queue = Queue::open(dir.path())?;
+        let job = queue.enqueue(NewJob::new("translation", JobLane::Ai, "Book", "{}"))?;
+        let db = open_conn(queue.db_path())?;
+        db.execute(
+            "INSERT INTO queue_checkpoints(
+                job_id, job_generation, kind, phase, unit_id, input_hash, attempt, state,
+                created_at_ms, updated_at_ms
+             ) VALUES
+                (?1, 1, 'ai', 'translate', 'a', 'hash', 4294967296, 'uncertain', 1, 1),
+                (?1, 1, 'ai', 'translate', 'b', 'hash', 1, 'uncertain', 1, 1)",
+            [job.id],
+        )?;
+        let error = queue.pending_ai_checkpoints(job.id).unwrap_err();
+        assert!(error.to_string().contains("Invalid checkpoint attempt"));
+        db.execute(
+            "UPDATE queue_checkpoints SET state = 'superseded' WHERE unit_id = 'a'",
+            [],
+        )?;
+        assert_eq!(queue.pending_ai_checkpoints(job.id)?.len(), 1);
+        assert!(queue.checkpoints(job.id).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn checkpoints_for_key_rejects_malformed_matching_history() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let queue = Queue::open(dir.path())?;
@@ -2653,6 +2906,66 @@ mod tests {
             .checkpoints_for_key(job.id, "translate", 7, "unit", "hash")
             .unwrap_err();
         assert!(error.to_string().contains("Invalid checkpoint attempt"));
+        Ok(())
+    }
+
+    #[test]
+    fn nonterminal_edition_jobs_match_snapshot_order_without_full_scan() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let queue = Queue::open(dir.path())?;
+        let db = open_conn(queue.db_path())?;
+        db.execute_batch(
+            "INSERT INTO queue_jobs(
+                 kind, edition_id, position, state, lane, title, payload_json,
+                 created_at_ms, updated_at_ms
+             ) VALUES
+                 ('translation', 'vi', 4, 'queued',          'ai', 'A', '{}', 1, 1),
+                 ('translation', 'vi', 2, 'paused',          'ai', 'B', '{}', 1, 1),
+                 ('translation', 'vi', 2, 'running',         'ai', 'C', '{}', 1, 1),
+                 ('translation', 'vi', 3, 'needs_attention', 'ai', 'D', '{}', 1, 1),
+                 ('translation', 'vi', 5, 'failed',          'ai', 'E', '{}', 1, 1),
+                 ('translation', 'vi', 6, 'completed',       'ai', 'F', '{}', 1, 1),
+                 ('translation', 'vi', 7, 'cancelled',       'ai', 'G', '{}', 1, 1),
+                 ('translation', 'VI', 8, 'queued',          'ai', 'H', '{}', 1, 1),
+                 ('other',       'vi', 9, 'queued',          'ai', 'I', '{}', 1, 1);",
+        )?;
+        let expected: Vec<_> = queue
+            .snapshot()?
+            .jobs
+            .into_iter()
+            .filter(|j| !j.state.is_terminal() && j.kind == "translation" && j.edition_id == "vi")
+            .collect();
+        let jobs = queue.nonterminal_jobs_for_edition("translation", "vi")?;
+        assert_eq!(jobs.len(), 4);
+        assert_eq!(jobs, expected);
+        let mut stmt = prepare_nonterminal_edition_jobs(&db)?;
+        assert!(!stmt.exists(["translation", "missing"])?);
+        assert_eq!(stmt.get_status(rusqlite::StatementStatus::FullscanStep), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn nonterminal_edition_jobs_validate_only_matching_records() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let queue = Queue::open(dir.path())?;
+        let mut job = NewJob::new("translation", JobLane::Ai, "Book", "{}");
+        job.edition_id = "vi".into();
+        let corrupt = queue.enqueue(job.clone())?;
+        let valid = queue.enqueue(job)?;
+        let db = open_conn(queue.db_path())?;
+        db.execute(
+            "UPDATE queue_jobs SET retry_after_secs = -1 WHERE id = ?1",
+            [corrupt.id],
+        )?;
+        let error = queue
+            .nonterminal_jobs_for_edition("translation", "vi")
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Invalid negative retry_after_secs");
+        assert!(queue.cancel(corrupt.id)?);
+        assert_eq!(
+            queue.nonterminal_jobs_for_edition("translation", "vi")?,
+            vec![valid]
+        );
         Ok(())
     }
 

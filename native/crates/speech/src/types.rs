@@ -651,33 +651,51 @@ pub(crate) fn normalize_supported_languages<'a>(
     Ok(out)
 }
 
-fn normalize_lang_parts(tag: &str) -> Vec<String> {
-    let normalized = tag.trim().replace('_', "-").to_ascii_lowercase();
-    let parts: Vec<String> = normalized.split('-').map(str::to_string).collect();
-    if parts.first().is_some_and(|p| p == "cmn") {
-        return vec!["zh".to_string()];
+fn language_parts(tag: &str) -> (&str, Option<&str>) {
+    let (primary, tail) = tag
+        .split_once(['-', '_'])
+        .map_or((tag, None), |(primary, tail)| (primary, Some(tail)));
+    // Both Mandarin aliases collapse to bare zh, even with further subtags.
+    if primary.eq_ignore_ascii_case("cmn")
+        || (primary.eq_ignore_ascii_case("zh")
+            && tail
+                .and_then(|rest| rest.split(['-', '_']).next())
+                .is_some_and(|part| part.eq_ignore_ascii_case("cmn")))
+    {
+        return ("zh", None);
     }
-    if parts.len() >= 2 && parts[0] == "zh" && parts[1] == "cmn" {
-        return vec!["zh".to_string()];
-    }
-    parts
+    (primary, tail)
 }
 
 /// Returns `true` when `voice_lang` is compatible with `requested_lang`,
 /// matching `tts_worker.py` and `local_tts.py` rules (including `cmn` <-> `zh`).
 pub fn language_matches(voice_lang: &str, requested_lang: &str) -> bool {
-    let v = normalize_lang_parts(voice_lang);
-    let r = normalize_lang_parts(requested_lang);
-    if v.first().is_none_or(String::is_empty) || r.first().is_none_or(String::is_empty) {
+    let voice = voice_lang.trim();
+    let requested = requested_lang.trim();
+    if voice.is_empty()
+        || requested.is_empty()
+        || voice.starts_with(['-', '_'])
+        || requested.starts_with(['-', '_'])
+    {
         return false;
     }
-    if v[0] != r[0] {
-        return false;
-    }
-    if v.len() == 1 || r.len() == 1 {
+    if voice.eq_ignore_ascii_case(requested) {
         return true;
     }
-    v[1..] == r[1..]
+
+    let (voice, voice_tail) = language_parts(voice);
+    let (requested, requested_tail) = language_parts(requested);
+    if !voice.eq_ignore_ascii_case(requested) {
+        return false;
+    }
+    // Only an absent tail is a wildcard. An empty subtag still counts.
+    let (Some(left), Some(right)) = (voice_tail, requested_tail) else {
+        return true;
+    };
+    left.len() == right.len()
+        && left.bytes().zip(right.bytes()).all(|(a, b)| {
+            a.eq_ignore_ascii_case(&b) || matches!((a, b), (b'-', b'_') | (b'_', b'-'))
+        })
 }
 
 #[cfg(test)]
@@ -695,6 +713,41 @@ mod tests {
         assert!(language_matches("zh-cmn", "zh"));
         assert!(!language_matches("vi", "en"));
         assert!(!language_matches("", "en"));
+    }
+
+    #[test]
+    fn language_matching_preserves_complete_subtags_and_ascii_case_rules() {
+        for (left, right, expected) in [
+            ("\u{3000}EN_Latn-us\t", "en-latn_US", true),
+            ("en-Latn-US", "en-Latn-GB", false),
+            ("en-Latn", "en-Latn-US", false),
+            ("en", "en-", true),
+            ("en-", "en-US", false),
+            ("en--US", "en__us", true),
+            ("en--US", "en-US", false),
+            ("en- US", "en-US", false),
+            ("Én", "én", false),
+            ("en-É", "en-é", false),
+            ("中_Ab", "中-aB", true),
+            ("CMN-Hans", "zh-TW", true),
+            ("zh_CmN-Hant-TW", "zh-Hans", true),
+            ("zh-cmnx", "zh-TW", false),
+            ("zh-Hans", "zh-Hant", false),
+            ("", " \t", false),
+            ("-US", "-US", false),
+            ("_US", "-us", false),
+        ] {
+            assert_eq!(
+                language_matches(left, right),
+                expected,
+                "{left:?} {right:?}"
+            );
+            assert_eq!(
+                language_matches(right, left),
+                expected,
+                "{right:?} {left:?}"
+            );
+        }
     }
 
     #[test]

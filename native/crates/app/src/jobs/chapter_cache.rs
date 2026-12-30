@@ -571,27 +571,29 @@ impl ChapterCache {
                 }
             }
         }
+        // Finish the snapshot and release its references in one FULL commit.
+        let tx = self.db.unchecked_transaction()?;
         for id in &to_complete {
             if id == run_id {
-                self.db.execute(
+                tx.execute(
                     "UPDATE chapters SET completed_at=?, last_used_at=?
                      WHERE cache_key IN (SELECT cache_key FROM run_chapters WHERE run_id=?)",
                     params![now, now, id],
                 )?;
             } else {
-                self.db.execute(
+                tx.execute(
                     "UPDATE chapters SET completed_at=COALESCE(completed_at, ?)
                      WHERE cache_key IN (SELECT cache_key FROM run_chapters WHERE run_id=?)",
                     params![now, id],
                 )?;
             }
-            self.db.execute(
+            tx.execute(
                 "UPDATE active_runs SET completed_at=? WHERE run_id=?",
                 params![now, id],
             )?;
         }
-        self.db
-            .execute("DELETE FROM active_runs WHERE completed_at IS NOT NULL", [])?;
+        tx.execute("DELETE FROM active_runs WHERE completed_at IS NOT NULL", [])?;
+        tx.commit()?;
         Ok(())
     }
 }
@@ -685,6 +687,10 @@ fn publish_blob(
     }
 }
 
+// Sample only a bounded prefix. A miss merely defers this optional index.
+const RETAINED_SAMPLE: &str = "SELECT EXISTS(
+    SELECT 1 FROM (SELECT ephemeral FROM clips LIMIT 128) WHERE ephemeral=0)";
+
 pub(super) fn init_clips_schema(db: &Connection) -> Result<()> {
     db.execute_batch(
         "PRAGMA busy_timeout=5000;
@@ -712,14 +718,23 @@ pub(super) fn init_clips_schema(db: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS idx_clip_refs_digest ON clip_refs(digest);
          CREATE INDEX IF NOT EXISTS idx_clip_runs_job ON clip_runs(job_key);",
     )?;
-    let has_ephemeral: i64 = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('clips') WHERE name='ephemeral')",
+    let (has_ephemeral, has_index): (bool, bool) = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('clips') WHERE name='ephemeral'),
+                EXISTS(SELECT 1 FROM pragma_index_list('clips') WHERE name='idx_clips_ephemeral_digest')",
         [],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    if has_ephemeral == 0 {
+    if !has_ephemeral {
         db.execute(
             "ALTER TABLE clips ADD COLUMN ephemeral INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    // A temporary-only cache would index every write without skipping any receipts.
+    // A large temporary cache must also stay cheap to reopen between chapters.
+    if !has_index && db.query_row(RETAINED_SAMPLE, [], |row| row.get::<_, bool>(0))? {
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_clips_ephemeral_digest ON clips(digest) WHERE ephemeral=1",
             [],
         )?;
     }
@@ -728,10 +743,19 @@ pub(super) fn init_clips_schema(db: &Connection) -> Result<()> {
 
 const CLIP_CLEANUP_BATCH_SIZE: usize = 64;
 
+pub(super) fn delete_completed_clip_runs(db: &Connection) -> Result<()> {
+    db.execute("DELETE FROM clip_runs WHERE completed_at IS NOT NULL", [])?;
+    Ok(())
+}
+
+fn cleanup_ephemeral_clips(dir: &Path, db: &Connection) -> Result<(u64, u64)> {
+    delete_completed_clip_runs(db)?;
+    sweep_ephemeral_clips(dir, db)
+}
+
 /// Remove verified-completed ephemeral WAVs that are not shared (`ephemeral=0`)
 /// and not referenced by any unfinished run. Returns `(freed_bytes, protected_ephemeral_bytes)`.
-pub(super) fn cleanup_ephemeral_clips(dir: &Path, db: &Connection) -> Result<(u64, u64)> {
-    db.execute("DELETE FROM clip_runs WHERE completed_at IS NOT NULL", [])?;
+pub(super) fn sweep_ephemeral_clips(dir: &Path, db: &Connection) -> Result<(u64, u64)> {
     // Take a finite snapshot of candidates only. Other runs may change their
     // receipts or references between batches, so eligibility must be checked again.
     let digests = db
@@ -883,10 +907,95 @@ fn clean_clips_dir(root: &Path) -> Result<(u64, u64)> {
 
 #[derive(Clone)]
 struct ChapterRow {
+    rowid: i64,
     cache_key: String,
     sha256: String,
     completed_at: Option<i64>,
     last_used_at: i64,
+}
+
+const MISSING_CHAPTER_BATCH_SIZE: usize = 128;
+
+fn chapter_data_version(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_row("PRAGMA data_version", [], |row| row.get(0))
+}
+
+fn definitely_missing(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
+fn commit_missing_batch(tx: rusqlite::Transaction<'_>, removed: &[PathBuf]) -> Result<bool> {
+    // A publisher can restore an early blob while we delete later receipts.
+    // Recheck only affected paths after the SQL work, just before committing.
+    if removed.iter().any(|path| !definitely_missing(path)) {
+        tx.rollback()?;
+        return Ok(false);
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Returns false if the sweep must defer physical eviction as well. A writer
+/// can invalidate the snapshot's live references or replace a present receipt.
+fn clean_missing_chapters(
+    dir: &Path,
+    db: &mut Connection,
+    version: i64,
+    missing: &[ChapterRow],
+) -> Result<bool> {
+    for batch in missing.chunks(MISSING_CHAPTER_BATCH_SIZE) {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // This sweep owns the connection. Under the writer lock an unchanged
+        // data_version certifies that no other connection changed the receipts
+        // or unfinished runs since the protection scan. Defer stale work instead
+        // of scanning run_chapters (no cache_key index) for every candidate.
+        if chapter_data_version(&tx)? != version {
+            return Ok(false);
+        }
+        checked_dir(dir)?;
+        let mut removed = Vec::with_capacity(batch.len());
+        let mut expected_changes = tx.total_changes();
+        let mut delete = tx.prepare(
+            "DELETE FROM chapters WHERE rowid=? AND cache_key=? AND sha256=?
+             AND completed_at=? AND last_used_at=?",
+        )?;
+        for entry in batch {
+            // Never form a path from a malformed digest. Keep restored files,
+            // reparse points and ambiguous metadata failures for a later sweep.
+            let path =
+                is_sha256_hex(&entry.sha256).then(|| dir.join(format!("{}.flac", entry.sha256)));
+            if path
+                .as_deref()
+                .is_some_and(|path| !definitely_missing(path))
+            {
+                continue;
+            }
+            let deleted = delete.execute(params![
+                entry.rowid,
+                entry.cache_key,
+                entry.sha256,
+                entry.completed_at,
+                entry.last_used_at,
+            ])?;
+            expected_changes += deleted as u64;
+            if deleted > 0 {
+                removed.extend(path);
+            }
+        }
+        drop(delete);
+        // data_version excludes this connection's writes. Roll back if a
+        // trigger changed anything beyond the matched receipts in this batch.
+        ensure!(
+            tx.total_changes() == expected_changes,
+            "Unexpected chapter cache changes during cleanup"
+        );
+        if !commit_missing_batch(tx, &removed)? {
+            return Ok(false);
+        }
+    }
+    // Check again after releasing the final writer lock, including when the
+    // scan found only present files and no batch acquired a lock.
+    Ok(chapter_data_version(db)? == version)
 }
 
 /// Clean eligible audio cache files under `root` and return total bytes removed.
@@ -919,9 +1028,10 @@ fn clean_cache_with_limits(
     }
     checked_dir(&dir)?;
     check_regular_file(&db_path)?;
-    let db = open_index(&db_path)?;
+    let mut db = open_index(&db_path)?;
     db.execute("DELETE FROM active_runs WHERE completed_at IS NOT NULL", [])?;
 
+    let version = chapter_data_version(&db)?;
     let mut protected_keys = HashSet::<String>::new();
     let mut protected_shas = HashSet::<String>::new();
     {
@@ -940,14 +1050,15 @@ fn clean_cache_with_limits(
     let mut entries = Vec::<ChapterRow>::new();
     {
         let mut stmt =
-            db.prepare("SELECT cache_key,sha256,completed_at,last_used_at FROM chapters")?;
+            db.prepare("SELECT rowid,cache_key,sha256,completed_at,last_used_at FROM chapters")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             entries.push(ChapterRow {
-                cache_key: row.get(0)?,
-                sha256: row.get(1)?,
-                completed_at: row.get(2)?,
-                last_used_at: row.get(3)?,
+                rowid: row.get(0)?,
+                cache_key: row.get(1)?,
+                sha256: row.get(2)?,
+                completed_at: row.get(3)?,
+                last_used_at: row.get(4)?,
             });
         }
     }
@@ -980,21 +1091,36 @@ fn clean_cache_with_limits(
 
     let mut total_bytes: u64 = protected_wav_bytes
         .saturating_add(blob_sizes.values().copied().fold(0u64, u64::saturating_add));
-    let mut freed_chapters = 0u64;
+    let cutoff = (days > 0).then(|| now.saturating_sub(i64::from(days).saturating_mul(86_400)));
+    let expired = |entry: &ChapterRow| {
+        cutoff.is_some_and(|limit| entry.completed_at.is_some_and(|done| done <= limit))
+    };
+    // A healthy cache under the limit needs neither an eviction list nor a
+    // second copy of all surviving entries after the metadata scan.
+    if !manual
+        && total_bytes <= max_bytes
+        && missing_shas.is_empty()
+        && !entries.iter().any(expired)
+    {
+        return Ok(freed_wavs);
+    }
 
+    let mut freed_chapters = 0u64;
     let mut evictable = Vec::<ChapterRow>::new();
+    let mut missing = Vec::new();
     for entry in entries {
         if protected_keys.contains(&entry.cache_key) {
             continue;
         }
         if missing_shas.contains(&entry.sha256) {
-            db.execute("DELETE FROM chapters WHERE cache_key=?", [&entry.cache_key])?;
-            if let Some(c) = refcounts.get_mut(&entry.sha256) {
-                *c = c.saturating_sub(1);
-            }
-            continue;
+            missing.push(entry);
+        } else {
+            evictable.push(entry);
         }
-        evictable.push(entry);
+    }
+    // Missing digests never participate in physical eviction or byte accounting.
+    if !clean_missing_chapters(&dir, &mut db, version, &missing)? {
+        return Ok(freed_wavs);
     }
 
     let evict = |row: &ChapterRow,
@@ -1035,10 +1161,9 @@ fn clean_cache_with_limits(
         return Ok(freed_wavs.saturating_add(freed_chapters));
     }
 
-    let cutoff = (days > 0).then(|| now.saturating_sub(i64::from(days).saturating_mul(86_400)));
     let mut survivors = Vec::<ChapterRow>::new();
     for entry in evictable {
-        if cutoff.is_some_and(|limit| entry.completed_at.is_some_and(|done| done <= limit)) {
+        if expired(&entry) {
             evict(
                 &entry,
                 &mut refcounts,
@@ -1428,6 +1553,101 @@ mod tests {
     }
 
     #[test]
+    fn finish_run_rolls_back_a_late_delete_failure_and_can_retry() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = ChapterCache::open(tmp.path())?;
+        cache.db.execute_batch(
+            "BEGIN;
+             INSERT INTO active_runs VALUES
+                 ('current','job',1,NULL), ('stale','job',1,NULL), ('done','other',1,2);
+             INSERT INTO chapters VALUES
+                 ('shared','sha',1,24000,1,'[]',1,2,3),
+                 ('pending','sha',1,24000,1,'[]',1,NULL,4),
+                 ('previous','sha',1,24000,1,'[]',1,5,6);
+             INSERT INTO run_chapters VALUES
+                 ('current','shared','sha'), ('stale','shared','sha'),
+                 ('stale','pending','sha'), ('stale','previous','sha'), ('done','previous','sha');
+             CREATE TRIGGER fail_finish AFTER DELETE ON active_runs
+             BEGIN SELECT RAISE(ABORT, 'finish failed'); END;
+             COMMIT;",
+        )?;
+        let timestamps = |key: &str| {
+            cache.db.query_row(
+                "SELECT completed_at,last_used_at FROM chapters WHERE cache_key=?",
+                [key],
+                |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, i64>(1)?)),
+            )
+        };
+        let counts = || {
+            cache.db.query_row(
+                "SELECT count(*),count(completed_at),(SELECT count(*) FROM run_chapters) FROM active_runs",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+            )
+        };
+        let error = cache.finish_run("current", "job").unwrap_err();
+        assert!(error.to_string().contains("finish failed"));
+        assert_eq!(counts()?, (3, 1, 5));
+        assert_eq!(timestamps("shared")?, (Some(2), 3));
+        assert_eq!(timestamps("pending")?, (None, 4));
+        assert_eq!(timestamps("previous")?, (Some(5), 6));
+
+        cache.db.execute_batch("DROP TRIGGER fail_finish")?;
+        cache.finish_run("current", "job")?;
+        let now = timestamps("shared")?.1;
+        assert!(now > 6);
+        assert_eq!(timestamps("shared")?, (Some(now), now));
+        assert_eq!(timestamps("pending")?, (Some(now), 4));
+        assert_eq!(timestamps("previous")?, (Some(5), 6));
+        assert_eq!(counts()?, (0, 0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn finish_run_preserves_runs_added_while_waiting_for_the_writer() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut cache = ChapterCache::open(tmp.path())?;
+        let peer = ChapterCache::open(tmp.path())?;
+        let live = RunGuard::begin();
+        cache.begin_run("current", "job")?;
+        cache.begin_run("stale", "job")?;
+        cache.begin_run(live.id(), "job")?;
+        cache.begin_run("unrelated", "other")?;
+
+        let unfinished = |db: &Connection| {
+            db.prepare("SELECT run_id FROM active_runs WHERE completed_at IS NULL")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<HashSet<String>>>()
+        };
+        // A reader holding the old snapshot blocks commit in rollback journal mode.
+        let reader = peer.db.unchecked_transaction()?;
+        let before = unfinished(&reader)?;
+        cache.db.busy_timeout(std::time::Duration::ZERO)?;
+        let err = cache.finish_run("current", "job").unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<rusqlite::Error>()
+                .and_then(|e| e.sqlite_error_code()),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        assert!(cache.db.is_autocommit());
+        assert_eq!(unfinished(&cache.db)?, before);
+        reader.commit()?;
+
+        // Commit a new same-job run after the scan but before the first write.
+        peer.db.execute_batch("BEGIN IMMEDIATE")?;
+        peer.begin_run("new", "job")?;
+        cache.db.busy_handler(Some(move |attempt| {
+            attempt == 0 && peer.db.execute_batch("COMMIT").is_ok()
+        }))?;
+        cache.finish_run("current", "job")?;
+        assert_eq!(
+            unfinished(&cache.db)?,
+            HashSet::from([live.id().to_owned(), "unrelated".into(), "new".into()])
+        );
+        Ok(())
+    }
+
+    #[test]
     fn clip_hit_rechecks_after_cleanup_wins_the_writer_lock() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let mut clips = Clips::open(tmp.path())?;
@@ -1539,6 +1759,128 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn clip_schema_upgrades_legacy_receipts_before_indexing_ephemeral_digests() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join(CLIPS_DIR);
+        fs::create_dir(&dir)?;
+        let db = Connection::open(dir.join("receipts.sqlite3"))?;
+        db.execute_batch(
+            "CREATE TABLE clips(key TEXT PRIMARY KEY, digest TEXT NOT NULL,
+                                created TEXT DEFAULT CURRENT_TIMESTAMP);",
+        )?;
+        let digest = "a".repeat(64);
+        let wav = dir.join(format!("{digest}.wav"));
+        fs::write(&wav, b"preview")?;
+        db.execute("INSERT INTO clips(key,digest) VALUES('old',?)", [&digest])?;
+        drop(db);
+
+        let clips = Clips::open(tmp.path())?;
+        let temporary = seed_ephemeral(&clips, &"b".repeat(64))?;
+        drop(clips);
+        let clips = Clips::open(tmp.path())?;
+        let indexed: bool = clips.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_index_list('clips') i
+             JOIN pragma_index_info(i.name) c WHERE i.name='idx_clips_ephemeral_digest'
+             AND i.partial=1 AND c.name='digest')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(indexed);
+        assert_eq!(cleanup_ephemeral_clips(&clips.dir, &clips.db)?, (3, 0));
+        assert!(!temporary.exists());
+        assert_eq!(fs::read(wav)?, b"preview");
+        let old: (String, i64) = clips.db.query_row(
+            "SELECT digest, ephemeral FROM clips WHERE key='old'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(old, (digest, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn temporary_cache_index_probe_is_bounded() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        clips.db.execute_batch(
+            "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<4096)
+             INSERT INTO clips(key,digest,ephemeral) SELECT n,n,1 FROM ids;",
+        )?;
+        let mut probe = clips.db.prepare(RETAINED_SAMPLE)?;
+        assert!(!probe.query_row([], |row| row.get::<_, bool>(0))?);
+        assert!(probe.get_status(rusqlite::StatementStatus::FullscanStep) <= 128);
+        Ok(())
+    }
+
+    #[test]
+    fn clip_index_waits_for_a_retained_receipt() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        let temporary = seed_ephemeral(&clips, &"a".repeat(64))?;
+        let preview = "b".repeat(64);
+        let retained = seed_ephemeral(&clips, &preview)?;
+        drop(clips);
+
+        let clips = Clips::open(tmp.path())?;
+        let indexed: bool = clips.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_index_list('clips')
+             WHERE name='idx_clips_ephemeral_digest')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(!indexed);
+        clips
+            .db
+            .execute("UPDATE clips SET ephemeral=0 WHERE key=?", [&preview])?;
+        drop(clips);
+
+        let clips = Clips::open(tmp.path())?;
+        let candidate: String = clips.db.query_row(
+            "SELECT digest FROM clips INDEXED BY idx_clips_ephemeral_digest WHERE ephemeral=1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(candidate, "a".repeat(64));
+        assert_eq!(cleanup_ephemeral_clips(&clips.dir, &clips.db)?, (3, 0));
+        assert!(!temporary.exists());
+        assert_eq!(fs::read(retained)?, b"wav");
+        Ok(())
+    }
+
+    #[test]
+    fn failed_clip_index_upgrade_stops_cleanup_before_unlinking_wavs() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        let digest = "a".repeat(64);
+        let wav = seed_ephemeral(&clips, &digest)?;
+        clips.db.execute(
+            "INSERT INTO clips(key,digest,ephemeral) VALUES('preview',?,0)",
+            ["b".repeat(64)],
+        )?;
+        // A table with the same name prevents even CREATE INDEX IF NOT EXISTS.
+        clips
+            .db
+            .execute_batch("CREATE TABLE idx_clips_ephemeral_digest(dummy)")?;
+        assert!(clean_cache(tmp.path(), 30, 30, false).is_err());
+        assert_eq!(fs::read(&wav)?, b"wav");
+        clips
+            .db
+            .execute_batch("DROP TABLE idx_clips_ephemeral_digest")?;
+        drop(clips);
+
+        let clips = Clips::open(tmp.path())?;
+        let candidate: String = clips.db.query_row(
+            "SELECT digest FROM clips INDEXED BY idx_clips_ephemeral_digest
+             WHERE key=? AND ephemeral=1",
+            [&digest],
+            |row| row.get(0),
+        )?;
+        assert_eq!(candidate, digest);
+        assert_eq!(fs::read(wav)?, b"wav");
+        Ok(())
+    }
+
     fn seed_ephemeral(clips: &Clips, digest: &str) -> Result<PathBuf> {
         let path = clips.dir.join(format!("{digest}.wav"));
         fs::write(&path, b"wav")?;
@@ -1547,6 +1889,135 @@ mod tests {
             [digest],
         )?;
         Ok(path)
+    }
+
+    #[test]
+    fn clip_finish_rolls_back_all_completions_on_cascade_failure() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        clips.begin_run("stale", "book")?;
+        clips.begin_run("current", "book")?;
+        let wav = clips.render_for_run("stale", &["same"], false, |p| {
+            write_tone_wav(p, 440.0, 4800)
+        })?;
+        clips.render_for_run("current", &["same"], false, |_| {
+            anyhow::bail!("expected hit")
+        })?;
+        let size = fs::metadata(&wav)?.len();
+        clips.db.execute_batch(
+            "CREATE TRIGGER fail_cascade AFTER DELETE ON clip_refs WHEN OLD.run_id='stale'
+             BEGIN SELECT RAISE(ABORT, 'injected cascade failure'); END;",
+        )?;
+        let err = clips.finish_run_and_cleanup("current", "book").unwrap_err();
+        assert!(err.to_string().contains("injected cascade failure"));
+        assert!(clips.db.is_autocommit());
+        let protected: i64 = clips.db.query_row(
+            "SELECT count(*) FROM clip_refs JOIN clip_runs USING(run_id) WHERE completed_at IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(protected, 2);
+        clips.db.execute_batch("DROP TRIGGER fail_cascade")?;
+        assert_eq!(cleanup_ephemeral_clips(&clips.dir, &clips.db)?, (0, size));
+        reader_speech::validate_wav(&wav)?;
+        assert_eq!(clips.finish_run_and_cleanup("current", "book")?, size);
+        assert!(!wav.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn clip_finish_releases_writer_and_preserves_runs_on_busy_commit() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        clips.begin_run("stale", "book")?;
+        clips.begin_run("current", "book")?;
+        let wav = clips.render_for_run("stale", &["same"], false, |p| {
+            write_tone_wav(p, 440.0, 4800)
+        })?;
+        let size = fs::metadata(&wav)?.len();
+
+        // A rollback-journal reader permits BEGIN IMMEDIATE and blocks its COMMIT.
+        let other = Clips::open(tmp.path())?;
+        clips.db.busy_timeout(std::time::Duration::ZERO)?;
+        other.db.busy_timeout(std::time::Duration::ZERO)?;
+        let read = other.db.unchecked_transaction()?;
+        let count: i64 = read.query_row("SELECT count(*) FROM clip_runs", [], |r| r.get(0))?;
+        assert_eq!(count, 2);
+        let err = clips.finish_run_and_cleanup("current", "book").unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        assert!(clips.db.is_autocommit());
+        read.commit()?;
+
+        // The other connection must be able to write immediately after rollback.
+        other.begin_run("next", "another-book")?;
+        let active: i64 = other.db.query_row(
+            "SELECT count(*) FROM clip_runs WHERE job_key='book' AND completed_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(active, 2);
+        assert_eq!(cleanup_ephemeral_clips(&other.dir, &other.db)?, (0, size));
+        reader_speech::validate_wav(&wav)?;
+        assert_eq!(clips.finish_run_and_cleanup("current", "book")?, size);
+        assert!(!wav.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn clip_finish_commits_before_sweep_and_preserves_live_siblings() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        let live = RunGuard::begin();
+        clips.begin_run(live.id(), "book")?;
+        clips.begin_run("stale", "book")?;
+        clips.begin_run("current", "book")?;
+        let shared = clips.render_for_run(live.id(), &["shared"], false, |p| {
+            write_tone_wav(p, 440.0, 4800)
+        })?;
+        clips.render_for_run("stale", &["shared"], false, |_| {
+            anyhow::bail!("expected hit")
+        })?;
+        let private = clips.render_for_run("current", &["private"], false, |p| {
+            write_tone_wav(p, 550.0, 4800)
+        })?;
+        // The batch has already unlinked the private WAV when its receipt delete fails.
+        clips.db.execute_batch(
+            "CREATE TRIGGER fail_sweep BEFORE DELETE ON clips
+             BEGIN SELECT RAISE(ABORT, 'injected sweep failure'); END;",
+        )?;
+        let err = clips.finish_run_and_cleanup("current", "book").unwrap_err();
+        assert!(err.to_string().contains("injected sweep failure"));
+        assert!(!private.exists());
+        drop(clips);
+
+        let clips = Clips::open(tmp.path())?;
+        let remaining = clips
+            .db
+            .prepare("SELECT run_id FROM clip_runs")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(remaining, [live.id()]);
+        clips.db.execute_batch("DROP TRIGGER fail_sweep")?;
+        let size = fs::metadata(&shared)?.len();
+        assert_eq!(cleanup_ephemeral_clips(&clips.dir, &clips.db)?, (0, size));
+        reader_speech::validate_wav(&shared)?;
+
+        // Standalone cleanup must still cascade runs left completed by earlier versions.
+        drop(live);
+        clips
+            .db
+            .execute("UPDATE clip_runs SET completed_at=1", [])?;
+        assert_eq!(clean_clips_dir(tmp.path())?, (size, 0));
+        assert!(!shared.exists());
+        let refs: i64 = clips
+            .db
+            .query_row("SELECT count(*) FROM clip_refs", [], |r| r.get(0))?;
+        assert_eq!(refs, 0);
+        Ok(())
     }
 
     #[test]
@@ -1820,6 +2291,193 @@ mod tests {
         assert_eq!(freed_tight, saved[2].1);
         assert!(!saved[2].0.path.exists());
         assert!(saved[3].0.path.is_file());
+        Ok(())
+    }
+
+    fn seed_missing_chapter(db: &Connection, key: &str, sha: &str) -> Result<ChapterRow> {
+        db.execute(
+            "INSERT INTO chapters VALUES(?,?,10,24000,1,'[]',1,2,3)",
+            params![key, sha],
+        )?;
+        Ok(ChapterRow {
+            rowid: db.last_insert_rowid(),
+            cache_key: key.into(),
+            sha256: sha.into(),
+            completed_at: Some(2),
+            last_used_at: 3,
+        })
+    }
+
+    fn chapter_keys(db: &Connection) -> Result<Vec<String>> {
+        Ok(db
+            .prepare("SELECT cache_key FROM chapters ORDER BY cache_key")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    #[test]
+    fn missing_chapter_batch_rechecks_identity_completion_and_file_absence() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut cache = ChapterCache::open(tmp.path())?;
+        let db = &mut cache.db;
+        let rows = [
+            seed_missing_chapter(db, "restored", &"a".repeat(64))?,
+            seed_missing_chapter(db, "unsafe", &"b".repeat(64))?,
+            seed_missing_chapter(db, "replaced", &"c".repeat(64))?,
+            seed_missing_chapter(db, "unfinished", &"d".repeat(64))?,
+            seed_missing_chapter(db, "missing", &"e".repeat(64))?,
+            seed_missing_chapter(db, "malformed", "../outside")?,
+        ];
+        let restored = cache.dir.join(format!("{}.flac", rows[0].sha256));
+        fs::write(&restored, b"restored")?;
+        fs::create_dir(cache.dir.join(format!("{}.flac", rows[1].sha256)))?;
+        fs::write(tmp.path().join("outside.flac"), b"keep")?;
+        // A fresh receipt can have the same digest and second-resolution times.
+        db.execute_batch(
+            "INSERT OR REPLACE INTO chapters SELECT * FROM chapters WHERE cache_key='replaced';
+             UPDATE chapters SET completed_at=NULL WHERE cache_key='unfinished';",
+        )?;
+        let version = chapter_data_version(db)?;
+        assert!(clean_missing_chapters(&cache.dir, db, version, &rows)?);
+        assert_eq!(
+            chapter_keys(db)?,
+            ["replaced", "restored", "unfinished", "unsafe"]
+        );
+        assert_eq!(fs::read(restored)?, b"restored");
+        assert_eq!(fs::read(tmp.path().join("outside.flac"))?, b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn missing_chapters_defer_after_another_writer_protects_the_key() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut cache = ChapterCache::open(tmp.path())?;
+        let other = ChapterCache::open(tmp.path())?;
+        let live = RunGuard::begin();
+        other.begin_run(live.id(), "job")?;
+        let row = seed_missing_chapter(&cache.db, "live", &"a".repeat(64))?;
+        let version = chapter_data_version(&cache.db)?;
+        // A run can still reference an earlier digest for the same cache key.
+        other.db.execute(
+            "INSERT INTO run_chapters VALUES(?, 'live', ?)",
+            params![live.id(), "b".repeat(64)],
+        )?;
+        let can_evict = clean_missing_chapters(&cache.dir, &mut cache.db, version, &[row])?;
+        assert!(!can_evict, "the old protection snapshot is stale");
+        assert_eq!(chapter_keys(&cache.db)?, ["live"]);
+        assert_eq!(public_clean_cache(tmp.path(), 0, 0, true)?, 0);
+        assert_eq!(chapter_keys(&cache.db)?, ["live"]);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_chapters_defer_eviction_after_a_present_receipt_is_replaced() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut cache = ChapterCache::open(tmp.path())?;
+        let other = ChapterCache::open(tmp.path())?;
+        let sha = "a".repeat(64);
+        let path = cache.dir.join(format!("{sha}.flac"));
+        fs::write(&path, b"keep")?;
+        seed_missing_chapter(&cache.db, "present", &sha)?;
+        let stale = seed_missing_chapter(&cache.db, "stale", &"b".repeat(64))?;
+        let version = chapter_data_version(&cache.db)?;
+        let can_evict = clean_missing_chapters(&cache.dir, &mut cache.db, version, &[stale])?;
+        assert!(can_evict);
+        // Another connection replaces a present receipt after the last commit.
+        // The scan's old key and digest still match but the new row is unfinished.
+        other.db.execute(
+            "INSERT OR REPLACE INTO chapters VALUES('present',?,4,24000,1,'[]',1,NULL,3)",
+            [&sha],
+        )?;
+        let can_evict = clean_missing_chapters(&cache.dir, &mut cache.db, version, &[])?;
+        assert!(!can_evict);
+        assert_eq!(public_clean_cache(tmp.path(), 0, 0, true)?, 0);
+        assert_eq!(chapter_keys(&cache.db)?, ["present"]);
+        assert_eq!(fs::read(path)?, b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn missing_chapter_batch_rolls_back_when_a_file_returns_before_commit() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut cache = ChapterCache::open(tmp.path())?;
+        let sha = "a".repeat(64);
+        let path = cache.dir.join(format!("{sha}.flac"));
+        seed_missing_chapter(&cache.db, "first", &sha)?;
+        seed_missing_chapter(&cache.db, "second", &"b".repeat(64))?;
+        let tx = cache
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        assert!(definitely_missing(&path));
+        tx.execute("DELETE FROM chapters WHERE cache_key='first'", [])?;
+        fs::write(&path, b"restored")?;
+        tx.execute("DELETE FROM chapters WHERE cache_key='second'", [])?;
+        assert!(!commit_missing_batch(tx, std::slice::from_ref(&path))?);
+        assert_eq!(chapter_keys(&cache.db)?, ["first", "second"]);
+        assert_eq!(public_clean_cache(tmp.path(), 0, 30, false)?, 0);
+        assert_eq!(chapter_keys(&cache.db)?, ["first"]);
+        assert_eq!(fs::read(path)?, b"restored");
+        Ok(())
+    }
+
+    #[test]
+    fn missing_chapter_fast_return_respects_shared_size_expiry_and_capacity() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = ChapterCache::open(tmp.path())?;
+        let sha = "a".repeat(64);
+        let path = cache.dir.join(format!("{sha}.flac"));
+        fs::write(&path, b"data")?;
+        seed_missing_chapter(&cache.db, "first", &sha)?;
+        seed_missing_chapter(&cache.db, "second", &sha)?;
+        // Both completed at t=2. One physical file fits exactly until expiry.
+        let sweep = |cap, now| clean_cache_with_limits(tmp.path(), 1, cap, false, now);
+        assert_eq!(sweep(4, 86_401)?, 0);
+        assert_eq!(chapter_keys(&cache.db)?, ["first", "second"]);
+        assert_eq!(sweep(4, 86_402)?, 4);
+        assert!(chapter_keys(&cache.db)?.is_empty());
+        fs::write(&path, b"data")?;
+        seed_missing_chapter(&cache.db, "fresh", &sha)?;
+        assert_eq!(sweep(3, 86_401)?, 4);
+        assert!(chapter_keys(&cache.db)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_chapters_roll_back_only_the_failed_batch_and_retry() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = ChapterCache::open(tmp.path())?;
+        let tx = cache.db.unchecked_transaction()?;
+        for i in 0..MISSING_CHAPTER_BATCH_SIZE + 2 {
+            seed_missing_chapter(&tx, &format!("k{i}"), &format!("{i:064x}"))?;
+        }
+        tx.execute_batch(
+            "CREATE TRIGGER fail_last BEFORE DELETE ON chapters
+             WHEN (SELECT count(*) FROM chapters)=1
+             BEGIN SELECT RAISE(ABORT, 'cleanup aborted'); END;",
+        )?;
+        tx.commit()?;
+        let err = public_clean_cache(tmp.path(), 0, 30, false).unwrap_err();
+        assert!(err.to_string().contains("cleanup aborted"));
+        assert_eq!(chapter_keys(&cache.db)?.len(), 2);
+        cache.db.execute_batch("DROP TRIGGER fail_last")?;
+        assert_eq!(public_clean_cache(tmp.path(), 0, 30, false)?, 0);
+        assert!(chapter_keys(&cache.db)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_chapter_batch_rolls_back_unexpected_trigger_changes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = ChapterCache::open(tmp.path())?;
+        seed_missing_chapter(&cache.db, "only", &"a".repeat(64))?;
+        cache.begin_run("run", "job")?;
+        cache.db.execute_batch(
+            "CREATE TRIGGER new_ref BEFORE DELETE ON chapters BEGIN
+             INSERT INTO run_chapters VALUES('run', OLD.cache_key, OLD.sha256); END;",
+        )?;
+        let err = public_clean_cache(tmp.path(), 0, 0, true).unwrap_err();
+        assert!(err.to_string().contains("Unexpected chapter cache changes"));
+        assert_eq!(chapter_keys(&cache.db)?, ["only"]);
         Ok(())
     }
 

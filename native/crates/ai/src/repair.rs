@@ -7,7 +7,7 @@ use reader_script::{
     prompt::{SCRIPT, Schema},
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub(super) struct Repair {
     pub prompt: Prompt,
@@ -215,7 +215,10 @@ impl Repair {
             let Some(rows) = draft.get(collection) else {
                 continue;
             };
-            for (index, row) in rows.as_array()?.iter().enumerate() {
+            let rows = rows.as_array()?;
+            let mut global_checks = 0usize;
+            let mut suffixes = HashMap::new();
+            for (index, row) in rows.iter().enumerate() {
                 let mut anchors = BTreeSet::new();
                 let mut keys = Vec::new();
                 if collection == "temp_entities" {
@@ -257,14 +260,15 @@ impl Repair {
                         .ok()
                         .and_then(|id| id.checked_sub(1))
                         .filter(|i| *i < texts.len());
-                    let anchored = cited.is_some_and(|i| unique_in(texts[i], quote))
-                        || !quote.trim().is_empty()
-                            && texts
-                                .iter()
-                                .map(|text| text.match_indices(quote).count())
-                                .sum::<usize>()
-                                == 1
-                            && texts.iter().any(|text| unique_in(text, quote));
+                    let mut anchored = cited.is_some_and(|i| unique_in(texts[i], quote));
+                    if !anchored && !quote.trim().is_empty() {
+                        // A single bad citation doesn't warrant indexing the collection.
+                        global_checks += 1;
+                        if global_checks == 2 {
+                            suffixes = quote_suffixes(&texts, &rows[index..], quote_key);
+                        }
+                        anchored = unique_across(&texts, quote, &suffixes);
+                    }
                     let alias = if collection == "aliases" {
                         let alias = row["alias"].as_str()?;
                         let canonical = row["canonical_id"].as_str()?;
@@ -493,6 +497,59 @@ impl Repair {
     }
 }
 
+// A unique byte suffix identifies the only possible sentence for a quote. Check
+// the full quote there, since different quotes can share the same suffix.
+const SUFFIX_LEN: usize = 8;
+const MIN_SUFFIXES: usize = 8;
+type QuoteSuffixes<'a> = HashMap<[u8; SUFFIX_LEN], Option<&'a str>>;
+
+fn quote_suffixes<'a>(texts: &[&'a str], rows: &[Value], key: &str) -> QuoteSuffixes<'a> {
+    // Bound both the lookahead into untrusted rows and the storage, independent
+    // of the length of each quote.
+    let mut hits = HashMap::new();
+    if !(MIN_SUFFIXES..=4096).contains(&rows.len()) {
+        return hits;
+    }
+    let mut endings = [false; 256];
+    for row in rows {
+        if let Some(quote) = row[key].as_str()
+            && let Some(suffix) = quote.as_bytes().last_chunk::<SUFFIX_LEN>()
+        {
+            endings[usize::from(suffix[SUFFIX_LEN - 1])] = true;
+            hits.insert(*suffix, None);
+        }
+    }
+    if hits.len() < MIN_SUFFIXES {
+        return HashMap::new();
+    }
+    for &text in texts {
+        // Include overlapping occurrences, never joins between sentences. The
+        // suffix can start inside a UTF-8 code point, so work entirely in bytes.
+        for suffix in text.as_bytes().array_windows::<SUFFIX_LEN>() {
+            if endings[usize::from(suffix[SUFFIX_LEN - 1])]
+                && let Some(hit) = hits.get_mut(suffix)
+                && hit.replace(text).is_some()
+            {
+                // A repeated suffix proves nothing about the full quote.
+                hits.remove(suffix);
+            }
+        }
+    }
+    hits
+}
+
+fn unique_across(texts: &[&str], quote: &str, suffixes: &QuoteSuffixes<'_>) -> bool {
+    if let Some(suffix) = quote.as_bytes().last_chunk::<SUFFIX_LEN>()
+        && let Some(hit) = suffixes.get(suffix)
+    {
+        return hit.is_some_and(|text| unique_in(text, quote));
+    }
+    let mut matches = texts.iter().filter(|text| text.contains(quote));
+    matches
+        .next()
+        .is_some_and(|text| matches.next().is_none() && unique_in(text, quote))
+}
+
 fn unique_in(text: &str, quote: &str) -> bool {
     if quote.trim().is_empty() {
         return false;
@@ -553,4 +610,115 @@ fn sample_in_excerpts(sentences: &Value, quote: &str) -> bool {
         previous = id;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suffix_lookup_matches_legacy_quote_search() {
+        let texts = [
+            "đèn số 00010 雪雪雪雪 red-abcdefgh left-12345678 edge",
+            "join blue-abcdefgh aaaaaaaaa same-key!",
+            "same-key! xyz12345 cuối cùng",
+        ];
+        let quotes = [
+            "đèn số 00010",
+            "雪雪雪",
+            "red-abcdefgh",
+            "blue-abcdefgh",
+            "left-12345678",
+            "wrong-12345678",
+            "edgejoin",
+            "aaaaaaaa",
+            "same-key!",
+            "xyz12345",
+            "cuối cùng",
+            "missing!",
+            "đèn",
+            "",
+        ];
+        let mut rows = quotes.map(|quote| json!({"quote":quote})).to_vec();
+        let hits = quote_suffixes(&texts, &rows, "quote");
+        assert_eq!(hits.get(b"12345678"), Some(&Some(texts[0])));
+        assert_eq!(hits.get(b"edgejoin"), Some(&None));
+        assert!(!hits.contains_key(b"aaaaaaaa"));
+        for quote in quotes {
+            let expected = texts
+                .iter()
+                .map(|text| text.match_indices(quote).count())
+                .sum::<usize>()
+                == 1
+                && texts.iter().any(|text| unique_in(text, quote));
+            assert_eq!(unique_across(&texts, quote, &hits), expected, "{quote:?}");
+        }
+        assert!(quote_suffixes(&texts, &rows[..7], "quote").is_empty());
+        rows.resize(4097, Value::Null);
+        assert!(quote_suffixes(&texts, &rows, "quote").is_empty());
+    }
+
+    fn shifted_pauses() -> (Prompt, Value) {
+        let mut sentences = Vec::new();
+        let mut pauses = Vec::new();
+        for id in 1..=12 {
+            let quote = format!("đèn số {id:05}");
+            let extra = if id <= 2 { " same line" } else { "" };
+            sentences.push(json!({"id":id,"text":format!("{quote}{extra}")}));
+            pauses.push(json!({"sentence":id + 1,"after_quote":quote,"level":"longer"}));
+        }
+        let prompt = Prompt {
+            kind: SCRIPT.into(),
+            instruction: String::new(),
+            payload: json!({"registry":[],"system_roles":{"n":"Narrator"},"sentences":sentences}),
+            schema: Schema::AnalysisFixedPov.json(),
+        };
+        let draft = json!({
+            "segments":[{"first":1,"last":12,"type":"narration","speaker_id":"n"}],
+            "temp_entities":[],"facts":[],"aliases":[],"pauses":pauses
+        });
+        (prompt, draft)
+    }
+
+    #[test]
+    fn shifted_pauses_keep_local_priority_and_bounded_repairs() {
+        let (prompt, mut draft) = shifted_pauses();
+        let pauses = draft["pauses"].as_array_mut().unwrap();
+        for id in [1, 3] {
+            pauses.push(json!({"sentence":id,"after_quote":"same line","level":"longer"}));
+        }
+        let plan = Repair::plan(&prompt, draft.clone()).unwrap();
+        assert_eq!(plan.saved("unit", "fp", 1).unwrap().0, draft.to_string());
+        assert_eq!(
+            plan.prompt.payload["allowed_fields"],
+            json!({"/pauses/13/sentence":3,"/pauses/13/after_quote":"same line"})
+        );
+        assert_eq!(
+            plan.prompt.payload["affected_metadata"][0]["sentence_ids"],
+            json!([1, 2, 3])
+        );
+        let patched = plan
+            .apply(&json!({"patches":[
+                {"path":"/pauses/13/sentence","value":3},
+                {"path":"/pauses/13/after_quote","value":"đèn số 00003"}
+            ]}))
+            .unwrap();
+        draft["pauses"][13]["after_quote"] = json!("đèn số 00003");
+        assert_eq!(patched, draft);
+    }
+
+    #[test]
+    fn shifted_pauses_still_refuse_unbounded_or_malformed_evidence() {
+        let (mut prompt, mut draft) = shifted_pauses();
+        draft["pauses"][1]["after_quote"] = json!("missing!");
+        assert!(Repair::plan(&prompt, draft.clone()).is_some());
+        draft["pauses"][2]["sentence"] = json!(-1);
+        draft["pauses"][2]["after_quote"] = json!("unmatched");
+        assert!(Repair::plan(&prompt, draft.clone()).is_none());
+        draft["pauses"][2]["sentence"] = json!("1");
+        assert!(Repair::plan(&prompt, draft.clone()).is_none());
+        draft["pauses"][2]["sentence"] = json!(1);
+        prompt.payload["sentences"][4]["id"] = json!(6);
+        assert!(Repair::plan(&prompt, draft).is_none());
+    }
 }

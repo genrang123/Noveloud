@@ -227,7 +227,14 @@ pub(super) fn collect_manual_edits(edition: &Edition) -> BTreeMap<EditKey, Line>
 }
 
 pub(super) fn apply_manual_edits(chapter: &mut Chapter, edits: &BTreeMap<EditKey, Line>) {
-    if edits.is_empty() {
+    // The chapter is the first sort key. Empty IDs and text sort before every
+    // nonempty key, so a single seek can rule out all lines in this chapter.
+    if edits.is_empty()
+        || edits
+            .range((chapter.index, Vec::new(), String::new())..)
+            .next()
+            .is_none_or(|(key, _)| key.0 != chapter.index)
+    {
         return;
     }
     for line in &mut chapter.lines {

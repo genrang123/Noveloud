@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 pub use audio::{PendingAudio, Track};
 use reader_core::Source;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use url::Url;
@@ -184,6 +184,27 @@ fn active_run(root: &Path) -> Result<(i64, Option<String>)> {
     })
 }
 
+#[test]
+fn library_candidates_skip_unlinked_databases_and_keep_linked_failures() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let books = dir.path().join("Books");
+    let linked = books.join("linked");
+    let sibling = books.join("sibling");
+    let outside = dir.path().join("sibling");
+    for folder in [&linked, &sibling, &outside] {
+        fs::create_dir_all(folder)?;
+        fs::write(folder.join("project.db"), b"invalid")?;
+    }
+    assert_eq!(library(&books)?.unavailable.len(), 2);
+    assert!(library_candidates(&books, [])?.unavailable.is_empty());
+    let output = linked.join(".project-runs/run-000002");
+    let links = [linked.as_path(), output.as_path(), outside.as_path()];
+    let candidates = library_candidates(&books, links)?;
+    assert_eq!(candidates.unavailable.len(), 1);
+    assert!(candidates.unavailable[0].starts_with("linked · "));
+    Ok(())
+}
+
 /// Make an isolated copy before opening a legacy token log. Even read-only
 /// SQLite connections may otherwise create WAL shared-memory files.
 pub fn token_snapshot(library: &Path) -> Result<Option<tempfile::TempDir>> {
@@ -202,6 +223,32 @@ pub fn token_snapshot(library: &Path) -> Result<Option<tempfile::TempDir>> {
         Ok(())
     })?;
     Ok(Some(snapshot))
+}
+
+fn prepare_chapters(db: &Connection, version: i64) -> Result<rusqlite::Statement<'_>> {
+    // With both v12 indexes SQLite can visit each volume's active run, then its
+    // chapters, instead of scanning every historical run. Keep the planner free
+    // to start with chapters on legacy or unindexed copies.
+    let indexed = version == 12
+        && db.query_row(
+            "SELECT count(*)=2 FROM sqlite_schema WHERE type='index' AND
+             ((name='one_active_run' AND tbl_name='volume_runs') OR
+              (name='chapters_by_volume' AND tbl_name='chapters'))",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
+    let from = if indexed {
+        "volumes v CROSS JOIN active_chapters c"
+    } else {
+        "active_chapters c JOIN volumes v"
+    };
+    Ok(db.prepare(&format!(
+        "SELECT c.id,c.title,v.id,v.title,coalesce(s.value,g.value,'')
+         FROM {from} ON c.volume_id=v.id
+         LEFT JOIN settings s ON s.name='volume_source_language:'||v.id
+         LEFT JOIN settings g ON g.name='source_language'
+         WHERE c.included=1 ORDER BY v.id,c.id"
+    ))?)
 }
 
 /// Inspect all project runs under the private Native Books directory, including
@@ -238,22 +285,44 @@ pub fn voice_in_use(books: &Path, ids: &[String]) -> Result<bool> {
 }
 
 pub fn library(path: &Path) -> Result<Library> {
-    let mut library = scan_library(path, None)?;
-    library.books.sort_by_key(|b| b.title.to_lowercase());
-    Ok(library)
+    scan_library(path, Projects::All)
+}
+
+/// Scan only possible matches for project roots or active output paths. Callers
+/// must still check Book::belongs_to, since a link may name an inactive run.
+pub fn library_candidates<'a>(
+    path: &Path,
+    links: impl IntoIterator<Item = &'a Path>,
+) -> Result<Library> {
+    let mut runs = HashSet::new();
+    for link in links {
+        // Compare the same joined paths as Book::belongs_to, even when Windows
+        // normalizes a verbatim path on join. Never open a supplied link.
+        runs.insert(link.join(".project-runs"));
+        if let Some(parent) = link.parent().filter(|p| p.ends_with(".project-runs")) {
+            runs.insert(parent.to_owned());
+        }
+    }
+    scan_library(path, Projects::LinkedRuns(runs))
 }
 
 /// Reopen one library entry with the same path spelling and active run as a full scan.
 pub fn open_project(project: &Path) -> Result<Book> {
     let root = project.parent().context("Invalid library")?;
-    scan_library(root, Some(project))?
+    scan_library(root, Projects::One(project))?
         .books
         .into_iter()
         .find(|b| b.belongs_to(project))
         .context("Project unavailable")
 }
 
-fn scan_library(path: &Path, requested: Option<&Path>) -> Result<Library> {
+enum Projects<'a> {
+    All,
+    One(&'a Path),
+    LinkedRuns(HashSet<PathBuf>),
+}
+
+fn scan_library(path: &Path, requested: Projects<'_>) -> Result<Library> {
     let path = std::path::absolute(path)?;
     check_path(&path)?;
     let mut books = Vec::new();
@@ -262,10 +331,13 @@ fn scan_library(path: &Path, requested: Option<&Path>) -> Result<Library> {
         let entry = item?;
         // Path equality accepts mixed separators, but cache_id hashes the entry's raw bytes.
         let root = entry.path();
-        if requested.is_some_and(|project| project != root) {
-            continue;
-        }
+        let include = match &requested {
+            Projects::One(project) if *project != root => continue,
+            Projects::LinkedRuns(runs) => runs.contains(&root.join(".project-runs")),
+            _ => true,
+        };
         if !entry.file_type()?.is_dir()
+            || !include
             || check_path(&root).is_err()
             || !root.join("project.db").exists()
         {
@@ -275,10 +347,11 @@ fn scan_library(path: &Path, requested: Option<&Path>) -> Result<Library> {
             Ok(book) => books.push(book),
             Err(e) => unavailable.push(format!("{} · {e}", entry.file_name().to_string_lossy())),
         }
-        if requested.is_some() {
+        if matches!(requested, Projects::One(_)) {
             break;
         }
     }
+    books.sort_by_key(|b| b.title.to_lowercase());
     Ok(Library { books, unavailable })
 }
 
@@ -289,8 +362,49 @@ fn targeted_scan_skips_unavailable_siblings() -> Result<()> {
     fs::create_dir(&sibling)?;
     fs::write(sibling.join("project.db"), b"invalid")?;
     assert_eq!(library(dir.path())?.unavailable.len(), 1);
-    let result = scan_library(dir.path(), Some(&dir.path().join("missing")))?;
+    let result = scan_library(dir.path(), Projects::One(&dir.path().join("missing")))?;
     assert!(result.unavailable.is_empty());
+    Ok(())
+}
+
+#[test]
+fn book_open_only_reads_novel_id_for_known_workspaces() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let update = |sql: &str| Connection::open(root.join("project.db"))?.execute_batch(sql);
+    update(include_str!("../../importer/src/project-v12.sql"))?;
+    update("INSERT INTO settings VALUES ('novel_id',x'ff')")?;
+    assert!(Book::open(root)?.native_id.is_none());
+    update("INSERT INTO settings VALUES ('native_workspace','unknown')")?;
+    assert!(Book::open(root)?.native_id.is_none());
+    update("UPDATE settings SET value='import-v1' WHERE name='native_workspace'")?;
+    assert!(Book::open(root).is_err()); // Malformed novel_id now matters.
+    Ok(())
+}
+
+#[test]
+fn book_open_rechecks_workspace_and_web_production_on_each_open() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let update = |sql: &str| Connection::open(root.join("project.db"))?.execute_batch(sql);
+    update(include_str!("../../importer/src/project-v12.sql"))?;
+    update("INSERT INTO settings VALUES ('novel_id','id'),('native_workspace','import-v1')")?;
+    let imported = Book::open(root)?;
+    assert_eq!(imported.native_id.as_deref(), Some("id"));
+    assert!(!imported.analyzed && !imported.migrated);
+    update("UPDATE settings SET value='web-copy-v1' WHERE name='native_workspace'")?;
+    let web = Book::open(root)?;
+    assert!(!web.analyzed && web.migrated);
+    update("INSERT INTO settings VALUES ('native_production','')")?;
+    assert!(Book::open(root)?.analyzed);
+    update("UPDATE settings SET value=x'ff' WHERE name='native_production'")?;
+    assert!(Book::open(root).is_err());
+    update("UPDATE settings SET value='analysis-v1' WHERE name='native_workspace'")?;
+    let analyzed = Book::open(root)?;
+    assert!(analyzed.analyzed && !analyzed.migrated);
+    assert!(imported.validate_active().is_err());
+    update("UPDATE settings SET value=x'ff' WHERE name='native_workspace'")?;
+    assert!(Book::open(root).is_err());
     Ok(())
 }
 
@@ -446,8 +560,14 @@ impl Book {
                 matches!(version, 8 | 11 | 12),
                 "Unsupported project schema v{version}"
             );
+            let mut settings = db.prepare("SELECT value FROM settings WHERE name=?")?;
+            let mut setting = |key: &str| {
+                settings
+                    .query_row([key], |r| r.get::<_, String>(0))
+                    .optional()
+            };
             let title = catalog_title
-                .or(setting(db, "project_title")?)
+                .or(setting("project_title")?)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| {
                     root.file_name()
@@ -455,13 +575,7 @@ impl Book {
                         .to_string_lossy()
                         .into_owned()
                 });
-            let mut stmt = db.prepare(
-                "SELECT c.id,c.title,v.id,v.title,coalesce(s.value,g.value,'')
-                FROM active_chapters c JOIN volumes v ON c.volume_id=v.id
-                LEFT JOIN settings s ON s.name='volume_source_language:'||v.id
-                LEFT JOIN settings g ON g.name='source_language'
-                WHERE c.included=1 ORDER BY v.id,c.id",
-            )?;
+            let mut stmt = prepare_chapters(db, version)?;
             let chapters = stmt
                 .query_map([], |r| {
                     Ok(Chapter {
@@ -473,7 +587,7 @@ impl Book {
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let default = setting(db, "target_language")?.unwrap_or_default();
+            let default = setting("target_language")?.unwrap_or_default();
             let mut languages = db
                 .prepare(
                     "SELECT DISTINCT language FROM translations UNION SELECT version FROM audio",
@@ -511,27 +625,27 @@ impl Book {
             }) {
                 languages.push("original".into());
             }
+            let author = setting("author")?.or(setting("project_author")?);
+            let has_characters = db.prepare("SELECT 1 FROM characters LIMIT 1")?.exists([])?;
+            let workspace = setting("native_workspace")?;
+            let workspace = workspace.as_deref();
             Ok(Book {
-                author: setting(db, "author")?.or(setting(db, "project_author")?),
+                author,
                 title,
                 run,
                 chapters,
                 languages,
                 output,
-                has_characters: db.prepare("SELECT 1 FROM characters LIMIT 1")?.exists([])?,
-                analyzed: match setting(db, "native_workspace")?.as_deref() {
+                has_characters,
+                analyzed: match workspace {
                     Some("analysis-v1") => true,
-                    Some("web-copy-v1") => setting(db, "native_production")?.is_some(),
+                    Some("web-copy-v1") => setting("native_production")?.is_some(),
                     _ => false,
                 },
-                migrated: setting(db, "native_workspace")?.as_deref() == Some("web-copy-v1"),
-                native_id: if matches!(
-                    setting(db, "native_workspace")?.as_deref(),
-                    Some("analysis-v1" | "import-v1" | "web-copy-v1")
-                ) {
-                    setting(db, "novel_id")?
-                } else {
-                    None
+                migrated: workspace == Some("web-copy-v1"),
+                native_id: match workspace {
+                    Some("analysis-v1" | "import-v1" | "web-copy-v1") => setting("novel_id")?,
+                    _ => None,
                 },
             })
         })
@@ -635,7 +749,7 @@ impl Book {
 
     /// Return text immediately, leaving the expensive MP3 hash outside the SQLite read guard.
     pub fn read_parts(&self, chapter: i64, language: &str) -> Result<(Vec<Row>, PendingAudio)> {
-        self.with_reader(language, |reader| {
+        self.with_reader_for_chapter(language, Some(chapter), |reader| {
             let rows = reader.read_single(chapter)?;
             let audio = reader.audio(chapter, &rows);
             Ok((rows, audio))
@@ -644,7 +758,9 @@ impl Book {
 
     /// Read a single chapter without looking up or opening project audio.
     pub fn read_rows(&self, chapter: i64, language: &str) -> Result<Vec<Row>> {
-        self.with_reader(language, |reader| reader.read_single(chapter))
+        self.with_reader_for_chapter(language, Some(chapter), |reader| {
+            reader.read_single(chapter)
+        })
     }
 
     /// Summarize a bounded batch starting at a chapter index. Advance by the
@@ -716,12 +832,25 @@ impl Book {
                 }
             }
             Ok(())
-        })
+        })?;
+        // The final summary can trigger cancellation even when no next chapter
+        // will be read. Check after releasing the project guard.
+        ensure!(!cancelled(), "Cancelled");
+        Ok(())
     }
 
     fn with_reader<T>(
         &self,
         language: &str,
+        read: impl FnOnce(&mut ChapterReader<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.with_reader_for_chapter(language, None, read)
+    }
+
+    fn with_reader_for_chapter<T>(
+        &self,
+        language: &str,
+        chapter: Option<i64>,
         read: impl FnOnce(&mut ChapterReader<'_>) -> Result<T>,
     ) -> Result<T> {
         ensure!(
@@ -732,7 +861,7 @@ impl Book {
         read_db(&self.output.join("project.db"), |db| {
             let editable = (language == "vi"
                 && setting(db, "native_demo")?.as_deref() == Some(editing::DEMO))
-                || editing::native_edition(db, language)?;
+                || editing::native_edition_with_hint(db, language, chapter)?;
             let pauses = if db.table_exists(None, "reading_pauses")? {
                 Some(db.prepare(
                     "SELECT unit,offset,level FROM reading_pauses WHERE chapter=? AND version=? ORDER BY unit,offset",
@@ -781,7 +910,14 @@ impl ChapterReader<'_> {
         cancelled: impl Fn() -> bool,
     ) -> Result<Vec<Row>> {
         let language = self.language;
-        let text: String = self.text.query_row([chapter], |r| r.get(0))?;
+        let text: String = {
+            let mut query = self.text.query([chapter])?;
+            let row = query.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            // Loading a large SQLite value can outlast the scan. Check before
+            // copying and validating the whole chapter under the read guard.
+            ensure!(!cancelled(), "Cancelled");
+            row.get(0)?
+        };
         let mut hints = std::collections::BTreeMap::<i64, Vec<(usize, String)>>::new();
         let mut absolute = std::collections::BTreeMap::new();
         if let Some(stmt) = &mut self.pauses {
@@ -823,7 +959,7 @@ impl ChapterReader<'_> {
                 bail!("Invalid span range");
             }
             if cursor < start {
-                append_plain(&mut rows, source.range(cursor, start).unwrap());
+                append_plain(&mut rows, source.range(cursor, start).unwrap(), &cancelled)?;
             }
             let original = source.range(start, end).context("Invalid source offset")?;
             let edit = if self.editable && !original_edition && !original.trim().is_empty() {
@@ -870,7 +1006,7 @@ impl ChapterReader<'_> {
             Some(source) => source.range(cursor, source.characters()).unwrap(),
             None => &text,
         };
-        append_plain(&mut rows, tail);
+        append_plain(&mut rows, tail, &cancelled)?;
         Ok(rows)
     }
 
@@ -997,10 +1133,12 @@ fn check_web_labels(db: &Connection, labels: &mut HashMap<String, usize>) -> Res
     Ok(())
 }
 
-fn append_plain(rows: &mut Vec<Row>, mut text: &str) {
+fn append_plain(rows: &mut Vec<Row>, mut text: &str, cancelled: impl Fn() -> bool) -> Result<()> {
     const ROW_CHARS: usize = 800;
     rows.reserve(text.len().div_ceil(1024));
     while !text.is_empty() {
+        // A long unanalysed chapter has no span checkpoints under the read guard.
+        ensure!(!cancelled(), "Cancelled");
         let mut chars = text.chars();
         let _ = chars.nth(ROW_CHARS - 1);
         let mut stop = text.len() - chars.as_str().len();
@@ -1029,5 +1167,105 @@ fn append_plain(rows: &mut Vec<Row>, mut text: &str) {
             stale: false,
         });
         text = &text[stop..];
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod chapter_listing {
+    use super::*;
+
+    const SCHEMA: &str = include_str!("../../importer/src/project-v12.sql");
+
+    #[test]
+    fn migrated_book_orders_included_active_chapters_by_volume_then_id() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("project.db");
+        let db = Connection::open(&path)?;
+        db.execute_batch(SCHEMA)?;
+        db.execute_batch(
+            "INSERT INTO settings VALUES ('native_workspace','web-copy-v1'),
+                ('source_language','en'),('volume_source_language:2','vi-VN');
+             INSERT INTO volumes(id,title) VALUES (9,'Nine'),(2,'Two'),(5,'Five');
+             UPDATE volume_runs SET active=0 WHERE volume_id IN (2,5);
+             INSERT INTO volume_runs(volume_id,number,active) VALUES (2,3,1);
+             INSERT INTO chapters(id,title,text,included,volume_id,run_number) VALUES
+                (1,'Last','',1,9,1),(15,'Second','',1,2,3),(8,'First','',1,2,3),
+                (3,x'FF','',0,2,3),(4,'Old','',1,2,1),(6,'Inactive','',1,5,1);",
+        )?;
+        drop(db);
+        let book = Book::open(dir.path())?;
+        assert!(book.migrated());
+        let chapters: Vec<_> = book
+            .chapters
+            .iter()
+            .map(|c| {
+                (
+                    c.volume,
+                    c.volume_title.as_str(),
+                    c.id,
+                    c.title.as_str(),
+                    c.source_language.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            chapters,
+            [
+                (2, "Two", 8, "First", "vi-VN"),
+                (2, "Two", 15, "Second", "vi-VN"),
+                (9, "Nine", 1, "Last", "en"),
+            ]
+        );
+        // A malformed title matters only once its chapter is included.
+        Connection::open(&path)?.execute_batch("UPDATE chapters SET included=1 WHERE id=3")?;
+        assert!(Book::open(dir.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unindexed_copies_keep_all_rows_exposed_by_the_active_view() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("project.db");
+        let db = Connection::open(&path)?;
+        db.execute_batch(SCHEMA)?;
+        db.execute_batch(
+            "DROP INDEX one_active_run;
+             DROP INDEX chapters_by_volume;
+             INSERT INTO volumes(id,title) VALUES (1,'One');
+             INSERT INTO volume_runs(volume_id,number,active) VALUES (1,2,1);
+             INSERT INTO chapters(id,title,text,included,volume_id,run_number) VALUES
+                (1,'A','',1,1,2),(2,'B','',1,1,1);",
+        )?;
+        drop(db);
+        // Exercise the accepted version tags on the same unindexed fixture.
+        for version in [8, 11, 12] {
+            Connection::open(&path)?.pragma_update(None, "user_version", version)?;
+            let book = Book::open(dir.path())?;
+            let ids: Vec<_> = book.chapters.iter().map(|c| c.id).collect();
+            assert_eq!(ids, [1, 2]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_listing_skips_historical_runs() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(SCHEMA)?;
+        db.execute_batch(
+            "INSERT INTO volumes(id,title) VALUES (1,'One');
+             WITH RECURSIVE runs(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM runs WHERE n<128)
+             INSERT INTO volume_runs(volume_id,number) SELECT 1,n FROM runs;
+             INSERT INTO chapters(id,title,text,included,volume_id,run_number)
+                SELECT number,'Chapter','',1,1,number FROM volume_runs;",
+        )?;
+        let mut stmt = prepare_chapters(&db, 12)?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(ids, [1]);
+        // A sequential scan of the 128 chapters would take at least 127 steps.
+        assert!(stmt.get_status(rusqlite::StatementStatus::FullscanStep) < 127);
+        Ok(())
     }
 }

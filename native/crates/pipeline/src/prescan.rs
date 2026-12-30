@@ -6,6 +6,7 @@ use reader_script::identities::{
     CROWD, Character, EXTRA_FEMALE, EXTRA_MALE, NARRATOR, name_key, valid_alias,
 };
 use reader_script::prompt::compact_json;
+use reader_script::reconcile::{Action, Mapping};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -37,9 +38,7 @@ fn object(properties: Value) -> Value {
     json!({"type":"object", "additionalProperties":false, "required":required, "properties":properties})
 }
 
-/// Compare evidence after preserving content while ignoring presentation-only differences.
-/// The strict source match remains first. The fallback treats whitespace runs and quotation
-/// marks as formatting, while every other character must remain in the same order.
+/// Ignore presentation quotes and collapse whitespace while preserving all other characters.
 fn normalize_evidence_text(text: &str) -> String {
     let mut normalized = String::with_capacity(text.len());
     let mut pending_space = false;
@@ -60,12 +59,34 @@ fn normalize_evidence_text(text: &str) -> String {
     normalized
 }
 
-fn evidence_matches_source(source: &str, quote: &str) -> bool {
-    if source.contains(quote) {
-        return true;
+struct EvidenceSource<'a> {
+    text: &'a str,
+    normalized: Option<String>,
+}
+
+impl<'a> EvidenceSource<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            normalized: None,
+        }
     }
-    let normalized_quote = normalize_evidence_text(quote);
-    !normalized_quote.is_empty() && normalize_evidence_text(source).contains(&normalized_quote)
+
+    fn matches(&mut self, quote: &str) -> bool {
+        let cached = self.normalized.is_some();
+        if !cached && self.text.contains(quote) {
+            return true;
+        }
+        // A normalized exact match is still a substring of the normalized source.
+        // Formatting-only quotes need the raw check if we skipped it above.
+        let normalized_quote = normalize_evidence_text(quote);
+        if normalized_quote.is_empty() {
+            return cached && self.text.contains(quote);
+        }
+        self.normalized
+            .get_or_insert_with(|| normalize_evidence_text(self.text))
+            .contains(&normalized_quote)
+    }
 }
 
 // A speaker may hesitate between name parts. Match one continuous span of a
@@ -551,7 +572,10 @@ pub(crate) fn validate_partition(
     prior_povs: &BTreeMap<i64, Pov>,
     raw: &Value,
 ) -> Result<(Registry, BTreeMap<i64, Pov>)> {
-    let sources: BTreeMap<_, _> = chapters.iter().map(|c| (c.id, c.text)).collect();
+    let mut sources: BTreeMap<_, _> = chapters
+        .iter()
+        .map(|c| (c.id, EvidenceSource::new(c.text)))
+        .collect();
     let scan: Scan =
         serde_json::from_value(raw.clone()).map_err(|_| PipelineError::Input("invalid prescan"))?;
     if scan.chapter_povs.len() != chapters.len() || sources.len() != chapters.len() {
@@ -596,8 +620,8 @@ pub(crate) fn validate_partition(
             || evidence.iter().any(|item| {
                 item.quote.trim().is_empty()
                     || !sources
-                        .get(&item.chapter)
-                        .is_some_and(|source| evidence_matches_source(source, &item.quote))
+                        .get_mut(&item.chapter)
+                        .is_some_and(|source| source.matches(&item.quote))
             })
         {
             return Err(PipelineError::Input(
@@ -678,27 +702,62 @@ pub(crate) fn validate_partition(
     Ok((merged, povs))
 }
 
-pub(crate) fn insert_character(
-    registry: &mut Registry,
+pub(crate) fn apply_reconciliation(
     book: &str,
-    name: String,
-    gender: String,
-    traits: String,
-    aliases: Vec<String>,
-) -> Result<String> {
-    LabelOwners::Scan.insert_character(registry, book, name, gender, traits, aliases)
-}
-
-pub(crate) fn add_alias(registry: &mut Registry, id: &str, alias: String) -> Result<()> {
-    LabelOwners::Scan.add_alias(registry, id, alias)
+    registry: &Registry,
+    mappings: &mut [Mapping],
+) -> Result<(Registry, BTreeMap<String, String>)> {
+    mappings.sort_by(|a, b| a.temp_id.cmp(&b.temp_id));
+    // Unlike wire validation, later mappings must see labels introduced by earlier ones.
+    let updates = mappings
+        .iter()
+        .filter(|row| match row.action {
+            Action::Promote => true,
+            Action::Merge => !row.aliases.is_empty(),
+            Action::Fallback => false,
+        })
+        .take(2)
+        .count();
+    let mut owners = LabelOwners::for_batch(updates);
+    let mut registry = registry.clone();
+    let mut ids = BTreeMap::new();
+    for row in mappings {
+        let id = match row.action {
+            Action::Promote => {
+                let name = row
+                    .canonical_name
+                    .clone()
+                    .ok_or(PipelineError::Input("promoted character needs a name"))?;
+                let gender = json!(row.gender).as_str().unwrap().to_owned();
+                owners.insert_character(
+                    &mut registry,
+                    book,
+                    name,
+                    gender,
+                    String::new(),
+                    row.aliases.clone(),
+                )?
+            }
+            Action::Merge | Action::Fallback => {
+                let id = row
+                    .speaker_id
+                    .clone()
+                    .ok_or(PipelineError::Input("reconciliation needs a speaker ID"))?;
+                if row.action == Action::Merge {
+                    for alias in &row.aliases {
+                        owners.add_alias(&mut registry, &id, alias.clone())?;
+                    }
+                }
+                id
+            }
+        };
+        ids.insert(row.temp_id.clone(), id);
+    }
+    Ok((registry, ids))
 }
 
 pub(crate) fn apply_analysis_aliases(registry: &mut Registry, aliases: &[Alias]) -> Result<()> {
-    let mut owners = if aliases.len() > 1 {
-        LabelOwners::Indexed(HashMap::new())
-    } else {
-        LabelOwners::Scan
-    };
+    let mut owners = LabelOwners::for_batch(aliases.len());
     for alias in aliases {
         owners.add_alias(registry, &alias.canonical_id, alias.alias.clone())?;
     }
@@ -713,6 +772,14 @@ enum LabelOwners {
 }
 
 impl LabelOwners {
+    fn for_batch(len: usize) -> Self {
+        if len > 1 {
+            Self::Indexed(HashMap::new())
+        } else {
+            Self::Scan
+        }
+    }
+
     fn insert_character(
         &mut self,
         registry: &mut Registry,
@@ -922,6 +989,71 @@ mod tests {
         registry
     }
 
+    fn mapping(temp: &str, action: Action, target: &str, aliases: &[&str]) -> Mapping {
+        Mapping {
+            temp_id: temp.into(),
+            action,
+            speaker_id: (action != Action::Promote).then(|| target.into()),
+            canonical_name: (action == Action::Promote).then(|| target.into()),
+            gender: reader_script::identities::Gender::Female,
+            aliases: aliases.iter().map(|s| (*s).into()).collect(),
+            evidence: Vec::new(),
+            review: None,
+        }
+    }
+
+    #[test]
+    fn reconciliation_orders_mappings_and_preserves_first_alias_spelling() {
+        let registry = shared_registry();
+        let mut rows = [
+            mapping("TEMP_3", Action::Merge, "char_mai", &["HA\u{300}", "Hoa"]),
+            mapping("TEMP_4", Action::Fallback, EXTRA_FEMALE, &["Hương"]),
+            mapping("TEMP_2", Action::Promote, "An", &["AN", "Bé An", "BÉ  AN"]),
+            mapping("TEMP_1", Action::Merge, "char_mai", &["Chị Hai", "Hà"]),
+        ];
+        let (merged, ids) = apply_reconciliation("book", &registry, &mut rows).unwrap();
+        assert!(rows.is_sorted_by(|a, b| a.temp_id <= b.temp_id));
+        assert_eq!(ids["TEMP_1"], "char_mai");
+        assert_eq!(ids["TEMP_3"], "char_mai");
+        assert_eq!(ids["TEMP_4"], EXTRA_FEMALE);
+        assert_eq!(merged["char_mai"].aliases, ["Chị Hai", "Hà", "Hoa"]);
+        assert_eq!(merged["char_lan"], registry["char_lan"]);
+        assert_eq!(merged.len(), registry.len() + 1);
+
+        let (single, one_id) = apply_reconciliation("book", &registry, &mut rows[1..2]).unwrap();
+        let promoted = &ids["TEMP_2"];
+        assert_eq!(promoted, &one_id["TEMP_2"]);
+        assert_eq!(merged[promoted], single[promoted]);
+        assert_eq!(merged[promoted].aliases, ["Bé An"]);
+    }
+
+    #[test]
+    fn reconciliation_rejects_claims_on_new_or_ambiguous_labels() {
+        let registry = shared_registry();
+        for (first, second) in [
+            (
+                mapping("TEMP_1", Action::Merge, "char_mai", &["Hà"]),
+                mapping("TEMP_2", Action::Promote, "HA\u{300}", &[]),
+            ),
+            (
+                mapping("TEMP_1", Action::Promote, "An", &["Bé An"]),
+                mapping("TEMP_2", Action::Merge, "char_lan", &["BÉ  AN"]),
+            ),
+            (
+                mapping("TEMP_1", Action::Promote, "An", &[]),
+                mapping("TEMP_2", Action::Merge, "char_mai", &["CHỊ HAI"]),
+            ),
+        ] {
+            let later = mapping("TEMP_3", Action::Merge, "char_missing", &["Hoa"]);
+            assert!(matches!(
+                apply_reconciliation("book", &registry, &mut [later, second, first]),
+                Err(PipelineError::Input(
+                    "character label belongs to another registry ID"
+                ))
+            ));
+        }
+    }
+
     #[test]
     fn analysis_aliases_stop_at_the_first_conflict_with_an_earlier_row() {
         let mut registry = shared_registry();
@@ -967,7 +1099,7 @@ mod tests {
                 ("char_mai", "LAN"),
                 ("char_lan", "Hồng "),
             ] {
-                let scan = add_alias(&mut expected, id, alias.into());
+                let scan = LabelOwners::Scan.add_alias(&mut expected, id, alias.into());
                 let indexed = owners.add_alias(&mut actual, id, alias.into());
                 assert_eq!(
                     indexed.map_err(|e| e.to_string()),
@@ -1104,16 +1236,78 @@ mod tests {
     fn evidence_matching_accepts_presentation_quotes_and_whitespace_only() {
         let source = "“I figured I could play with friends. Oh, you know that Miyamoto guy in our class? He’s really good at video games.” Miyamoto was the rather plump boy.";
         let model_quote = "“Oh, you know that Miyamoto guy in our class? He’s really good at video games.” Miyamoto was the rather plump boy.";
-        assert!(evidence_matches_source(source, model_quote));
-        assert!(evidence_matches_source(
-            "Good\n morning, Yamauchi!",
-            "“Good morning, Yamauchi!”"
-        ));
-        assert!(!evidence_matches_source(
-            source,
-            "Miyamoto was the rather thin boy."
-        ));
-        assert!(!evidence_matches_source("He’s here.", "Hes here."));
+        let mut source = EvidenceSource::new(source);
+        assert!(source.matches(model_quote));
+        let mut greeting = EvidenceSource::new("Good\n morning, Yamauchi!");
+        assert!(greeting.matches("“Good morning, Yamauchi!”"));
+        assert!(!source.matches("Miyamoto was the rather thin boy."));
+        assert!(!EvidenceSource::new("He’s here.").matches("Hes here."));
+    }
+
+    #[test]
+    fn evidence_cache_preserves_exact_and_empty_unicode_matches() {
+        let text = "「Hà」\u{2003}\n“安” e\u{301}🍃『』";
+        let mut source = EvidenceSource::new(text);
+        assert!(source.matches("「Hà」"));
+        assert!(!source.matches("\""));
+        assert!(source.normalized.is_none());
+        assert!(source.matches("\"Hà 安\""));
+        assert!(source.normalized.is_some());
+        for (quote, expected) in [
+            ("", true),
+            ("\n", true),
+            (" \t", false),
+            ("『』", true),
+            ("\"", false),
+            ("à」\u{2003}\n“安", true),
+            ("安 e\u{301}", true),
+            ("安 é", false),
+            ("🍃", true),
+        ] {
+            assert_eq!(source.matches(quote), expected, "warm {quote:?}");
+            let mut cold = EvidenceSource::new(text);
+            assert_eq!(cold.matches(quote), expected, "cold {quote:?}");
+        }
+    }
+
+    #[test]
+    fn partition_evidence_cache_is_scoped_to_the_cited_chapter() {
+        let chapters = [
+            chapter_input(1, "「Mai」\tđến.".into()),
+            chapter_input(2, "“Lan”\nchờ.".into()),
+        ];
+        let mut scan = json!({
+            "new_or_updated_characters": [
+                character_row("char_mai", "Mai", &[], "Mai đến."),
+                character_row("char_lan", "Lan", &[], "Lan chờ.")
+            ],
+            "chapter_povs": [
+                {"chapter":1, "pov_type":"third_person", "pov_character_id":null},
+                {"chapter":2, "pov_type":"third_person", "pov_character_id":null}
+            ]
+        });
+        scan["new_or_updated_characters"][1]["evidence"][0]["chapter"] = json!(2);
+        let check = |scan: &Value| validate_volume(&chapters, &Registry::new(), scan);
+        assert_eq!(check(&scan).unwrap().0.len(), 2);
+        for (chapter, quote) in [
+            (1, "Lan chờ."),
+            (2, "Mai đến."),
+            (3, "Lan chờ."),
+            (2, "\n"),
+            (2, "\""),
+        ] {
+            let mut invalid = scan.clone();
+            invalid["new_or_updated_characters"][1]["evidence"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"chapter":chapter, "quote":quote}));
+            assert!(matches!(
+                check(&invalid),
+                Err(PipelineError::Input(
+                    "prescan evidence must quote the supplied chapter verbatim"
+                ))
+            ));
+        }
     }
 
     fn scan_with_pov(registry: &Registry, id: &str) -> Result<String> {

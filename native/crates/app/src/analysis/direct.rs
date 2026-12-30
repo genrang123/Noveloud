@@ -1298,17 +1298,14 @@ pub(crate) fn find_active_job_for_book(
     target: &str,
     run_id: Option<&str>,
 ) -> Result<Option<JobRecord>> {
-    let snapshot = queue.snapshot()?;
-    Ok(snapshot.jobs.into_iter().rev().find(|job| {
-        !job.state.is_terminal()
-            && job.kind == JOB_KIND
-            && job.edition_id == target
-            && serde_json::from_str::<TranslationPlan>(&job.payload_json)
-                .ok()
-                .is_some_and(|plan| {
-                    plan.source_hash == source_hash
-                        && run_id.is_none_or(|expected| plan.run_id == expected)
-                })
+    let jobs = queue.nonterminal_jobs_for_edition(JOB_KIND, target)?;
+    Ok(jobs.into_iter().rev().find(|job| {
+        serde_json::from_str::<TranslationPlan>(&job.payload_json)
+            .ok()
+            .is_some_and(|plan| {
+                plan.source_hash == source_hash
+                    && run_id.is_none_or(|expected| plan.run_id == expected)
+            })
     }))
 }
 
@@ -1326,8 +1323,11 @@ pub(crate) fn recover_retry_for_job(
         Ok(p) => p,
         Err(_) => return Ok(None),
     };
-    let checkpoints = queue.checkpoints(job.id)?;
-    recover_retry_from_records(workspace, job, &plan, &checkpoints)
+    let pending = queue.pending_ai_checkpoints(job.id)?;
+    let Some(ckpt) = pending.iter().max_by_key(|c| c.id) else {
+        return Ok(None);
+    };
+    recover_retry_from_checkpoint(workspace, job, &plan, ckpt)
 }
 
 /// Read-only lookup of a pending `RetryNeeded` for `(source_hash, target)` directly from
@@ -1456,9 +1456,11 @@ pub(crate) fn approve_retry_job(
         "Task changed"
     );
     let updated = queue.get(job.id)?.context("Missing translation task")?;
-    let has_uncertain_ckpt = queue.checkpoints(job.id)?.iter().any(|c| {
-        c.kind == crate::queue::CheckpointKind::Ai && c.state == CheckpointState::Uncertain
-    });
+    // resolve_ai_uncertain acts on the entire job, including earlier generations.
+    let has_uncertain_ckpt = queue
+        .pending_ai_checkpoints(job.id)?
+        .iter()
+        .any(|c| c.state == CheckpointState::Uncertain);
     if updated.attention_kind == Some(AttentionKind::AiUncertain) || has_uncertain_ckpt {
         ensure!(
             queue.resolve_ai_uncertain(
@@ -1985,7 +1987,11 @@ fn queue_approved_retry(
     let Some(prev) = prev_ckpt else {
         return Ok(false);
     };
-    if prev.state != CheckpointState::RetryApproved {
+    if prev.state != CheckpointState::RetryApproved
+        || prev.job_id != job_id
+        || prev.kind != crate::queue::CheckpointKind::Ai
+        || prev.phase != PHASE_TRANSLATE
+    {
         return Ok(false);
     }
     if let Ok(detail) = serde_json::from_str::<ChapterStepDetail>(&prev.detail_json)
@@ -1994,11 +2000,12 @@ fn queue_approved_retry(
     {
         return Ok(false);
     }
-    let current = queue
-        .checkpoints(job_id)?
-        .into_iter()
-        .find(|c| c.id == current_checkpoint_id);
-    Ok(current.is_some_and(|c| c.approved_from == Some(prev.id)))
+    Ok(queue.pending_ai_checkpoints(job_id)?.iter().any(|c| {
+        c.id == current_checkpoint_id
+            && c.phase == PHASE_TRANSLATE
+            && c.state == CheckpointState::InFlight
+            && c.approved_from == Some(prev.id)
+    }))
 }
 
 fn inspect_journal_chapter(
@@ -2242,24 +2249,12 @@ fn retry_from_journal_or_ckpt(
     )
 }
 
-fn recover_retry_from_records(
+fn recover_retry_from_checkpoint(
     workspace: &Path,
     job: &JobRecord,
     plan: &TranslationPlan,
-    checkpoints: &[CheckpointRecord],
+    ckpt: &CheckpointRecord,
 ) -> Result<Option<RecoveredRetry>> {
-    let ckpt = checkpoints.iter().rev().find(|c| {
-        c.kind == crate::queue::CheckpointKind::Ai
-            && matches!(
-                c.state,
-                CheckpointState::Uncertain
-                    | CheckpointState::NeedsAttention
-                    | CheckpointState::InFlight
-            )
-    });
-    let Some(ckpt) = ckpt else {
-        return Ok(None);
-    };
     let detail = serde_json::from_str::<ChapterStepDetail>(&ckpt.detail_json).ok();
     let retry = detail
         .as_ref()

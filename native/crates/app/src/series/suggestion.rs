@@ -15,11 +15,17 @@ pub(super) fn resolve_pending(
         return Ok(());
     }
     let roles = s.volumes[&n].review.keys().cloned().collect::<Vec<_>>();
+    if roles.is_empty() {
+        return Ok(());
+    }
+    let mut occupied: std::collections::HashSet<_> =
+        s.volumes[&n].roles.values().copied().collect();
     for role in roles {
         ctx.control.checkpoint()?;
-        let target = recognize(ctx, provider, s, n, &role)?;
+        let target = recognize(ctx, provider, s, n, &role, &occupied)?;
         ctx.control.checkpoint()?;
         s.resolve(n, &role, target)?;
+        occupied.insert(s.volumes[&n].roles[&role]);
     }
     Ok(())
 }
@@ -31,16 +37,17 @@ fn recognize(
     s: &Series,
     n: u32,
     role: &str,
+    occupied: &std::collections::HashSet<u64>,
 ) -> Result<Option<u64>> {
     let volume = s.volumes.get(&n).context("Unknown volume")?;
     let item = volume.review.get(role).context("Review changed")?;
     let mut candidates = Vec::new();
     let mut ids = vec![0];
     for id in &item.candidates {
-        if !ids.contains(id)
+        if !occupied.contains(id)
+            && !ids.contains(id)
             && let Some(person) = s.people.get(id)
             && compatible(&person.gender, &item.gender)
-            && !volume.roles.values().any(|v| v == id)
         {
             // A truncated candidate set could falsely make one person look unique.
             if candidates.len() == 16 {

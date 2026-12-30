@@ -2,11 +2,12 @@
 
 use std::collections::BTreeMap;
 
+use aho_corasick::{AhoCorasick, AhoCorasickKind};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::identities::{self, Gender, IdentityMap, NARRATOR, is_temp};
-use crate::segmentation::Chunk;
+use crate::segmentation::{Chunk, SourceSentence};
 use crate::unicode::trim;
 use crate::{ScriptError, Value, nullable, schema_error};
 
@@ -531,7 +532,19 @@ impl AnalysisContext<'_> {
                 "Analysis is missing source sentences",
             ));
         }
+        let index = citation_index(self.chunk, result).unwrap_or_default();
         let check_quote = |sentence: &mut i64, quote: &mut String| {
+            match index.get(quote.as_str()) {
+                Some(CitationHit::Unique(id)) => *sentence = *id,
+                Some(CitationHit::Absent) if wire => {
+                    if let Some(row) = cited_sentence(self.chunk, *sentence)
+                        && let Some(original) = cited_whitespace(&row.text, quote)
+                    {
+                        *quote = original.to_owned();
+                    }
+                }
+                _ => {}
+            }
             let exact = anchor(self.chunk, sentence, quote);
             if wire
                 && exact.is_err()
@@ -625,6 +638,227 @@ fn check_temp(
     Ok(())
 }
 
+#[cfg(test)]
+mod citation_tests {
+    use super::*;
+
+    fn batch() -> (Chunk, Analysis) {
+        let mut source =
+            String::from("Bình\u{a0}minh A+B\t[Lan] 雪雪雪 hi\thi\thi [01]\n\nBình minh [02]");
+        for id in 3..=16 {
+            source.push_str(&format!("\n\nĐèn\u{a0}[{id:02}]"));
+        }
+        let chunk = crate::segmentation::plan(&source, &[]).unwrap().remove(0);
+        assert_eq!(chunk.sentences.len(), 16);
+        let pauses: Vec<_> = (1..=16)
+            .map(|i| json!({"sentence": 0, "after_quote": format!("[{i:02}]"), "level": "longer"}))
+            .collect();
+        let reply = serde_json::from_value(json!({
+            "pov_type": "third_person", "pov_character_id": null,
+            "segments": [{
+                "first": 1, "last": 16, "type": "narration", "emotion": "neutral",
+                "pov_type": "third_person", "pov_character_id": null, "speaker_id": NARRATOR,
+                "addressee_kind": "unknown", "addressee_id": null
+            }],
+            "facts": [{"sentence": 1, "quote": "Bình minh", "kind": "bối cảnh",
+                       "claim": "Morning", "provenance": "stated"}],
+            "aliases": [{"sentence": -1, "quote": "A+B\t[Lan]", "alias": "Lan",
+                         "canonical_id": "char_lan"}],
+            "temp_entities": [], "pauses": pauses
+        }))
+        .unwrap();
+        (chunk, reply)
+    }
+
+    fn validate(chunk: &Chunk, reply: &Analysis, wire: bool) -> Result<Analysis, ScriptError> {
+        let source: String = chunk
+            .sentences
+            .iter()
+            .map(|row| row.text.as_str())
+            .collect();
+        let identities = IdentityMap::new([identities::Character {
+            id: "char_lan".into(),
+            canonical_name: "Lan".into(),
+            aliases: Vec::new(),
+            gender: "female".into(),
+            traits: String::new(),
+        }])
+        .unwrap();
+        AnalysisContext {
+            chunk,
+            source: &source,
+            identities: &identities,
+            prior_temps: &BTreeMap::new(),
+            chapter_pov: None,
+            mode: AnalysisMode::Metadata,
+        }
+        .validate(&serde_json::to_value(reply).unwrap(), wire)
+    }
+
+    #[test]
+    fn batch_recovers_nested_and_duplicate_quotes_with_exact_priority() {
+        let (chunk, mut reply) = batch();
+        reply.pauses[0].after_quote = "[Lan]".into();
+        reply.pauses[1].after_quote = "[Lan]".into();
+        reply.pauses[2].sentence = 2;
+        reply.pauses[2].after_quote = "Bình".into();
+        let index = citation_index(&chunk, &reply).unwrap();
+        assert!(matches!(index["[Lan]"], CitationHit::Unique(1)));
+        assert!(matches!(index["A+B\t[Lan]"], CitationHit::Unique(1)));
+        for wire in [true, false] {
+            let checked = validate(&chunk, &reply, wire).unwrap();
+            assert_eq!(checked.facts[0].sentence, 2);
+            assert_eq!(checked.aliases[0].sentence, 1);
+            assert_eq!(checked.pauses[0].sentence, 1);
+            assert_eq!(checked.pauses[1].sentence, 1);
+            assert_eq!(checked.pauses[2].sentence, 2);
+            assert_eq!(checked.pauses[15].sentence, 16);
+            assert!(citation_index(&chunk, &checked).is_none());
+        }
+    }
+
+    #[test]
+    fn batch_restores_cited_and_global_whitespace_only_on_wire() {
+        let (chunk, mut reply) = batch();
+        reply.pauses[0].sentence = 1;
+        reply.pauses[0].after_quote = "  A+B  [Lan] ".into();
+        reply.pauses[1].sentence = i64::MAX;
+        reply.pauses[1].after_quote = "Đèn [03]".into();
+        let checked = validate(&chunk, &reply, true).unwrap();
+        assert_eq!(checked.pauses[0].after_quote, "A+B\t[Lan]");
+        assert_eq!(checked.pauses[1].sentence, 3);
+        assert_eq!(checked.pauses[1].after_quote, "Đèn\u{a0}[03]");
+        let error = validate(&chunk, &reply, false).unwrap_err();
+        assert_eq!(error.path.as_deref(), Some("/pauses/0/after_quote"));
+    }
+
+    #[test]
+    fn batch_preserves_overlap_errors_and_validation_order() {
+        let (chunk, mut reply) = batch();
+        reply.facts[0].claim.clear();
+        reply.pauses[0].after_quote = "雪雪".into();
+        let index = citation_index(&chunk, &reply).unwrap();
+        assert!(matches!(index["雪雪"], CitationHit::Ambiguous));
+        let error = validate(&chunk, &reply, true).unwrap_err();
+        assert_eq!(error.path.as_deref(), Some("/facts/0/claim"));
+        reply.facts[0].claim = "Morning".into();
+        let error = validate(&chunk, &reply, true).unwrap_err();
+        assert_eq!(error.path.as_deref(), Some("/pauses/0/after_quote"));
+        assert_eq!(
+            error.message,
+            "Source quote repeats within the cited sentence"
+        );
+        reply.pauses[0].sentence = 1;
+        reply.pauses[0].after_quote = "hi hi".into();
+        let error = validate(&chunk, &reply, true).unwrap_err();
+        assert_eq!(error.message, "Source quote does not match its sentence");
+        reply.pauses[0].sentence = 0;
+        reply.pauses[0].after_quote = "Bình".into();
+        let error = validate(&chunk, &reply, false).unwrap_err();
+        assert_eq!(error.message, "Source quote does not match its sentence");
+    }
+
+    #[test]
+    fn batch_falls_back_for_irregular_ids_or_excess_work() {
+        let (mut chunk, mut reply) = batch();
+        chunk.sentences[15].id = 99;
+        assert!(citation_index(&chunk, &reply).is_none());
+        let checked = validate(&chunk, &reply, false).unwrap();
+        assert_eq!(checked.pauses[15].sentence, 99);
+        chunk.sentences[15].id = 16;
+        chunk.sentences[15].text = "X".repeat(600);
+        reply.pauses[0].after_quote = "X".into();
+        assert!(citation_index(&chunk, &reply).is_none());
+        reply.pauses[0].after_quote = "X".repeat(65_537);
+        assert!(citation_index(&chunk, &reply).is_none());
+        reply.pauses[0].after_quote = "[01]".into();
+        reply.pauses.resize(1025, reply.pauses[0].clone());
+        assert!(citation_index(&chunk, &reply).is_none());
+    }
+}
+
+fn cited_sentence(chunk: &Chunk, id: i64) -> Option<&SourceSentence> {
+    let index = usize::try_from(id).ok()?.checked_sub(1)?;
+    chunk.sentences.get(index)
+}
+
+enum CitationHit {
+    Absent,
+    Unique(i64),
+    Ambiguous,
+}
+
+/// Batch only the expensive global searches. Keep validation and diagnostics in reply order.
+fn citation_index(chunk: &Chunk, result: &Analysis) -> Option<BTreeMap<String, CitationHit>> {
+    const MIN_PATTERNS: usize = 8;
+    let count = result.facts.len() + result.aliases.len() + result.pauses.len();
+    if chunk.sentences.len() < 16 || !(MIN_PATTERNS..=1024).contains(&count) {
+        return None;
+    }
+    let facts = result.facts.iter().map(|f| (f.sentence, &f.quote));
+    let aliases = result.aliases.iter().map(|a| (a.sentence, &a.quote));
+    let pauses = result.pauses.iter().map(|p| (p.sentence, &p.after_quote));
+    let mut index = BTreeMap::new();
+    let mut bytes_left: usize = 64 * 1024;
+    for (id, quote) in facts.chain(aliases).chain(pauses) {
+        bytes_left = bytes_left.checked_sub(quote.len())?;
+        if cited_sentence(chunk, id).is_some_and(|row| row.text.contains(quote.as_str())) {
+            continue;
+        }
+        if trim(quote).is_empty() {
+            return None;
+        }
+        index.insert(quote.clone(), CitationHit::Absent);
+    }
+    if index.len() < MIN_PATTERNS {
+        return None;
+    }
+    let matcher = AhoCorasick::builder()
+        .kind(Some(AhoCorasickKind::ContiguousNFA))
+        .build(index.keys().map(String::as_bytes))
+        .ok()?;
+    // BTreeMap values have the same order as the patterns passed to the matcher.
+    let mut remaining = index.len() * 32;
+    let mut hits: Vec<_> = index.values_mut().collect();
+    for (i, row) in chunk.sentences.iter().enumerate() {
+        if row.id != i + 1 {
+            return None;
+        }
+        for matched in matcher.find_overlapping_iter(&row.text) {
+            remaining = remaining.checked_sub(1)?;
+            let hit = &mut *hits[matched.pattern().as_usize()];
+            *hit = match hit {
+                CitationHit::Absent => CitationHit::Unique(i64::try_from(row.id).ok()?),
+                _ => CitationHit::Ambiguous,
+            };
+        }
+    }
+    Some(index)
+}
+
+/// A unique first literal rules out a second match, including overlapping starts.
+/// Defer repeated starts and long patterns to the existing whitespace regex.
+fn cited_whitespace<'a>(text: &'a str, quote: &str) -> Option<&'a str> {
+    if quote.len() > 256 {
+        return None;
+    }
+    let mut words = quote.split_whitespace();
+    let first = words.next()?;
+    let start = text.find(first)?;
+    if text[start + first.chars().next()?.len_utf8()..].contains(first) {
+        return None;
+    }
+    let mut tail = &text[start + first.len()..];
+    for word in words {
+        let stripped = tail.trim_start();
+        if stripped.len() == tail.len() {
+            return None;
+        }
+        tail = stripped.strip_prefix(word)?;
+    }
+    Some(&text[start..text.len() - tail.len()])
+}
+
 /// Only whitespace can vary. Escape every other character, including punctuation.
 fn whitespace_pattern(quote: &str) -> Option<regex::Regex> {
     let parts = quote
@@ -656,12 +890,41 @@ fn unique_quote<'a>(
     found
 }
 
+/// Match the same literal runs as `whitespace_pattern`, keeping the source bytes.
+fn unique_short_quote<'a>(source: &'a str, quote: &str) -> Option<&'a str> {
+    let mut parts = quote.split_whitespace();
+    let first = parts.next()?;
+    // Search by one character so overlapping starts count, even within the first run.
+    let mut hits = source
+        .match_indices(first.chars().next()?)
+        .filter_map(|(start, _)| {
+            let mut tail = source[start..].strip_prefix(first)?;
+            for part in parts.clone() {
+                tail = tail
+                    .strip_prefix(char::is_whitespace)?
+                    .trim_start()
+                    .strip_prefix(part)?;
+            }
+            Some(&source[start..source.len() - tail.len()])
+        });
+    let hit = hits.next()?;
+    hits.next().is_none().then_some(hit)
+}
+
 /// Preserve exact replies. Leave unmatched and ambiguous values for the strict validator.
 pub(crate) fn restore_quote(source: &str, quote: &mut String) {
-    if !source.contains(quote.as_str())
-        && let Some(pattern) = whitespace_pattern(quote)
-        && let Some(original) = unique_quote(&pattern, std::iter::once(source))
-    {
+    if source.contains(quote.as_str()) {
+        return;
+    }
+    // Avoid compiling a regex for short TEMP descriptions. Bound repeated prefix checks
+    // and retain the regex search for chapter-sized samples and long evidence quotes.
+    let original = if source.len() <= 1024 && quote.len() <= 128 {
+        unique_short_quote(source, quote)
+    } else {
+        whitespace_pattern(quote)
+            .and_then(|pattern| unique_quote(&pattern, std::iter::once(source)))
+    };
+    if let Some(original) = original {
         *quote = original.to_owned();
     }
 }
@@ -675,13 +938,7 @@ pub fn anchor(
     if trim(quote).is_empty() {
         return Err(ScriptError::new("evidence", "Source quote cannot be blank"));
     }
-    let by_id = |id: i64| {
-        usize::try_from(id)
-            .ok()
-            .and_then(|id| id.checked_sub(1))
-            .and_then(|index| chunk.sentences.get(index))
-    };
-    let mut sentence = by_id(*sentence_id).filter(|row| row.text.contains(quote));
+    let mut sentence = cited_sentence(chunk, *sentence_id).filter(|row| row.text.contains(quote));
     if sentence.is_none() {
         let mut found = chunk
             .sentences
@@ -708,4 +965,74 @@ pub fn anchor(
     }
     let start = sentence.start + sentence.text[..byte].chars().count();
     Ok((start, start + quote.chars().count()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restores_only_unique_whitespace_variants() {
+        for (source, quote, expected) in [
+            ("a\tb / a b", "a b", "a b"),
+            ("ha\tha\nha", "ha ha", "ha ha"),
+            ("雪雪雪", " 雪雪 ", " 雪雪 "),
+            ("雪雪雪\t山", "雪雪 山", "雪雪\t山"),
+            (
+                "🪻x[a+]\u{a0}\r\nđèn.y",
+                " [a+] đèn. ",
+                "[a+]\u{a0}\r\nđèn.",
+            ),
+            ("a\u{200b}b", "a b", "a b"),
+            ("ab", "a b", "a b"),
+            ("x", " \t ", " \t "),
+        ] {
+            let mut actual = quote.to_owned();
+            restore_quote(source, &mut actual);
+            assert_eq!(actual, expected, "{source:?} / {quote:?}");
+        }
+    }
+
+    #[test]
+    fn short_quotes_agree_with_regex_for_all_small_inputs() {
+        fn inputs(depth: usize) -> Vec<String> {
+            let mut strings = vec![String::new()];
+            if depth > 0 {
+                for prefix in inputs(depth - 1) {
+                    for c in ['a', '雪', '\t'] {
+                        strings.push(format!("{prefix}{c}"));
+                    }
+                }
+            }
+            strings
+        }
+
+        let sources = inputs(6);
+        for quote in inputs(4) {
+            let quote = quote.replace('\t', " ");
+            let pattern = whitespace_pattern(&quote);
+            for source in &sources {
+                let expected = pattern
+                    .as_ref()
+                    .and_then(|re| unique_quote(re, std::iter::once(source.as_str())));
+                assert_eq!(
+                    unique_short_quote(source, &quote),
+                    expected,
+                    "{source:?} / {quote:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn restores_quotes_beyond_the_short_search_limits() {
+        for (prefix, run) in [
+            ("x".repeat(1024), "a".into()),
+            (String::new(), "a".repeat(128)),
+        ] {
+            let mut quote = format!("{run} b");
+            restore_quote(&format!("{prefix}{run}\tb"), &mut quote);
+            assert_eq!(quote, format!("{run}\tb"));
+        }
+    }
 }

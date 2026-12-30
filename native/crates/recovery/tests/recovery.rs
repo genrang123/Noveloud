@@ -454,12 +454,12 @@ const V11_FIELDS: &str = "
 ";
 
 #[test]
-fn upgrades_v8_and_v11_only_in_the_restored_copy() {
+fn upgrades_v8_through_v11_only_in_the_restored_copy() {
     let scratch = scratch();
     let source = scratch.path().join("source");
     let backup = scratch.path().join("backup");
     let restored = scratch.path().join("restored");
-    for version in [8, 10, 11] {
+    for version in 8..=11 {
         let project = source.join(format!("v{version}"));
         fs::create_dir_all(&project).unwrap();
         let database = project.join("project.db");
@@ -467,13 +467,25 @@ fn upgrades_v8_and_v11_only_in_the_restored_copy() {
         if version == 11 {
             db(&database, V11_FIELDS);
         }
+        if matches!(version, 9 | 10) {
+            db(
+                &database,
+                &format!(
+                    "ALTER TABLE spans ADD COLUMN speaker_id TEXT NOT NULL DEFAULT '';
+                     ALTER TABLE spans ADD COLUMN pov_character_id TEXT;
+                     PRAGMA user_version={version};"
+                ),
+            );
+        }
         if version == 10 {
-            db(&database, "ALTER TABLE spans ADD COLUMN speaker_id TEXT NOT NULL DEFAULT '';
-                ALTER TABLE spans ADD COLUMN pov_character_id TEXT;
-                CREATE TABLE chapter_povs(chapter INTEGER PRIMARY KEY REFERENCES chapters(id), pov_type TEXT, pov_character_id TEXT,
+            db(
+                &database,
+                "CREATE TABLE chapter_povs(
+                    chapter INTEGER PRIMARY KEY REFERENCES chapters(id),
+                    pov_type TEXT, pov_character_id TEXT,
                     CHECK((pov_type='first_person') = (pov_character_id IS NOT NULL)));
-                INSERT INTO chapter_povs VALUES (7, 'first_person', 'char_4');
-                PRAGMA user_version=10;");
+                INSERT INTO chapter_povs VALUES (7, 'first_person', 'char_4');",
+            );
         }
     }
     let manifest = backup_library(&source, &backup).unwrap();
@@ -484,14 +496,21 @@ fn upgrades_v8_and_v11_only_in_the_restored_copy() {
             .iter()
             .map(|change| (change.from, change.to))
             .collect::<Vec<_>>(),
-        vec![(10, 12), (11, 12), (8, 12)]
+        vec![(10, 12), (11, 12), (8, 12), (9, 12)]
     );
     assert_eq!(verify_backup(&backup).unwrap(), manifest);
-    for version in [8, 10, 11] {
+    for version in 8..=11 {
         let old = source.join(format!("v{version}/project.db"));
         let new = restored.join(format!("v{version}/project.db"));
         assert_eq!(value::<i64>(old, "PRAGMA user_version"), version);
         assert_eq!(value::<i64>(&new, "PRAGMA user_version"), 12);
+        assert_eq!(
+            value::<String>(
+                &new,
+                "SELECT sql FROM sqlite_schema WHERE type='index' AND name='aliases_by_character'"
+            ),
+            "CREATE INDEX aliases_by_character ON aliases(character)"
+        );
         assert_eq!(
             value::<String>(&new, "SELECT edited FROM translations WHERE span=1"),
             "Ánh đèn."
@@ -564,6 +583,91 @@ fn upgrades_v8_and_v11_only_in_the_restored_copy() {
     db(
         &prescan_db,
         "UPDATE chapter_povs SET pov_character_id=NULL WHERE chapter=7;",
+    );
+}
+
+#[test]
+fn v8_indexes_aliases_before_retirement_and_preserves_archive_order() {
+    let scratch = scratch();
+    let source = scratch.path().join("source");
+    let backup = scratch.path().join("backup");
+    let restored = scratch.path().join("restored");
+    for (project, setup) in [
+        (
+            "plain",
+            "CREATE UNIQUE INDEX alias_key ON aliases(folded,character);
+             CREATE TRIGGER check_alias_index BEFORE DELETE ON aliases
+             WHEN NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE name='aliases_by_character')
+             BEGIN SELECT RAISE(ABORT,'missing early alias index'); END;",
+        ),
+        ("prior", "CREATE INDEX ix ON aliases(character,folded)"),
+    ] {
+        let dir = source.join(project);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("project.db");
+        db(&path, SCHEMA_V8);
+        db(
+            &path,
+            "INSERT INTO aliases VALUES ('Zulu','zulu',9),('Crowd','crowd',4),
+                ('Alpha','alpha',9),('Zulu','zulu',4);",
+        );
+        db(&path, setup);
+    }
+    backup_library(&source, &backup).unwrap();
+    restore_library(&backup, &restored, RestoreMode::UpgradeToV12).unwrap();
+    for project in ["plain", "prior"] {
+        let path = restored.join(project).join("project.db");
+        let archive = |key: &str| {
+            let raw: String = value(
+                &path,
+                &format!("SELECT value FROM settings WHERE name='registry_legacy_{key}'"),
+            );
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap()
+        };
+        let mut retired = serde_json::json!([["みんな", "みんな"], ["Crowd", "crowd"]]);
+        let mut system = serde_json::json!([
+            {"name":"Zulu", "folded":"zulu", "character":9},
+            {"name":"Alpha", "folded":"alpha", "character":9}
+        ]);
+        if project == "prior" {
+            retired.as_array_mut().unwrap().reverse();
+            system.as_array_mut().unwrap().reverse();
+        }
+        assert_eq!(archive("aliases:4"), retired);
+        assert_eq!(archive("character:9")["aliases"], system);
+        assert_eq!(value::<i64>(&path, "SELECT count(*) FROM aliases"), 2);
+        assert_eq!(
+            value::<i64>(&path, "SELECT character FROM aliases WHERE folded='zulu'"),
+            4
+        );
+    }
+}
+
+#[test]
+fn malformed_v8_alias_leaves_the_backup_restorable_without_the_index() {
+    let scratch = scratch();
+    let source = scratch.path().join("source");
+    let backup = scratch.path().join("backup");
+    let restored = scratch.path().join("restored");
+    fs::create_dir_all(&source).unwrap();
+    let path = source.join("project.db");
+    db(&path, SCHEMA_V8);
+    db(&path, "INSERT INTO aliases VALUES (x'ff','bad',9);");
+    let manifest = backup_library(&source, &backup).unwrap();
+    let error = restore_library(&backup, &restored, RestoreMode::UpgradeToV12).unwrap_err();
+    assert!(format!("{error:#}").contains("Unexpected binary value in legacy registry"));
+    assert!(!restored.exists());
+    assert_eq!(verify_backup(&backup).unwrap(), manifest);
+    restore_library(&backup, &restored, RestoreMode::Exact).unwrap();
+    let exact = restored.join("project.db");
+    assert_eq!(value::<i64>(&exact, "PRAGMA user_version"), 8);
+    assert_eq!(value::<i64>(&exact, "SELECT count(*) FROM aliases"), 3);
+    assert_eq!(
+        value::<i64>(
+            &exact,
+            "SELECT count(*) FROM sqlite_schema WHERE name='aliases_by_character'"
+        ),
+        0
     );
 }
 

@@ -51,6 +51,66 @@ fn translation_and_audio_are_committed_together_once() -> Result<()> {
     assert_eq!(q.claim_next()?.unwrap().title, "Audio");
     Ok(())
 }
+
+#[test]
+fn project_jobs_match_filtered_snapshot_including_position_ties() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let q = Queue::open(temp.path())?;
+    let project = "Books/Sách_%'";
+    let jobs = q.enqueue_batch(&[
+        sample_job(project, "First", JobLane::Audio),
+        sample_job("Books/sách_%'", "Case", JobLane::Ai),
+        sample_job(project, "Second", JobLane::Ai),
+        sample_job("Books/Sách_1'", "Pattern", JobLane::Export),
+        sample_job(project, "Third", JobLane::Export),
+        sample_job("", "Unassigned", JobLane::Audio),
+    ])?;
+    let db = Connection::open(q.db_path())?;
+    db.execute(
+        "UPDATE queue_jobs SET position = 0, state = 'needs_attention',
+         attention_kind = 'missing_voices' WHERE id = ?1",
+        [jobs[2].id],
+    )?;
+    db.execute(
+        "UPDATE queue_jobs SET position = 0, state = 'completed', result_json = '{}' WHERE id = ?1",
+        [jobs[4].id],
+    )?;
+    let snapshot = q.snapshot()?;
+    for id in [project, "Books/sách_%'", "", "missing"] {
+        let expected: Vec<_> = snapshot
+            .jobs
+            .iter()
+            .filter(|job| job.project_id == id)
+            .cloned()
+            .collect();
+        assert_eq!(q.jobs_for_project(id)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn project_jobs_propagate_decode_errors_only_for_matching_rows() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let q = Queue::open(temp.path())?;
+    let good = q.enqueue(sample_job("good", "Good", JobLane::Audio))?;
+    q.enqueue(sample_job("bad", "Valid sibling", JobLane::Audio))?;
+    let bad = q.enqueue(sample_job("bad", "Invalid", JobLane::Ai))?;
+    let db = Connection::open(q.db_path())?;
+    db.execute(
+        "UPDATE queue_jobs SET retry_after_secs = -1 WHERE id = ?1",
+        [bad.id],
+    )?;
+    assert!(q.snapshot().is_err());
+    assert_eq!(q.jobs_for_project("good")?, vec![good]);
+    assert!(q.jobs_for_project("bad").is_err());
+    db.execute(
+        "UPDATE queue_jobs SET retry_after_secs = NULL, title = x'ff' WHERE id = ?1",
+        [bad.id],
+    )?;
+    assert!(q.jobs_for_project("bad").is_err());
+    Ok(())
+}
+
 #[test]
 fn project_removal_is_scoped_and_rejects_running_or_unsafe_books() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -84,6 +144,62 @@ fn project_removal_is_scoped_and_rejects_running_or_unsafe_books() -> Result<()>
     })?;
     assert!(q.get(target.id)?.is_none() && q.get(paused.id)?.is_none());
     assert_eq!(q.get(other.id)?, Some(other));
+    Ok(())
+}
+
+#[test]
+fn approval_index_upgrade_and_project_removal_preserve_surviving_links() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let q = Queue::open(dir.path())?;
+    let path = dir.path().join("Removed");
+    q.enqueue(sample_job(path.to_str().unwrap(), "Removed", JobLane::Ai))?;
+    let target = q.claim_next()?.unwrap();
+    assert!(q.done(target.id, target.generation, None)?);
+    q.enqueue(sample_job("other", "Kept", JobLane::Ai))?;
+    let live = q.claim_next()?.unwrap();
+
+    // Simulate a populated v1 queue. A synthetic cross-project reference makes
+    // SET NULL observable on a surviving row. The next link must stay intact.
+    let db = Connection::open(q.db_path())?;
+    db.execute_batch("DROP INDEX idx_queue_checkpoints_approved_from")?;
+    db.execute(
+        "INSERT INTO queue_checkpoints(
+             id,job_id,job_generation,kind,phase,unit_id,input_hash,attempt,state,
+             approved_from,created_at_ms,updated_at_ms
+         ) VALUES
+             (1,?1,?2,'ai','translate','part','hash',1,'superseded',NULL,1,1),
+             (2,?3,?4,'ai','translate','part','hash',2,'superseded',1,2,2),
+             (3,?3,?4,'ai','translate','part','hash',3,'done',2,3,3)",
+        [target.id, target.generation, live.id, live.generation],
+    )?;
+    drop(db);
+    let removed = q.checkpoints(target.id)?;
+    let mut kept = q.checkpoints(live.id)?;
+    let joined = Queue::open(dir.path())?;
+    assert_eq!(joined.get(live.id)?.unwrap(), live);
+    let db = Connection::open(joined.db_path())?;
+    let mut links = db.prepare(
+        "SELECT id FROM queue_checkpoints INDEXED BY idx_queue_checkpoints_approved_from
+         WHERE approved_from=?1",
+    )?;
+    assert!(links.exists([1])?);
+    assert!(links.exists([2])?);
+
+    let error = joined
+        .remove_project_with(&path, |_| anyhow::bail!("removal refused"))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "removal refused");
+    assert_eq!(q.checkpoints(target.id)?, removed);
+    assert_eq!(q.checkpoints(live.id)?, kept);
+    assert!(links.exists([1])?);
+
+    joined.remove_project_with(&path, |_| Ok(()))?;
+    assert!(q.checkpoints(target.id)?.is_empty());
+    kept[0].approved_from = None;
+    assert_eq!(q.checkpoints(live.id)?, kept);
+    assert!(!links.exists([1])?);
+    assert!(links.exists([2])?);
+    assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
     Ok(())
 }
 
@@ -333,6 +449,77 @@ fn q14_sequential_batch_reorder_and_failure_isolation() -> Result<()> {
 }
 
 #[test]
+fn batch_returns_existing_and_new_jobs_in_input_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let q = Queue::open(dir.path())?;
+    let mut old = sample_job("p1", "Existing", JobLane::Audio);
+    old.dedupe_key = Some("audio:p1".into());
+    let existing = q.enqueue(old.clone())?;
+    let mut new = sample_job("p2", "New", JobLane::Audio);
+    new.dedupe_key = Some("audio:p2".into());
+    let mut duplicate = new.clone();
+    duplicate.title = "Ignored".into();
+    let unkeyed = sample_job("p3", "Unkeyed", JobLane::Export);
+
+    let batch = q.enqueue_batch(&[new, old, unkeyed, duplicate])?;
+    assert_eq!(batch.len(), 4);
+    assert_eq!(batch[0].title, "New");
+    assert_eq!(batch[0].position, existing.position + 1);
+    assert_eq!(batch[1], existing);
+    assert_eq!(batch[2].dedupe_key, None);
+    assert_eq!(batch[2].position, existing.position + 2);
+    assert_eq!(batch[2].created_at_ms, batch[0].created_at_ms);
+    assert_eq!(batch[3], batch[0]);
+    assert_eq!(
+        q.snapshot()?.jobs,
+        [existing, batch[0].clone(), batch[2].clone()]
+    );
+    Ok(())
+}
+
+#[test]
+fn duplicate_batch_does_not_prepare_an_insert() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let q = Queue::open(dir.path())?;
+    let mut job = sample_job("p1", "Existing", JobLane::Audio);
+    job.dedupe_key = Some("audio:p1".into());
+    let existing = q.enqueue(job.clone())?;
+    let db = Connection::open(q.db_path())?;
+    db.execute_batch(
+        "CREATE TRIGGER broken_insert BEFORE INSERT ON queue_jobs
+         BEGIN INSERT INTO missing_table VALUES (NEW.id); END;",
+    )?;
+    assert!(q.enqueue_batch(&[])?.is_empty());
+    assert_eq!(
+        q.enqueue_batch(&[job.clone(), job])?,
+        [existing.clone(), existing]
+    );
+    let err = q
+        .enqueue(sample_job("p2", "New", JobLane::Audio))
+        .unwrap_err();
+    assert!(err.to_string().contains("missing_table"));
+    Ok(())
+}
+
+#[test]
+fn batch_rolls_back_when_a_later_insert_fails() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let q = Queue::open(dir.path())?;
+    let db = Connection::open(q.db_path())?;
+    db.execute_batch(
+        "CREATE TRIGGER fail_second BEFORE INSERT ON queue_jobs WHEN NEW.position = 2
+         BEGIN SELECT RAISE(ABORT, 'second insert failed'); END;",
+    )?;
+    let first = sample_job("p1", "First", JobLane::Audio);
+    let second = sample_job("p2", "Second", JobLane::Audio);
+    let err = q.enqueue_batch(&[first.clone(), second]).unwrap_err();
+    assert!(err.to_string().contains("second insert failed"));
+    assert!(q.snapshot()?.jobs.is_empty());
+    assert_eq!(q.enqueue(first)?.position, 1);
+    Ok(())
+}
+
+#[test]
 fn validates_inputs_and_zero_capacity_claim_policies() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let q = Queue::open(dir.path())?;
@@ -527,6 +714,35 @@ fn concurrent_claim_never_double_claims_and_second_window_does_not_clobber() -> 
 }
 
 #[test]
+fn interrupted_count_matches_nonzero_flags_without_decoding_unrelated_rows() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let q = Queue::open(dir.path())?;
+    assert_eq!(q.interrupted_pending_count()?, 0);
+    let paused = q.enqueue(sample_job("p1", "Paused", JobLane::Audio))?;
+    let stopped = q.enqueue(sample_job("p2", "Stopped", JobLane::Export))?;
+    assert!(q.pause(paused.id)?);
+    assert!(q.cancel(stopped.id)?);
+    assert_eq!(q.interrupted_pending_count()?, 0);
+
+    // A damaged database may contain a noncanonical SQLite true value.
+    let db = Connection::open(q.db_path())?;
+    db.execute_batch(
+        "PRAGMA ignore_check_constraints = ON;
+         UPDATE queue_jobs SET needs_user_resume = -1;
+         PRAGMA ignore_check_constraints = OFF;",
+    )?;
+    assert_eq!(q.snapshot()?.counts.interrupted_pending, 1);
+    assert_eq!(q.interrupted_pending_count()?, 1);
+    db.execute(
+        "UPDATE queue_jobs SET title = x'FF', needs_user_resume = 0 WHERE id = ?",
+        [stopped.id],
+    )?;
+    assert!(q.snapshot().is_err());
+    assert_eq!(q.interrupted_pending_count()?, 1);
+    Ok(())
+}
+
+#[test]
 fn q15_restart_requires_user_resume_preserves_checkpoints_and_user_pause() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (id_running, id_queued, id_user_paused, id_done) = {
@@ -597,6 +813,10 @@ fn q15_restart_requires_user_resume_preserves_checkpoints_and_user_pause() -> Re
     assert_eq!(snap.counts.paused, 3);
     assert_eq!(snap.counts.completed, 1);
     assert_eq!(snap.counts.interrupted_pending, 2);
+    assert_eq!(
+        q2.interrupted_pending_count()?,
+        snap.counts.interrupted_pending
+    );
     assert!(snap.counts.has_recovery_prompt());
     assert_eq!(snap.recovery_pending_ids, vec![id_running, id_queued]);
 
@@ -625,6 +845,7 @@ fn q15_restart_requires_user_resume_preserves_checkpoints_and_user_pause() -> Re
     // Defer ("Để sau") clears prompt flags while keeping jobs safely paused.
     assert_eq!(q3.defer_interrupted()?, 2);
     let after_defer = q3.snapshot()?;
+    assert_eq!(q3.interrupted_pending_count()?, 0);
     assert!(!after_defer.counts.has_recovery_prompt());
     assert_eq!(after_defer.counts.paused, 3);
     assert!(q3.claim_next()?.is_none());
@@ -637,7 +858,9 @@ fn q15_restart_requires_user_resume_preserves_checkpoints_and_user_pause() -> Re
     // Simulate a second crash and test batch resume_interrupted skips UserPaused.
     drop(q3);
     let q4 = Queue::open(dir.path())?;
+    assert_eq!(q4.interrupted_pending_count()?, 1);
     let resumed_ids = q4.resume_interrupted()?;
+    assert_eq!(q4.interrupted_pending_count()?, 0);
     assert_eq!(resumed_ids, vec![id_running]);
     assert_eq!(q4.get(id_user_paused)?.unwrap().state, JobState::Paused);
     assert_eq!(q4.get(id_queued)?.unwrap().state, JobState::Paused);
@@ -1066,6 +1289,7 @@ fn q42_close_decision_and_pause_for_exit() -> Result<()> {
     assert_eq!(report.paused_running_ids, vec![j_run.id]);
     assert_eq!(report.paused_queued_ids, vec![j_wait.id]);
     assert_eq!(report.uncertain_ai_ids, vec![j_ai.id]);
+    assert_eq!(q.interrupted_pending_count()?, 2);
 
     assert_eq!(
         q.get(j_run.id)?.unwrap().pause_reason,

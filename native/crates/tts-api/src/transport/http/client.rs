@@ -9,10 +9,11 @@ use reqwest::{
     header::{ACCEPT, HeaderMap},
 };
 use std::{
+    collections::HashMap,
     io::{self, Read},
     net::{Ipv4Addr, SocketAddr, ToSocketAddrs},
     sync::{
-        Arc,
+        Arc, LazyLock, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -25,13 +26,32 @@ const CANCEL_POLL: Duration = Duration::from_millis(25);
 
 // Sessions have independent runtimes. Bound outstanding system lookups across
 // all of them, including those still running after their session shut down.
-static DNS_SLOTS: Semaphore = Semaphore::const_new(8);
+const MAX_LOOKUPS: usize = 8;
+static DNS_SLOTS: Semaphore = Semaphore::const_new(MAX_LOOKUPS);
+
+// Leave half the process capacity available to other providers if a single
+// hostname keeps hanging. Only live lookups and waiters own the semaphores.
+fn host_slots(name: &str) -> Arc<Semaphore> {
+    static HOSTS: LazyLock<Mutex<HashMap<String, Weak<Semaphore>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    // Share capacity across spellings with and without a DNS root dot. Pass the
+    // original name to getaddrinfo so its search-suffix rules stay intact.
+    let key = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+    let mut hosts = HOSTS.lock().unwrap_or_else(|err| err.into_inner());
+    hosts.retain(|_, slots| slots.strong_count() > 0);
+    let entry = hosts.entry(key).or_default();
+    entry.upgrade().unwrap_or_else(|| {
+        let slots = Arc::new(Semaphore::new(MAX_LOOKUPS / 2));
+        *entry = Arc::downgrade(&slots);
+        slots
+    })
+}
 
 struct SystemDns;
 
 impl Resolve for SystemDns {
     fn resolve(&self, name: Name) -> Resolving {
-        resolve_with(&DNS_SLOTS, move || {
+        resolve_with(&DNS_SLOTS, name, |name| {
             // Match Hyper's getaddrinfo path, including address order and port handling.
             Ok(Box::new((name.as_str(), 0).to_socket_addrs()?) as Addrs)
         })
@@ -40,14 +60,17 @@ impl Resolve for SystemDns {
 
 fn resolve_with(
     slots: &'static Semaphore,
-    lookup: impl FnOnce() -> io::Result<Addrs> + Send + 'static,
+    name: Name,
+    lookup: impl FnOnce(Name) -> io::Result<Addrs> + Send + 'static,
 ) -> Resolving {
     Box::pin(async move {
+        // Wait for this hostname first so its backlog cannot occupy global slots.
+        let host = host_slots(name.as_str()).acquire_owned().await?;
         let permit = slots.acquire().await?;
         Ok(tokio::task::spawn_blocking(move || {
             // Cancellation drops the awaiting future but cannot stop getaddrinfo.
-            let _permit = permit;
-            lookup()
+            let _permits = (host, permit);
+            lookup(name)
         })
         .await??)
     })
@@ -256,6 +279,68 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cancelled_lookups_for_one_host_leave_capacity_for_another() {
+        static SLOTS: Semaphore = Semaphore::const_new(MAX_LOOKUPS);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let mut releases = Vec::new();
+        runtime.block_on(async {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            for i in 0..MAX_LOOKUPS {
+                let name = if i % 2 == 0 {
+                    "stalled.localhost"
+                } else {
+                    "STALLED.localhost."
+                };
+                let (release, gate) = mpsc::channel();
+                releases.push(release);
+                let mut lookup = resolve_with(&SLOTS, name.parse().unwrap(), move |_| {
+                    gate.recv_timeout(Duration::from_secs(5))
+                        .map_err(io::Error::other)?;
+                    Ok(Box::new(std::iter::empty()) as Addrs)
+                });
+                assert!(lookup.as_mut().poll(&mut cx).is_pending());
+                // Drop the future as on cancellation, keeping started lookups blocked.
+            }
+            assert_eq!(SLOTS.available_permits(), MAX_LOOKUPS / 2);
+            let other = resolve_with(&SLOTS, "healthy.localhost".parse().unwrap(), |_| {
+                let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+                Ok(Box::new(std::iter::once(addr)) as Addrs)
+            });
+            let mut addrs = tokio::time::timeout(Duration::from_secs(2), other)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(addrs.next().unwrap().ip(), Ipv4Addr::LOCALHOST);
+        });
+        drop(releases);
+        drop(runtime);
+        assert_eq!(SLOTS.available_permits(), MAX_LOOKUPS);
+        assert_eq!(
+            host_slots("stalled.localhost").available_permits(),
+            MAX_LOOKUPS / 2
+        );
+    }
+
+    #[test]
+    fn cancelling_a_global_wait_returns_the_shared_hostname_slot() {
+        static SLOTS: Semaphore = Semaphore::const_new(1);
+        let held = SLOTS.try_acquire().unwrap();
+        let host = host_slots("queued.localhost");
+        let name = "queued.localhost.".parse().unwrap();
+        let mut queued = resolve_with(&SLOTS, name, |_| panic!("cancelled lookup ran"));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(queued.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(host.available_permits(), MAX_LOOKUPS / 2 - 1);
+        drop(queued);
+        assert_eq!(host.available_permits(), MAX_LOOKUPS / 2);
+        drop(held);
+        assert_eq!(SLOTS.available_permits(), 1);
+    }
+
     static TEST_SLOTS: Semaphore = Semaphore::const_new(1);
 
     struct StalledResolver {
@@ -265,11 +350,11 @@ mod tests {
     }
 
     impl Resolve for StalledResolver {
-        fn resolve(&self, _: Name) -> Resolving {
+        fn resolve(&self, name: Name) -> Resolving {
             let cancel = self.cancel.clone();
             let started = self.started.clone();
             let finished = self.finished.clone();
-            resolve_with(&TEST_SLOTS, move || {
+            resolve_with(&TEST_SLOTS, name, move |_| {
                 let (release, gate) = mpsc::channel();
                 started.send(release).unwrap();
                 if let Some(flag) = cancel {
@@ -321,7 +406,9 @@ mod tests {
             // A second session must wait for the blocking lookup, even though
             // the first session is gone. Cancelling that wait must not queue work.
             assert_eq!(TEST_SLOTS.available_permits(), 0);
-            let mut queued = resolve_with(&TEST_SLOTS, || panic!("cancelled lookup ran"));
+            let mut queued = resolve_with(&TEST_SLOTS, "localhost".parse().unwrap(), |_| {
+                panic!("cancelled lookup ran")
+            });
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(queued.as_mut().poll(&mut cx).is_pending());
             drop(queued);

@@ -3,6 +3,7 @@ use crate::{
     production::{self, Batch, Plan, Recipe},
     queue::{AttentionKind, JobRecord, JobState, ProgressUpdate, Queue},
 };
+use reader_tts_api::ledger::Ledger;
 
 mod activity;
 #[cfg(test)]
@@ -71,6 +72,90 @@ fn cancelled_ensemble_never_inherits_pending_actions() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn refresh_reuses_ledger_but_rechecks_approval_for_each_job() -> Result<()> {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = Studio::new()?;
+    let tmp = tempfile::tempdir()?;
+    let work = Work::open(tmp.path(), &ui);
+    let q = work.queue()?;
+    let opens = std::cell::Cell::new(0);
+    let open = |root: &Path| {
+        opens.set(opens.get() + 1);
+        Ledger::open(root)
+    };
+    for engine in ["tts:unknown", "tts:hung", "tts:recover", "tts:crash"] {
+        let mut job = queue::NewJob::new(
+            "audio",
+            queue::JobLane::Audio,
+            engine,
+            r#"{"engine":"tts:1"}"#,
+        );
+        job.subtitle = engine.into();
+        q.enqueue(job)?;
+    }
+    work.refresh_with_ledger(&ui, |_, _| None, open)?;
+    assert_eq!(opens.get(), 0);
+
+    let fail_next = || -> Result<String> {
+        let job = q.claim_next()?.unwrap();
+        assert!(q.fail(
+            job.id,
+            job.generation,
+            queue::JobFailure::needs_attention(AttentionKind::Other, "Check speech")
+        )?);
+        Ok(tts_key(&job))
+    };
+    let mut worker = Ledger::open(tmp.path())?;
+    let unknown = fail_next()?;
+    let first = worker.begin(&unknown, "part")?;
+    worker.failed(first, &reader_tts_api::Failure::Uncertain)?;
+    let hung = worker.begin(&fail_next()?, "part")?;
+    let recover = fail_next()?;
+    let remote = worker.begin(&recover, "part")?;
+    worker.failed(remote, &reader_tts_api::Failure::Uncertain)?;
+    let crash = worker.begin(&fail_next()?, "part")?;
+    let db = rusqlite::Connection::open(tmp.path().join("tts.sqlite3"))?;
+    db.execute_batch(
+        "CREATE TABLE tts_async_tasks(job, part, slot, attempt, state, updated_at_ms)",
+    )?;
+    db.execute(
+        "INSERT INTO tts_async_tasks VALUES (?1, 'part', 0, ?2, 'created', 1)",
+        rusqlite::params![recover, remote],
+    )?;
+
+    // The pending worker is still live for the second row but gone by the fourth.
+    let mut worker = Some(worker);
+    work.refresh_with_ledger(
+        &ui,
+        |_, engine| {
+            if engine == "tts:crash" {
+                drop(worker.take());
+            }
+            None
+        },
+        open,
+    )?;
+    let check = |expected: [Option<i64>; 4]| {
+        let rows = ui.get_tasks();
+        assert_eq!(rows.row_count(), expected.len());
+        for (row, id) in rows.iter().zip(expected) {
+            assert_eq!(
+                row.tts_attempt.as_str(),
+                id.map(|n| n.to_string()).unwrap_or_default()
+            );
+        }
+    };
+    assert_eq!(opens.get(), 1);
+    check([Some(first), None, None, Some(crash)]);
+
+    Ledger::open(tmp.path())?.approve(&unknown, first)?;
+    work.refresh_with_ledger(&ui, |_, _| None, open)?;
+    assert_eq!(opens.get(), 2);
+    check([None, Some(hung), None, Some(crash)]);
+    Ok(())
+}
+
 #[derive(Default)]
 pub(crate) struct Work {
     activity: activity::Activity,
@@ -103,7 +188,16 @@ impl Work {
     fn refresh_with_services(
         &self,
         ui: &Studio,
+        resolve: impl FnMut(&Path, &str) -> Option<String>,
+    ) -> Result<()> {
+        self.refresh_with_ledger(ui, resolve, Ledger::open)
+    }
+
+    fn refresh_with_ledger(
+        &self,
+        ui: &Studio,
         mut resolve: impl FnMut(&Path, &str) -> Option<String>,
+        mut open_ledger: impl FnMut(&Path) -> Result<Ledger>,
     ) -> Result<()> {
         ui.set_can_append_epub(
             !self.exit
@@ -118,24 +212,28 @@ impl Work {
         ui.set_pending_count(snapshot.counts.badge_count() as i32);
         let mut tasks = Vec::new();
         let mut predecessors = std::collections::BTreeMap::new();
-        for job in &snapshot.jobs {
-            if job.lane == queue::JobLane::Ai
-                && !matches!(job.state, JobState::Cancelled | JobState::Completed)
-                && let Some(l) = crate::series::job_link(job)
-            {
-                let first = predecessors.entry(l.id).or_insert(l.number);
-                *first = (*first).min(l.number);
-            }
-        }
+        let mut queued_volumes = Vec::new();
         let mut states =
             std::collections::HashMap::<String, (SharedString, bool, bool, bool, bool)>::new();
         let mut services = std::collections::HashMap::new();
+        let mut ledger = None;
         for job in snapshot.jobs {
             let link = crate::series::job_link(&job);
             let current = job.state == JobState::Running
                 && self.running.as_ref().is_some_and(|r| r.id == job.id);
             // Old queue rows retain the last error for diagnostics after cancellation.
             let cancelled = job.state == JobState::Cancelled;
+            if job.lane == queue::JobLane::Ai
+                && !cancelled
+                && job.state != JobState::Completed
+                && let Some(l) = &link
+            {
+                let first = predecessors.entry(l.id).or_insert(l.number);
+                *first = (*first).min(l.number);
+                if job.state == JobState::Queued {
+                    queued_volumes.push((tasks.len(), l.id, l.number));
+                }
+            }
             let attention = (job.state == JobState::NeedsAttention)
                 .then_some(job.attention_kind)
                 .flatten();
@@ -236,7 +334,12 @@ impl Work {
                         .db_path()
                         .parent()
                         .context("Missing workspace")?;
-                    reader_tts_api::ledger::Ledger::open(root)?.requires_approval(&tts_id)?
+                    // Share only the connection. A worker can finish or disappear between rows.
+                    let db = match &ledger {
+                        Some(db) => db,
+                        None => ledger.insert(open_ledger(root)?),
+                    };
+                    db.requires_approval(&tts_id)?
                 } else {
                     None
                 };
@@ -250,16 +353,7 @@ impl Work {
                 } else {
                     job.title.into()
                 },
-                detail: if job.lane == queue::JobLane::Ai
-                    && job.state == JobState::Queued
-                    && let Some(l) = &link
-                    && let Some(before) = predecessors.get(&l.id)
-                    && *before < l.number
-                {
-                    format!("{} {before}", tr(ui, "Chờ tập", "Waiting for volume")).into()
-                } else {
-                    detail.into()
-                },
+                detail: detail.into(),
                 status,
                 state: if cast_only {
                     "cast_done".into()
@@ -276,6 +370,14 @@ impl Work {
                 current,
                 held,
             });
+        }
+        // An earlier volume can appear later in the snapshot. Apply waits before sorting rows.
+        for (index, id, number) in queued_volumes {
+            let before = predecessors[&id];
+            if before < number {
+                tasks[index].detail =
+                    format!("{} {before}", tr(ui, "Chờ tập", "Waiting for volume")).into();
+            }
         }
         let cards = ui.get_shelf_items();
         for (i, mut card) in cards.iter().enumerate() {
@@ -311,11 +413,16 @@ impl Work {
         w.activity.bind(ui);
         match Queue::open(root) {
             Ok(queue) => {
-                if let Ok(s) = queue.snapshot() {
-                    ui.set_recover_count(s.counts.interrupted_pending as i32)
-                }
+                let interrupted = queue.interrupted_pending_count();
                 w.queue = Some(queue);
-                let _ = w.refresh(ui);
+                let refreshed = w.refresh(ui);
+                // A failed refresh may be a ledger error after a valid snapshot.
+                // Only recheck on failure, so unreadable jobs still suppress the prompt.
+                if let Ok(count) = interrupted
+                    && (refreshed.is_ok() || w.queue().and_then(Queue::snapshot).is_ok())
+                {
+                    ui.set_recover_count(count as i32);
+                }
             }
             Err(e) => ui.set_warning(e.to_string().into()),
         }
@@ -853,22 +960,17 @@ impl Reader {
         let project = book.project_root()?.to_owned();
         match action {
             "project-cast" => {
-                if let Some(j) = self
+                let jobs = self
                     .studio
                     .work
                     .queue()?
-                    .snapshot()?
-                    .jobs
-                    .iter()
-                    .rev()
-                    .find(|j| {
-                        j.kind == "ensemble"
-                            && j.project_id == project.display().to_string()
-                            && (j.state == JobState::Completed
-                                || (j.state == JobState::NeedsAttention
-                                    && j.attention_kind == Some(AttentionKind::MissingVoices)))
-                    })
-                {
+                    .jobs_for_project(&project.display().to_string())?;
+                if let Some(j) = jobs.iter().rev().find(|j| {
+                    j.kind == "ensemble"
+                        && (j.state == JobState::Completed
+                            || (j.state == JobState::NeedsAttention
+                                && j.attention_kind == Some(AttentionKind::MissingVoices)))
+                }) {
                     return self.reopen_ensemble(ui, j.id);
                 }
                 ensure!(
@@ -879,12 +981,15 @@ impl Reader {
                 return Ok(());
             }
             "project-add-voices" => {
-                let jobs = self.studio.work.queue()?.snapshot()?.jobs;
+                let jobs = self
+                    .studio
+                    .work
+                    .queue()?
+                    .jobs_for_project(&project.display().to_string())?;
                 let id = jobs
                     .iter()
                     .find(|j| {
-                        j.project_id == project.display().to_string()
-                            && j.state == JobState::NeedsAttention
+                        j.state == JobState::NeedsAttention
                             && j.attention_kind == Some(AttentionKind::MissingVoices)
                     })
                     .context("No pending cast")?
@@ -892,13 +997,16 @@ impl Reader {
                 return self.reopen_ensemble(ui, id);
             }
             "project-results" => {
-                let jobs = self.studio.work.queue()?.snapshot()?.jobs;
+                let jobs = self
+                    .studio
+                    .work
+                    .queue()?
+                    .jobs_for_project(&project.display().to_string())?;
                 let job = jobs
                     .iter()
                     .rev()
                     .find(|j| {
-                        j.project_id == project.display().to_string()
-                            && j.state == JobState::Completed
+                        j.state == JobState::Completed
                             && j.result_json.is_some()
                             && matches!(j.kind.as_str(), "audio" | "ensemble")
                     })
@@ -974,7 +1082,11 @@ impl Reader {
         ui.set_import_author(book.author.as_deref().unwrap_or_default().into());
         ui.set_import_chapters(book.chapters.len() as i32);
         ui.set_import_characters(0);
-        ui.set_import_cover(cover_image(shelf::thumbnail(&book)));
+        let cover = self
+            .shelf
+            .project_thumbnail(&book)
+            .map(Arc::unwrap_or_clone);
+        ui.set_import_cover(cover_image(cover));
         ui.set_source_format(edition.to_uppercase().into());
         ui.set_language_detected(!language.is_empty());
         if let Some(index) = LANGUAGES

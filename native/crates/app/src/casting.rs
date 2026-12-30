@@ -10,10 +10,11 @@ use reader_ai::{AiError, Consent, Journal, Prompt, Unit};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io::BufReader,
     path::{Path, PathBuf},
+    sync::atomic::Ordering,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,22 +222,71 @@ pub(super) fn cast_input(
 ) -> Result<(reader_storage::editing::Directory, BTreeMap<String, usize>)> {
     let directory = book.directory(&ctx.workspace)?;
     // Directory and revision checks must always see the complete active book.
-    let mut parts = BTreeMap::new();
     let mut selected = book.clone();
     if recipe.chapters.is_some() {
         recipe.filter_book(&mut selected)?;
     }
-    for ch in &selected.chapters {
-        ctx.control.checkpoint()?;
-        for row in book.read_parts(ch.id, edition)?.0 {
-            if !row.source.trim().is_empty() {
-                *parts
-                    .entry(row.voice_role().trim().to_owned())
-                    .or_insert(0usize) += 1
-            }
+    let control = &ctx.control;
+    let parts = count_parts(
+        &selected,
+        edition,
+        || control.checkpoint(),
+        || control.pause.load(Ordering::Acquire) || control.cancel.load(Ordering::Acquire),
+    )?;
+    Ok((directory, parts))
+}
+
+fn count_parts(
+    selected: &reader_storage::Book,
+    edition: &str,
+    checkpoint: impl Fn() -> Result<()>,
+    interrupted: impl Fn() -> bool,
+) -> Result<BTreeMap<String, usize>> {
+    let mut parts = BTreeMap::new();
+    let mut next = 0;
+    while next < selected.chapters.len() {
+        checkpoint()?;
+        let mut counts = BTreeMap::new();
+        let stopped = std::cell::Cell::new(false);
+        let batch = selected.read_batch(
+            next,
+            edition,
+            || {
+                stopped.set(interrupted());
+                stopped.get()
+            },
+            |_, rows| {
+                for row in rows {
+                    if !row.source.trim().is_empty() {
+                        let role = row.voice_role().trim();
+                        *counts.entry(role.to_owned()).or_insert(0usize) += 1;
+                    }
+                }
+            },
+        );
+        // A pause can interrupt a batch after whole chapters were counted. Discard
+        // them and let checkpoint wait or report cancellation outside the guard.
+        if stopped.get() {
+            continue;
+        }
+        next += batch?.len();
+        for (role, count) in counts {
+            *parts.entry(role).or_insert(0) += count;
         }
     }
-    Ok((directory, parts))
+    Ok(parts)
+}
+
+fn emotions_by_base(voices: &[reader_speech::Voice]) -> HashMap<&str, Vec<&str>> {
+    // Only base selection is language-specific. Keep each exact key's catalog order and repeats.
+    let mut emotions = HashMap::<_, Vec<_>>::new();
+    for voice in voices {
+        emotions
+            .entry(voice.base_voice_id.as_str())
+            .or_default()
+            .push(voice.emotion.as_str());
+    }
+    emotions
 }
 
 pub fn select(
@@ -297,6 +347,7 @@ pub fn select(
             &ctx.workspace,
         )?;
         let traits = catalog(&ctx.workspace)?;
+        let emotions = emotions_by_base(worker.voices());
         for voice in worker
             .voices_for_language(&recipe.language)
             .into_iter()
@@ -319,12 +370,10 @@ pub fn select(
             }
             ids.push(voice.id.clone());
             labels.push(voice.label.clone());
-            let moods = worker
-                .voices()
-                .iter()
-                .filter(|v| v.base_voice_id == voice.id)
-                .map(|v| v.emotion.as_str())
-                .collect::<Vec<_>>();
+            let moods = emotions
+                .get(voice.id.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             candidates.push(json!({"id":ids.len(),"language":recipe.language,"gender":info.gender,"age":crate::voices::resolved_age(&meta,&voice.id,&info,&voice.description),"tone":info.tone,"emotions":moods}));
         }
     }
@@ -456,31 +505,166 @@ fn rejects_unknown_or_duplicate_voice_assignments() {
     assert!(validate(&v, 1, 1).is_err());
 }
 
+#[cfg(test)]
+fn test_recipe() -> Recipe {
+    Recipe {
+        series: None,
+        chapters: None,
+        folder: PathBuf::new(),
+        language: String::new(),
+        voice: String::new(),
+        engine: String::new(),
+        format: 0,
+        split: false,
+        stereo: false,
+        cuda: false,
+        cover: false,
+        markup: false,
+        speed: 1.0,
+        bitrate: 0,
+        pause_ms: 0,
+        intro: false,
+        preface: false,
+        notes: false,
+        roles: BTreeMap::new(),
+    }
+}
+
+#[cfg(test)]
+fn cast_book(root: &Path) -> Result<reader_storage::Book> {
+    let project = root.join("Books/story");
+    fs::create_dir_all(&project)?;
+    let db = rusqlite::Connection::open(project.join("project.db"))?;
+    db.execute_batch(include_str!("../../importer/src/project-v12.sql"))?;
+    db.execute_batch(
+        "INSERT INTO settings VALUES ('novel_id','test'),('native_workspace','web-copy-v1'),
+            ('native_cast_role:1',' First ');
+         INSERT INTO volumes(id,title) VALUES (1,'Book');
+         INSERT INTO characters(id,name) VALUES (1,'Ann'),(2,'Ann');
+         INSERT INTO chapters(id,title,text,included) VALUES
+            (1,'Preface','A',1),(2,'Middle','B',1),(3,'End','A B.',1);
+         INSERT INTO spans(chapter,start,end,role,character) VALUES
+            (1,0,1,'character',1),(2,0,1,'character',2),(3,0,1,'character',1),
+            (3,1,2,'character',2),(3,2,3,'crowd',NULL);
+         INSERT INTO translations(span,language,generated) SELECT id,'vi','word' FROM spans;
+         INSERT INTO audio VALUES (2,'original','stale',0);",
+    )?;
+    drop(db);
+    open_project(&project)
+}
+
+#[test]
+fn cast_input_counts_selected_rows_and_validates_the_whole_book() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let book = cast_book(root.path())?;
+    let ctx = ContextJob {
+        control: Default::default(),
+        tx: None,
+        language: "en",
+        workspace: root.path().into(),
+    };
+    let mut recipe = test_recipe();
+    // Legacy jobs include the preface. Stale audio ends a batch at chapter 2.
+    let (directory, mut all) = cast_input(&ctx, &book, &recipe, "original")?;
+    assert_eq!(all.remove("Ann"), Some(1));
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[""], 1);
+    assert_eq!(all["First"], 2);
+    assert_eq!(all["SYS_CROWD"], 1);
+    recipe.chapters = Some(vec![1, 3]);
+    let (selected, counts) = cast_input(&ctx, &book, &recipe, "vi")?;
+    assert_eq!(directory.people(), selected.people());
+    assert_eq!(counts, all);
+    for ids in [vec![], vec![1, 1], vec![3, 1], vec![4]] {
+        recipe.chapters = Some(ids);
+        assert!(cast_input(&ctx, &book, &recipe, "original").is_err());
+    }
+    rusqlite::Connection::open(book.project_root()?.join("project.db"))?
+        .execute("UPDATE spans SET end=2 WHERE chapter=2", [])?;
+    recipe.chapters = Some(vec![1, 3]);
+    assert_eq!(cast_input(&ctx, &book, &recipe, "original")?.1, all);
+    recipe.chapters = None;
+    let error = cast_input(&ctx, &book, &recipe, "original").err().unwrap();
+    assert_eq!(error.to_string(), "Invalid span range");
+    ctx.control.cancel.store(true, Ordering::Release);
+    let error = cast_input(&ctx, &book, &recipe, "original").err().unwrap();
+    assert_eq!(error.to_string(), "Cancelled");
+    Ok(())
+}
+
+#[test]
+fn cast_counts_discard_interrupted_batch_before_resuming() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let book = cast_book(root.path())?;
+    let polls = std::cell::Cell::new(0);
+    let counts = count_parts(
+        &book,
+        "original",
+        || {
+            if polls.get() == 4 {
+                // The guard must be gone, and the first chapter must be read again.
+                rusqlite::Connection::open(book.project_root()?.join("project.db"))?
+                    .execute("UPDATE spans SET character=2 WHERE chapter=1", [])?;
+            }
+            Ok(())
+        },
+        || {
+            // Before chapter 1, its one span, after chapter 1, then before chapter 2.
+            polls.set(polls.get() + 1);
+            polls.get() == 4
+        },
+    )?;
+    assert_eq!(counts["First"], 1);
+    assert_eq!(counts["Ann"], 2);
+    assert_eq!(counts.values().sum::<usize>(), 5);
+    Ok(())
+}
+
+#[test]
+fn casting_emotions_match_the_full_catalog_in_order() {
+    let voices = [
+        ("early", "a", "fr", "sad"),
+        ("a", "", "en", ""),
+        ("b", "", "en", ""),
+        ("other", "b", "en", "angry"),
+        ("second", "a", "en", "happy"),
+        ("repeat", "a", "en", "sad"),
+        ("a", "", "en", ""),
+        ("none", "", "en", ""),
+        ("", "", "en", ""),
+    ]
+    .map(|(id, base, language, emotion)| reader_speech::Voice {
+        id: id.into(),
+        label: id.into(),
+        language: language.into(),
+        description: String::new(),
+        sample_text: String::new(),
+        preview: None,
+        base_voice_id: base.into(),
+        emotion: emotion.into(),
+        audio_revision: String::new(),
+        supported_languages: Vec::new(),
+    });
+    let emotions = emotions_by_base(&voices);
+    for base in voices.iter().filter(|v| v.is_base_voice()) {
+        let expected: Vec<_> = voices
+            .iter()
+            .filter(|v| v.base_voice_id == base.id)
+            .map(|v| v.emotion.as_str())
+            .collect();
+        let actual = emotions
+            .get(base.id.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        assert_eq!(actual, expected, "base {:?}", base.id);
+    }
+}
+
 #[test]
 fn reuse_matches_full_role_scoring() {
     let mut cast = Cast {
         project: PathBuf::new(),
-        recipe: Recipe {
-            series: None,
-            chapters: None,
-            folder: PathBuf::new(),
-            language: String::new(),
-            voice: String::new(),
-            engine: String::new(),
-            format: 0,
-            split: false,
-            stereo: false,
-            cuda: false,
-            cover: false,
-            markup: false,
-            speed: 1.0,
-            bitrate: 0,
-            pause_ms: 0,
-            intro: false,
-            preface: false,
-            notes: false,
-            roles: BTreeMap::new(),
-        },
+        recipe: test_recipe(),
         ids: Vec::new(),
         labels: Vec::new(),
         roles: Vec::new(),

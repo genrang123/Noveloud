@@ -93,7 +93,8 @@ fn write_fake_omni_worker(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
 import json, os, struct, subprocess, sys, time, wave
 from pathlib import Path
 
-VOICES = []
+CATALOG = json.loads(os.environ.get("TEST_CATALOG", "{}"))
+VOICES = CATALOG.get("initial", [])
 VOICE_DIR = None
 COUNTER = 0
 
@@ -127,7 +128,11 @@ for line in sys.stdin:
             },
         })
     elif cmd == "voices":
-        reply({"ok": True, "result": VOICES})
+        if "refresh" in CATALOG:
+            # Scripted tests reject any unexpected extra refresh.
+            reply(CATALOG["refresh"].pop(0))
+        else:
+            reply({"ok": True, "result": VOICES})
     elif cmd == "create_voice":
         create_log = os.environ.get("TEST_CREATE_LOG", "")
         if create_log:
@@ -202,6 +207,78 @@ for line in sys.stdin:
     )
     .unwrap();
     (script, model_dir, voice_dir)
+}
+
+#[test]
+fn explicit_voice_lookup_tracks_refreshes_and_preserves_the_last_valid_catalog() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let (script, model, voices) = write_fake_omni_worker(tmp.path());
+    let cancel = AtomicBool::new(false);
+    let mut cfg = WorkerConfig::new(Engine::OmniVoice, find_test_python(), script, model);
+    cfg.voice_dir = Some(voices);
+    let catalog = serde_json::json!({
+        "initial": [
+            {"id": "old", "label": "Old", "language": "en"},
+            {"id": "same", "label": "First", "language": "vi", "supported_languages": ["vi", "fr"]},
+            {"id": "same", "label": "Second", "language": "en"}
+        ],
+        "refresh": [
+            {"ok": false, "error": "refresh failed"},
+            {"ok": true, "result": [{"id": "new", "label": "New", "language": "en"}, {}]},
+            {"ok": true, "result": [
+                {"id": "same", "label": "Changed", "language": "en"},
+                {"id": "new", "label": "New", "language": "en"}
+            ]},
+            {"ok": true, "result": []}
+        ]
+    });
+    cfg.env.push(("TEST_CATALOG".into(), catalog.to_string()));
+    let mut worker = TtsWorker::spawn(cfg, &cancel)?;
+    let initial = worker.voices().to_vec();
+    assert_eq!(worker.resolve_voice(" same ", " fr ", &cancel)?, initial[1]);
+    let err = worker.resolve_voice("same", "en", &cancel).unwrap_err();
+    assert!(err.to_string().contains("does not support language"));
+    assert_eq!(worker.resolve_voice("", "en", &cancel)?, initial[0]);
+
+    // A miss retries once. Neither a worker error nor an invalid row publishes a partial catalog.
+    for message in ["refresh failed", "missing id"] {
+        let err = worker.resolve_voice("new", "en", &cancel).unwrap_err();
+        assert!(err.to_string().contains(message), "{err}");
+        assert_eq!(worker.voices(), initial);
+        assert_eq!(worker.resolve_voice("same", "vi", &cancel)?, initial[1]);
+    }
+    assert_eq!(worker.resolve_voice("new", "en", &cancel)?.label, "New");
+    assert_eq!(
+        worker.resolve_voice("same", "en", &cancel)?.label,
+        "Changed"
+    );
+    let err = worker.resolve_voice("old", "en", &cancel).unwrap_err();
+    assert!(err.to_string().contains("Unknown voice"));
+    assert!(worker.voices().is_empty());
+    worker.close()
+}
+
+#[test]
+fn explicit_voice_lookup_sees_replaced_and_appended_voices_without_refresh() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let (script, model, voices) = write_fake_omni_worker(tmp.path());
+    let cancel = AtomicBool::new(false);
+    let mut cfg = WorkerConfig::new(Engine::OmniVoice, find_test_python(), script, model);
+    cfg.voice_dir = Some(voices);
+    let catalog = serde_json::json!({
+        "initial": [{"id": "voice_1", "label": "Old", "language": "vi"}],
+        "refresh": []
+    });
+    cfg.env.push(("TEST_CATALOG".into(), catalog.to_string()));
+    let mut worker = TtsWorker::spawn(cfg, &cancel)?;
+    assert_eq!(worker.resolve_voice("voice_1", "vi", &cancel)?.label, "Old");
+    for label in ["Replacement", "Addition"] {
+        let request = CreateVoiceRequest::from_instruct(label, "en", "Hello", "Warm");
+        let created = worker.create_voice(request, &cancel)?.voice;
+        assert_eq!(worker.resolve_voice(&created.id, "en", &cancel)?, created);
+    }
+    assert_eq!(worker.voices().len(), 2);
+    worker.close()
 }
 
 #[test]
@@ -1039,6 +1116,188 @@ fn preset_update_preserves_custom_audio_and_revisions() -> Result<()> {
     assert_eq!(fs::read(happy.preview.as_ref().unwrap())?, wav(2));
     assert_eq!(happy.sample_text, "");
     assert_eq!(happy.audio_revision, revision(2, ""));
+    Ok(())
+}
+
+#[test]
+fn malformed_recovery_journals_preserve_every_move_until_corrected() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    let store = PresetStore::new(root)?;
+    let journal = root.join(".omni-journal.json");
+    let staged = root.join(".editing-pending");
+    fs::create_dir(&staged)?;
+    let saved = root.join(".deleted-presets/batch/Voice..One");
+    write_test_wav(&saved.join("neutral.wav"), 1000);
+    let original = root.join("Voice..One");
+    write_test_wav(&root.join("Other/neutral.wav"), 2000);
+    let other = store.list_user_presets()?.pop().unwrap();
+    let retry = || store.update_user_preset(&other.id, Default::default(), &NoExternalLocks);
+    let first = ["Voice..One", ".deleted-presets/batch/Voice..One"];
+    let second = ["Other", ".deleted-presets/batch/Other"];
+    let mut invalid = vec![
+        "{".to_string(),
+        "[]".to_string(),
+        r#"{"op":"unknown"}"#.to_string(),
+        r#"{"op":"update","old_folder":"Other"}"#.to_string(),
+        r#"{"op":"delete","moves":[]}"#.to_string(),
+        r#"{"op":"update_legacy","moves":[["Other",".legacy-backup/Other"]]}"#.to_string(),
+    ];
+    for bad in [
+        serde_json::json!(["incomplete"]),
+        serde_json::json!(["Other", 1]),
+        serde_json::json!(["Other", "../escape"]),
+        serde_json::json!(["Third", ".deleted-presets/another/Third"]),
+        serde_json::json!(["Third", ".legacy-backup/Third"]),
+        serde_json::json!(["Third", ".deleted-presets/batch/Voice..One"]),
+        serde_json::json!(["Other", ".deleted-presets/batch/Third"]),
+    ] {
+        // The first two entries alone would trigger a rollback. A bad third
+        // entry must prevent that rollback before the first rename happens.
+        let entry = serde_json::json!({"op": "delete", "moves": [first, second, bad]});
+        invalid.push(entry.to_string());
+    }
+    for record in invalid {
+        fs::write(&journal, &record)?;
+        assert!(retry().is_err(), "{record}");
+        assert_eq!(fs::read_to_string(&journal)?, record);
+        assert!(staged.is_dir() && saved.is_dir() && !original.exists());
+    }
+    // Older records can omit archive_batch and use Windows separators.
+    let corrected = serde_json::json!({
+        "op": "delete", "moves": [first, ["Other", r".deleted-presets\batch\Other"]]
+    });
+    fs::write(&journal, corrected.to_string())?;
+    assert_eq!(retry()?, other);
+    assert!(original.is_dir() && !saved.exists() && !journal.exists() && !staged.exists());
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn recovery_rejects_linked_archive_ancestors_and_dangling_entries() -> Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as link_dir;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_dir as link_dir;
+
+    let tmp = TempDir::new()?;
+    let outside = tmp.path().join("outside");
+    write_test_wav(&outside.join("Voice/neutral.wav"), 1000);
+    write_test_wav(&outside.join("batch/Voice/neutral.wav"), 1000);
+    for (case, component) in [
+        ("linked-root", ".deleted-presets"),
+        ("linked-batch", ".deleted-presets/batch"),
+        ("dangling", ".deleted-presets/batch/Voice"),
+    ] {
+        let root = tmp.path().join(case);
+        let store = PresetStore::new(&root)?;
+        write_test_wav(&root.join("Other/neutral.wav"), 2000);
+        let other = store.list_user_presets()?.pop().unwrap();
+        let link = root.join(component);
+        fs::create_dir_all(link.parent().unwrap())?;
+        let target = if case == "dangling" {
+            outside.join("missing")
+        } else {
+            outside.clone()
+        };
+        if let Err(err) = link_dir(&target, &link) {
+            #[cfg(windows)]
+            if err.raw_os_error() == Some(1314) {
+                eprintln!("Skipping symlink cases without Windows symlink privileges");
+                return Ok(());
+            }
+            return Err(err.into());
+        }
+        let journal = root.join(".omni-journal.json");
+        if case == "linked-root" {
+            let result =
+                store.delete_user_preset(&other.id, Some(&other.revision), &NoExternalLocks);
+            assert!(result.is_err());
+            assert!(!journal.exists());
+            assert_eq!(store.get_user_preset(&other.id)?, other);
+        }
+        let record = serde_json::json!({
+            "op": "delete", "archive_batch": ".deleted-presets/batch",
+            "moves": [
+                ["Voice", ".deleted-presets/batch/Voice"],
+                ["Other", ".deleted-presets/batch/Other"]
+            ]
+        });
+        fs::write(&journal, record.to_string())?;
+        assert!(
+            store
+                .update_user_preset(&other.id, Default::default(), &NoExternalLocks)
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&journal)?, record.to_string());
+        assert!(fs::symlink_metadata(&link)?.is_symlink());
+        assert!(!root.join("Voice").exists());
+        assert!(outside.join("Voice/neutral.wav").is_file());
+        assert!(outside.join("batch/Voice/neutral.wav").is_file());
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_preset_moves_retry_after_a_blocked_restore() -> Result<()> {
+    let base = "1234567890abcdef1234567890abcdef";
+    let variant = "abcdef1234567890abcdef1234567890";
+    for (op, archive) in [
+        ("delete", ".deleted-presets/1700000000-12345678-abcdef12"),
+        ("update_legacy", ".legacy-backup"),
+    ] {
+        let tmp = TempDir::new()?;
+        let root = tmp.path();
+        let store = PresetStore::new(root)?;
+        for (id, amp) in [(base, 1000), (variant, 2000)] {
+            let folder = root.join(id);
+            write_test_wav(&folder.join("reference.wav"), amp);
+            let mut meta = serde_json::json!({"label": "Old", "language": "vi", "text": id});
+            if id == variant {
+                meta["base_voice_id"] = base.into();
+                meta["emotion"] = "happy".into();
+            }
+            fs::write(folder.join("voice.json"), meta.to_string())?;
+        }
+        let name = if op == "delete" {
+            // A grouped base and its attached legacy variant are archived together.
+            let name = "Voice..One";
+            fs::rename(root.join(base), root.join(name))?;
+            let meta = serde_json::json!({
+                "format": "grouped", "version": 1, "id": base, "label": name,
+                "language": "vi", "base_audio": "reference.wav"
+            });
+            fs::write(root.join(name).join("voice.json"), meta.to_string())?;
+            name
+        } else {
+            base
+        };
+        let preset = store.get_user_preset(base)?;
+        assert!(preset.samples.happy);
+        let original = root.join(name);
+        let saved = root.join(archive).join(name);
+        let journal = root.join(".omni-journal.json");
+        let record = serde_json::json!({
+            "op": op, "final_target": "Moved..Voice",
+            "moves": [[name, format!("{archive}/{name}")], [variant, format!("{archive}/{variant}")]]
+        });
+        fs::write(&journal, record.to_string())?;
+        fs::create_dir_all(root.join(archive))?;
+        fs::rename(&original, &saved)?;
+        let retry = || store.update_user_preset(base, Default::default(), &NoExternalLocks);
+        fs::write(&original, b"occupied")?;
+        assert!(retry().is_err());
+        assert_eq!(fs::read(&original)?, b"occupied");
+        assert!(journal.is_file() && saved.is_dir());
+        fs::remove_file(&original)?;
+        assert_eq!(retry()?, preset);
+        assert!(!journal.exists() && !saved.exists());
+        assert_eq!(
+            fs::read(original.join("reference.wav"))?,
+            build_pcm16_wav(&[1000; 240], 24_000)
+        );
+    }
     Ok(())
 }
 
