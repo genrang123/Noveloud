@@ -793,6 +793,10 @@ impl TextExtractor<'_, '_> {
             "Do" => {
                 if let Some(name) = args.last().and_then(PdfObj::as_name)
                     && let Some(&(obj_num, _)) = self.xobjects.get(name)
+                    // An image cannot contribute text. Repeated Do commands for cached
+                    // backgrounds would otherwise copy the entire stream on each page.
+                    && !matches!(self.doc.obj_cache.get(&obj_num), Some(PdfObj::Stream { dict, .. })
+                        if dict.get("Subtype").and_then(PdfObj::as_name) == Some("Image"))
                     && self.visited_forms.insert(obj_num)
                 {
                     let obj = self.doc.get_object(obj_num, 0)?;
