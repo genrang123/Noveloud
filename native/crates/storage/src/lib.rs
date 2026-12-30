@@ -204,6 +204,32 @@ pub fn token_snapshot(library: &Path) -> Result<Option<tempfile::TempDir>> {
     Ok(Some(snapshot))
 }
 
+fn prepare_chapters(db: &Connection, version: i64) -> Result<rusqlite::Statement<'_>> {
+    // With both v12 indexes SQLite can visit each volume's active run, then its
+    // chapters, instead of scanning every historical run. Keep the planner free
+    // to start with chapters on legacy or unindexed copies.
+    let indexed = version == 12
+        && db.query_row(
+            "SELECT count(*)=2 FROM sqlite_schema WHERE type='index' AND
+             ((name='one_active_run' AND tbl_name='volume_runs') OR
+              (name='chapters_by_volume' AND tbl_name='chapters'))",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
+    let from = if indexed {
+        "volumes v CROSS JOIN active_chapters c"
+    } else {
+        "active_chapters c JOIN volumes v"
+    };
+    Ok(db.prepare(&format!(
+        "SELECT c.id,c.title,v.id,v.title,coalesce(s.value,g.value,'')
+         FROM {from} ON c.volume_id=v.id
+         LEFT JOIN settings s ON s.name='volume_source_language:'||v.id
+         LEFT JOIN settings g ON g.name='source_language'
+         WHERE c.included=1 ORDER BY v.id,c.id"
+    ))?)
+}
+
 /// Inspect all project runs under the private Native Books directory, including
 /// inactive runs. An unreadable database or link must prevent preset removal.
 pub fn voice_in_use(books: &Path, ids: &[String]) -> Result<bool> {
@@ -502,13 +528,7 @@ impl Book {
                         .to_string_lossy()
                         .into_owned()
                 });
-            let mut stmt = db.prepare(
-                "SELECT c.id,c.title,v.id,v.title,coalesce(s.value,g.value,'')
-                FROM active_chapters c JOIN volumes v ON c.volume_id=v.id
-                LEFT JOIN settings s ON s.name='volume_source_language:'||v.id
-                LEFT JOIN settings g ON g.name='source_language'
-                WHERE c.included=1 ORDER BY v.id,c.id",
-            )?;
+            let mut stmt = prepare_chapters(db, version)?;
             let chapters = stmt
                 .query_map([], |r| {
                     Ok(Chapter {
@@ -1044,4 +1064,103 @@ fn append_plain(rows: &mut Vec<Row>, mut text: &str, cancelled: impl Fn() -> boo
         text = &text[stop..];
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod chapter_listing {
+    use super::*;
+
+    const SCHEMA: &str = include_str!("../../importer/src/project-v12.sql");
+
+    #[test]
+    fn migrated_book_orders_included_active_chapters_by_volume_then_id() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("project.db");
+        let db = Connection::open(&path)?;
+        db.execute_batch(SCHEMA)?;
+        db.execute_batch(
+            "INSERT INTO settings VALUES ('native_workspace','web-copy-v1'),
+                ('source_language','en'),('volume_source_language:2','vi-VN');
+             INSERT INTO volumes(id,title) VALUES (9,'Nine'),(2,'Two'),(5,'Five');
+             UPDATE volume_runs SET active=0 WHERE volume_id IN (2,5);
+             INSERT INTO volume_runs(volume_id,number,active) VALUES (2,3,1);
+             INSERT INTO chapters(id,title,text,included,volume_id,run_number) VALUES
+                (1,'Last','',1,9,1),(15,'Second','',1,2,3),(8,'First','',1,2,3),
+                (3,x'FF','',0,2,3),(4,'Old','',1,2,1),(6,'Inactive','',1,5,1);",
+        )?;
+        drop(db);
+        let book = Book::open(dir.path())?;
+        assert!(book.migrated());
+        let chapters: Vec<_> = book
+            .chapters
+            .iter()
+            .map(|c| {
+                (
+                    c.volume,
+                    c.volume_title.as_str(),
+                    c.id,
+                    c.title.as_str(),
+                    c.source_language.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            chapters,
+            [
+                (2, "Two", 8, "First", "vi-VN"),
+                (2, "Two", 15, "Second", "vi-VN"),
+                (9, "Nine", 1, "Last", "en"),
+            ]
+        );
+        // A malformed title matters only once its chapter is included.
+        Connection::open(&path)?.execute_batch("UPDATE chapters SET included=1 WHERE id=3")?;
+        assert!(Book::open(dir.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unindexed_copies_keep_all_rows_exposed_by_the_active_view() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("project.db");
+        let db = Connection::open(&path)?;
+        db.execute_batch(SCHEMA)?;
+        db.execute_batch(
+            "DROP INDEX one_active_run;
+             DROP INDEX chapters_by_volume;
+             INSERT INTO volumes(id,title) VALUES (1,'One');
+             INSERT INTO volume_runs(volume_id,number,active) VALUES (1,2,1);
+             INSERT INTO chapters(id,title,text,included,volume_id,run_number) VALUES
+                (1,'A','',1,1,2),(2,'B','',1,1,1);",
+        )?;
+        drop(db);
+        // Exercise the accepted version tags on the same unindexed fixture.
+        for version in [8, 11, 12] {
+            Connection::open(&path)?.pragma_update(None, "user_version", version)?;
+            let book = Book::open(dir.path())?;
+            let ids: Vec<_> = book.chapters.iter().map(|c| c.id).collect();
+            assert_eq!(ids, [1, 2]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_listing_skips_historical_runs() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(SCHEMA)?;
+        db.execute_batch(
+            "INSERT INTO volumes(id,title) VALUES (1,'One');
+             WITH RECURSIVE runs(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM runs WHERE n<128)
+             INSERT INTO volume_runs(volume_id,number) SELECT 1,n FROM runs;
+             INSERT INTO chapters(id,title,text,included,volume_id,run_number)
+                SELECT number,'Chapter','',1,1,number FROM volume_runs;",
+        )?;
+        let mut stmt = prepare_chapters(&db, 12)?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(ids, [1]);
+        // A sequential scan of the 128 chapters would take at least 127 steps.
+        assert!(stmt.get_status(rusqlite::StatementStatus::FullscanStep) < 127);
+        Ok(())
+    }
 }
