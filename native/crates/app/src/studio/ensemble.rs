@@ -258,17 +258,7 @@ impl Request {
             let mut child = plan.job(&job.title)?;
             // Different volumes can have identical display titles. Reserve outputs
             // of pending jobs, including a previous volume still being rendered.
-            let reserved = q
-                .snapshot()?
-                .jobs
-                .into_iter()
-                .filter(|j| j.kind == "audio" && !j.state.is_terminal())
-                .filter_map(|j| {
-                    serde_json::from_str::<production::Plan>(&j.payload_json)
-                        .ok()
-                        .map(|p| p.destination)
-                })
-                .collect::<Vec<_>>();
+            let reserved = production::reserved_outputs(q, Some("audio"))?;
             if reserved.contains(&plan.destination) {
                 let book = open_project(&plan.project)?;
                 child =
