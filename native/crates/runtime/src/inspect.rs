@@ -1533,6 +1533,22 @@ fn missing_bytes_for_repo(base_dir: &Path, repo: &HfRepoManifest, bad_paths: &[&
     if sum == 0 { repo.total_bytes() } else { sum }
 }
 
+#[test]
+fn snapshot_fallback_ignores_files_and_prefers_the_main_revision() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("models--org--name");
+    let snaps = repo.join("snapshots");
+    let rev = "f".repeat(40);
+    fs::create_dir_all(snaps.join(&rev)).unwrap();
+    fs::create_dir(snaps.join("b")).unwrap();
+    fs::write(snaps.join("a"), []).unwrap();
+    let find = || hf_repo_snapshot_dir(root.path(), "org/name").unwrap();
+    assert_eq!(find().file_name().unwrap(), "b");
+    fs::create_dir(repo.join("refs")).unwrap();
+    fs::write(repo.join("refs/main"), &rev).unwrap();
+    assert_eq!(find().file_name().unwrap(), rev.as_str());
+}
+
 pub(crate) fn hf_repo_snapshot_dir(hf_cache: &Path, repo_id: &str) -> Option<PathBuf> {
     let (org, name) = repo_id.split_once('/')?;
     let repo_dir = hf_cache.join(format!("models--{org}--{name}"));
@@ -1548,13 +1564,14 @@ pub(crate) fn hf_repo_snapshot_dir(hf_cache: &Path, repo_id: &str) -> Option<Pat
     }
     let snaps = repo_dir.join("snapshots");
     if let Ok(entries) = fs::read_dir(extended_fs_path(&snaps)) {
-        let mut dirs: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
-        dirs.sort();
-        return dirs.into_iter().next();
+        let mut best: Option<PathBuf> = None;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if best.as_ref().is_none_or(|current| path < *current) && path.is_dir() {
+                best = Some(path);
+            }
+        }
+        return best;
     }
     None
 }
