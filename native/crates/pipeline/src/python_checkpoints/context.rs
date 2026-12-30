@@ -700,11 +700,18 @@ fn volume_summary_readonly(db: &Connection, volume_id: i64) -> Result<String> {
         }
     }
 
+    // Materialize lengths once per chapter for fact bounds. Unlike the completion
+    // check above, the fact query also includes whitespace-only chapters.
     let mut fact_stmt = db.prepare(
-        "SELECT f.chapter, f.start, f.end, f.kind, substr(f.claim, 1, 240), f.provenance
+        "WITH chapter_sizes AS MATERIALIZED (
+             SELECT id, length(text) AS size FROM active_chapters c
+             WHERE volume_id=?1 AND included
+               AND EXISTS (SELECT 1 FROM facts WHERE chapter=c.id)
+         )
+         SELECT f.chapter, f.start, f.end, f.kind, substr(f.claim, 1, 240), f.provenance
          FROM facts f
-         JOIN active_chapters c ON c.id=f.chapter
-         WHERE c.volume_id=?1 AND c.included AND f.start>=0 AND f.start<f.end AND f.end<=length(c.text)
+         JOIN chapter_sizes c ON c.id=f.chapter
+         WHERE f.start>=0 AND f.start<f.end AND f.end<=c.size
          ORDER BY f.chapter, f.start, f.end, f.kind, f.claim, f.provenance",
     )?;
     let fact_rows = fact_stmt.query_map([volume_id], |r| {
@@ -817,6 +824,91 @@ pub(crate) fn earlier_background_readonly(
         );
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::{
+        BACKGROUND_HEADER, Connection, PythonCheckpointError, earlier_background_readonly,
+        volume_summary_readonly,
+    };
+
+    fn summary_db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(include_str!("../../../importer/src/project-v12.sql"))
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO volumes(id,title) VALUES(1,'Previous'),(2,'Current');
+             INSERT INTO volume_runs(volume_id,number) VALUES(1,2);
+             INSERT INTO chapters(id,title,text,included,volume_id,run_number) VALUES
+                (1,'Opening','漢🙂',1,1,1), (2,'Blank',char(9,10,13,32),1,1,1),
+                (3,'Excluded','abc',0,1,1), (4,'Inactive','abc',1,1,2), (5,'Next','abc',1,2,1);
+             INSERT INTO spans(chapter,role,start,end) VALUES(1,'narrator',0,2);
+             INSERT INTO chapter_runs VALUES(1,'analyze','','done');",
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn previous_summary_keeps_active_fact_scope_bounds_and_order() {
+        let db = summary_db();
+        db.execute_batch(
+            "UPDATE chapters SET text=text||char(0)||'界' WHERE id=1;
+             INSERT INTO facts VALUES
+                (2,0,0,4,'diễn biến','Blank','inferred'),
+                (1,0,0,2,'diễn biến','Opening','direct'),
+                (1,0,1,2,'quan hệ','Tie','inferred'),
+                (1,1,1,2,'quan hệ','Tie','direct'),
+                (1,0,0,3,'other','Past NUL','direct'),
+                (1,0,-1,1,'other','Negative','direct'),
+                (1,0,1,1,'other','Empty','direct'),
+                (1,0,2,1,'other','Inverted','direct'),
+                (3,0,0,1,'other','Excluded','direct'),
+                (4,0,0,1,'other','Inactive','direct'),
+                (5,0,0,1,'other','Next','direct');
+             PRAGMA query_only=ON;",
+        )
+        .unwrap();
+        let background = earlier_background_readonly(&db, 2).unwrap();
+        assert_eq!(
+            background["earlier_volume_background"],
+            format!(
+                "{BACKGROUND_HEADER}\n\nTập 1\n\
+                 Diễn biến: Opening [ch. 1, 0:2, trực tiếp]\n\
+                 Mạch truyện cuối tập: Blank [ch. 2, 0:4, suy luận]\n\
+                 Quan hệ: Tie [ch. 1, 1:2, trực tiếp]\n\
+                 Quan hệ: Tie [ch. 1, 1:2, suy luận]"
+            )
+        );
+    }
+
+    #[test]
+    fn previous_summary_falls_back_only_for_complete_volumes() {
+        let db = summary_db();
+        db.execute_batch("INSERT INTO facts VALUES(1,0,0,3,'diễn biến','Overflow','direct')")
+            .unwrap();
+        assert_eq!(
+            volume_summary_readonly(&db, 1).unwrap(),
+            "Tập 1\nĐầu tập (trích đoạn ch. 1): 漢🙂"
+        );
+        db.execute_batch(
+            "INSERT INTO script_chunks(chapter,version,unit,state) VALUES(1,'',-2,'uncertain')",
+        )
+        .unwrap();
+        assert!(earlier_background_readonly(&db, 2).unwrap().is_empty());
+    }
+
+    #[test]
+    fn previous_summary_propagates_fractional_fact_offset_errors() {
+        let db = summary_db();
+        db.execute_batch("INSERT INTO facts VALUES(1,0,0,1.5,'other','Fractional','direct')")
+            .unwrap();
+        assert!(matches!(
+            volume_summary_readonly(&db, 1),
+            Err(PythonCheckpointError::Sqlite(_))
+        ));
+    }
 }
 
 pub(crate) fn reference_context(
