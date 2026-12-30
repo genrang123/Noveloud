@@ -357,6 +357,7 @@ fn ensemble_prescan_only_receives_selected_chapters() -> Result<()> {
     r.chapters = Some(vec![2]);
     let before = book.revision_digest()?;
     let (directory, counts) = casting::cast_input(&test_ctx(root), &book, &r, &book.languages[0])?;
+    let directory = directory.unwrap();
     assert_eq!(directory.people().len(), 1);
     assert_eq!(counts.values().sum::<usize>(), 1);
     // Import a pre-series book with a saved cast, then resolve it in another volume.

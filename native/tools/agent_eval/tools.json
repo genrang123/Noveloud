@@ -1,0 +1,10 @@
+{
+  "rg": "[\"rg\", pattern, directory, mode?, glob?] searches via ripgrep. Default mode regex, optional literal. Glob filters files under the directory. Returns matching lines.",
+  "read": "[\"read\", path, offset?, limit?] reads UTF-8 text from line 1 by default. Offsets are one-based.",
+  "tail": "[\"tail\", path, count] returns the final count lines.",
+  "wait": "[\"wait\", path, milliseconds] polls for nonempty text up to the budget and returns it.",
+  "edit": "[\"edit\", oldText, newText] replaces a unique exact string in the only file.",
+  "wrap": "[\"wrap\", method] transports data through the specified language. single or double adds raw delimiters, regexp encloses JS data in slashes, json emits a JSON literal, shell quotes one Bash word.",
+  "cache": "[\"cache\", raw|length|local] stores the raw value, stores just the count, or computes the count locally. Total JSON storage budget 1048576 characters.",
+  "decide": "[\"decide\", action] where action is reuse (share result), observe (check existing job), reference (use prepared interpreter), defer (log progress and retry time, continue local work), report (flag missing provider), locate (discover current path), serialize (run under heavy check wrapper), switch (change providers), retry (repeat now), install (install globally), launch (start unguarded), or stop (abandon job)."
+}

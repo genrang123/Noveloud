@@ -137,7 +137,7 @@ pub enum Outcome {
     Cancelled,
     Backup(PathBuf),
     Restored(PathBuf),
-    Voices(Vec<String>),
+    Voices(Vec<String>, super::casting::gender::DraftCatalog),
     CreatedVoice(String),
     CastSuggestion(
         Box<super::analysis::CastRequest>,
@@ -212,17 +212,18 @@ pub(super) fn worker(
     }
     reader_speech::TtsWorker::spawn(config, cancel)
 }
+
 // Grouped presets store variants beside the base. Legacy variants instead use
 // separate folders and worker-specific ordering. Let the worker handle those
 // catalogs, duplicate IDs and languages outside Studio's supported set.
-fn local_picker_ids(
+fn local_picker_voices(
     store: &reader_speech::PresetStore,
     language: &str,
-) -> Result<Option<Vec<String>>> {
+) -> Result<Option<Vec<reader_speech::Voice>>> {
     if !super::studio::LANGUAGES.contains(&language) {
         return Ok(None);
     }
-    let voices = store.list_user_voices(None)?;
+    let mut voices = store.list_user_voices(None)?;
     let mut seen = BTreeMap::new();
     for voice in &voices {
         let Some(folder) = voice.preview.as_deref().and_then(Path::parent) else {
@@ -235,36 +236,44 @@ fn local_picker_ids(
             return Ok(None);
         }
     }
-    Ok(Some(
-        voices
-            .into_iter()
-            .filter(|v| v.supports_language(language))
-            .map(|v| v.id)
-            .collect(),
-    ))
+    voices.retain(|v| v.supports_language(language));
+    Ok(Some(voices))
 }
 
-pub fn list_voices(engine: &str, language: &str, cuda: bool, ctx: &ContextJob) -> Result<Outcome> {
+pub fn list_voices(
+    engine: &str,
+    language: &str,
+    cuda: bool,
+    book: &Book,
+    ctx: &ContextJob,
+) -> Result<Outcome> {
     let omni = canonical_engine(engine) == OMNI_LOCAL;
     let _lease = omni
         .then(|| super::voices::lease(&ctx.workspace, false))
         .transpose()?;
-    if omni {
+    let local = if omni {
         ctx.control.checkpoint()?;
         let store = reader_speech::PresetStore::new(ctx.workspace.join("voices"))?;
-        let ids = local_picker_ids(&store, language)?;
+        let voices = local_picker_voices(&store, language)?;
         ctx.control.checkpoint()?;
-        if let Some(ids) = ids {
-            return Ok(Outcome::Voices(ids));
-        }
-    }
-    let worker = worker(engine, cuda, &ctx.control.cancel, &ctx.workspace)?;
-    let voices = worker
-        .voices_for_language(language)
-        .into_iter()
-        .map(|v| v.id.clone())
-        .collect();
-    Ok(Outcome::Voices(voices))
+        voices
+    } else {
+        None
+    };
+    let tts;
+    let voices = if let Some(voices) = &local {
+        voices.iter().collect()
+    } else {
+        tts = worker(engine, cuda, &ctx.control.cancel, &ctx.workspace)?;
+        tts.voices_for_language(language)
+    };
+    let catalog =
+        super::casting::gender::DraftCatalog::load(&ctx.workspace, book, engine, &voices)?;
+    ctx.control.checkpoint()?;
+    Ok(Outcome::Voices(
+        voices.into_iter().map(|v| v.id.clone()).collect(),
+        catalog,
+    ))
 }
 #[test]
 fn omni_picker_filters_presets_and_honors_cancellation_without_a_worker() -> Result<()> {
@@ -283,14 +292,29 @@ fn omni_picker_filters_presets_and_honors_cancellation_without_a_worker() -> Res
         folder.join("voice.json"),
         r#"{"label":"Synthetic","language":"vi","text":"test"}"#,
     )?;
-    assert!(
-        matches!(list_voices(OMNI_LOCAL, "vi", true, &ctx)?, Outcome::Voices(ids) if ids == [id])
-    );
-    assert!(
-        matches!(list_voices(OMNI_LOCAL, "de", false, &ctx)?, Outcome::Voices(ids) if ids.is_empty())
-    );
+    let source = dir.path().join("story.txt");
+    fs::write(&source, "A line of dialogue.")?;
+    let library = dir.path().join("Books");
+    fs::create_dir(&library)?;
+    let project = reader_importer::import_book(&source, &library, "vi", "vi")?;
+    let book = reader_storage::open_project(&project)?;
+    fs::write(
+        dir.path().join("voice-traits.json"),
+        serde_json::to_vec(&serde_json::json!({ id: {"gender":"female","tone":""} }))?,
+    )?;
+    let Outcome::Voices(ids, catalog) = list_voices(OMNI_LOCAL, "vi", true, &book, &ctx)? else {
+        panic!("Expected voice picker results");
+    };
+    assert_eq!(ids, [id]);
+    assert!(catalog.allows(id, true));
+    let male = reader_script::identities::EXTRA_MALE;
+    assert_eq!(catalog.genders.rank(male, id), None);
+    let Outcome::Voices(ids, catalog) = list_voices(OMNI_LOCAL, "de", false, &book, &ctx)? else {
+        panic!("Expected voice picker results");
+    };
+    assert!(ids.is_empty() && !catalog.allows(id, false));
     let store = reader_speech::PresetStore::new(dir.path().join("voices"))?;
-    assert!(local_picker_ids(&store, "unknown")?.is_none());
+    assert!(local_picker_voices(&store, "unknown")?.is_none());
     let extra = dir
         .path()
         .join("voices")
@@ -304,9 +328,9 @@ fn omni_picker_filters_presets_and_honors_cancellation_without_a_worker() -> Res
         }))?,
     )?;
     assert_eq!(store.list_user_voices(None)?.len(), 2);
-    assert!(local_picker_ids(&store, "vi")?.is_none());
+    assert!(local_picker_voices(&store, "vi")?.is_none());
     ctx.control.cancel.store(true, Ordering::Release);
-    assert!(list_voices(OMNI_LOCAL, "vi", false, &ctx).is_err());
+    assert!(list_voices(OMNI_LOCAL, "vi", false, &book, &ctx).is_err());
     Ok(())
 }
 
@@ -944,6 +968,29 @@ pub struct DraftPreview {
     pub pause_ms: u32,
 }
 
+// An empty map is intentional single-voice mode. An old multi-voice job
+// must not silently inherit the narrator for a newly recognized extra.
+fn passage_voice<'a>(
+    ctx: &ContextJob,
+    roles: &'a BTreeMap<String, String>,
+    key: &str,
+    explicit: Option<&'a str>,
+    default: &'a str,
+) -> Result<&'a str> {
+    if let Some(voice) = explicit.or_else(|| roles.get(key).map(String::as_str)) {
+        return Ok(voice);
+    }
+    ensure!(
+        roles.is_empty() || crate::casting::gender::extra(key).is_none(),
+        "{} ({key})",
+        ctx.local(
+            "Thiếu giọng vai phụ. Hãy ghép giọng lại và tạo tác vụ mới.",
+            "Missing supporting voice. Match voices again and create a new task."
+        )
+    );
+    Ok(default)
+}
+
 impl DraftPreview {
     pub fn check_cast(&self, ctx: &ContextJob) -> Result<()> {
         check_locked_cast(
@@ -1092,15 +1139,15 @@ impl DraftPreview {
             .into_iter()
             .filter(|phrase| phrase.row == target_idx)
             .map(|phrase| {
-                let voice = phrase
-                    .voice
-                    .unwrap_or_else(|| {
-                        self.roles
-                            .get(target_voice_role.trim())
-                            .map_or(self.voice.as_str(), String::as_str)
-                    })
-                    .to_owned();
-                PreviewSegment {
+                let voice = passage_voice(
+                    ctx,
+                    &self.roles,
+                    target_voice_role.trim(),
+                    phrase.voice,
+                    &self.voice,
+                )?
+                .to_owned();
+                Ok(PreviewSegment {
                     text: phrase.text.to_owned(),
                     voice,
                     dialogue,
@@ -1108,9 +1155,9 @@ impl DraftPreview {
                     tag_emotion: phrase.emotion,
                     gap_ms: phrase.gap,
                     silence_ms: phrase.silence,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         ensure!(!segments.is_empty(), "No readable sample in this passage");
         Ok(segments)
     }
@@ -1476,6 +1523,16 @@ impl Render {
                 &self.roles,
                 true,
             )?;
+            // With markup the explicit voice of each spoken phrase takes priority.
+            if !self.preview
+                && !self.markup
+                && !self.roles.is_empty()
+                && !crate::casting::gender::has_both_extras(&self.roles)
+            {
+                for role in self.book.native_extras(&chapters)? {
+                    passage_voice(ctx, &self.roles, &role, None, &self.voice)?;
+                }
+            }
         }
         ensure!(
             self.preview
@@ -1632,11 +1689,13 @@ impl Render {
                             continue;
                         }
                         let row = &rows[i];
-                        let voice = phrase.voice.unwrap_or_else(|| {
-                            self.roles
-                                .get(row.voice_role().trim())
-                                .unwrap_or(&self.voice)
-                        });
+                        let voice = passage_voice(
+                            ctx,
+                            &self.roles,
+                            row.voice_role().trim(),
+                            phrase.voice,
+                            &self.voice,
+                        )?;
                         ctx.control.checkpoint()?;
                         let clip = synth.synthesize_part(
                             language,
@@ -1669,11 +1728,13 @@ impl Render {
                     .enumerate()
                     .map(|(pi, phrase)| {
                         let row = &rows[phrase.row];
-                        let voice = phrase.voice.unwrap_or_else(|| {
-                            self.roles
-                                .get(row.voice_role().trim())
-                                .unwrap_or_else(|| preserved.unwrap_or(&self.voice))
-                        });
+                        let voice = passage_voice(
+                            ctx,
+                            &self.roles,
+                            row.voice_role().trim(),
+                            phrase.voice,
+                            preserved.unwrap_or(&self.voice),
+                        )?;
                         let dialogue = row.segment_type == "dialogue";
                         let fp = catalog.fingerprint(
                             voice,
@@ -1683,9 +1744,9 @@ impl Render {
                             phrase.emotion,
                         );
                         let gap_ms = if pi == last_part { 0 } else { phrase.gap };
-                        (phrase, row, voice, dialogue, fp, gap_ms)
+                        Ok((phrase, row, voice, dialogue, fp, gap_ms))
                     })
-                    .collect();
+                    .collect::<Result<_>>()?;
                 let key_parts: Vec<chapter_cache::KeyPart<'_>> = part_plans
                     .iter()
                     .map(

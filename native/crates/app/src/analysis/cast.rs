@@ -1,7 +1,11 @@
 //! A suggestion changes only the visible draft. Local voice samples, paths,
 //! chapter text and credentials never belong to the model payload.
 use super::*;
-use crate::{Studio, jobs, local};
+use crate::{
+    Studio,
+    casting::gender::{DraftCatalog, Genders},
+    jobs, local,
+};
 use reader_ai::{AiError, Journal, Prompt, Unit};
 use serde_json::{Value, json};
 use slint::Model;
@@ -16,6 +20,7 @@ pub(crate) struct CastRequest {
     engine: String,
     roles: Vec<String>,
     voices: Vec<String>,
+    genders: Genders,
     draft: String,
     default: String,
 }
@@ -27,6 +32,7 @@ impl CastRequest {
         chapter: usize,
         edition: usize,
         engine: String,
+        catalog: &DraftCatalog,
     ) -> Result<Self> {
         ensure!(
             !ui.get_lock_cast() && !ui.get_reuse() && !engine.is_empty(),
@@ -49,6 +55,7 @@ impl CastRequest {
         let voices = ui
             .get_voices()
             .iter()
+            .filter(|v| catalog.allows(v, true))
             .map(|s| s.to_string())
             .collect::<Vec<_>>();
         ensure!(
@@ -62,7 +69,14 @@ impl CastRequest {
                     && !s.chars().any(char::is_control)),
             "Invalid speaker or voice name"
         );
+        ensure!(
+            roles.iter().all(|name| voices
+                .iter()
+                .any(|id| catalog.genders.rank(name, id).is_some())),
+            "Không có giọng phù hợp. Hãy thêm giọng hoặc phân vai thủ công. · No matching voice. Add a voice or assign one manually."
+        );
         Ok(Self {
+            genders: catalog.genders.clone(),
             options: Options::from_ui(ui),
             book: book.cache_id(chapter),
             chapter,
@@ -83,6 +97,12 @@ impl CastRequest {
         let mut seen = BTreeSet::new();
         let mut names = BTreeSet::new();
         let mut draft = self.draft.clone();
+        let existing = jobs::roles(&draft)?;
+        let mut used = existing
+            .values()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        used.insert(&self.default);
         for row in assignments {
             let index = |value: &Value| {
                 value
@@ -95,7 +115,11 @@ impl CastRequest {
             let voice = index(&row["voice"])?;
             ensure!(seen.insert(role), "Duplicate role");
             let name = self.roles.get(role).context("Unknown role")?;
-            let id = self.voices.get(voice).context("Unavailable voice")?;
+            let proposed = self.voices.get(voice).context("Unavailable voice")?;
+            let id = self
+                .genders
+                .suggestion(name, proposed, &self.voices, &used)?;
+            used.insert(id);
             // capture validates both fields and excludes speakers already in the draft.
             if names.insert(name) {
                 local::append_role(&mut draft, name, id)?;
@@ -121,7 +145,7 @@ impl CastRequest {
             .collect::<Vec<_>>();
         let voices=self.voices.iter().enumerate().map(|(i,id)| {
             // Only send labels for stock voices. Custom IDs can include local filenames.
-            let label=if id.contains(['/', '\\', ':']) || id.starts_with("clone") {"custom"} else {id.as_str()};
+            let label=if jobs::canonical_engine(&self.engine) == jobs::OMNI_LOCAL || id.contains(['/', '\\', ':']) || id.starts_with("clone") {"custom"} else {id.as_str()};
             json!({"voice":i+1,"label":label,"used":id==&self.default || existing.values().any(|v|v==id)})
         }).collect::<Vec<_>>();
         let prompt=Prompt {
@@ -179,6 +203,7 @@ mod tests {
             chapter: 2,
             language: "vi".into(),
             engine: "fixture".into(),
+            genders: Default::default(),
             roles: vec!["Bình".into(), "Mai".into()],
             voices: vec!["one".into(), "two".into()],
             default: "one".into(),
@@ -224,6 +249,17 @@ mod tests {
             assert_eq!(draft, "  PRIVATE_EDIT = one  \nBình = two\nMai = one");
         }
         server.join().unwrap()?;
+        // Reapply the same validated reply with local gender information.
+        // The listener is gone, so another POST would fail this test.
+        let mut corrected = request();
+        corrected.genders = serde_json::from_value(json!({
+            "roles":{"Mai":"female", "Bình":"male"},
+            "voices":{"one":"male", "two":"female"}
+        }))?;
+        let Outcome::CastSuggestion(_, Ok(draft)) = corrected.suggest(&ctx, None)? else {
+            panic!()
+        };
+        assert_eq!(draft, "  PRIVATE_EDIT = one  \nBình = one\nMai = two");
         assert_eq!(super::super::usage(temp.path())?.len(), 1);
         Ok(())
     }

@@ -105,9 +105,11 @@ pub fn fill_roles(
     default: &str,
     voices: &[String],
     names: impl Iterator<Item = String>,
+    genders: &crate::casting::gender::Genders,
 ) -> Result<String> {
     ensure!(!locked, "Cast locked");
     let mut roles = jobs::roles(current)?;
+    let mut draft = current.to_owned();
     let mut choices = Vec::new();
     for id in voices {
         if !id.is_empty()
@@ -129,24 +131,28 @@ pub fn fill_roles(
         {
             continue;
         }
+        let best = choices.iter().filter_map(|id| genders.rank(name, id)).min()
+            .context("Không có giọng phù hợp. Hãy thêm giọng hoặc phân vai thủ công. · No matching voice. Add a voice or assign one manually.")?;
+        let compatible = choices
+            .iter()
+            .copied()
+            .filter(|id| genders.rank(name, id) == Some(best))
+            .collect::<Vec<_>>();
         let unused = |v: &&String| !roles.values().any(|used| used == *v);
-        let voice = choices
+        let voice = compatible
             .iter()
             .copied()
             .find(|v| v.as_str() != default && unused(v))
-            .or_else(|| choices.iter().copied().find(unused))
+            .or_else(|| compatible.iter().copied().find(unused))
             .unwrap_or_else(|| {
-                let id = choices[next % choices.len()];
+                let id = compatible[next % compatible.len()];
                 next += 1;
                 id
             });
+        append_role(&mut draft, name, voice)?;
         roles.insert(name.to_string(), voice.clone());
     }
-    Ok(roles
-        .into_iter()
-        .map(|(name, id)| format!("{name} = {id}"))
-        .collect::<Vec<_>>()
-        .join("\n"))
+    Ok(draft)
 }
 
 #[test]
@@ -157,12 +163,24 @@ fn filling_only_missing_roles_preserves_manual_cast_and_filters_ids() -> Result<
             .map(String::from)
     };
     let ids = ["a", "b", "c", "c", " d ", "x\ny", ""].map(String::from);
-    let fill = |locked, voices: &[String]| fill_roles("A = b", locked, "a", voices, speakers());
+    let fill = |locked, voices: &[String]| {
+        fill_roles(
+            "A = b",
+            locked,
+            "a",
+            voices,
+            speakers(),
+            &Default::default(),
+        )
+    };
     assert!(fill(true, &ids).is_err());
     assert!(fill(false, &ids[4..]).is_err());
     let result = fill(false, &ids)?;
     assert_eq!(result, "A = b\nB = c\nC = a\nD = a");
-    assert_eq!(fill_roles(&result, false, "a", &ids, speakers())?, result);
+    assert_eq!(
+        fill_roles(&result, false, "a", &ids, speakers(), &Default::default())?,
+        result
+    );
     Ok(())
 }
 

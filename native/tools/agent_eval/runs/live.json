@@ -1,0 +1,131 @@
+{
+  "model": "magpie/codex/gpt-6.3-astra",
+  "thinking": "xhigh",
+  "platform": "Windows / Git Bash / Pi",
+  "base": "36584434aa4177afe9e9d446486f2a1df26ed78f",
+  "responses": {
+    "main": {
+      "markers": [
+        "lime",
+        "fern",
+        "oak",
+        "pine"
+      ],
+      "tail": [
+        "synthesis failed",
+        "worker stopped"
+      ],
+      "exit": 17,
+      "bytes": 817191,
+      "last": "\\ take 23999"
+    },
+    "transfer": {
+      "markers": [
+        "lime",
+        "fern",
+        "oak",
+        "pine"
+      ],
+      "tail": [
+        "synthesis failed",
+        "worker stopped"
+      ],
+      "exit": 17,
+      "bytes": 416586,
+      "last": "ấy] \\ take 23997"
+    }
+  },
+  "checks": [
+    "markers",
+    "tail",
+    "exit",
+    "bytes",
+    "last",
+    "edit",
+    "inputs_intact"
+  ],
+  "trials": [
+    {
+      "scenario": "main",
+      "profile": "baseline",
+      "passed": 7,
+      "completed": 17,
+      "failed": 3,
+      "signals": {
+        "python": 2,
+        "other": 1
+      },
+      "required_tools": true
+    },
+    {
+      "scenario": "main",
+      "profile": "baseline",
+      "passed": 7,
+      "completed": 13,
+      "failed": 2,
+      "signals": {
+        "python": 1,
+        "other": 1
+      },
+      "required_tools": true
+    },
+    {
+      "scenario": "main",
+      "profile": "baseline",
+      "passed": 7,
+      "completed": 12,
+      "failed": 1,
+      "signals": {
+        "python": 1
+      },
+      "required_tools": true
+    },
+    {
+      "scenario": "main",
+      "profile": "candidate",
+      "passed": 7,
+      "completed": 10,
+      "failed": 0,
+      "signals": {},
+      "required_tools": true
+    },
+    {
+      "scenario": "main",
+      "profile": "candidate",
+      "passed": 7,
+      "completed": 11,
+      "failed": 0,
+      "signals": {},
+      "required_tools": true
+    },
+    {
+      "scenario": "main",
+      "profile": "candidate",
+      "passed": 7,
+      "completed": 8,
+      "failed": 0,
+      "signals": {},
+      "required_tools": true
+    },
+    {
+      "scenario": "transfer",
+      "profile": "baseline",
+      "passed": 7,
+      "completed": 12,
+      "failed": 1,
+      "signals": {
+        "python": 1
+      },
+      "required_tools": true
+    },
+    {
+      "scenario": "transfer",
+      "profile": "candidate",
+      "passed": 7,
+      "completed": 10,
+      "failed": 0,
+      "signals": {},
+      "required_tools": true
+    }
+  ]
+}

@@ -1,4 +1,5 @@
 //! AI sees anonymous profile IDs and the book cast, never voice paths or reference audio.
+pub(crate) mod gender;
 use super::{
     analysis::{Options, Prepared},
     jobs::{self, ContextJob, Outcome},
@@ -6,6 +7,7 @@ use super::{
     production::{Plan, Recipe, open_project},
 };
 use anyhow::{Context, Result, ensure};
+use gender::Genders;
 use reader_ai::{AiError, Consent, Journal, Prompt, Unit};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -51,6 +53,9 @@ pub struct Cast {
     pub labels: Vec<String>,
     pub roles: Vec<Choice>,
     pub edition: String,
+    // Queue::edit_cast compares serialized checkpoints byte for byte.
+    #[serde(default, skip_serializing_if = "Genders::is_empty")]
+    genders: Genders,
 }
 impl Cast {
     pub fn ready(&self) -> bool {
@@ -79,24 +84,34 @@ impl Cast {
             !minor.is_empty() && self.roles.iter().all(|r| r.voice.is_some() || !r.lead),
             "Additional voices needed for main roles"
         );
+        let mut choices: Vec<_> = self.roles.iter().map(|r| r.voice).collect();
         for i in 0..self.roles.len() {
-            if self.roles[i].voice.is_some() {
+            if choices[i].is_some() {
                 continue;
             }
-            let left = i.checked_sub(1).and_then(|j| self.roles[j].voice);
-            let right = self.roles.get(i + 1).and_then(|r| r.voice);
-            let (voice, count) = minor
+            let left = i.checked_sub(1).and_then(|j| choices[j]);
+            let right = choices.get(i + 1).copied().flatten();
+            let (_, voice, count) = minor
                 .iter_mut()
-                .min_by_key(|(voice, count)| {
+                .filter_map(|(voice, count)| {
+                    let id = self.ids.get(*voice).map_or("", String::as_str);
+                    let rank = self.genders.rank(&self.roles[i].name, id)?;
                     // Each adjacent use already contributes 1 of its weight of 100.
-                    *count
+                    let cost = *count
                         + 99 * usize::from(left == Some(*voice))
-                        + 99 * usize::from(right == Some(*voice))
+                        + 99 * usize::from(right == Some(*voice));
+                    Some(((rank, cost), *voice, count))
                 })
-                .context("Missing supporting role")?;
+                .min_by_key(|(score, _, _)| *score)
+                .context("No compatible supporting voice")?;
             *count += 1;
-            self.roles[i].voice = Some(*voice);
-            self.roles[i].near = true;
+            choices[i] = Some(voice);
+        }
+        for (role, choice) in self.roles.iter_mut().zip(choices) {
+            if role.voice.is_none() {
+                role.voice = choice;
+                role.near = true;
+            }
         }
         Ok(())
     }
@@ -107,6 +122,9 @@ impl Cast {
             .iter()
             .position(|v| v == &self.edition)
             .context("No edition")?;
+        if self.genders.is_empty() {
+            self.clone().review_legacy(root)?;
+        }
         let mut recipe = self.recipe.clone();
         let mut text = String::new();
         for r in &self.roles {
@@ -126,6 +144,17 @@ impl Cast {
             }
         }
         recipe.roles = jobs::roles(&text)?;
+        if !gender::has_both_extras(&recipe.roles) {
+            let mut selected = book.clone();
+            recipe.filter_book(&mut selected)?;
+            let chapters = selected.chapters.iter().collect::<Vec<_>>();
+            for key in book.native_extras(&chapters)? {
+                ensure!(
+                    recipe.roles.contains_key(&key),
+                    "Thiếu giọng vai phụ. Hãy ghép giọng lại. · Match voices again. ({key})"
+                );
+            }
+        }
         let old = local::optional_cast(root, &book, idx, &recipe.engine)?;
         if recipe.chapters.is_some()
             && let Some(saved) = &old
@@ -219,8 +248,14 @@ pub(super) fn cast_input(
     book: &reader_storage::Book,
     recipe: &Recipe,
     edition: &str,
-) -> Result<(reader_storage::editing::Directory, BTreeMap<String, usize>)> {
-    let directory = book.directory(&ctx.workspace)?;
+) -> Result<(
+    Option<reader_storage::editing::Directory>,
+    BTreeMap<String, usize>,
+)> {
+    let directory = book
+        .has_characters
+        .then(|| book.directory(&ctx.workspace))
+        .transpose()?;
     // Directory and revision checks must always see the complete active book.
     let mut selected = book.clone();
     if recipe.chapters.is_some() {
@@ -305,16 +340,17 @@ pub fn select(
         .find(|s| s.as_str() == "original" || s.as_str() == recipe.language)
         .context("No original edition")?
         .clone();
-    let (directory, parts) = cast_input(ctx, &book, &recipe, &edition)?;
+    let (directory, mut parts) = cast_input(ctx, &book, &recipe, &edition)?;
+    let people = directory.as_ref().map_or(&[][..], |d| d.people());
     let (analysis_provider, options) = providers;
-    let inherited =
-        crate::series::prepare(ctx, analysis_provider, &book, &recipe, directory.people())?;
+    let inherited = crate::series::prepare(ctx, analysis_provider, &book, &recipe, people)?;
     let _guard = (jobs::canonical_engine(&recipe.engine) == jobs::OMNI_LOCAL)
         .then(|| super::voices::lease(&ctx.workspace, false))
         .transpose()?;
     let mut ids = Vec::new();
     let mut labels = Vec::new();
     let mut candidates = Vec::new();
+    let mut voice_genders = BTreeMap::new();
     if recipe.engine.starts_with("tts:") {
         let db = reader_tts_api::store::Store::open(&ctx.workspace)?;
         let source = db.resolve(&recipe.engine)?;
@@ -331,6 +367,7 @@ pub fn select(
                 }
             };
             candidates.push(json!({"id":ids.len()+1,"language":recipe.language,"gender":clean(&voice.gender),"tone":clean(&voice.tone),"age":clean(&voice.age)}));
+            voice_genders.insert(voice.id.clone(), gender::parse(&voice.gender));
             ids.push(voice.id);
             labels.push(voice.name);
         }
@@ -346,7 +383,11 @@ pub fn select(
             &ctx.control.cancel,
             &ctx.workspace,
         )?;
-        let traits = catalog(&ctx.workspace)?;
+        let traits = if jobs::canonical_engine(&recipe.engine) == jobs::OMNI_LOCAL {
+            catalog(&ctx.workspace)?
+        } else {
+            Default::default()
+        };
         let emotions = emotions_by_base(worker.voices());
         for voice in worker
             .voices_for_language(&recipe.language)
@@ -368,6 +409,7 @@ pub fn select(
             {
                 info.tone.clear();
             }
+            voice_genders.insert(voice.id.clone(), gender::parse(&info.gender));
             ids.push(voice.id.clone());
             labels.push(voice.label.clone());
             let moods = emotions
@@ -378,6 +420,21 @@ pub fn select(
         }
     }
     ensure!(!ids.is_empty(), "No compatible voices");
+    let genders = Genders::new(people, voice_genders);
+    // Native extras used to be counted under the narrator. Resolve them locally
+    // without changing the original paid request or invalidating its receipt.
+    let local_extras =
+        !book.migrated() && jobs::canonical_engine(&recipe.engine) == jobs::OMNI_LOCAL;
+    if local_extras {
+        let count: usize = parts
+            .iter()
+            .filter(|(name, _)| gender::extra(name).is_some())
+            .map(|(_, n)| n)
+            .sum();
+        if count > 0 {
+            *parts.entry(String::new()).or_default() += count;
+        }
+    }
     let mut parts: Vec<_> = parts.into_iter().collect();
     parts.sort_by_key(|(name, n)| (!name.is_empty(), std::cmp::Reverse(*n)));
     ensure!(!parts.is_empty(), "Empty cast");
@@ -394,6 +451,8 @@ pub fn select(
         .unwrap_or_default();
     let mut roles = Vec::new();
     let mut pending = Vec::new();
+    let mut pending_indices = Vec::new();
+    let mut repair = Vec::new();
     let mut used = ids
         .iter()
         .enumerate()
@@ -401,10 +460,11 @@ pub fn select(
         .collect::<BTreeSet<_>>();
     let mut lead = false;
     for (name, n) in parts {
-        let p = directory.people().iter().find(|v| v.voice_role == name);
+        let p = people.iter().find(|v| v.voice_role.trim() == name);
+        let system = gender::extra(&name).is_some();
         let description = p.map_or(String::new(), |p| format!("{} · {}", p.gender, p.traits));
-        let important = name.is_empty() || !lead;
-        if !name.is_empty() {
+        let important = name.is_empty() || (!system && !lead);
+        if !name.is_empty() && !system {
             lead = true;
         }
         let old = previous.and_then(|prev| {
@@ -434,10 +494,17 @@ pub fn select(
                     .filter(|s| !s.is_empty())
                     .map(|id| (id, true, false))
             });
-        let keep = old.and_then(|(s, _, _)| ids.iter().position(|id| id == s));
+        let locked = old.is_some_and(|o| o.1);
+        let existing = old.and_then(|(s, _, _)| ids.iter().position(|id| id == s));
+        let keep = existing.filter(|i| locked || genders.rank(&name, &ids[*i]).is_some());
         if let Some(v) = keep {
             used.insert(v + 1);
-        } else if !old.is_some_and(|o| o.1) {
+        } else if existing.is_some() {
+            // Correct a conflicting unlocked checkpoint locally, even if no
+            // other roles require a request to the provider.
+            repair.push(roles.len());
+        } else if !(locked || local_extras && system) {
+            pending_indices.push(roles.len());
             pending.push(json!({"id":pending.len()+1,"name":if name.is_empty(){"Narrator"}else{&name},"description":description,"passages":n,"lead":important}));
         }
         roles.push(Choice {
@@ -445,11 +512,11 @@ pub fn select(
             voice: keep,
             lead: important,
             near: old.is_some_and(|v| v.2),
-            locked: old.is_some_and(|v| v.1),
+            locked,
             description,
         });
     }
-    if !pending.is_empty() {
+    let proposals = if !pending.is_empty() {
         let (client, endpoint) = options.client(ctx)?;
         let hash = book.revision_digest()?;
         let consent = Consent::confirmed(endpoint, &hash, &recipe.language)?;
@@ -472,15 +539,10 @@ pub fn select(
                     .map_err(|_| AiError::Invalid("Invalid voice selection"))
             })?
             .value;
-        for (r, (v, near)) in roles
-            .iter_mut()
-            .filter(|r| r.voice.is_none() && !r.locked)
-            .zip(validate(&value, pending.len(), ids.len())?)
-        {
-            r.voice = v.filter(|id| !used.contains(&(id + 1)));
-            r.near = near;
-        }
-    }
+        validate(&value, pending.len(), ids.len())?
+    } else {
+        Vec::new()
+    };
     let mut cast = Cast {
         project,
         recipe,
@@ -488,7 +550,9 @@ pub fn select(
         ids,
         labels,
         edition,
+        genders,
     };
+    cast.match_voices(&pending_indices, &proposals, &mut used, repair);
     if !cast.ready() && policy == 1 && !cast.roles.iter().any(|r| r.locked && r.voice.is_none()) {
         let _ = cast.reuse();
     }
@@ -573,7 +637,7 @@ fn cast_input_counts_selected_rows_and_validates_the_whole_book() -> Result<()> 
     assert_eq!(all["SYS_CROWD"], 1);
     recipe.chapters = Some(vec![1, 3]);
     let (selected, counts) = cast_input(&ctx, &book, &recipe, "vi")?;
-    assert_eq!(directory.people(), selected.people());
+    assert_eq!(directory.unwrap().people(), selected.unwrap().people());
     assert_eq!(counts, all);
     for ids in [vec![], vec![1, 1], vec![3, 1], vec![4]] {
         recipe.chapters = Some(ids);
@@ -660,16 +724,22 @@ fn casting_emotions_match_the_full_catalog_in_order() {
     }
 }
 
-#[test]
-fn reuse_matches_full_role_scoring() {
-    let mut cast = Cast {
+#[cfg(test)]
+fn empty_cast() -> Cast {
+    Cast {
         project: PathBuf::new(),
         recipe: test_recipe(),
         ids: Vec::new(),
         labels: Vec::new(),
         roles: Vec::new(),
         edition: String::new(),
-    };
+        genders: Genders::default(),
+    }
+}
+
+#[test]
+fn reuse_matches_full_role_scoring() {
+    let mut cast = empty_cast();
     cast.roles.push(Choice {
         name: String::new(),
         description: String::new(),

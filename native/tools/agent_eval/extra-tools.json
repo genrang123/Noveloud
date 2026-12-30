@@ -1,0 +1,5 @@
+{
+  "find": "[\"find\", fragment, directory, glob?] matches literal source lines via the Native helper.",
+  "watch": "[\"watch\", path, milliseconds, tailCount?] returns nonempty text or its final lines. A zero budget takes a single reading.",
+  "quote": "[\"quote\"] uses the Native helper to quote the supplied data for the requested language."
+}

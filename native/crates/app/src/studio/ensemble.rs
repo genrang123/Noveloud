@@ -455,7 +455,7 @@ impl Reader {
             if r.name.is_empty() {
                 tr(ui, "Người kể", "Narrator")
             } else {
-                r.name.as_str().into()
+                role_label(ui, &r.name, &r.name)
             }
         };
         ui.set_cast_voices(model(
@@ -571,6 +571,7 @@ impl Reader {
                 self.start_next(ui)?;
             }
             "cast-reuse" => {
+                cast.review_legacy(&self.studio.root)?;
                 cast.reuse()?;
                 self.save_cast_selection(ui, cast)?;
             }

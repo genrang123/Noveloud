@@ -216,6 +216,8 @@ Lần đầu, kéo tệp vào cửa sổ hoặc bấm **Chọn sách EPUB**. B�
 
 Trong **Studio**, sau khi chọn bộ đọc và lấy danh sách giọng, bạn có thể tự gán giọng trên máy hoặc chọn **Gợi ý giọng bằng AI** nếu đã cấu hình API. Gợi ý chỉ điền các vai còn trống của chương đang mở. Kiểm tra địa chỉ, tên vai và nhãn giọng trước khi đồng ý trả phí. Kiểm tra bản nháp rồi bấm **Lưu phân vai**. Studio không gửi tệp giọng mẫu hoặc văn bản chương cho yêu cầu gợi ý.
 
+Khi tự phân vai, Studio ưu tiên giọng cùng giới tính với nhân vật và loại các giọng đã biết là khác giới. Studio vẫn giữ giọng bạn chọn thủ công hoặc đã khóa. Trong sách nhiều giọng, lời thoại được đánh dấu **Vai phụ nữ** và **Vai phụ nam** có lựa chọn giọng riêng. Nếu tác vụ cũ báo thiếu một trong hai vai, hãy ghép giọng lại, kiểm tra bản phân vai rồi tạo tác vụ mới. Bản thu đã xuất được giữ nguyên.
+
 ## Phân tích và dịch
 
 Sau khi mở tệp, chọn **Dịch sách → Tiếp tục**. Kiểm tra thứ tự các tập và chọn hai ngôn ngữ khác nhau. Để chỉ phân tích nhân vật và lời thoại, chọn **Chỉ phân tích**. Thiết lập nhà cung cấp bằng **Khóa API và thử kết nối**. Trước khi dịch, xem dự toán, dữ liệu gửi đi và mô hình. Kiểm tra khóa, gửi nội dung và chạy lại có các bước đồng ý riêng.

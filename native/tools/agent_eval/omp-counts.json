@@ -1,0 +1,58 @@
+{
+  "malformed": 0,
+  "paths": 2359,
+  "signals": {
+    "anchor": [
+      2229,
+      467
+    ],
+    "batch": [
+      19,
+      11
+    ],
+    "boundary": [
+      158,
+      96
+    ],
+    "client": [
+      4349,
+      375
+    ],
+    "header": [
+      139,
+      76
+    ],
+    "indent": [
+      74,
+      56
+    ],
+    "location": [
+      103,
+      69
+    ],
+    "namespace": [
+      30,
+      16
+    ],
+    "overlap": [
+      75,
+      43
+    ],
+    "ready": [
+      984,
+      140
+    ],
+    "scan": [
+      50,
+      40
+    ],
+    "selection": [
+      253,
+      12
+    ],
+    "session": [
+      464,
+      26
+    ]
+  }
+}

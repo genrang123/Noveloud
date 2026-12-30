@@ -21,22 +21,8 @@ pub fn direction_override(
                     String::new()
                 },
             ),
-            "SYS_EXTRA_MALE" => (
-                "extra_male".to_owned(),
-                if migrated {
-                    "SYS_EXTRA_MALE".to_owned()
-                } else {
-                    String::new()
-                },
-            ),
-            "SYS_EXTRA_FEMALE" => (
-                "extra_female".to_owned(),
-                if migrated {
-                    "SYS_EXTRA_FEMALE".to_owned()
-                } else {
-                    String::new()
-                },
-            ),
+            "SYS_EXTRA_MALE" => ("extra_male".to_owned(), draft.speaker.clone()),
+            "SYS_EXTRA_FEMALE" => ("extra_female".to_owned(), draft.speaker.clone()),
             id => {
                 let person = d
                     .people()
@@ -286,6 +272,19 @@ mod tests {
         let clamped = min_preview.plan_rows(&rows, false, &ctx)?;
         assert_eq!(clamped[0].gap_ms, 500);
         assert_eq!(clamped[1].gap_ms, 500);
+
+        for id in ["SYS_EXTRA_FEMALE", "SYS_EXTRA_MALE"] {
+            let mut extra = draft.clone();
+            extra.speaker = id.into();
+            let mut audition = preview.clone();
+            audition.target =
+                jobs::PreviewTarget::Direction(direction_override(&d, &extra, 1, false)?);
+            assert!(audition.plan_rows(&rows, false, &ctx).is_err());
+            audition.roles.insert(id.into(), "extra-voice".into());
+            let spoken = audition.plan_rows(&rows, false, &ctx)?;
+            assert!(!spoken.is_empty());
+            assert!(spoken.iter().all(|part| part.voice == "extra-voice"));
+        }
 
         // Renamed character still resolves through the immutable cast key ("Nora").
         let mut renamed = d.draft();

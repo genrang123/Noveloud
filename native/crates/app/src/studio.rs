@@ -367,6 +367,7 @@ pub(super) struct StudioState {
     bridge: Option<reader_bridge::Server>,
     archive_review: Option<(String, String)>,
     saved_cast: Option<local::Casting>,
+    draft_catalog: casting::gender::DraftCatalog,
     cast_retry: Option<(Box<analysis::CastRequest>, i64)>,
     directory: Option<Arc<Directory>>,
     direction: Option<Arc<reader_storage::editing::Direction>>,
@@ -516,6 +517,7 @@ impl StudioState {
             bridge: None,
             archive_review: None,
             saved_cast: None,
+            draft_catalog: Default::default(),
             cast_retry: None,
             directory: None,
             direction: None,
@@ -1055,6 +1057,7 @@ impl Reader {
                 if directory.editable() {
                     update_speakers(ui, &directory);
                 }
+                self.studio.draft_catalog.genders.update_people(profiles);
                 self.studio.directory = Some(directory);
                 if saved {
                     tr(ui, "Đã lưu hồ sơ", "Profile saved")
@@ -1415,15 +1418,23 @@ impl Reader {
                     format!("{n} {}", tr(ui, "giọng tương thích", "compatible voices")).into()
                 }
             }
-            Ok(Outcome::Voices(voices)) => {
+            Ok(Outcome::Voices(voices, catalog)) => {
+                self.studio.draft_catalog = catalog;
                 let n = voices.len();
                 ui.set_voices(model(voices.into_iter().map(Into::into).collect()));
                 format!("{n} {}", tr(ui, "giọng tương thích", "compatible voices")).into()
             }
             Ok(Outcome::CastSuggestion(request, result)) => {
                 let current = self.books.get(self.selected).and_then(|book| {
-                    analysis::CastRequest::capture(ui, book, self.chapter, self.edition, engine(ui))
-                        .ok()
+                    analysis::CastRequest::capture(
+                        ui,
+                        book,
+                        self.chapter,
+                        self.edition,
+                        engine(ui),
+                        &self.studio.draft_catalog,
+                    )
+                    .ok()
                 });
                 if current.as_ref() != Some(request.as_ref()) || ui.get_panel() != 2 {
                     tr(
@@ -1956,6 +1967,7 @@ impl Reader {
                     self.chapter,
                     self.edition,
                     engine(ui),
+                    &self.studio.draft_catalog,
                 )?;
                 let retry = self
                     .studio
@@ -1975,6 +1987,7 @@ impl Reader {
                 let voices = ui
                     .get_voices()
                     .iter()
+                    .filter(|v| self.studio.draft_catalog.allows(v, false))
                     .map(|v| v.to_string())
                     .collect::<Vec<_>>();
                 let speakers = ui.get_speakers();
@@ -1985,6 +1998,7 @@ impl Reader {
                     &ui.get_voice_id(),
                     &voices,
                     names,
+                    &self.studio.draft_catalog.genders,
                 )?;
                 ui.set_casting(cast.into());
             }
@@ -2754,7 +2768,9 @@ impl Reader {
                                 Err(err) => return Err(err),
                             }
                         }
-                        self.run_job(ui, true, move |ctx| list_voices(&engine, &lang, cuda, ctx));
+                        self.run_job(ui, true, move |ctx| {
+                            list_voices(&engine, &lang, cuda, &book, ctx)
+                        });
                     }
                     return Ok(());
                 }

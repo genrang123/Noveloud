@@ -1,0 +1,1 @@
+Before a tool call, identify which interpreter will process its data. Keep structured values separate from code. For a nested script, use the native-tools recipe below. If a call fails, inspect what actually ran and change the failing boundary before retrying. Preserve completed work.

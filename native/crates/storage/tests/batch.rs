@@ -18,6 +18,47 @@ fn project(root: &Path) -> Result<Connection> {
 }
 
 #[test]
+fn native_gendered_extras_keep_their_cast_keys_without_a_character() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = project(dir.path())?;
+    db.execute_batch(
+        "INSERT INTO chapters(title,text,included) VALUES('One','abcd',1);
+         INSERT INTO spans(chapter,start,end,role,segment_type,speaker_id) VALUES
+           (1,0,1,'extra_female','dialogue','SYS_EXTRA_FEMALE'),
+           (1,1,2,'extra_male','dialogue','SYS_EXTRA_MALE'),
+           (1,2,3,'crowd','dialogue','SYS_CROWD'),
+           (1,3,4,'narrator','narration','SYS_NARRATOR');
+         INSERT INTO translations(span,language,generated) SELECT id,'vi','text' FROM spans;",
+    )?;
+    drop(db);
+    let book = open_project(&dir.path().join("book"))?;
+    let mut keys = book.native_extras(&[&book.chapters[0]])?;
+    keys.sort();
+    assert_eq!(keys, ["SYS_EXTRA_FEMALE", "SYS_EXTRA_MALE"]);
+    assert!(book.native_extras(&[])?.is_empty());
+    for language in ["original", "vi"] {
+        let rows = book.read_parts(1, language)?.0;
+        assert_eq!(
+            rows.iter().map(Row::voice_role).collect::<Vec<_>>(),
+            ["SYS_EXTRA_FEMALE", "SYS_EXTRA_MALE", "", ""]
+        );
+        assert!(rows.iter().all(|r| r.speaker.is_empty()));
+        let batch = book.read_batch(
+            0,
+            language,
+            || false,
+            |_, rows| {
+                rows.iter()
+                    .map(|r| r.voice_role().to_owned())
+                    .collect::<Vec<_>>()
+            },
+        )?;
+        assert_eq!(batch[0].0, ["SYS_EXTRA_FEMALE", "SYS_EXTRA_MALE", "", ""]);
+    }
+    Ok(())
+}
+
+#[test]
 fn batch_yields_after_large_edits_and_dense_spans_without_splitting_chapters() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db = project(dir.path())?;
