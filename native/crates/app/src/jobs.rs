@@ -644,13 +644,17 @@ impl Clips {
                 }
             }
         }
-        for id in &to_complete {
-            self.db.execute(
-                "UPDATE clip_runs SET completed_at=? WHERE run_id=?",
-                params![now, id],
-            )?;
+        let tx = self.clip_transaction()?;
+        {
+            let mut complete = tx.prepare("UPDATE clip_runs SET completed_at=? WHERE run_id=?")?;
+            for id in &to_complete {
+                complete.execute(params![now, id])?;
+            }
         }
-        let (freed, _) = chapter_cache::cleanup_ephemeral_clips(&self.dir, &self.db)?;
+        chapter_cache::delete_completed_clip_runs(&tx)?;
+        // Commit before unlinking WAVs. Each sweep batch takes its own writer lock.
+        tx.commit()?;
+        let (freed, _) = chapter_cache::sweep_ephemeral_clips(&self.dir, &self.db)?;
         Ok(freed)
     }
 }

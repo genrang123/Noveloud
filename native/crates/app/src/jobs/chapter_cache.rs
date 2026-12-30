@@ -730,10 +730,19 @@ pub(super) fn init_clips_schema(db: &Connection) -> Result<()> {
 
 const CLIP_CLEANUP_BATCH_SIZE: usize = 64;
 
+pub(super) fn delete_completed_clip_runs(db: &Connection) -> Result<()> {
+    db.execute("DELETE FROM clip_runs WHERE completed_at IS NOT NULL", [])?;
+    Ok(())
+}
+
+fn cleanup_ephemeral_clips(dir: &Path, db: &Connection) -> Result<(u64, u64)> {
+    delete_completed_clip_runs(db)?;
+    sweep_ephemeral_clips(dir, db)
+}
+
 /// Remove verified-completed ephemeral WAVs that are not shared (`ephemeral=0`)
 /// and not referenced by any unfinished run. Returns `(freed_bytes, protected_ephemeral_bytes)`.
-pub(super) fn cleanup_ephemeral_clips(dir: &Path, db: &Connection) -> Result<(u64, u64)> {
-    db.execute("DELETE FROM clip_runs WHERE completed_at IS NOT NULL", [])?;
+pub(super) fn sweep_ephemeral_clips(dir: &Path, db: &Connection) -> Result<(u64, u64)> {
     // Take a finite snapshot of candidates only. Other runs may change their
     // receipts or references between batches, so eligibility must be checked again.
     let digests = db
@@ -1745,6 +1754,135 @@ mod tests {
             [digest],
         )?;
         Ok(path)
+    }
+
+    #[test]
+    fn clip_finish_rolls_back_all_completions_on_cascade_failure() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        clips.begin_run("stale", "book")?;
+        clips.begin_run("current", "book")?;
+        let wav = clips.render_for_run("stale", &["same"], false, |p| {
+            write_tone_wav(p, 440.0, 4800)
+        })?;
+        clips.render_for_run("current", &["same"], false, |_| {
+            anyhow::bail!("expected hit")
+        })?;
+        let size = fs::metadata(&wav)?.len();
+        clips.db.execute_batch(
+            "CREATE TRIGGER fail_cascade AFTER DELETE ON clip_refs WHEN OLD.run_id='stale'
+             BEGIN SELECT RAISE(ABORT, 'injected cascade failure'); END;",
+        )?;
+        let err = clips.finish_run_and_cleanup("current", "book").unwrap_err();
+        assert!(err.to_string().contains("injected cascade failure"));
+        assert!(clips.db.is_autocommit());
+        let protected: i64 = clips.db.query_row(
+            "SELECT count(*) FROM clip_refs JOIN clip_runs USING(run_id) WHERE completed_at IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(protected, 2);
+        clips.db.execute_batch("DROP TRIGGER fail_cascade")?;
+        assert_eq!(cleanup_ephemeral_clips(&clips.dir, &clips.db)?, (0, size));
+        reader_speech::validate_wav(&wav)?;
+        assert_eq!(clips.finish_run_and_cleanup("current", "book")?, size);
+        assert!(!wav.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn clip_finish_releases_writer_and_preserves_runs_on_busy_commit() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        clips.begin_run("stale", "book")?;
+        clips.begin_run("current", "book")?;
+        let wav = clips.render_for_run("stale", &["same"], false, |p| {
+            write_tone_wav(p, 440.0, 4800)
+        })?;
+        let size = fs::metadata(&wav)?.len();
+
+        // A rollback-journal reader permits BEGIN IMMEDIATE and blocks its COMMIT.
+        let other = Clips::open(tmp.path())?;
+        clips.db.busy_timeout(std::time::Duration::ZERO)?;
+        other.db.busy_timeout(std::time::Duration::ZERO)?;
+        let read = other.db.unchecked_transaction()?;
+        let count: i64 = read.query_row("SELECT count(*) FROM clip_runs", [], |r| r.get(0))?;
+        assert_eq!(count, 2);
+        let err = clips.finish_run_and_cleanup("current", "book").unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        assert!(clips.db.is_autocommit());
+        read.commit()?;
+
+        // The other connection must be able to write immediately after rollback.
+        other.begin_run("next", "another-book")?;
+        let active: i64 = other.db.query_row(
+            "SELECT count(*) FROM clip_runs WHERE job_key='book' AND completed_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(active, 2);
+        assert_eq!(cleanup_ephemeral_clips(&other.dir, &other.db)?, (0, size));
+        reader_speech::validate_wav(&wav)?;
+        assert_eq!(clips.finish_run_and_cleanup("current", "book")?, size);
+        assert!(!wav.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn clip_finish_commits_before_sweep_and_preserves_live_siblings() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let clips = Clips::open(tmp.path())?;
+        let live = RunGuard::begin();
+        clips.begin_run(live.id(), "book")?;
+        clips.begin_run("stale", "book")?;
+        clips.begin_run("current", "book")?;
+        let shared = clips.render_for_run(live.id(), &["shared"], false, |p| {
+            write_tone_wav(p, 440.0, 4800)
+        })?;
+        clips.render_for_run("stale", &["shared"], false, |_| {
+            anyhow::bail!("expected hit")
+        })?;
+        let private = clips.render_for_run("current", &["private"], false, |p| {
+            write_tone_wav(p, 550.0, 4800)
+        })?;
+        // The batch has already unlinked the private WAV when its receipt delete fails.
+        clips.db.execute_batch(
+            "CREATE TRIGGER fail_sweep BEFORE DELETE ON clips
+             BEGIN SELECT RAISE(ABORT, 'injected sweep failure'); END;",
+        )?;
+        let err = clips.finish_run_and_cleanup("current", "book").unwrap_err();
+        assert!(err.to_string().contains("injected sweep failure"));
+        assert!(!private.exists());
+        drop(clips);
+
+        let clips = Clips::open(tmp.path())?;
+        let remaining = clips
+            .db
+            .prepare("SELECT run_id FROM clip_runs")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(remaining, [live.id()]);
+        clips.db.execute_batch("DROP TRIGGER fail_sweep")?;
+        let size = fs::metadata(&shared)?.len();
+        assert_eq!(cleanup_ephemeral_clips(&clips.dir, &clips.db)?, (0, size));
+        reader_speech::validate_wav(&shared)?;
+
+        // Standalone cleanup must still cascade runs left completed by earlier versions.
+        drop(live);
+        clips
+            .db
+            .execute("UPDATE clip_runs SET completed_at=1", [])?;
+        assert_eq!(clean_clips_dir(tmp.path())?, (size, 0));
+        assert!(!shared.exists());
+        let refs: i64 = clips
+            .db
+            .query_row("SELECT count(*) FROM clip_refs", [], |r| r.get(0))?;
+        assert_eq!(refs, 0);
+        Ok(())
     }
 
     #[test]
