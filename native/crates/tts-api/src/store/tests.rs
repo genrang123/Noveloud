@@ -136,6 +136,57 @@ fn compatible_keeps_profile_order_and_scopes_the_slot_union() -> Result<()> {
 }
 
 #[test]
+fn saved_voice_count_tracks_source_flags_without_loading_profiles() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = fixture(dir.path())?;
+    let s = db.source(1)?;
+    Store::upsert(&db.0, &db.source(2)?, &voice("a"), true)?;
+    assert_eq!(db.saved_voice_count(s.id)?, 0);
+    for id in ["z", "a", "hidden"] {
+        Store::upsert(&db.0, &s, &voice(id), id != "hidden")?;
+    }
+    db.edit(s.id, "a", "Edited", "en", true, false)?;
+    db.0.execute("UPDATE voices SET saved=-2 WHERE voice='z'", [])?;
+    let expected = db.profiles(s.id)?.iter().filter(|p| p.saved).count();
+    assert_eq!(expected, 2);
+    assert_eq!(db.saved_voice_count(s.id)?, expected);
+
+    db.save(s.id, &["z".into()], false)?;
+    db.0.execute_batch(
+        "UPDATE voices SET data='{' WHERE voice='hidden';
+         UPDATE profile_languages SET languages='{' WHERE source=1;
+         UPDATE voices SET saved=NULL WHERE source=2;",
+    )?;
+    assert!(db.profiles(s.id).is_err());
+    assert!(db.saved_profiles(s.id).is_err());
+    assert_eq!(db.saved_voice_count(s.id)?, 1);
+    assert!(db.saved_voice_count(2).is_err());
+    Ok(())
+}
+
+#[test]
+fn saved_voice_count_rejects_malformed_flags_in_profile_order() -> Result<()> {
+    use rusqlite::types::Type;
+
+    // No affinity on saved so SQLite preserves non-integer zeroes.
+    let db = Store(Connection::open_in_memory()?);
+    db.0.execute_batch(
+        "CREATE TABLE voices(source INTEGER, saved, favorite INTEGER);
+         INSERT INTO voices VALUES(1,1,1),(1,NULL,0),(1,'0',1),(1,0.0,1);",
+    )?;
+    for (rowid, expected) in [(3, Type::Text), (4, Type::Real), (2, Type::Null)] {
+        let err = db.saved_voice_count(1).unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::InvalidColumnType(_, _, actual)) if *actual == expected
+        ));
+        db.0.execute("DELETE FROM voices WHERE rowid=?", [rowid])?;
+    }
+    assert_eq!(db.saved_voice_count(1)?, 1);
+    Ok(())
+}
+
+#[test]
 fn compatible_skips_unrelated_grants() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let db = fixture(dir.path())?;

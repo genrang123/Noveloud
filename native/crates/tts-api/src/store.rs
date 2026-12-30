@@ -237,6 +237,23 @@ impl Store {
             })?
             .collect::<rusqlite::Result<_>>()?)
     }
+    /// Disconnect keeps the catalog. Count saved flags without loading voice metadata.
+    pub fn saved_voice_count(&self, id: i64) -> Result<usize> {
+        // Skip only integer zero. Decode malformed flags in the same order as profiles,
+        // even if a legacy column stores a real or text zero.
+        let mut stmt = self.0.prepare(
+            "SELECT saved FROM voices
+             WHERE source=? AND (saved IS NOT 0 OR typeof(saved) != 'integer')
+             ORDER BY favorite DESC,rowid",
+        )?;
+        let mut rows = stmt.query([id])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            count += usize::from(row.get::<_, bool>(0)?);
+        }
+        Ok(count)
+    }
+
     pub fn models(&self, s: &Source) -> Result<Vec<String>> {
         let mut stmt=self.0.prepare("SELECT DISTINCT m.model FROM slot_models m JOIN slots k ON m.slot=k.id WHERE k.source=? AND (? IS NULL OR k.id=?) ORDER BY m.model")?;
         Ok(stmt
