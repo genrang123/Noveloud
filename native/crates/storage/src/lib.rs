@@ -621,7 +621,9 @@ impl Book {
         let cast = if self.migrated {
             "CASE WHEN c.id IS NULL AND s.role IN ('crowd','extra_male','extra_female','unknown') THEN 'SYS_'||upper(s.role) ELSE (SELECT value FROM settings WHERE name='native_cast_role:'||c.id) END"
         } else if self.analyzed {
-            "(SELECT value FROM settings WHERE name='native_cast_role:'||c.id)"
+            // Gendered extras have no character row. Dropping their key would
+            // route both voices to the narrator even with an explicit cast.
+            "CASE WHEN c.id IS NULL AND s.role IN ('extra_male','extra_female') THEN 'SYS_'||upper(s.role) ELSE (SELECT value FROM settings WHERE name='native_cast_role:'||c.id) END"
         } else {
             "NULL"
         };
@@ -631,6 +633,34 @@ impl Book {
             LEFT JOIN translations t ON s.id=t.span AND t.language=? {origins}
             LEFT JOIN characters c ON c.id=({actor}) WHERE s.chapter=? ORDER BY s.start"
         ))?)
+    }
+
+    /// Native plans made before gendered extras had their own cast keys may be
+    /// missing one or both roles. Check the selected chapters before synthesis.
+    pub fn native_extras(&self, chapters: &[&Chapter]) -> Result<Vec<String>> {
+        if self.migrated || !self.analyzed {
+            return Ok(Vec::new());
+        }
+        check_path(&self.output)?;
+        read_db(&self.output.join("project.db"), |db| {
+            let mut query = db.prepare(
+                "SELECT DISTINCT 'SYS_'||upper(role) FROM spans
+                 WHERE chapter=? AND character IS NULL AND role IN ('extra_male','extra_female')",
+            )?;
+            let mut keys = Vec::new();
+            for chapter in chapters {
+                for key in query.query_map([chapter.id], |r| r.get::<_, String>(0))? {
+                    let key = key?;
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+                if keys.len() == 2 {
+                    break;
+                }
+            }
+            Ok(keys)
+        })
     }
 
     /// Return text immediately, leaving the expensive MP3 hash outside the SQLite read guard.

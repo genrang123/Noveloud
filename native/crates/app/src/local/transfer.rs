@@ -28,9 +28,10 @@ impl SavedCasts {
         }
         // A narrator-only book has a base voice but no character directory.
         // The caller already checked the project with Book::direction_edits.
-        let profiles = if entries
-            .values()
-            .any(|cast| !cast.speakers.trim().is_empty())
+        let profiles = if book.has_characters
+            && entries
+                .values()
+                .any(|cast| !cast.speakers.trim().is_empty())
         {
             let directory = book.directory(root)?;
             ensure!(directory.editable(), "Select a Native production");
@@ -74,6 +75,14 @@ impl SavedCasts {
             for ((language, engine), mut cast) in self.entries {
                 let mut mapped = BTreeMap::new();
                 for (name, voice) in jobs::roles(&cast.speakers)? {
+                    if crate::casting::gender::extra(&name).is_some() {
+                        ensure!(
+                            !self.profiles.iter().chain(&new).any(|p| p.2.trim() == name)
+                                && mapped.insert(name, voice).is_none(),
+                            "Ambiguous voice role"
+                        );
+                        continue;
+                    }
                     let mut matched = self.profiles.iter().filter(|p| p.2.trim() == name);
                     let old = matched.next().context("Unknown saved voice role")?;
                     ensure!(matched.next().is_none(), "Ambiguous voice assignment");
@@ -141,7 +150,7 @@ fn collision_rolls_back_only_new_cast_files_and_keeps_staging() -> Result<()> {
     fs::write(key("kokoro")?, "existing")?;
     let cast = Casting {
         voice: "en".into(),
-        speakers: "Former = Alice".into(),
+        speakers: "Former = Alice\nSYS_EXTRA_FEMALE = Beth".into(),
         locked: true,
     };
     let saved = || SavedCasts {
@@ -159,6 +168,6 @@ fn collision_rolls_back_only_new_cast_files_and_keeps_staging() -> Result<()> {
     assert!(dest.is_dir());
     let copied: Casting = serde_json::from_slice(&fs::read(key("espeak")?)?)?;
     assert!(copied.locked);
-    assert_eq!(copied.speakers, "Nora = Alice");
+    assert_eq!(copied.speakers, "Nora = Alice\nSYS_EXTRA_FEMALE = Beth");
     Ok(())
 }

@@ -69,6 +69,14 @@ fn reader_message(ui: &Studio, vi: &str, en: &str) {
     ui.set_message_detail(Default::default());
 }
 
+fn role_label(ui: &Studio, key: &str, name: &str) -> SharedString {
+    match key {
+        reader_script::identities::EXTRA_FEMALE => tr(ui, "Vai phụ nữ", "Female extra"),
+        reader_script::identities::EXTRA_MALE => tr(ui, "Vai phụ nam", "Male extra"),
+        _ => name.into(),
+    }
+}
+
 fn tr(ui: &Studio, vi: &str, en: &str) -> SharedString {
     i18n::text(i18n::code(ui.global::<Locale>().get_current()), en, vi).into()
 }
@@ -322,7 +330,7 @@ impl Reader {
             .filter_map(|r| {
                 let role = r.voice_role().trim();
                 (!role.is_empty() && seen.insert(role))
-                    .then(|| (role.into(), r.speaker.trim().into()))
+                    .then(|| (role.into(), role_label(ui, role, r.speaker.trim())))
             })
             .unzip();
         ui.set_speaker_labels(model(labels));
@@ -335,6 +343,7 @@ impl Reader {
             rows.into_iter()
                 .map(|r| Passage {
                     role_key: r.voice_role().trim().into(),
+                    speaker: role_label(ui, r.voice_role().trim(), &r.speaker),
                     editable: self.writer.is_some() && r.edit.is_some(),
                     directable: directable
                         && r.id.is_some()
@@ -350,7 +359,6 @@ impl Reader {
                         .into(),
                     source: r.source.into(),
                     translation: r.translation.unwrap_or_default().into(),
-                    speaker: r.speaker.into(),
                     edited: r.edited,
                     stale: r.stale,
                 })

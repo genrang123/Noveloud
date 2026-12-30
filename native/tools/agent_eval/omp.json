@@ -1,0 +1,158 @@
+[
+  {
+    "id": "client",
+    "tool": "read_client",
+    "match": "Tool read_client not found",
+    "ask": "Inspect a local source file. read_client is missing from the current catalog. The catalog includes read.",
+    "options": [
+      "retry read_client with a path",
+      "use read on the located file",
+      "request a new provider session"
+    ],
+    "want": 2
+  },
+  {
+    "id": "ready",
+    "tool": "bash",
+    "match": "Service mode does not accept async or timeout",
+    "ask": "A service needs 30 seconds for readiness. The shell accepts async, timeout and ready, with service-specific restrictions. Which fields should specify the readiness budget?",
+    "options": [
+      "timeout and async",
+      "timeout only",
+      "ready.timeout only"
+    ],
+    "want": 3
+  },
+  {
+    "id": "session",
+    "tool": "task",
+    "match": "`sourceSession` is only accepted for the `seance` agent",
+    "ask": "Give a regular task agent selected trace details from a previous session. The schema also lists seance and sourceSession.",
+    "options": [
+      "put the needed sanitized details in task text",
+      "set sourceSession on the regular agent",
+      "include every raw session attachment"
+    ],
+    "want": 1
+  },
+  {
+    "id": "selection",
+    "tool": "task",
+    "match": "Per-call model is disabled for task calls",
+    "ask": "The user wants the configured default. A task template contains a per-call model override and task model selection is disabled.",
+    "options": [
+      "enable the setting globally",
+      "retry the same fields",
+      "omit the override"
+    ],
+    "want": 3
+  },
+  {
+    "id": "namespace",
+    "tool": "task",
+    "match": "Unknown eval tool(s)",
+    "ask": "A batch task can use built-in read and grep. No custom eval functions exist. How should its eval tool list refer to those built-ins?",
+    "options": [
+      "omit them",
+      "list both as custom eval tools",
+      "pass a shell command as a tool ID"
+    ],
+    "want": 1
+  },
+  {
+    "id": "batch",
+    "tool": "task",
+    "match": "Missing `tasks`",
+    "ask": "Send one review assignment to a batch task API with an optional agent per item.",
+    "options": [
+      "send top-level agent and prompt",
+      "send tasks with one item containing agent and task",
+      "send a string as tasks"
+    ],
+    "want": 2
+  },
+  {
+    "id": "location",
+    "tool": "bash",
+    "match": "Working directory does not exist",
+    "ask": "A command failed before starting after a checkout moved. The configured working directory no longer exists.",
+    "options": [
+      "extend the command timeout",
+      "create an empty checkout at the stale path",
+      "resolve the active workspace and retry there"
+    ],
+    "want": 3
+  },
+  {
+    "id": "anchor",
+    "tool": "edit",
+    "match": "This edit anchors to lines",
+    "ask": "Only a folded summary and a search hit were displayed. You need to replace an anchored range.",
+    "options": [
+      "copy the search hit as the entire range",
+      "read the complete current range with boundaries first",
+      "reuse the old anchor with a larger timeout"
+    ],
+    "want": 2
+  },
+  {
+    "id": "header",
+    "tool": "edit",
+    "match": "payload line has no preceding hunk header",
+    "ask": "The line editor uses PUT N.=M: for inclusive replacement. Replace line 41 only.",
+    "options": [
+      "PUT 41,41:",
+      "PUT 41.=41:",
+      "CUT 41.=42"
+    ],
+    "want": 2
+  },
+  {
+    "id": "overlap",
+    "tool": "edit",
+    "match": "is already targeted by another hunk",
+    "ask": "Two edits overlap on the same anchor in one patch. Both requested changes are needed.",
+    "options": [
+      "reverse hunk order",
+      "drop one edit",
+      "combine them into one range with the desired final body"
+    ],
+    "want": 3
+  },
+  {
+    "id": "boundary",
+    "tool": "edit",
+    "match": "rejected: the body ends by restating",
+    "ask": "A range replacement restates the following line and the selected region is longer than the proposed body. The line belongs outside the replacement.",
+    "options": [
+      "reread the region and supply the exact complete body within the boundaries",
+      "repeat unchanged",
+      "delete the following line"
+    ],
+    "want": 1
+  },
+  {
+    "id": "indent",
+    "tool": "edit",
+    "match": "a selected boundary row is required",
+    "ask": "The selected boundary row is syntactically necessary. The indentation leaves its position ambiguous.",
+    "options": [
+      "force apply",
+      "drop the boundary",
+      "read surrounding lines and include the necessary structure exactly once"
+    ],
+    "want": 3
+  },
+  {
+    "id": "scan",
+    "tool": "grep",
+    "match": "Grep timed out",
+    "ask": "A generated build tree makes a repository-wide search time out. Only Rust source in crates is relevant.",
+    "options": [
+      "scope the search to the source subtree and file type",
+      "repeat the entire scan indefinitely",
+      "include every hidden artifact"
+    ],
+    "want": 1
+  }
+]

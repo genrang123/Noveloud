@@ -1,0 +1,221 @@
+{
+  "t3": {
+    "before": "2026-12-29T20:53:35.658Z",
+    "failed": {
+      "command_execution": 3233,
+      "dynamic_tool": 2952,
+      "error": 76,
+      "file_change": 203,
+      "subagent": 59
+    },
+    "project_threads": 785,
+    "projects": 7,
+    "signals": {
+      "all": {
+        "ambiguous": [
+          14,
+          5
+        ],
+        "brace": [
+          8,
+          8
+        ],
+        "class": [
+          28,
+          24
+        ],
+        "deadline": [
+          187,
+          63
+        ],
+        "dependency": [
+          32,
+          24
+        ],
+        "glob": [
+          58,
+          44
+        ],
+        "group": [
+          241,
+          166
+        ],
+        "js-heredoc": [
+          7,
+          4
+        ],
+        "js-regexp": [
+          17,
+          17
+        ],
+        "js-string": [
+          167,
+          115
+        ],
+        "lock": [
+          92,
+          33
+        ],
+        "log": [
+          484,
+          29
+        ],
+        "marker": [
+          1320,
+          15
+        ],
+        "offset": [
+          40,
+          20
+        ],
+        "other-path": [
+          397,
+          96
+        ],
+        "provider": [
+          10,
+          4
+        ],
+        "python": [
+          87,
+          44
+        ],
+        "quota": [
+          72,
+          64
+        ],
+        "shell": [
+          37,
+          32
+        ],
+        "skill": [
+          10,
+          10
+        ],
+        "stale": [
+          12,
+          6
+        ],
+        "store": [
+          16,
+          3
+        ]
+      },
+      "project": {
+        "ambiguous": [
+          14,
+          5
+        ],
+        "brace": [
+          7,
+          7
+        ],
+        "class": [
+          27,
+          23
+        ],
+        "deadline": [
+          176,
+          55
+        ],
+        "dependency": [
+          28,
+          22
+        ],
+        "glob": [
+          41,
+          35
+        ],
+        "group": [
+          211,
+          152
+        ],
+        "js-heredoc": [
+          7,
+          4
+        ],
+        "js-regexp": [
+          17,
+          17
+        ],
+        "js-string": [
+          145,
+          97
+        ],
+        "lock": [
+          92,
+          33
+        ],
+        "log": [
+          483,
+          28
+        ],
+        "marker": [
+          1320,
+          15
+        ],
+        "offset": [
+          40,
+          20
+        ],
+        "other-path": [
+          383,
+          92
+        ],
+        "provider": [
+          10,
+          4
+        ],
+        "python": [
+          76,
+          38
+        ],
+        "quota": [
+          64,
+          57
+        ],
+        "shell": [
+          33,
+          28
+        ],
+        "skill": [
+          10,
+          10
+        ],
+        "stale": [
+          12,
+          6
+        ],
+        "store": [
+          11,
+          1
+        ]
+      }
+    },
+    "threads": 959
+  },
+  "archive": {
+    "paths": 4047,
+    "paths_with_marker": {
+      "ambiguous": 18,
+      "brace": 41,
+      "class": 76,
+      "deadline": 123,
+      "dependency": 154,
+      "glob": 129,
+      "group": 301,
+      "js-heredoc": 7,
+      "js-regexp": 17,
+      "js-string": 109,
+      "lock": 59,
+      "missing": 173,
+      "offset": 202,
+      "python": 82,
+      "quota": 66,
+      "shell": 53,
+      "stale": 23,
+      "store": 6
+    },
+    "versions": 4115
+  }
+}

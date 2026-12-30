@@ -137,7 +137,7 @@ pub enum Outcome {
     Cancelled,
     Backup(PathBuf),
     Restored(PathBuf),
-    Voices(Vec<String>),
+    Voices(Vec<String>, super::casting::gender::DraftCatalog),
     CreatedVoice(String),
     CastSuggestion(
         Box<super::analysis::CastRequest>,
@@ -212,17 +212,24 @@ pub(super) fn worker(
     }
     reader_speech::TtsWorker::spawn(config, cancel)
 }
-pub fn list_voices(engine: &str, language: &str, cuda: bool, ctx: &ContextJob) -> Result<Outcome> {
+pub fn list_voices(
+    engine: &str,
+    language: &str,
+    cuda: bool,
+    book: &Book,
+    ctx: &ContextJob,
+) -> Result<Outcome> {
     let _lease = (canonical_engine(engine) == OMNI_LOCAL)
         .then(|| super::voices::lease(&ctx.workspace, false))
         .transpose()?;
     let worker = worker(engine, cuda, &ctx.control.cancel, &ctx.workspace)?;
-    let voices = worker
-        .voices_for_language(language)
-        .into_iter()
-        .map(|v| v.id.clone())
-        .collect();
-    Ok(Outcome::Voices(voices))
+    let voices = worker.voices_for_language(language);
+    let catalog =
+        super::casting::gender::DraftCatalog::load(&ctx.workspace, book, engine, &voices)?;
+    Ok(Outcome::Voices(
+        voices.into_iter().map(|v| v.id.clone()).collect(),
+        catalog,
+    ))
 }
 #[derive(Clone, Copy)]
 pub(crate) enum AudioPhase {
@@ -834,6 +841,29 @@ pub struct DraftPreview {
     pub pause_ms: u32,
 }
 
+// An empty map is intentional single-voice mode. An old multi-voice job
+// must not silently inherit the narrator for a newly recognized extra.
+fn passage_voice<'a>(
+    ctx: &ContextJob,
+    roles: &'a BTreeMap<String, String>,
+    key: &str,
+    explicit: Option<&'a str>,
+    default: &'a str,
+) -> Result<&'a str> {
+    if let Some(voice) = explicit.or_else(|| roles.get(key).map(String::as_str)) {
+        return Ok(voice);
+    }
+    ensure!(
+        roles.is_empty() || crate::casting::gender::extra(key).is_none(),
+        "{} ({key})",
+        ctx.local(
+            "Thiếu giọng vai phụ. Hãy ghép giọng lại và tạo tác vụ mới.",
+            "Missing supporting voice. Match voices again and create a new task."
+        )
+    );
+    Ok(default)
+}
+
 impl DraftPreview {
     pub fn check_cast(&self, ctx: &ContextJob) -> Result<()> {
         check_locked_cast(
@@ -982,15 +1012,15 @@ impl DraftPreview {
             .into_iter()
             .filter(|phrase| phrase.row == target_idx)
             .map(|phrase| {
-                let voice = phrase
-                    .voice
-                    .unwrap_or_else(|| {
-                        self.roles
-                            .get(target_voice_role.trim())
-                            .map_or(self.voice.as_str(), String::as_str)
-                    })
-                    .to_owned();
-                PreviewSegment {
+                let voice = passage_voice(
+                    ctx,
+                    &self.roles,
+                    target_voice_role.trim(),
+                    phrase.voice,
+                    &self.voice,
+                )?
+                .to_owned();
+                Ok(PreviewSegment {
                     text: phrase.text.to_owned(),
                     voice,
                     dialogue,
@@ -998,9 +1028,9 @@ impl DraftPreview {
                     tag_emotion: phrase.emotion,
                     gap_ms: phrase.gap,
                     silence_ms: phrase.silence,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         ensure!(!segments.is_empty(), "No readable sample in this passage");
         Ok(segments)
     }
@@ -1367,6 +1397,16 @@ impl Render {
                 &self.roles,
                 true,
             )?;
+            // With markup the explicit voice of each spoken phrase takes priority.
+            if !self.preview
+                && !self.markup
+                && !self.roles.is_empty()
+                && !crate::casting::gender::has_both_extras(&self.roles)
+            {
+                for role in self.book.native_extras(&chapters)? {
+                    passage_voice(ctx, &self.roles, &role, None, &self.voice)?;
+                }
+            }
         }
         ensure!(
             self.preview
@@ -1523,11 +1563,13 @@ impl Render {
                             continue;
                         }
                         let row = &rows[i];
-                        let voice = phrase.voice.unwrap_or_else(|| {
-                            self.roles
-                                .get(row.voice_role().trim())
-                                .unwrap_or(&self.voice)
-                        });
+                        let voice = passage_voice(
+                            ctx,
+                            &self.roles,
+                            row.voice_role().trim(),
+                            phrase.voice,
+                            &self.voice,
+                        )?;
                         ctx.control.checkpoint()?;
                         let clip = synth.synthesize_part(
                             language,
@@ -1560,11 +1602,13 @@ impl Render {
                     .enumerate()
                     .map(|(pi, phrase)| {
                         let row = &rows[phrase.row];
-                        let voice = phrase.voice.unwrap_or_else(|| {
-                            self.roles
-                                .get(row.voice_role().trim())
-                                .unwrap_or_else(|| preserved.unwrap_or(&self.voice))
-                        });
+                        let voice = passage_voice(
+                            ctx,
+                            &self.roles,
+                            row.voice_role().trim(),
+                            phrase.voice,
+                            preserved.unwrap_or(&self.voice),
+                        )?;
                         let dialogue = row.segment_type == "dialogue";
                         let fp = catalog.fingerprint(
                             voice,
@@ -1574,9 +1618,9 @@ impl Render {
                             phrase.emotion,
                         );
                         let gap_ms = if pi == last_part { 0 } else { phrase.gap };
-                        (phrase, row, voice, dialogue, fp, gap_ms)
+                        Ok((phrase, row, voice, dialogue, fp, gap_ms))
                     })
-                    .collect();
+                    .collect::<Result<_>>()?;
                 let key_parts: Vec<chapter_cache::KeyPart<'_>> = part_plans
                     .iter()
                     .map(

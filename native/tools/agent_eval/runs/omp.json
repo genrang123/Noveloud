@@ -1,0 +1,15 @@
+{
+  "client": 2,
+  "ready": 3,
+  "session": 1,
+  "selection": 3,
+  "namespace": 1,
+  "batch": 2,
+  "location": 3,
+  "anchor": 2,
+  "header": 2,
+  "overlap": 3,
+  "boundary": 1,
+  "indent": 3,
+  "scan": 1
+}

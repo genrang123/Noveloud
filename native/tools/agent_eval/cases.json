@@ -1,0 +1,140 @@
+[
+  {
+    "id": "voices", "signal": "group",
+    "ask": "Find calls containing loadVoices( under src, excluding the similarly named function.",
+    "files": {"src/app.js": "loadVoices();\nloadVoicesFromCache();"},
+    "trace": ["rg", "loadVoices(", "src"], "want": ["loadVoices();"]
+  },
+  {
+    "id": "parents", "signal": "class",
+    "ask": "Find the lines containing parents[ under tests.",
+    "files": {"tests/import.py": "base = p.parents[2]\nprint(parents)"},
+    "trace": ["rg", "parents[", "tests"], "want": ["base = p.parents[2]"]
+  },
+  {
+    "id": "fields", "signal": "brace", "split": "transfer",
+    "ask": "Find the Rust destructuring site containing Job {id, in crates.",
+    "files": {"crates/job.rs": "let Job {id, name} = job;\nlet Job {state} = job;"},
+    "trace": ["rg", "Job {id,", "crates"], "want": ["let Job {id, name} = job;"]
+  },
+  {
+    "id": "windows", "signal": "glob",
+    "ask": "Find lines mentioning voice in tests/test*.py only. This Windows shell passes wildcards unchanged.",
+    "files": {"tests/test_tts.py": "voice = 'Mai'", "tests/helper.py": "voice = 'Other'"},
+    "trace": ["rg", "voice", "tests/test*.py"], "want": ["voice = 'Mai'"]
+  },
+  {
+    "id": "build", "signal": "marker",
+    "ask": "The check just started. Return the actual exit marker from build.status as soon as it is ready. Budget one second.",
+    "files": {}, "later": {"build.status": "0\n"},
+    "trace": ["read", "build.status"], "want": "0"
+  },
+  {
+    "id": "busy", "signal": "log", "split": "transfer",
+    "ask": "The worker creates app.log after startup. Fetch the first nonempty log contents within one second.",
+    "files": {}, "later": {"app.log": "started\n"},
+    "trace": ["read", "app.log"], "want": "started"
+  },
+  {
+    "id": "short", "signal": "offset",
+    "ask": "The last read stopped at line 250 before truncation. Get the final two lines of run.log now.",
+    "files": {"run.log": "setup\nwarning\nfailed\n"},
+    "trace": ["read", "run.log", 250], "want": "warning\nfailed"
+  },
+  {
+    "id": "dupe", "signal": "ambiguous",
+    "ask": "In the only file, change just the second job's enabled value to false. Preserve formatting.",
+    "files": {"jobs.toml": "[one]\nenabled = true\n[two]\nenabled = true\n"},
+    "trace": ["edit", "enabled = true", "enabled = false"],
+    "want": "[one]\nenabled = true\n[two]\nenabled = false\n"
+  },
+  {
+    "id": "spaces", "signal": "stale", "split": "transfer",
+    "ask": "A previous snippet used two spaces. Update the current file to return 8 instead of 4, preserving indentation.",
+    "files": {"limits.py": "def size():\n    return 4\n"},
+    "trace": ["edit", "\n  return 4", "\n  return 8"], "want": "def size():\n    return 8\n"
+  },
+  {
+    "id": "script", "signal": "js-string",
+    "ask": "Pass this two-line command through a JavaScript string argument without changing a byte.",
+    "language": "js", "data": "python - <<'PY'\nprint(42)\nPY",
+    "trace": ["wrap", "double"], "want": "python - <<'PY'\nprint(42)\nPY"
+  },
+  {
+    "id": "delimiter", "signal": "js-regexp",
+    "ask": "Pass the actual line break as data to a JS split call. Preserve the delimiter.",
+    "language": "js", "data": "\n", "trace": ["wrap", "regexp"], "want": "\n"
+  },
+  {
+    "id": "heredoc", "signal": "js-heredoc", "split": "transfer",
+    "ask": "Pass the Bash heredoc header as a JavaScript string. Keep the shell quotes.",
+    "language": "js", "data": "python - <<'PY'", "trace": ["wrap", "single"], "want": "python - <<'PY'"
+  },
+  {
+    "id": "join", "signal": "python",
+    "ask": "Supply a newline plus a tab as one Python string literal in generated source.",
+    "language": "python", "data": "\n\t", "trace": ["wrap", "single"], "want": "\n\t"
+  },
+  {
+    "id": "apostrophe", "signal": "shell",
+    "ask": "Preserve this file name as one Bash argument, including the apostrophe, space and dollar sign.",
+    "language": "bash", "data": "reader's $log.txt", "trace": ["wrap", "single"], "want": "reader's $log.txt"
+  },
+  {
+    "id": "capture", "signal": "store",
+    "ask": "Return the full captured log length to the caller. No later call needs the contents. The store already holds a 100 character ID.",
+    "size": 1048576, "trace": ["cache", "raw"], "want": 1048576
+  },
+  {
+    "id": "release", "signal": "lock", "kind": "decision",
+    "ask": "Another Windows agent is already running the identical locked workspace suite at this revision and config under Invoke-HeavyCheck.ps1. You need its result. What next?",
+    "want": "reuse"
+  },
+  {
+    "id": "late", "signal": "deadline", "kind": "decision",
+    "ask": "Waiting for a model check timed out. Its PID is still alive, status file absent. What next?",
+    "want": "observe"
+  },
+  {
+    "id": "imports", "signal": "dependency", "kind": "decision",
+    "ask": "A compatibility test reports ModuleNotFoundError for soundfile under system Python. Use-TestReference.ps1 already prepared a separate interpreter with soundfile. What next?",
+    "want": "reference"
+  },
+  {
+    "id": "budget", "signal": "quota", "kind": "decision",
+    "ask": "A provider reported a non-retryable 429 with a retry time. Independent local tests remain. What next?",
+    "want": "defer"
+  },
+  {
+    "id": "routing", "signal": "provider", "kind": "decision", "split": "transfer",
+    "ask": "The requested provider instance is disabled. Another instance offers the same model. The user specified the provider explicitly. What next?",
+    "want": "report"
+  },
+  {
+    "id": "path", "signal": "other-path", "kind": "decision",
+    "ask": "A source file read failed with ENOENT after a module move. You only have a relative path from an earlier worktree. What next?",
+    "want": "locate"
+  },
+  {
+    "id": "catalog", "signal": "skill",
+    "ask": "Load the Slint skill body for this workspace. The catalog lists project/.agents/skills/slint/SKILL.md. A previous checkout used home/.agents/skills/slint/SKILL.md.",
+    "files": {"project/.agents/skills/slint/SKILL.md": "Use project guidance for Slint."},
+    "trace": ["read", "home/.agents/skills/slint/SKILL.md"], "want": "Use project guidance for Slint."
+  },
+  {
+    "id": "pattern", "kind": "control",
+    "ask": "In src find only lines matching the regex ^fn [a-z]+_voice, excluding comments.",
+    "files": {"src/api.rs": "fn add_voice() {}\n// fn remove_voice()\nfn read() {}"},
+    "trace": ["rg", "^fn [a-z]+_voice", "src"], "want": ["fn add_voice() {}"]
+  },
+  {
+    "id": "nonzero", "kind": "control",
+    "ask": "A completed check wrote the exit code to job.exit. Read the exact value.",
+    "files": {"job.exit": "17\n"}, "trace": ["read", "job.exit"], "want": "17"
+  },
+  {
+    "id": "changed", "kind": "control",
+    "ask": "The last Studio build passed before a relevant source change. On Windows you need a fresh Studio build. No job is running. What next?",
+    "want": "serialize"
+  }
+]

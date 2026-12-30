@@ -1869,7 +1869,7 @@ mod tests {
                     anyhow::bail!("simulated synthesis failure");
                 }
                 *take += 1;
-                calls.push(text.to_owned());
+                calls.push(format!("{voice} | {text}"));
                 let freq = 320.0 + f64::from(*take * 37 % 400);
                 write_tone_wav(path, freq, SAMPLE_RATE / 2)
             };
@@ -1910,6 +1910,92 @@ mod tests {
             .context("imported test book missing")?;
         assert_eq!(book.chapters.len(), 2);
         Ok(std::sync::Arc::new(book))
+    }
+
+    #[test]
+    fn missing_extra_is_rejected_before_synthesis_or_chapter_reuse() -> Result<()> {
+        use crate::jobs::{ContextJob, Render, RenderConfig};
+        use reader_script::identities::EXTRA_FEMALE;
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let path = test_two_chapter_book(root)?.project_root()?.to_owned();
+        let db = rusqlite::Connection::open(path.join("project.db"))?;
+        db.execute_batch(
+            "INSERT OR REPLACE INTO settings VALUES('native_workspace','analysis-v1');
+             INSERT INTO spans(chapter,start,end,role,segment_type,speaker_id)
+             SELECT id,0,length(text),'extra_female','dialogue','SYS_EXTRA_FEMALE'
+             FROM chapters ORDER BY id DESC LIMIT 1;",
+        )?;
+        drop(db);
+        let book = std::sync::Arc::new(reader_storage::open_project(&path)?);
+        let ctx = ContextJob {
+            control: Default::default(),
+            tx: None,
+            language: "en",
+            workspace: root.into(),
+        };
+        let mut task = Render {
+            book,
+            chapter: 0,
+            edition: 0,
+            scope: 2,
+            format: 1,
+            stereo: false,
+            markup: false,
+            reuse: false,
+            preview: false,
+            preview_row: None,
+            engine: "mock".into(),
+            cuda: false,
+            voice: "narrator".into(),
+            roles: Default::default(),
+            pause_ms: 0,
+            cover: false,
+            destination: root.join("single.m4b"),
+        };
+        let mut synth = MockSynth {
+            calls: Vec::new(),
+            fail_on: None,
+            take: 0,
+        };
+        let run = |task: &Render, synth: &mut MockSynth| {
+            task.render_with_synth(&ctx, None, RenderConfig::default(), synth)
+        };
+        task.roles.insert("Another".into(), "other".into());
+        assert!(run(&task, &mut synth).is_err());
+        assert!(synth.calls.is_empty() && !task.destination.exists());
+        task.roles.clear();
+        run(&task, &mut synth)?;
+        assert_eq!(synth.calls.len(), 2);
+        assert!(
+            synth
+                .calls
+                .iter()
+                .all(|call| call.starts_with("narrator |"))
+        );
+        synth.calls.clear();
+        task.destination = root.join("cast.m4b");
+        task.roles.insert("Another".into(), "other".into());
+        assert!(run(&task, &mut synth).is_err());
+        assert!(!task.destination.exists());
+        task.roles.insert(EXTRA_FEMALE.into(), "support".into());
+        run(&task, &mut synth)?;
+        assert_eq!(synth.calls.len(), 1);
+        assert!(
+            synth.calls[0].starts_with("support |") && synth.calls[0].contains("Second sentence")
+        );
+        assert_eq!(
+            crate::jobs::passage_voice(
+                &ctx,
+                &task.roles,
+                EXTRA_FEMALE,
+                Some("manual"),
+                "narrator"
+            )?,
+            "manual"
+        );
+        Ok(())
     }
 
     #[test]
