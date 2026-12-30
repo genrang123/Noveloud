@@ -571,27 +571,29 @@ impl ChapterCache {
                 }
             }
         }
+        // Finish the snapshot and release its references in one FULL commit.
+        let tx = self.db.unchecked_transaction()?;
         for id in &to_complete {
             if id == run_id {
-                self.db.execute(
+                tx.execute(
                     "UPDATE chapters SET completed_at=?, last_used_at=?
                      WHERE cache_key IN (SELECT cache_key FROM run_chapters WHERE run_id=?)",
                     params![now, now, id],
                 )?;
             } else {
-                self.db.execute(
+                tx.execute(
                     "UPDATE chapters SET completed_at=COALESCE(completed_at, ?)
                      WHERE cache_key IN (SELECT cache_key FROM run_chapters WHERE run_id=?)",
                     params![now, id],
                 )?;
             }
-            self.db.execute(
+            tx.execute(
                 "UPDATE active_runs SET completed_at=? WHERE run_id=?",
                 params![now, id],
             )?;
         }
-        self.db
-            .execute("DELETE FROM active_runs WHERE completed_at IS NOT NULL", [])?;
+        tx.execute("DELETE FROM active_runs WHERE completed_at IS NOT NULL", [])?;
+        tx.commit()?;
         Ok(())
     }
 }
@@ -1424,6 +1426,101 @@ mod tests {
         bytes[last] ^= 0xFF;
         fs::write(&saved.path, bytes)?;
         assert!(cache.get("key-1", run.id(), &cancel)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn finish_run_rolls_back_a_late_delete_failure_and_can_retry() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = ChapterCache::open(tmp.path())?;
+        cache.db.execute_batch(
+            "BEGIN;
+             INSERT INTO active_runs VALUES
+                 ('current','job',1,NULL), ('stale','job',1,NULL), ('done','other',1,2);
+             INSERT INTO chapters VALUES
+                 ('shared','sha',1,24000,1,'[]',1,2,3),
+                 ('pending','sha',1,24000,1,'[]',1,NULL,4),
+                 ('previous','sha',1,24000,1,'[]',1,5,6);
+             INSERT INTO run_chapters VALUES
+                 ('current','shared','sha'), ('stale','shared','sha'),
+                 ('stale','pending','sha'), ('stale','previous','sha'), ('done','previous','sha');
+             CREATE TRIGGER fail_finish AFTER DELETE ON active_runs
+             BEGIN SELECT RAISE(ABORT, 'finish failed'); END;
+             COMMIT;",
+        )?;
+        let timestamps = |key: &str| {
+            cache.db.query_row(
+                "SELECT completed_at,last_used_at FROM chapters WHERE cache_key=?",
+                [key],
+                |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, i64>(1)?)),
+            )
+        };
+        let counts = || {
+            cache.db.query_row(
+                "SELECT count(*),count(completed_at),(SELECT count(*) FROM run_chapters) FROM active_runs",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+            )
+        };
+        let error = cache.finish_run("current", "job").unwrap_err();
+        assert!(error.to_string().contains("finish failed"));
+        assert_eq!(counts()?, (3, 1, 5));
+        assert_eq!(timestamps("shared")?, (Some(2), 3));
+        assert_eq!(timestamps("pending")?, (None, 4));
+        assert_eq!(timestamps("previous")?, (Some(5), 6));
+
+        cache.db.execute_batch("DROP TRIGGER fail_finish")?;
+        cache.finish_run("current", "job")?;
+        let now = timestamps("shared")?.1;
+        assert!(now > 6);
+        assert_eq!(timestamps("shared")?, (Some(now), now));
+        assert_eq!(timestamps("pending")?, (Some(now), 4));
+        assert_eq!(timestamps("previous")?, (Some(5), 6));
+        assert_eq!(counts()?, (0, 0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn finish_run_preserves_runs_added_while_waiting_for_the_writer() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut cache = ChapterCache::open(tmp.path())?;
+        let peer = ChapterCache::open(tmp.path())?;
+        let live = RunGuard::begin();
+        cache.begin_run("current", "job")?;
+        cache.begin_run("stale", "job")?;
+        cache.begin_run(live.id(), "job")?;
+        cache.begin_run("unrelated", "other")?;
+
+        let unfinished = |db: &Connection| {
+            db.prepare("SELECT run_id FROM active_runs WHERE completed_at IS NULL")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<HashSet<String>>>()
+        };
+        // A reader holding the old snapshot blocks commit in rollback journal mode.
+        let reader = peer.db.unchecked_transaction()?;
+        let before = unfinished(&reader)?;
+        cache.db.busy_timeout(std::time::Duration::ZERO)?;
+        let err = cache.finish_run("current", "job").unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<rusqlite::Error>()
+                .and_then(|e| e.sqlite_error_code()),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        assert!(cache.db.is_autocommit());
+        assert_eq!(unfinished(&cache.db)?, before);
+        reader.commit()?;
+
+        // Commit a new same-job run after the scan but before the first write.
+        peer.db.execute_batch("BEGIN IMMEDIATE")?;
+        peer.begin_run("new", "job")?;
+        cache.db.busy_handler(Some(move |attempt| {
+            attempt == 0 && peer.db.execute_batch("COMMIT").is_ok()
+        }))?;
+        cache.finish_run("current", "job")?;
+        assert_eq!(
+            unfinished(&cache.db)?,
+            HashSet::from([live.id().to_owned(), "unrelated".into(), "new".into()])
+        );
         Ok(())
     }
 
