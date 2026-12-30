@@ -88,13 +88,17 @@ impl Pair {
     fn load(&self, db: &Connection, version: &str) -> Result<Vec<Rule>> {
         // Most specific overlapping scene wins. For markers the last active
         // chapter/offset wins. The most recent ID breaks otherwise equal ties.
+        // Probe the unique chapter ID per rule to avoid materializing the entire
+        // view. A missing or inactive chapter leaves the rule's volume NULL.
         let mut stmt = db.prepare(
-            "SELECT r.id,r.scope,c.volume_id,r.chapter,r.start_offset,r.end_offset,r.manual,
+            "SELECT r.id,r.scope,
+                    (SELECT c.volume_id FROM active_chapters c WHERE c.id=r.chapter) AS active_volume,
+                    r.chapter,r.start_offset,r.end_offset,r.manual,
                     r.self_term,r.address_term,r.note,r.approved
-             FROM address_rules r LEFT JOIN active_chapters c ON c.id=r.chapter
+             FROM address_rules r
              WHERE r.version=? AND r.speaker=? AND r.target_kind=? AND r.target IS ?
              ORDER BY CASE r.scope WHEN 'scene' THEN 0 WHEN 'from_marker' THEN 1 ELSE 2 END,
-                      r.end_offset-r.start_offset,c.volume_id DESC,r.chapter DESC,r.start_offset DESC,r.id DESC")?;
+                      r.end_offset-r.start_offset,active_volume DESC,r.chapter DESC,r.start_offset DESC,r.id DESC")?;
         Ok(stmt
             .query_map(
                 params![version, self.speaker, self.kind, self.listener],
@@ -294,5 +298,81 @@ impl Direction {
             pair.invalidate_in(db, version, chapter)?;
             Ok(Some(backup))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Connection, Pair, Result};
+
+    fn database() -> Result<Connection> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("../../../../importer/src/project-v12.sql"))?;
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             INSERT INTO settings VALUES ('novel_id','fixture');
+             INSERT INTO characters(id,name) VALUES(1,'Nora');
+             INSERT INTO volumes(id,title) VALUES(1,'A'),(2,'B');
+             INSERT INTO volume_runs(volume_id,number,active) VALUES(2,2,0);
+             INSERT INTO chapters(id,title,text,included,volume_id,run_number) VALUES
+                (40,'First','abcdef',1,1,1),
+                (10,'Second','abcdef',1,2,1),
+                (20,'Excluded','abcdef',0,2,1),
+                (30,'Inactive','abcdef',1,2,2);",
+        )?;
+        Ok(db)
+    }
+
+    #[test]
+    fn pair_orders_scenes_and_markers_by_active_volume() -> Result<()> {
+        let db = database()?;
+        db.execute_batch(
+            "INSERT INTO address_rules(id,version,speaker,target_kind,scope,chapter,start_offset,end_offset,approved) VALUES
+                (1,'vi',1,'group','default',NULL,NULL,NULL,1),
+                (2,'vi',1,'group','from_marker',40,1,NULL,1),
+                (3,'vi',1,'group','from_marker',10,2,NULL,1),
+                (4,'vi',1,'group','from_marker',10,1,NULL,1),
+                (5,'vi',1,'group','from_marker',20,0,NULL,0),
+                (6,'vi',1,'group','from_marker',30,0,NULL,1),
+                (7,'vi',1,'group','scene',40,0,2,1),
+                (8,'vi',1,'group','scene',10,0,4,1),
+                (9,'vi',1,'group','scene',40,1,5,1);",
+        )?;
+        let pair = Pair::snapshot(&db, "vi", 1, "group".into(), None)?;
+        let order: Vec<_> = pair.rules.iter().map(|r| (r.id, r.volume)).collect();
+        assert_eq!(
+            order,
+            [
+                (7, Some(1)),
+                (8, Some(2)),
+                (9, Some(1)),
+                (5, Some(2)), // Excluded from reading, still in the active run.
+                (3, Some(2)),
+                (4, Some(2)),
+                (2, Some(1)),
+                (6, None),
+                (1, None),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pair_keeps_orphaned_rules_and_breaks_duplicate_ties_by_id() -> Result<()> {
+        let db = database()?;
+        // Simulate a damaged project with duplicate slots and a missing chapter.
+        db.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             DROP INDEX address_rules_slot;
+             INSERT INTO address_rules(id,version,speaker,target_kind,scope,chapter,start_offset) VALUES
+                (1,'vi',1,'group','from_marker',10,0),
+                (2,'vi',1,'group','from_marker',10,0),
+                (3,'vi',1,'group','from_marker',99,0);",
+        )?;
+        let pair = Pair::snapshot(&db, "vi", 1, "group".into(), None)?;
+        let order: Vec<_> = pair.rules.iter().map(|r| (r.id, r.volume)).collect();
+        assert_eq!(order, [(2, Some(2)), (1, Some(2)), (3, None)]);
+        assert_eq!(pair.rules[2].chapter, Some(99));
+        Ok(())
     }
 }
