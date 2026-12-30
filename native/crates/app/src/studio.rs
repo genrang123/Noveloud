@@ -114,6 +114,7 @@ impl McpHost {
             &self.books,
             &self.job,
             &self.selection,
+            || self.live.load(Ordering::Acquire),
             self.allow_controls,
             method,
             args,
