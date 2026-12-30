@@ -148,6 +148,62 @@ fn project_removal_is_scoped_and_rejects_running_or_unsafe_books() -> Result<()>
 }
 
 #[test]
+fn approval_index_upgrade_and_project_removal_preserve_surviving_links() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let q = Queue::open(dir.path())?;
+    let path = dir.path().join("Removed");
+    q.enqueue(sample_job(path.to_str().unwrap(), "Removed", JobLane::Ai))?;
+    let target = q.claim_next()?.unwrap();
+    assert!(q.done(target.id, target.generation, None)?);
+    q.enqueue(sample_job("other", "Kept", JobLane::Ai))?;
+    let live = q.claim_next()?.unwrap();
+
+    // Simulate a populated v1 queue. A synthetic cross-project reference makes
+    // SET NULL observable on a surviving row. The next link must stay intact.
+    let db = Connection::open(q.db_path())?;
+    db.execute_batch("DROP INDEX idx_queue_checkpoints_approved_from")?;
+    db.execute(
+        "INSERT INTO queue_checkpoints(
+             id,job_id,job_generation,kind,phase,unit_id,input_hash,attempt,state,
+             approved_from,created_at_ms,updated_at_ms
+         ) VALUES
+             (1,?1,?2,'ai','translate','part','hash',1,'superseded',NULL,1,1),
+             (2,?3,?4,'ai','translate','part','hash',2,'superseded',1,2,2),
+             (3,?3,?4,'ai','translate','part','hash',3,'done',2,3,3)",
+        [target.id, target.generation, live.id, live.generation],
+    )?;
+    drop(db);
+    let removed = q.checkpoints(target.id)?;
+    let mut kept = q.checkpoints(live.id)?;
+    let joined = Queue::open(dir.path())?;
+    assert_eq!(joined.get(live.id)?.unwrap(), live);
+    let db = Connection::open(joined.db_path())?;
+    let mut links = db.prepare(
+        "SELECT id FROM queue_checkpoints INDEXED BY idx_queue_checkpoints_approved_from
+         WHERE approved_from=?1",
+    )?;
+    assert!(links.exists([1])?);
+    assert!(links.exists([2])?);
+
+    let error = joined
+        .remove_project_with(&path, |_| anyhow::bail!("removal refused"))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "removal refused");
+    assert_eq!(q.checkpoints(target.id)?, removed);
+    assert_eq!(q.checkpoints(live.id)?, kept);
+    assert!(links.exists([1])?);
+
+    joined.remove_project_with(&path, |_| Ok(()))?;
+    assert!(q.checkpoints(target.id)?.is_empty());
+    kept[0].approved_from = None;
+    assert_eq!(q.checkpoints(live.id)?, kept);
+    assert!(!links.exists([1])?);
+    assert!(links.exists([2])?);
+    assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+    Ok(())
+}
+
+#[test]
 fn cast_edit_survives_restart_and_rejects_stale_ui() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let q = Queue::open(dir.path())?;
