@@ -705,7 +705,7 @@ impl Book {
             .chapters
             .get(start..)
             .context("Invalid chapter index")?;
-        self.with_reader(language, |reader| {
+        let batch = self.with_reader(language, |reader| {
             let mut batch = Vec::new();
             // Dense spans and long edits can keep writers out even with little
             // source text. Yield between whole chapters on either limit.
@@ -729,7 +729,11 @@ impl Book {
                 }
             }
             Ok(batch)
-        })
+        })?;
+        // The final summary can trigger cancellation even when no next chapter
+        // will be read. Check after releasing the project guard.
+        ensure!(!cancelled(), "Cancelled");
+        Ok(batch)
     }
 
     fn with_reader<T>(
@@ -784,7 +788,14 @@ impl ChapterReader<'_> {
         cancelled: impl Fn() -> bool,
     ) -> Result<(Vec<Row>, PendingAudio)> {
         let language = self.language;
-        let text: String = self.text.query_row([chapter], |r| r.get(0))?;
+        let text: String = {
+            let mut query = self.text.query([chapter])?;
+            let row = query.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            // Loading a large SQLite value can outlast the scan. Check before
+            // copying and validating the whole chapter under the read guard.
+            ensure!(!cancelled(), "Cancelled");
+            row.get(0)?
+        };
         let mut hints = std::collections::BTreeMap::<i64, Vec<(usize, String)>>::new();
         let mut absolute = std::collections::BTreeMap::new();
         if let Some(stmt) = &mut self.pauses {
@@ -826,7 +837,7 @@ impl ChapterReader<'_> {
                 bail!("Invalid span range");
             }
             if cursor < start {
-                append_plain(&mut rows, source.range(cursor, start).unwrap());
+                append_plain(&mut rows, source.range(cursor, start).unwrap(), &cancelled)?;
             }
             let original = source.range(start, end).context("Invalid source offset")?;
             let edit = if self.editable && !original_edition && !original.trim().is_empty() {
@@ -873,7 +884,7 @@ impl ChapterReader<'_> {
             Some(source) => source.range(cursor, source.characters()).unwrap(),
             None => &text,
         };
-        append_plain(&mut rows, tail);
+        append_plain(&mut rows, tail, &cancelled)?;
         let audio = PendingAudio(audio::load(
             self.db,
             &self.book.output,
@@ -997,10 +1008,12 @@ fn check_web_labels(db: &Connection, labels: &mut HashMap<String, usize>) -> Res
     Ok(())
 }
 
-fn append_plain(rows: &mut Vec<Row>, mut text: &str) {
+fn append_plain(rows: &mut Vec<Row>, mut text: &str, cancelled: impl Fn() -> bool) -> Result<()> {
     const ROW_CHARS: usize = 800;
     rows.reserve(text.len().div_ceil(1024));
     while !text.is_empty() {
+        // A long unanalysed chapter has no span checkpoints under the read guard.
+        ensure!(!cancelled(), "Cancelled");
         let mut chars = text.chars();
         let _ = chars.nth(ROW_CHARS - 1);
         let mut stop = text.len() - chars.as_str().len();
@@ -1030,4 +1043,5 @@ fn append_plain(rows: &mut Vec<Row>, mut text: &str) {
         });
         text = &text[stop..];
     }
+    Ok(())
 }
